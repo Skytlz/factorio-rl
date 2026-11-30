@@ -104,7 +104,7 @@ cp "$CKPT" "$(dirname "$CKPT")/run.json" runs/sim_defence_${NAME}_eval/ && \
 .venv/bin/python -m factorio_rl.train_macro --resume "runs/sim_defence_${NAME}_eval/$(basename "$CKPT")" \
     --eval-only --eval-episodes 256 --eval-mode stochastic > runs/sim_defence_${NAME}_eval/eval.log 2>&1
 
-# real game with biters: eight maps, one headless server each (20 - 25 minutes); 14 game hours and
+# real game with biters: eight maps, one headless server each (about 30 minutes); 14 game hours and
 # 20 000 decisions are the limits of the eight-map series in DESIGN.md section 9
 test ! -e runs/eval_real_defence_${NAME}_enemies.log && \
 .venv/bin/python scripts/eval_real.py --policy "ckpt:$CKPT" --defence --enemies \
