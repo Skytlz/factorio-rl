@@ -1,0 +1,764 @@
+# The surrogate simulator (`FactorySim`) and the scripted strategist
+
+`factorio_rl/sim/factory_sim.py` is a fast, vectorised model of the macro MDP of
+`docs/MACRO_SPEC.md` (sections 2-6): a `MacroBackend` that `MacroVecEnv` wraps exactly like the
+real game.  `factorio_rl/baselines/scripted.py` is a hand-written strategist that plays that MDP
+from `RawObs` + the action mask only.  This document describes the model, what it leaves out,
+how fast it is, how well the scripted baseline does, and what building the baseline revealed
+about the MDP itself.
+
+| file | content |
+|---|---|
+| `factorio_rl/sim/factory_sim.py` | `SimConfig`, `FactorySim` |
+| `factorio_rl/baselines/scripted.py` | `ScriptedConfig`, `ScriptedStrategist` |
+| `tests/test_sim.py` | 44 tests of the dynamics (CPU, ~10 s; one GPU test) |
+| `tests/test_scripted.py` | 16 tests of the strategist (CPU, ~1 min; one GPU test) |
+| `scripts/sim_bench.py` | throughput table and per-phase profile |
+| `scripts/sim_scripted.py` | plays N maps with the strategist, prints timelines and a summary |
+
+```bash
+.venv/bin/python -m pytest tests/test_sim.py tests/test_scripted.py -q
+.venv/bin/python scripts/sim_bench.py                         # all devices / batch sizes
+.venv/bin/python scripts/sim_bench.py --devices cuda --envs 4096 --profile
+.venv/bin/python scripts/sim_scripted.py --seeds 10           # 10 random maps + the timeline of the first
+```
+
+```python
+from factorio_rl.spec import MacroSpec, MacroCodec
+from factorio_rl.sim import FactorySim, SimConfig
+from factorio_rl.envs.macro_vec import MacroVecEnv, EnvConfig
+from factorio_rl.baselines import ScriptedStrategist
+
+spec = MacroSpec(); codec = MacroCodec(spec, "cuda")
+sim = FactorySim(spec, 4096, "cuda", SimConfig(), seed=0, codec=codec)   # or SimConfig.deterministic()
+env = MacroVecEnv(sim, codec, EnvConfig())
+obs, mask = env.reset()
+agent = ScriptedStrategist(spec)                 # per-env Python loop: meant for small batches
+obs, mask, reward, done, info = env.step(agent.act(env.raw, mask))
+```
+
+## 1. State
+
+Everything is a float32 tensor with leading dimension `num_envs`; nothing in `step()` or `raw()`
+loops over envs.
+
+* **Extended stock** `X[B, J]`: the 61 items/fluids, then *pseudo items*: research progress of
+  the current technology (units), rocket parts, ore left in the ground per resource (crude oil:
+  summed well yield, constant), the wood that can still be mined by hand, **the ore within reach
+  of the drills of each miner kind** (8 columns, section 4), and a padding column.  With them,
+  depletion, "the research is finished" and "the rocket is complete" need no special code: they
+  are an ingredient running out or a product reaching its cap.
+* `machines[B, K]`, `tech_done[B, T]`, `research_cur[B]`, `tick[B]` (integer game ticks),
+  `launched[B]`, counters `produced`/`consumed[B, I]`.
+* Hand-crafting queue: `CRAFT_QUEUE_MAX` slots per env with a completion tick and a gain vector.
+* The map of the episode: drill slots, ore per slot and pole-line length per resource, the share
+  of a slot that a burner drill reaches, mean well yield.
+* Stock is fractional internally.  **What the agent sees and can spend is whole items**:
+  `RawObs.stock = floor(stock + 1e-4)` for solids (fluids stay fractional), and CRAFT plans on
+  that view, so the mask and the hand-crafting planner only ever deal with whole items.
+
+## 2. One step
+
+1. **The action takes effect** (`_apply_actions`).  MINE adds `mine_yield` items, takes them out of
+   the ground and counts them as produced.  BUILD takes 1 machine item, 1 chest for drills (first
+   available of `CHEST_PRIORITY`), `pole_need` poles (first type of `POLE_PRIORITY` with enough in
+   stock) and adds a machine; a mining drill also takes a slot and adds the ore of that slot to
+   the reach of its kind (section 4).  RESEARCH sets the current research.  CRAFT calls
+   `MacroCodec.craft_execute` on the whole-item stock: the ingredients leave at once, the product
+   (plus surplus intermediates) is queued with completion tick `max(now, end of the queue) +
+   seconds x 60`.  LAUNCH marks the env; `launched` becomes true after the action's duration.
+   The simulator re-checks every precondition of `MacroCodec.action_mask` on its own state; an
+   action that fails changes nothing (time still passes) and is counted in `invalid_count`
+   (`last_valid` tells which envs).  The fuzz tests assert that a mask-valid action is never
+   rejected, i.e. mask and simulator agree.
+2. **Time advances** by the env's own action duration (`spec.action_durations`), in sub-steps of
+   at most `cfg.substep_seconds` (5 s): sub-step `i` of an env lasts
+   `dt = clip(duration - i h, 0, h)`.  Durations are 0.5, 1, 2, 10 and 60 s, so an env needs 1, 2
+   or 12 sub-steps.  All envs run the first sub-step together; before each later *stage* (sub-step
+   2; sub-steps 3-12) the envs that are still running are counted, and if they are at most
+   `compact_fraction` of the batch they are gathered, integrated alone and scattered back,
+   otherwise everybody is integrated in place and the finished envs get `dt = 0` (which changes
+   nothing).  Both paths give the same result (tested).
+3. **Bookkeeping** (`_finish`): counters, research completion, trigger technologies, launch, and
+   the observables of the last sub-step (`working`, `power_demand`, `power_sat`).
+
+## 3. The sub-step
+
+Notation for one env.  Kinds `k`: the 116 real kinds plus one *virtual lab kind* per researchable
+technology.  `A_in[k, j]`, `A_out[k, j]`: what one machine of kind `k` consumes / produces of
+(extended) item `j` per second at full speed:
+
+| kind | `A_in` | `A_out` |
+|---|---|---|
+| crafter | `kind_rate x kind_in` | `kind_rate x kind_out` |
+| mining drill | `kind_rate` of the ground ore of its resource *and* of the ore within reach of its kind | `kind_rate x kind_out` (the ore item) |
+| pumpjack | - | `kind_rate x 10` crude oil, times the well yield (through the machine count, below) |
+| offshore pump | - | 1200 water |
+| rocket silo | `kind_rate x kind_in` | `kind_rate` rocket parts |
+| lab kind of technology `t` | `tech_packs[t] / tech_time[t]` | `1 / tech_time[t]` research units |
+
+Constants of a step: flow machine counts `n_k = machines_k` (pumpjacks: `x mean well yield`; the
+lab kind of the current research: `sum(labs x lab_speed) x (1 + researched laboratory-speed
+bonuses)`, all other lab kinds 0); caps `C_j` = `MacroCodec.caps(machines)` for items, the unit
+count of the current research for the progress column, `rocket_parts_required` for the rocket
+parts, infinite otherwise; electric draw `e_k = machines_k x kind_elec_w` and burner power
+`b_k = machines_k x kind_fuel_w`; idle drain `D0 = sum(machines x kind_drain_w)`; generation
+capacity `Pcap = min(boilers x 1.8 MW, steam engines x 0.9 MW)` if there is an offshore pump,
+else 0.
+
+For a sub-step of length `dt`:
+
+```
+w_k    = n_k dt                                        machine-seconds asked for
+(1) output room
+room_j = max(0, C_j - X_j)
+q_j    = min(1, room_j / sum_k w_k A_out[k,j])         share of the wanted output of j that fits
+g_k    = min over the products j of k of q_j           a multi-product recipe: its most blocked product
+(2) ingredients (fair proportional rationing)
+D_j    = sum_k w_k g_k A_in[k,j]                       what the kinds that can run ask for
+r_j    = clip(X'_j / D_j, 0, 1)                        X' = X minus the fuel reserve, see below
+f_k    = min over the ingredients j of k of r_j
+u_k    = g_k f_k                                       activity (0..1) at full power
+(3) electricity and fuel
+demand = D0 + sum_k u_k e_k
+gen    = min(demand, Pcap)
+need   = (sum_k u_k b_k + gen) dt                      fuel energy: burner machines + boilers
+used   = min(need, fuel energy in stock)               phi = used / need
+power_sat = phi gen / demand
+m_k    = w_k u_k x (power_sat if k is electric, phi if k burns fuel, 1 otherwise)
+(4) flows
+X     <- max(0, X + m (A_out - A_in))
+fuel:  `used` is taken from the FUEL_PRIORITY items in order, each until it is exhausted
+queue: every hand craft whose completion tick is <= the end of the sub-step is delivered
+```
+
+* **Stock cannot go negative**: `sum_k m_k A_in[k,j] <= r_j D_j <= X'_j`.  (The `max(0, .)` only
+  removes rounding noise.)
+* **Fuel reserve.**  Coal, solid fuel and wood are also ingredients (plastic, rocket fuel, poles).
+  Burners come first: before the rationing, the fuel that the burners and boilers could burn at
+  most in this sub-step (`(sum_k b_k + min(Pcap, full electric draw)) dt`, taken in priority
+  order) is set aside; crafters share what is left.  What the burners then really use is never more
+  than the reserve, the rest returns to the stock.  Without this rule a plastic plant could reserve
+  the last coal, fail to run for lack of electricity, and leave the power plant dead for good.
+* **Energy accounting is exact per sub-step**: the fuel items that disappear are worth exactly the
+  heat the burner machines used plus the electricity delivered (boiler and engine efficiency 1).
+* A stalled or unpowered electric machine draws only its idle drain; an unpowered machine still
+  *asks* for power, so `power_demand > 0` and `power_sat = 0` without a power plant.
+* The order (1) -> (2) -> (3) matters when several kinds compete: a kind whose output is blocked
+  does not take part in the ingredient rationing; a brown-out slows every electric kind after the
+  rationing (the ingredients it then does not use stay in the stock).
+
+**End of the step.**  `produced += sum m A_out` + hand-craft deliveries (+ MINE);
+`consumed += sum m A_in` + fuel burnt (+ what CRAFT took).  BUILD is not consumption (as in the
+game's statistics).  The current research is done when its progress reaches the unit count; then
+trigger technologies whose prerequisites are done and whose `produced[item] >= count` are
+completed (as many passes as the longest chain of trigger technologies: 2).  `working[k]` is
+`machines_k x` the activity of the env's **last** sub-step (labs: the activity of the current
+research's lab kind; boilers and engines: delivered power / their capacity), likewise
+`power_demand` and `power_sat`; `power_cap` is `Pcap` if any fuel is in stock, else 0.
+
+**`pole_need`** follows MACRO_SPEC section 6: 0 poles for non-electric kinds, 1 in the factory
+district, the sampled pole-line length for the first electric drill or pumpjack on a resource and
+1 afterwards.  `mine_ok` holds while at least one action's yield is left in the ground (hand
+mining is not tied to slots).
+
+## 4. Ore: drill slots, not a pool
+
+In the game every mining drill empties only the ore under its own slot, and a patch offers a
+fixed number of slots.  The simulator models this per *kind* (not per drill), which keeps the
+state small and everything vectorised:
+
+* Per env and solid resource `r`: `slots[r]` and `slot_ore[r]`, sampled at reset.  The ore in the
+  ground is `slots[r] x slot_ore[r]`.
+* **A drill takes a slot.**  `spots_free[r] = slots[r] -` all drills on `r`, burner and electric
+  together; `site_ok` of every miner kind of `r` needs `spots_free[r] >= 1` (and ore in the
+  ground).  Drills are never removed, so a slot is spent for good.
+* **A drill brings the ore of its slot.**  BUILD adds `slot_ore[r]` to the *reach* of the kind for
+  an electric drill and `burner_share x slot_ore[r]` for a burner drill (its 2x2 tiles cover about
+  a third of the slot; in general: every drill type with a smaller mining area than the largest
+  one).  The reach is one pseudo-item column per miner kind and an ingredient of that kind like
+  the ground ore, so a kind can only mine what is left within its reach: when that is gone its
+  drills stand idle (`working = 0`) however much ore the ground still holds.  Kinds do not share
+  their reach: electric drills cannot get at what burner drills left behind.
+* **`RawObs.ore[r]` is the ore left in the ground**: `slots x slot_ore` minus everything mined, the
+  stranded ore included - what the real executor reports.  The reach of the kinds is *not* in
+  `RawObs`; an agent sees its drills fall idle (`working`) while `ore[r]` is still large and
+  `spots_free[r]` tells how many more drills (slots) it can still add.
+* MINE by hand draws on the ground total only.  The ground total is the hard limit for everybody
+  (a drill cannot mine ore that was taken by hand from under it).
+
+Pooling the reach per kind instead of per drill means: the *amount* each kind can ever mine is
+exact, but after a kind has run dry a newly built drill shares its fresh slot with the old
+drills of its kind (they all work again and empty it together, faster than one drill would).
+
+`FactorySim.reach()` / `drill_reach()` give the ore within reach of every kind and what a new
+drill would add; `set_state(slots=..., slot_ore=..., burner_share=..., reach={kind: ore},
+ore={resource: ore in the ground})` sets all of it by name (to mirror a real map), and
+`set_state(machines=...)` gives drills that are written into the state fresh slots.
+
+## 5. Domain randomisation (`SimConfig`)
+
+Sampled uniformly per episode at `reset` (from a CPU generator, so the maps of a seed are the same
+on cpu and cuda); `reset(env_ids)` touches only those envs.  The defaults are the ranges the
+coordinator measured on real maps with the executor (`scripts/slot_survey.py`, 12 seeds, ore radius
+256 tiles, `runs/slot_survey_r256.json`; p10 / median / p90 over maps):
+
+| quantity | default range | measured |
+|---|---|---|
+| drill slots | iron 50-120, copper 35-120, coal 25-80, stone 15-45 | iron 55 / 74 / 110, copper 32 / 58 / 135, coal 26 / 39 / 77, stone 16 / 22 / 28 |
+| ore per slot (total ore / slots) | iron 6k-16k, copper 6k-16k, coal 8k-18k, stone 5k-10k | iron 5.9k / 9.6k / 19.0k, copper 6.9k / 9.9k / 18.6k, coal 8.7k / 10.6k / 22.4k, stone 5.9k / 7.4k / 10.1k |
+| share of a slot under a burner drill | 0.30-0.36 | 0.32-0.34 on every map and resource |
+| pole line to a patch | 3-13 poles; crude oil 26-75 | nearest slot 24-89 tiles away, poles on a 7-tile lattice; nearest well 179 / 260 / 396 tiles, first pumpjack roughly 26-75 poles |
+| oil wells | 5-18 | 5 / 12 / 18 known wells |
+| mean well yield | 130-170 % | 1.34 / 1.48 / 1.66 |
+| wood within reach | 3.5k-9k | 916 / 1908 / 2301 trees, 4 wood each |
+
+`SimConfig.deterministic()` (= `randomize=False`) gives every env and every episode the midpoint
+of each range: iron 85 slots x 11k = 935k ore, copper 78 x 11k = 858k, coal 53 x 13k = 689k, stone
+30 x 7.5k = 225k, patches 8 poles away, a burner drill reaches 33 % of its slot, 12 wells x 150 %
+with a 51-pole line, 6250 wood.  Tables are dicts keyed by resource name with a `"default"`
+fallback, so `--sim-cfg "slot_ore={'default': (4e3, 6e3)}" oil_wells="(4, 4)"` works from
+`train_macro`.
+
+## 6. Approximations and known differences from the real game
+
+Besides the differences listed in MACRO_SPEC section 7 (fluid flow instead of whole crafts in
+individual machines, constant well yield, hand-craft statistics; ore is no longer pooled per
+resource, section 4):
+
+* **One-pass rationing.**  The shares of a scarce ingredient are proportional to what the
+  competing kinds ask for at full speed; a kind that is then limited by a *different* ingredient
+  does not hand its share back within the sub-step (the unused part simply stays in the stock).
+  The same holds for the room under a cap when several kinds make the same item.
+* **Brown-outs** scale electric machines after the rationing, as the spec says
+  (`power_sat = capacity / demand`); the true fixed point (slower machines need fewer ingredients)
+  is not iterated.
+* **One sub-step of delay per stage** of a production chain: what is produced in a sub-step is
+  available to its consumers in the next one.  Totals in steady state do not depend on the
+  sub-step length (tested for 1, 2.5 and 5 s).
+* No internal machine buffers: output above the cap is simply not produced (the machine stalls).
+* Burner fuel is not pre-loaded into machines; it is taken when burnt.  Boilers need an offshore
+  pump but consume no water.
+* The pole model is section 6 of the spec, nothing more: no geometry, no walking; the action
+  durations are the fixed ones of the spec.
+* The silo draws `kind_elec_w`; a launch takes 1 s (spec).  After the launch the silo stays idle.
+* Ore, wells and wood are the only map properties.  Wood is not in `RawObs.ore`, so its pool is
+  only visible through `mine_ok`.
+* float32: the ore in the ground is of the order 10^6, where one update resolves 0.06-0.12 ore;
+  over a long game `RawObs.ore` drifts by a few units against the exactly counted `produced`.
+
+What the real executor does differently (from `docs/EXECUTOR.md` sections 4-7 and the first
+transfer runs; not modelled unless stated):
+
+* **Poles.**  In the game most district builds need 0 or 1 pole (one pole serves four machines),
+  the first lab typically 3 (it hooks up the steam engines), the first electric drill of a
+  resource 2-7, the first pumpjack about 70.  The simulator charges 1 pole for every district
+  build (conservative) and the sampled line for the first electric machine on a resource.
+* **Steam engines** deliver nothing in the game until an electric consumer has been built after
+  them (they are hooked up by the consumer's pole plan); `power_cap` only rises then.  In the
+  simulator an engine counts as soon as it is built.
+* **Drills** empty the ore under their own slot one by one; the simulator pools the reach per
+  kind (section 4), and all slots of a resource hold the same amount (on a real map they range
+  from 2k to 40k ore).
+* **Whole crafts.**  The executor feeds a machine only when every ingredient of a whole craft is
+  in the stockpile, and machines hold one or two crafts of ingredients; the simulator lets
+  fractions of a craft flow.  The average rates are the same; what differs is that in the
+  simulator a recipe with large quanta (30 rails, an electric furnace and a productivity module
+  per production-science craft) already trickles when a fraction of each is there.
+* **Trees are finite and MINE(wood) takes 9 of them** (36 wood); the wood pool is modelled, with
+  the measured range.  **Wood is a fuel**: when coal runs out, burners eat the wood that poles and
+  chests need - in the simulator as in the game (`FUEL_PRIORITY`).
+* **Brown-outs**: the game's network reports a demand 16/15 of the nominal draw, so its
+  `power_sat` reads 0.567 where machines really run at 0.605 of full speed; the simulator reports
+  0.605 for both.
+* **Oil wells** lose yield in the game: by the prototype data (`infinite_depletion_amount` 10 of
+  `normal` 300000 per pumpjack cycle, `minimum` 60000) 12 percentage points of the base yield per
+  hour of pumping, down to 20 %.  Constant here, so a long game has more oil in its late phases
+  than the real one (a 150 % well is at 90 % after five hours).
+
+Not calibrated against the real game here (that is `docs/CALIBRATION.md`, with the real backend).
+
+## 7. Findings about the MDP
+
+Things that are properties of the *specified* MDP (they will be the same in the real backend as
+far as the executor implements the spec), found while writing the baseline:
+
+1. **The oil chain can lock itself for good.**  A refinery stalls when any of its products is at
+   its cap; caps are `max(cap_base, 120 s of consumption)`; machines can be neither removed nor
+   switched to another recipe.  State observed in a full game (an earlier version of the
+   strategist, from 4 h 30 min until the 12 h limit, rocket at 55.6 parts): petroleum gas at its
+   cap, plastic and sulfur at their caps, light oil 0, rocket fuel 0.  The refineries cannot run
+   because of the gas, the rocket-fuel assemblers cannot run without light oil, the silo waits for
+   rocket fuel: nothing moves, and no amount of waiting helps.  The only way out is to BUILD a
+   consumer of the gas whose own product still has room (solid fuel from petroleum gas).
+   `tests/test_sim.py::test_the_oil_chain_can_lock_itself` reproduces it in 20 lines.  An agent
+   has to learn to keep an outlet for every refinery product.
+2. **Ore income cannot be rebuilt from nothing.**  A mining drill costs plates.  Machines take
+   scarce plates continuously, in fractions; a hand craft needs the whole set at one instant.  A
+   factory whose drills have run dry therefore starves its own crafter: whatever trickles in (by
+   hand: 0.5 ore/s) is turned into gears, circuits and science packs by the machines that stand,
+   up to caps that amount to thousands of plates.  This is what happened to the PPO policy in the
+   real game (the coordinator's transfer run, `runs/play/real_ppo_smoke_s100.jsonl`: 53 iron slots
+   used up, 47 of them by burner drills; all drills idle with 201k of 332k ore still in the
+   ground) and, before it was taught otherwise, to the scripted strategist on a map with many
+   small slots (no iron income and 14 of 47 technologies after four hours).  With drill slots
+   (section 4) the simulator reproduces it: drills must be added *before* the slots under the
+   standing ones are empty, burner drills strand two thirds of their slot, and `spots_free` is a
+   budget for the whole game.
+3. **Basic oil processing is a one-way street.**  One basic refinery is needed to make the first 75
+   chemical science packs (advanced oil processing costs them).  It can never be removed or
+   converted, and from then on takes crude oil in proportion to its capacity (fair rationing) at
+   45 petroleum gas per 100 crude instead of 97.5 with advanced processing and cracking.  The
+   strategist limits it to one refinery and, where oil is scarce, out-builds it with advanced ones.
+4. **Research cannot be switched.**  RESEARCH is only valid while nothing is being researched, so a
+   technology started before its science packs can be made blocks the laboratories for all other
+   technologies until those packs exist.
+5. **Hand-mined wood is the best early fuel**: one MINE(wood) yields 36 wood = 72 MJ, one
+   MINE(coal) 5 coal = 20 MJ, both in 10 s (7.2 MW of fuel by hand).  But the trees are finite
+   (97-250 MINE actions with the default range) and the same wood makes the poles and chests.
+6. **Raw materials of a whole game** with the strategist's recipes (optional technologies
+   included): 669k crude oil (science 345k, the 100 rocket parts 312k of which 212k for rocket
+   fuel made from petroleum gas - 121k with the cheapest mix -, the silo 12k), 250k iron ore, 190k
+   copper ore, 19k coal plus fuel, 20k stone.  A field of summed yield `y` delivers `10 y` crude
+   per second: with the default maps (65-306 per second, median 170) oil is 0.6-2.9 h of pumping.
+7. Building a consumer of an item raises that item's cap by 120 s of its consumption; "more
+   consumers" is therefore also "more buffer".
+
+## 8. Tests
+
+`tests/test_sim.py` (44 tests): protocol and start state equal to `MacroCodec.blank_raw`; each env
+advances by its own duration; item conservation through a recipe and the invariant
+`stock = start + produced - consumed` over random factories and actions; fair rationing; cap
+back-pressure; multi-product stall and its release by cracking; the oil lock of section 7; shared
+output room; brown-out scaling (3 loads) and boiler fuel = electricity; power needs pump, boiler,
+engine and fuel; fuel priority and energy accounting; partial fuel; burners before fuel-eating
+crafters; pumpjack yield and offshore pump; research time against the analytic value (1-3 labs,
+with laboratory-speed bonuses), pack and power limits; trigger technologies incl. a chain within
+one step; hand-craft queue against the codec plan (FIFO timing, surplus intermediates, queue
+limit, whole items); **drill slots**: a burner drill's kind stops after `burner_share x slot_ore`
+and an electric drill's after `slot_ore` while `ore[r]` is still positive, a further drill brings
+its own slot, kinds do not share their reach, burner and electric drills share the slots, ore
+totals are conserved (ground = slots x slot_ore - mined, reach = brought - mined, never
+negative), hand mining and the ground total, `set_state(reach=...)`; MINE and BUILD costs for all
+5 targets / all 116 kinds (both priority choices); mask <-> simulator agreement; silo, rocket and
+LAUNCH through `MacroVecEnv`; two fuzz runs through `MacroVecEnv` (from the start with
+auto-resets, and from rich mid-game states in which all six action types occur);
+`reset(env_ids)` isolation; randomisation ranges and the deterministic preset; determinism;
+compacted = masked time advance; cpu = cuda; sub-step length.
+
+`tests/test_scripted.py` (16 tests): section 10.
+
+## 9. Performance
+
+`scripts/sim_bench.py`, uniformly random *valid* actions, 200 vector steps after 30 warm-up steps;
+**sim + raw** = `FactorySim.step` + `raw()` alone, **full env** = the whole `MacroVecEnv.step` (simulator, mask,
+encoding, reward, bookkeeping, auto-reset).  `start`: episodes from the freeplay start; `rich`: mid-game
+factories (every action type occurs).  Env-steps per second (milliseconds per vector step):
+
+| device | scenario | envs | sim + raw | full env |
+|---|---|---|---|---|
+| cpu | start | 256 | 45,839 (5.6 ms) | 29,790 (8.6 ms) |
+| cpu | start | 1024 | 89,927 (11.4 ms) | 41,840 (24.5 ms) |
+| cpu | start | 4096 | 133,096 (30.8 ms) | 52,019 (78.7 ms) |
+| cpu | rich | 256 | 57,808 (4.4 ms) | 31,951 (8.0 ms) |
+| cpu | rich | 1024 | 124,607 (8.2 ms) | 47,765 (21.4 ms) |
+| cpu | rich | 4096 | 194,777 (21.0 ms) | 54,205 (75.6 ms) |
+| cuda | start | 256 | 22,003 (11.6 ms) | 13,662 (18.7 ms) |
+| cuda | start | 1024 | 81,810 (12.5 ms) | 55,292 (18.5 ms) |
+| cuda | start | 4096 | 317,407 (12.9 ms) | 184,896 (22.2 ms) |
+| cuda | rich | 256 | 23,293 (11.0 ms) | 13,766 (18.6 ms) |
+| cuda | rich | 1024 | 90,481 (11.3 ms) | 56,298 (18.2 ms) |
+| cuda | rich | 4096 | 342,203 (12.0 ms) | 180,677 (22.7 ms) |
+Machine: Ryzen 7800X3D (torch uses 8 threads), RTX 4070 SUPER, torch 2.15.  **This table was
+measured while a PPO training run of another engineer used the same GPU (95 % utilisation) and
+the CPU (load average 12).**  On the idle machine the pooled-ore version of the simulator
+(`e69b22d8`) gave, with the same script: cuda / 4096 envs / start: sim + raw 426,038 (9.6 ms), full
+env 279,524 (14.7 ms); cpu / 4096 / start: 108,872 and 44,938.  The drill slots cost nothing
+measurable: an A/B of the two versions under identical (shared-GPU) conditions gave 172k-193k
+(pooled) against 172k-197k (slots) full env-steps/s over three rounds.  The target of the brief,
+150k full env-steps/s on cuda with 4096 envs, is met in both conditions.  Peak GPU memory of the
+benchmark process: 251 MiB.
+
+Where a vector step goes (cuda, 4096 envs, `--profile`, which synchronises after every phase;
+idle machine, 15.2 ms in total): the 12 sub-steps 5.7 ms (37 %), `MacroCodec.action_mask` 3.3 ms
+(21 %), applying the actions 2.7 ms (18 %, of which about 1 ms is `MacroCodec.craft_execute` on
+the envs that craft), `MacroCodec.encode` 1.1 ms, `step_state` 0.7 ms, bookkeeping 0.6 ms, `raw()`
+0.5 ms, step constants 0.4 ms.  On the GPU the cost is almost independent of the batch (launch
+overhead of about 900 small tensor operations per step), so throughput grows nearly linearly with
+`num_envs`.  On the CPU at 4096 envs `MacroCodec.action_mask` alone is half of the step (45 of
+92 ms; its hand-crafting planner works on a dense [B, 36 recipes, 61 items] tensor at five
+levels), the sub-steps 21 ms.
+
+What keeps the simulator cheap: one matmul per quantity instead of per-kind code (demand, supply,
+flows, statistics once per step from the accumulated machine-seconds); ground ore, reach,
+research and rocket as pseudo items, labs as virtual kinds, so there is one code path; padded
+gathers instead of [B, K, I] masks; per-action tables for everything an action does; packed
+state/constant tensors so that the still-running envs of a long action can be gathered and
+scattered with one index operation each (measured on the CPU with 4096 envs and random actions:
+31 ms per step instead of 78 ms); observation tensors only built in the last sub-step of a stage; no host
+round-trips except three small ones per step (how many envs are still running; which envs craft).
+
+## 10. The scripted strategist
+
+`ScriptedStrategist(spec).act(raw, mask) -> LongTensor[B]` (a Python loop over envs; numpy on the
+CPU whatever the device of the env).  It reads only `RawObs`, the mask and the `MacroSpec`
+tables, never the simulator, and only returns mask-valid actions (asserted at every decision of
+every test game).  Memory per env: which hand crafts are in flight (kept in step with
+`queue_len`), how long it has been idle, the material needs of the last plan, the ore and drill
+slots of every resource when the episode started and how much it has mined by hand; a new episode
+is recognised by the clock jumping back.
+
+How a decision is made (first rule that yields an action):
+
+1. **LAUNCH** when the mask offers it.
+2. **RESEARCH** when the slot is free: among the technologies the mask offers whose packs are in
+   stock, in production, or few enough (80) to hand-craft from what the factory makes, the one with
+   the highest `(100 x [unlocks a machine, a science pack or laboratory speed] + 1 + number of
+   technologies depending on it) / (unit count x unit time)`.  Order on the median map:
+   automation, electric mining drill, logistic science pack, steel, ...
+3. **Fuel by hand** if the burners' and boilers' fuel covers less than 90 s and the drills do not
+   keep up - as long as a pair of hands can cover the gap (the best `mine_yield x fuel_value`
+   target: wood); in a large factory only as a last resort instead of waiting.
+4. **The plan** (recomputed at every decision):
+   * *Demand.*  Science packs that can be made and that the remaining research still needs, at
+     `science_rate` (0.6/s) or "the rest within an hour"; the silo's own ingredients over 30 min
+     once all of them can be made; the rocket-part ingredients at 1000 in 40 min; items of pending
+     trigger technologies; the materials of the next 12 build candidates (so that e.g. steel is
+     made because a pumpjack needs it).  Trigger technologies within reach count as done for
+     planning (the first lab, 50 iron plates, ... are part of the plan).
+   * *Recipes.*  Every item is made by its cheapest unlocked recipe (raw-material value, as
+     `MacroSpec.item_value`).  Joint products (refining) form a chain heavy oil -> light oil ->
+     petroleum gas found from the tables (a recipe that turns one joint product plus water into
+     another); the refinery rate is the smallest that covers all three demands when every surplus
+     is converted downward.  An item that has a recipe from the end of such a chain is made from
+     it (solid fuel from petroleum gas): that keeps an outlet on the gas (finding 1) at the price
+     of more crude per rocket fuel.
+   * *Scale.*  If the map cannot deliver the raw materials (oil yield, drill slots), the rocket's
+     share shrinks first, then the science packs that depend on the scarce raw material.  One-off
+     needs are never scaled.
+   * *Machines.*  Per recipe `ceil(rate / (0.9 x machine rate))` machines of the tier with the
+     lowest cost of ownership (machine value + one hour of its energy, per unit of speed) among
+     the tiers that can really be made - a tier whose item needs something no machine makes yet is
+     skipped (the first steel comes from a stone furnace), and when it comes to building, a tier
+     whose item can be crafted right now wins over a better one that cannot.  Pumpjacks (rate x
+     mean yield), offshore pumps, and coal for 1.3 x 80 % of the burner and boiler load of the
+     planned factory.  Refineries are over-provisioned by 1.5 (they share the room of their
+     products with the crackers) and, when oil is scarce, to 6 x the capacity of leftover basic
+     refineries (finding 3).  Recipes that a later technology replaces get one machine.
+   * *Drills* are judged by the ore they can still reach, not by their number (finding 2).  From
+     `RawObs` alone: ore per slot = ore in the ground / free slots at the start of the episode;
+     what the standing drills of a resource were given = their number x that (x 0.33 for burner
+     drills); what they have mined = `produced` - mined by hand.  The difference, spread over the
+     next 30 minutes, is the rate the plan counts on (drills that visibly stand idle while their
+     ore is wanted count as empty whatever the estimate says).  Electric drills as soon as they
+     can be made; at most 3 burner drills per resource, as a bootstrap.
+5. **Science by hand**: packs of the running research that no machine makes yet.
+6. **Build, bottleneck first**: candidates ordered by capacity / requirement (in tenths), upstream
+   first among equals - but **drills first**: a drill for a resource whose standing drills will be
+   empty within 20 minutes comes before everything, then drills for resources whose drills cover
+   less than half of the plan's need.  For each candidate: place it if the mask allows; else craft
+   its item, a chest, or poles; an electric machine is only placed if the steam plant can carry it
+   - otherwise the next pump / boiler / engine comes first (boilers : engines = 1 : 2).  What the
+   first blocked candidate is waiting for (up to 60 items; for a drill everything its craft will
+   take) is not spent on later candidates.
+7. **Mine by hand** the raw material behind that shortage while its drills deliver less than 1/s;
+   else **wait** 10 s (60 s after four idle decisions).
+
+### Results in the simulator
+
+One episode per seed through `MacroVecEnv` with its default limits (12 game hours, 5000 decisions),
+`SimConfig()` (randomised maps), `ScriptedConfig()`; `scripts/sim_scripted.py --seeds 50`.
+
+**Launched: 50 of 50 seeds** (seeds 0-9: 10 of 10).
+
+| over the launches | min | p10 | median | mean | p90 | max |
+|---|---|---|---|---|---|---|
+| game time of the launch (h) | 4.09 | 4.15 | 4.53 | 4.54 | 5.06 | 5.45 |
+| decisions | 2084 | 2321 | 2569 | 2553 | 2875 | 2945 |
+| machines at the end | 535 | 622 | 730 | 728 | 855 | 904 |
+
+The first ten seeds:
+
+| seed | iron (slots x ore) | copper | coal | stone | oil | launch | decisions | machines |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 899k (61) | 601k (59) | 852k (63) | 420k (43) | 10 wells x 1.41 = 14.1 | 4:37:17 | 2395 | 659 |
+| 1 | 1026k (116) | 855k (91) | 556k (42) | 189k (21) | 10 wells x 1.32 = 13.2 | 4:10:58 | 2594 | 761 |
+| 2 | 1033k (71) | 1252k (119) | 358k (25) | 214k (29) | 11 wells x 1.63 = 17.9 | 4:43:44 | 2688 | 765 |
+| 3 | 673k (110) | 859k (110) | 603k (61) | 136k (21) | 18 wells x 1.32 = 23.8 | 4:10:42 | 2941 | 903 |
+| 4 | 798k (71) | 580k (38) | 725k (54) | 210k (24) | 13 wells x 1.62 = 21.1 | 5:03:22 | 2326 | 629 |
+| 5 | 748k (54) | 1796k (114) | 552k (62) | 176k (23) | 5 wells x 1.50 = 7.5 | 5:21:18 | 2084 | 535 |
+| 6 | 1075k (75) | 682k (56) | 405k (34) | 137k (23) | 10 wells x 1.34 = 13.4 | 4:20:41 | 2425 | 688 |
+| 7 | 1528k (118) | 493k (44) | 1031k (74) | 254k (27) | 15 wells x 1.53 = 22.9 | 4:43:10 | 2427 | 665 |
+| 8 | 989k (83) | 681k (49) | 301k (34) | 205k (30) | 6 wells x 1.47 = 8.8 | 4:50:01 | 2340 | 655 |
+| 9 | 1079k (81) | 932k (89) | 550k (63) | 384k (40) | 17 wells x 1.63 = 27.7 | 4:13:33 | 2839 | 842 |
+
+The median map (`--deterministic`): launch after 4:06:07, 2730 decisions (1361 craft, 817 build, 285 wait, 147 wait_long, 76 mine, 43 research, 1 launch), 817 machines.  Milestones (game time):
+
+| automation | electric-mining-drill | logistic-science-pack | steel-processing | oil-processing | chemical-science-pack | advanced-oil-processing | production-science-pack | utility-science-pack | rocket-silo | launch |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 0:06:41 | 0:10:11 | 0:19:24 | 0:23:03 | 0:42:24 | 0:59:57 | 1:30:26 | 1:48:36 | 2:28:49 | 3:32:13 | 4:06:07 |
+For comparison, on the pooled-ore simulator (section 11; maps with 2-12 oil wells) the same
+strategist without the drill bookkeeping launched on 49 of 50 seeds (median 4.98 h; the miss was a
+map with 2 wells of 120 %), and the PPO policy of `runs/ppo_smoke_sim` on 93 % of its evaluation
+episodes after 7.7 h on average.
+
+In the real game: `docs/EXECUTOR.md` section 7a reports rocket launches of an *earlier* version of
+this strategist through the real executor (map seed 1234 after 8.45 game hours, seed 100 after
+11.99 h); the current version has not been run there.
+
+Limits found with hand-made maps (`SimConfig` overrides, one game each): every range at its lower
+end (iron 300k, copper 210k, coal 200k, stone 75k, 5 wells x 130 %): no launch, 47 technologies and
+48 rocket parts after 12 h - the copper is used up; 60 slots of 5000 ore for every resource
+(300k each): no launch, 45 parts.  The strategist builds a large factory (535-904 machines) and
+does not budget the ore of the whole map; with the default ranges such maps are rare (none among
+the 50 seeds).  400 slots of 2000 ore each (every drill is empty after 67 minutes of work): launch
+(this is a test); only 600 wood on the median map: launch after 4:08:38 (iron chests and medium
+poles take over); every range at its upper end: launch after 4:10:05.
+
+
+### Tests
+
+`tests/test_scripted.py`: a whole game on the median map (launch, all 47 technologies, within the
+env's default limits, every action mask-valid and accepted by the simulator); the first ten
+minutes are played by hand (mines, crafts, builds; no long waits; the first research within 10
+minutes); every researchable technology is started exactly once and in an order that respects the
+prerequisites; brown-outs are the exception (< 2 % of the decisions); the action mix; three random
+maps in one batch incl. the restart of an env after its launch; determinism; a cuda env; recipe
+choice from the tables at three technology states; the oil balance (no by-product left over for
+gas-only, gas + lubricant and rocket-fuel demand); tier choice (first steel from a stone furnace,
+what can be crafted now wins, burner -> electric drills, assembler tiers); drills are judged by
+the ore they can still reach (fresh slots, nearly empty slots, hand-mined ore, idle drills) and
+the plan then asks for electric drills; a whole game on a map where every drill runs dry within
+about an hour of work (400 slots of 2000 ore per resource); research is only started when the
+packs can be supplied; the memory follows the episode; `ScriptedConfig` changes the plan.
+
+## 11. History: what earlier policies were trained on
+
+* **Pooled ore.**  `runs/ppo_smoke_sim` (60 M steps, 93 % of the stochastic evaluation episodes
+  launched, mean 7.7 game hours, 2470 decisions) and every other policy trained before the drill
+  slots used `factory_sim.py` with sha1 `e69b22d801b7...`: **ore was pooled per resource** (400k-1.2M iron etc.; any drill of any type could mine all of it), with
+  2-12 oil wells of 100-200 %, pole lines of 3-9 (ore) and 28-67 (oil) poles and 20k-60k wood.
+  Such a policy is rewarded for exactly what fails in the game (many cheap burner drills, no
+  replacement of drills) and must not be evaluated against the numbers of this document.
+* **Drill slots (now).**  Changes of the dynamics, all of them in this document: (1) ore is
+  reached slot by slot and kind by kind (section 4): new state `slots`, `slot_ore`,
+  `burner_share` and one reach column per miner kind; BUILD of a drill adds its slot's ore to the
+  reach of its kind; a miner kind consumes its reach as well as the ground ore.  `spots_free`,
+  `site_ok`, `ore` and `mine_ok` are computed as before (from `slots` instead of `spots`).
+  (2) `SimConfig`: `ore` and `spots` are replaced by `slots`, `slot_ore` and `burner_share`; new
+  default ranges for `oil_wells` (5-18, was 2-12), `oil_yield` (1.3-1.7, was 1.0-2.0),
+  `pole_line` (3-13 and 26-75, was 3-9 and 28-67) and `wood` (3.5k-9k, was 20k-60k).
+  (3) No other rule changed.  One change without effect on the results: the observation tensors
+  of a sub-step are only built in the last sub-step of a stage (checked bit-identical against
+  `e69b22d8` on cpu and cuda before the slot model went in).
+  The slot-model file has sha1 `c28ff3f5595331b1a4544e847ebd7c6ca1665c16`.  The PPO run
+  `sim_slots_v1` was started (19:47) one edit before that version; the only later edit (19:51) is
+  the `pools=` alias of `set_state`, which does not touch the dynamics.
+
+## 12. Enemies: the attack model (`factorio_rl/sim/threat.py`)
+
+Active for `MacroSpec(defence=True)` with `SimConfig.enemies` (default `True`).  With
+`enemies=False`, and always on the peaceful spec, `FactorySim.threat` is `None`, no line of the
+attack model runs and the dynamics are bit-identical to the simulator before it existed (checked
+against the file of 26 Nov, sha1 `995935a5`, on cpu and cuda, 300 random steps with resets, three
+compaction modes; `tests/test_sim.py` keeps a fingerprint of that version).  The maps do not depend
+on the switch: the attack model draws its parameters from a random stream of its own.
+
+The model runs once per macro step, after the factory has advanced, on the whole batch; the
+fight is computed only for the envs that have attackers.  Attack strength is measured in
+**pollution worth**: the pollution the nests paid for the units (`pollution_cost`: 4 for a small
+biter, 20 medium, 80 big).  Game data come from `spec` and `spec.gd.threat`; everything else is a
+calibration parameter (table below).
+
+1. **Pollution.**  `emitted += sum_k machine-seconds worked_k x kind_pollution_k / 60` (the
+   machine-seconds are those of the sub-steps, so brown-outs, missing ingredients and full output
+   stocks reduce pollution exactly as they reduce work; a pumpjack's pollution does not grow with
+   its yield) `+ MJ burnt in the boilers x boiler pollution per MJ` (30 per minute at 1.8 MW).
+2. **Evolution** `= 1 - 1 / (1 + time_factor t + pollution_factor emitted)`: the closed form of the
+   game's `d evo = (time_factor dt + pollution_factor d emitted)(1 - evo)^2`, with the factors of
+   the map settings (4e-6 per second, 9e-7 per unit).  Destroyed nests do not occur (no
+   counter-attacks are modelled).
+3. **Cloud.**  `d cloud / dt = emission - cloud / cloud_seconds`, integrated exactly per step.
+   What leaves the cloud in a step is absorbed by the map up to `map_absorb` per minute; of the
+   rest the nests absorb `nest_share` (`nest_bank`).  From the first enemy expansion on (the
+   longest expansion cooldown of the map settings, one hour) `map_absorb` shrinks by
+   `exp(-nest_approach x hours)`: settler parties found nests nearer to the factory.  A factory
+   that pollutes less than the map absorbs is never attacked.
+4. **Attack groups.**  Every `wave_seconds` the bank sets off as one group if it holds at least
+   `wave_min`; it is at the factory in the same step (in the game: within a minute).  Its unit mix
+   is the spawners' (`result_units`, piecewise linear in evolution, `spitter_share` of the nests
+   being spitter spawners); the mix decides bullets per kill, nothing else.
+5. **Turrets.**  The executor keeps `turret_magazines` magazines in every gun turret, best type
+   first; they leave the stockpile when the turret is loaded (so `RawObs.stock` drops by ten per
+   turret, as in the game), better magazines replace worse ones, and a destroyed turret takes its
+   magazines with it.  Armed turrets = turrets x (magazines held / (turrets x turret_magazines)),
+   plus flamethrower turrets while a turret fluid is in stock.  The share of an attack that armed
+   turrets put under fire at once is `cover = armed / (armed + turret_cover x (machines / 100) ^
+   cover_exponent)`; the others are *loose* and come under fire at the rate `cover /
+   engage_seconds`.  Attackers under fire are killed at `armed gun turrets x turret_duty x shots per
+   second x (1 + shooting-speed research)` bullets per second; a kill takes `ceil(hp / damage)`
+   bullets, damage = `magazine damage x (1 + bullet-damage research)(1 + gun-turret-damage research)`
+   after the unit's resistances (flat part subtracted, a hit below 1 does `1 / (flat - damage + 2)`,
+   then the percentage), times `ammo_overkill`; the magazines come out of the turrets first, then
+   straight out of the stockpile.  Against a medium biter that is 84 bullets of a firearm
+   magazine, 21 piercing rounds, 27 / 12 with physical projectile damage 1 + 2.  Flamethrower
+   turrets fire first (`flame_dps` x fluid modifier x research, fluid from the stockpile).
+6. **Damage.**  Attackers under fire deal `fight_dps` per pollution worth and second, of which
+   `turret_target` hits the turrets and the rest machines.  Loose attackers deal `raid_dps` per
+   pollution worth and second, but no more than `raid_cap` per attack group (`raid_group` pollution
+   worth make a group), and keep at it for `raid_seconds` on average unless turrets get at them.  While
+   repair packs are in stock a share of the damage is undone (`repair_hp` per pack, turrets first):
+   `repair_share` at most, and no more than the executor's `repair_rate` per building can restore
+   against the `chew_dps` of the group that is at it.  The rest is
+   spread over the kinds in proportion to machines x weight (district machines `1 - cover`, drills
+   and pumpjacks `victim_outpost`; turrets by number) and carried per kind; every full
+   `machine_hp` (turrets: their health from the game data) destroys one machine.
+7. **Losses.**  `machines[kind]` drops by whole machines, the slot or well is free again
+   (`spots_free` follows `machines`), a drill takes its share of its kind's reach with it, a
+   destroyed silo its rocket parts, `losses` counts every machine and turret, `kills` the units
+   killed.  `RawObs.evolution / kills / losses` are filled; the codec turns `losses` into the
+   reward term `lost`.
+
+### 12.1 Calibration parameters
+
+All are `SimConfig` fields (a number, or a `(lo, hi)` range sampled per episode;
+`SimConfig.deterministic()` takes the midpoints), settable from the training command line
+(`--sim-cfg raid_cap=40 "turret_cover=(2,4)"`), per env at run time
+(`sim.set_state(threat={"map_absorb": 300})`), readable with `sim.threat.params()`.  More hooks:
+`set_state(evolution=, cloud=, nest_bank=, next_wave=, attack=, kills=, losses=)`,
+`sim.threat.stats()` (everything a timeline needs) and `sim.threat.advance(emitted, ticks)`, which
+replays a recorded pollution trace through steps 2-7 without a factory.
+
+Sources: **G** game data of 2.1.25 that `spec.gd.threat` does not carry (requested), **M** fitted to
+the measured games (docs/EXECUTOR.md section 11; `runs/real_threat_none.json`, three undefended
+games; `runs/real_threat_turrets_s200.json`, six-hour games with 0 / 8 / 24 / 60 turrets handed
+over; `runs/real_threat_waves_s200.json`, controlled waves against 85 machines), **E** a setting of
+the executor, **?** a guess.
+
+| parameter | default | source | fitted to / how to refit |
+|---|---|---|---|
+| `pollution_scale` | 1 | - | ratio of the game's pollution statistics to the simulator's `emitted` for the same machines (the game's first hour: 4.4 - 4.9 k in 30 min, 14.7 - 15.8 k in 60 min with 60 - 100 machines; the simulator's strategist builds faster and emits 16 k in 55 min with 100 - 117 machines) |
+| `cloud_seconds` | 300 - 800 s (lower bound widened, see `map_absorb`) | M | pollution on the map / absorption per second while the factory runs: 500 - 740 s in the three games; replaying their emission with 675 s gives the measured pollution on the map within 5 - 12 % (minutes 10 - 67) |
+| `map_absorb` | 120 - 420 /min (first fit: 320 - 420) | M | *Widened on 27 Nov:* the three fitted maps have their nearest nest at 243 - 259 tiles and were played by a strategist with 60 - 100 machines in the first hour.  The learned policies have 60 - 200 machines after 20 minutes, and in 24 real games on 8 maps their first enemy contact came after 18 - 67 minutes (median 29; seed 500: 18 minutes with 65 machines).  Original fit: | the nests began to absorb when the cloud held about 4.0 - 4.3 k (1.0 - 1.3 h): cloud / cloud_seconds = 330 - 380 per minute.  Game data agree: ground 1.8e-5 per tile and second over a disc of 250 tiles (the nearest nest: 243 - 259) is 210 per minute, trees took almost as much (45 %).  Refit: emission at which the first group sets off |
+| `nest_approach` | 0.03 - 0.4 /h | M | nearest nest 259 -> 145 tiles at 1.0 h, 246 -> 222 -> 121 at 1.9 / 3.75 h, 243 -> 227 at 2.8 h; absorption goes with the distance squared.  Refit: `nearest_spawner` over time |
+| `nest_share` | 0.08 - 0.25 | M (weak) | nests absorbed 0.2 - 1.8 % of all pollution of the small undefended factories (41 - 331 units, measured right at the threshold) and 2.6 - 8.2 % in the six-hour games at 300 - 1100 per minute.  Refit: `absorbed_by` spawners / (emitted - map_absorb x time) |
+| `wave_seconds` | 300 - 540 s | M | 2 - 9 minutes between attack groups of the undefended games.  Late in the long games several groups set off per minute; the simulator sends one larger group instead |
+| `wave_min` | 4 - 16 | M | the smallest groups were 1 - 6 small biters |
+| `spitter_share` | 0.2 - 0.4 | ? | both spawner types absorbed pollution; only matters above evolution 0.25 |
+| `turret_cover` | 3 - 6 | M (weak) | long games: 8, 24 and 47 placed turrets lost 3 - 14 machines per attack group at 300 - 500 machines, which the model gives with half of the groups under fire at once for 12 - 18 turrets.  It overstates the losses to small controlled waves, which 8 turrets always intercepted |
+| `cover_exponent` | 1 | ? | - |
+| `engage_seconds` | 20 - 60 s | M (weak) | with turrets 93 - 100 % of the attackers were killed in the end; refit together with `turret_cover` on machines lost per group |
+| `turret_duty` | 0.15 - 0.4 | M | controlled waves: bullets per second really fired / (turrets x 10): 0.1 - 0.4 |
+| `ammo_overkill` | 1.0 - 1.8 | M | magazines per kill: 0.25 - 0.55 measured against 0.3 (firearm) and 0.2 (piercing) needed for a small biter |
+| `turret_magazines` | 10 | E | `turret_magazines` of the executor's config |
+| `flame_dps` | 200 - 600 | ? | no measurement; the fluid used per second of fire is the prototype's consumption per shot |
+| `raid_dps` | 1.5 - 2.5 | M | the first minutes of the undefended games: 6 - 10 health per second and small biter |
+| `raid_cap` | 20 - 65 /s | M | undefended: 25 - 78 machines per five minutes whatever the size of the group; controlled waves of 5 to 160 small, medium or big biters: 4 - 22 machines in three minutes |
+| `raid_group` | 80 - 160 | M | mean group of the long games: 29 - 36 small biters; losses grew with the number of groups, not of units |
+| `raid_seconds` | 1800 - 3600 s | M | attackers that nothing shoots do not leave.  First fitted as 300 - 600 s to "a group stopped after 10 - 20 minutes" in the undefended games - but there it stopped because the factory was dead.  The real games of the first learned policy (27 Nov: 200 - 900 machines, 0 - 14 turrets without magazines, 60 - 400 repair packs) lost 190 - 440 machines to the first attack and went on losing them for hours |
+| `fight_dps` | 0.4 - 0.8 | M | controlled waves that were killed: health destroyed / (pollution worth x seconds alive) = 0.3 - 0.55 for small, medium and big biters alike; raised because turret losses during a step do not weaken the fire of that step |
+| `turret_target` | 0.4 - 0.7 | M | share of that damage taken by turrets: about half, very variable |
+| `machine_hp` | 220 - 300 | G | mean health of what died (stone furnace 200, assembling machine 300 - 350, lab 150, drill 300); turrets use `spec.gd.threat` |
+| `repair_hp` | 600 | G | repair pack: durability 300 x speed 2 (what the executor uses) |
+| `repair_share` | 0.6 - 0.95 | ? | upper bound of the share of damage that repairs undo (a handful of attackers); no direct measurement (`scripts/real_threat.py --repair`) |
+| `repair_rate` | 120 /s | E | the executor's `repair_hp_per_s`: health restored per second to one damaged building |
+| `chew_dps` | 2 - 5 | G | damage per second and pollution worth of the group at a building: a small biter deals 7 per 0.35 s and costs 4 pollution (5), a medium one 15 per 0.35 s for 20 (2.1).  Repairs undo `min(repair_share, repair_rate / (chew_dps x group))` of the damage, the group being at most `raid_group`: full effect against five small biters, a quarter against thirty.  Added on 27 Nov after the same real games: with unbounded repairs a policy had learned to hold its factory with repair packs instead of magazines, which works only in the simulator |
+| `victim_idle` | 0.05 - 0.25 | M | weight of an idle machine as a victim relative to one at work; machines at work weigh 1 + pollution per minute / 6 (the weights of the executor's turret placement).  Added on 27 Nov: with victims drawn in proportion to machine counts, a policy had learned to keep hundreds of idle copper and coal drills (up to 519 of one kind, 1 - 5 at work) that took the hits in the simulator; in the real game the attackers ate the iron drills, which were at work, and four of five surviving factories ended with 0 - 8 iron drills and no iron |
+| `victim_outpost` | 0.1 - 0.3 | M | undefended: drills were 2 - 6 % of the losses and a quarter of the machines.  With turrets the district is covered (`1 - cover`) and drills become the main victims, as measured (209 - 505 of 322 - 751) |
+
+What the replay of the three undefended games gives with the midpoints (`advance` driven by the
+measured emission): evolution within 1e-5 of the measured values at every sample (0.0110 /
+0.0269 / 0.0814 for seed 200); first attack group at 1.17 h (measured 1.27 h) on seed 202, none on
+seed 200 in the first round and on seed 204 before 1.9 h (measured 1.14 h and 1.03 h: both games
+were within 3 % of the threshold, and on seed 200 a settler party had just founded a nest at 145
+tiles); with `map_absorb` 330 the groups set off at 1.05, 0.94 and 0.94 h.  The controlled waves
+of small biters (`turret_cover` etc. at their midpoints): all attackers killed with 8, 24 or 60
+turrets as measured (except the last wave against 8 turrets, which overran them), magazines
+2 / 4 / 8 / 16 / 40 / 81 for 5 ... 160 biters against 8 turrets (measured 1 / 2 / 5 / 11 / 41 / 72),
+machines lost 0 / 2 / 9 / 15 / 18 / 41 where 0 / 0 / 0 / 1 / 8 / 22 were measured, 0 - 12 against 24 and
+60 turrets for up to 80 biters (measured 0 - 7); undefended 18 - 32 machines in three minutes where
+the controlled waves destroyed 4 - 16 (the natural games: 15 - 47).
+
+### 12.2 Not modelled
+
+Unit types differ only in bullets per kill (their damage per pollution worth was the same within
+a factor of two); spitters' range, worms and nests as targets, artillery, walls; poles and chests
+destroyed with the machines (0.15 - 0.4 poles per machine lost in the game, re-bought by the
+executor); items inside destroyed machines; builds refused because enemies stand on the site; the
+position of turrets (the executor's guard posts) beyond `cover`; several attack groups per wave
+period (the strength is right, the timing is coarser); fluid kept inside flamethrower turrets.
+Turret deaths take effect at the end of a step, so one long step against a huge group
+overstates the turrets' fire.  A drill slot that is freed gives the next drill a full slot's
+worth of reach again (the ore in the ground still bounds what can be mined).
+
+### 12.3 Tests and cost
+
+`tests/test_sim.py` (section "enemies", 16 tests): peaceful fingerprint; defence spec with
+enemies off or out of reach plays the same game, same maps; pollution of assemblers, boilers, idle
+drain, burner machines, pumpjacks, brown-out against the tables; evolution against the formula and
+the measured games; cloud, nest bank, wave timing and expansion against the closed forms; unit mix
+and bullets per kill against an independent evaluation of the game data; an undefended factory
+dies at the analytic rate, slots are freed, the survivors produce at their rate; armed turrets
+hold and use magazines in proportion to kills; unarmed turrets change nothing; loading, upgrading
+and losing magazines; piercing rounds and damage / speed research in a fight the turrets cannot
+finish; repair packs; silo and drill losses; parameters by name and their ranges; two fuzz runs
+with an attack group every minute (and one on cuda).
+
+Cost: the always-on part is about 40 small tensor operations per step, the fight about 120 more on
+the envs that have attackers.  Measured on 27 Nov with a PPO run sharing the GPU (`sim.step` +
+`sim.raw`, defence spec, mid-game states, two repetitions): cuda, 4096 envs: 324 - 368 k env-steps
+per second with enemies off, 288 - 400 k with enemies on and nobody attacking (inside the noise),
+238 - 335 k with attackers in 92 % of the envs (10 - 36 % more time per step); cpu, 1024 envs:
+111 - 114 k, 88 - 101 k and 78 - 85 k.  The peaceful spec runs the same code as before.
+
+## 13. The strategist's defence policy
+
+`ScriptedStrategist` on a defence spec (`ScriptedConfig.defend`, default on; off = the peaceful
+policy, which the measurements of docs/EXECUTOR.md section 11 used).  On the peaceful spec nothing
+changes.  Table-driven additions:
+
+* **Research.**  The gun-turret technology, `military` and `repair-pack` come first; `military-2`
+  and the first damage / shooting-speed upgrades from evolution `upgrade_evolution` (0.05), the
+  second ones from `upgrade2_evolution` (0.10).  Technologies that need military science packs,
+  that pack and the wall are never researched.
+* **Turrets wanted** = `turrets_min + turrets_per_machine x machines + turrets_per_attack x (kills +
+  losses per minute, remembered over ten minutes)`, at most `turrets_max`, once `turrets_after`
+  machines stand.  Missing turrets, magazines up to `ammo_stock` in the stockpile (firearm; piercing
+  rounds from evolution `piercing_evolution`) and repair packs up to `repair_stock` enter the
+  production plan as fixed demands, so the planner builds their assembling machines and the
+  plates they need.  The first `turrets_by_hand` turrets and `magazines_by_hand` magazines are
+  crafted by hand.  A turret in stock is placed before anything else except research and fuel.
+
+Evaluation in the simulator (27 Nov, attack model as described above, randomised maps and attack
+parameters, seeds 100 - 115, limit 9 game hours, the same maps in every row):
+
+| | launched | game hours of the launch (min / median / max) | decisions (median) | machines lost (median, range) | enemies killed | turrets built (standing at the end) | magazines used | repair packs used |
+|---|---|---|---|---|---|---|---|---|
+| enemies, defending | 15 of 16 | 4.73 / 5.34 / 7.44 | 4596 | 791 (326 - 2685) | 15 416 | 336 (138) | 15 735 | 1 599 |
+| no enemies, same policy | 16 of 16 | 4.53 / 4.82 / 5.49 | 3230 | 0 | 0 | 117 (117) | 0 | 0 |
+| enemies, `defend=False` | 0 of 16 | - | 4942 | 1671 (343 - 2485) | 0 | 0 | 450 (science) | 0 |
+
+On the median map (`scripts/sim_scripted.py --defence --deterministic --seeds 1`): launch after
+4:55:49 and 4700 decisions (4:06 without the defence spec), 888 machines lost, 13 060 enemies
+killed, 455 turrets built, 16 858 magazines and 1 613 repair packs used, evolution 0.37 at the end.
+The policy does not know whether a map has enemies, so it builds its turrets on peaceful maps too
+(0.3 game hours slower than the peaceful policy on the peaceful spec).
+
+**History of the attack model** (a PPO run on the defence spec was started at 05:25 on 27 Nov on
+the version of 00:56).  Changed afterwards, all fitted to the turret measurements that arrived
+then: 05:29 `cover` became `armed / (armed + turret_cover (machines/100)^cover_exponent)` with
+`turret_cover` 3 - 6 and exponent 1 (before: `1 - exp(-armed / scale)`, 4 - 10, exponent 0.5);
+loose attackers' damage capped by `raid_cap`; attackers under fire deal `fight_dps`, split by
+`turret_target` between turrets and machines (before: `raid_dps`, all on the turrets); district
+machines weigh `1 - cover` as victims; `engage_seconds` 20 - 60 (30 - 120), `ammo_overkill` 1 - 1.8
+(1 - 1.5).  05:44 the cap became per attack group (`raid_group` 80 - 160), `raid_cap` 20 - 65.
+08:10 on 27 Nov, after the first learned policy had played eight real games with enemies (one
+launch, four factories lost to the first attack): `raid_seconds` 1800 - 3600 (300 - 600) and repairs
+bounded by `repair_rate` / `chew_dps` (before: `repair_share` of any damage).  On this model the
+scripted strategist's defence launches in 7 of 8 simulated games (seeds 0 - 7; median 6.8 h, 2316
+machines lost, 759 turrets built) where the table above, from the earlier model, has 15 of 16 at
+5.3 h with 791 machines lost.
+08:55 on 27 Nov, after 16 more real games of learned policies: victims weighted by work and
+pollution (`victim_idle`), and attack onsets from `map_absorb` 120 - 420 and `cloud_seconds` 300 - 800.
+The scripted strategist's defence then launches in 6 of 8 simulated games (seeds 0 - 7, median 7.7 h,
+2305 machines lost, 956 turrets built).

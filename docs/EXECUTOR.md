@@ -1,0 +1,744 @@
+# The executor: macro actions in the real game
+
+The executor turns one strategist-level action (`docs/MACRO_SPEC.md`) into Lua API calls in a
+running Factorio 2.1.25 game and reports the state back as a `RawObs`.  It is the *ground
+truth* backend of the macro MDP: `MacroVecEnv(RealBackend(spec, n), codec)` is used exactly
+like `MacroVecEnv(FactorySim(spec, n, device), codec)`.
+
+| file | content |
+|---|---|
+| `mod/factorio_rl_bridge/scripts/macro.lua` | the RCON ops, the actions, the observation |
+| `mod/factorio_rl_bridge/scripts/macro_survey.lua` | map survey at the start of an episode |
+| `mod/factorio_rl_bridge/scripts/macro_plan.lua` | placement planner: sites and electric poles |
+| `mod/factorio_rl_bridge/scripts/macro_logistics.lua` | the virtual-logistics daemon, book-keeping, turret feeding, repairs |
+| `mod/factorio_rl_bridge/scripts/macro_defence.lua` | where turrets go (section 11) |
+| `factorio_rl/envs/real_backend.py` | `RealBackend`, `RealConfig` (the `MacroBackend` protocol over N servers) |
+| `tests/test_real_macro.py` | 28 tests against the running game (about 100 seconds) |
+| `scripts/real_smoke.py` | a hand-written opening without cheats, up to the first researches |
+| `scripts/real_rocket.py` | oil, chemistry, silo and rocket launch, fast-forwarded |
+| `scripts/real_bench.py` | throughput measurements (section 8) |
+| `scripts/real_threat.py` | what the enemies do, with and without gun turrets (section 11) |
+
+```python
+from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv
+from factorio_rl.envs.real_backend import RealBackend, RealConfig
+from factorio_rl.spec import MacroCodec, MacroSpec
+
+spec = MacroSpec()
+backend = RealBackend(spec, num_envs=4, instance_ids=[10, 11, 12, 13], seed=0)   # 4 headless servers
+env = MacroVecEnv(backend, MacroCodec(spec), EnvConfig())
+obs, mask = env.reset()                    # 4 fresh freeplay maps (seeds 0, 2, 4, 6)
+obs, mask, reward, done, info = env.step(actions)
+env.close()                                # stops the servers
+```
+
+`scripts/play.py --backend real --policy scripted|random|ckpt:<path> --instance 10 --seed 0 [--render]`
+plays one episode with any policy and records its trace; it builds the backend with
+`RealBackend(spec, 1, instance_ids=[id], seed=seed)` and uses `backend.instances[i]` (the
+`FactorioInstance` of env `i`) for the picture.
+
+## 1. What is real and what is not
+
+Real, i.e. done by the game engine: every entity is created with `LuaSurface.create_entity`
+after the game's own placement check (`can_place_entity` with the *manual* build check, the
+rules a player's click obeys) and is paid for from the stockpile; recipes, crafting times and
+machine speeds; burner fuel; the electric network with its brown-outs; ore depletion; oil
+wells and their decaying yield; research in labs with real science packs; the character's
+hand-crafting queue (`LuaControl.begin_crafting`); the 100 rocket parts, the launch sequence
+and the victory (`on_rocket_launched` → the freeplay scenario's `game_finished`).
+
+Not real, by design of the macro MDP (rung 1 of DESIGN.md section 10):
+
+| abstraction | what the executor does |
+|---|---|
+| **logistics** | a daemon moves items and fluids between the stockpile and the machines (section 4); no belts, inserters or pipes |
+| the stockpile | the main inventory of the agent's character (enlarged by `character_inventory_slots_bonus`) plus a Lua table of fluid amounts |
+| manual mining | `MINE` is book-keeping on real entities: ore tiles near the spawn lose `mine_yield` units (and disappear when empty), the nearest trees are removed until they have yielded the wood |
+| walking, reach | none: the character never moves; BUILD takes its fixed 2 s wherever the site is |
+| clearing a site | trees and rocks on a site are removed without yield at the moment of the build |
+| exhausted drills | ore is one pool per resource in the macro MDP: a drill that has emptied its slot is moved to a fresh slot at no cost, or picked up into the stockpile (section 5) |
+| water | an offshore pump is really placed on the shore, but its water is credited to the stockpile (1200/s, up to the cap) instead of being pumped into pipes |
+| steam | moved from the boilers' output to the steam engines by the daemon |
+
+The test-only op `macro_cheat` (items, fluids, technologies) is not an action and is never
+used by `MacroVecEnv`; tests and the fast-forward script use it to reach late-game states.
+
+## 2. Protocol
+
+All ops go through the bridge's console command (`/rl <json>`, `scripts/bridge.lua`).
+
+| op | request | effect / reply |
+|---|---|---|
+| `macro_reset` | `spec` = `MacroSpec.to_json()`, `cfg` = overrides of `DEFAULT_CFG` in `macro.lua` | creates the character with `START_ITEMS`, surveys the map (section 3), starts the daemon; replies with the survey summary |
+| `macro_step` | `v` (verb), `arg` (name), `ticks`, optional `speed`, `fail_ticks` | applies the action, sets `game.speed` and `game.ticks_to_run`; replies `{ok, err}` |
+| `macro_obs` | optional `idle` | `"busy,<ticks left>"` while the step runs, else the observation string (and `game.speed = idle`) |
+| `macro_info` | `sites`, `caps`, `entities` flags | diagnostics: counters, survey, planned sites, every machine with status / connection / throughput |
+| `macro_cheat` | `items`, `techs`, `all_techs` | test aid |
+| `macro_profile` | `n` | times the daemon and the observation with the game's profiler |
+
+One decision is: `macro_step` → the engine runs the action's duration
+(`spec.action_duration`; LAUNCH: until `on_rocket_launched`, at most 3600 ticks - measured
+1164 ticks = 19.4 s) → `macro_obs`.  `RealBackend` polls `macro_obs` with the same adaptive
+sleep as `FactorioInstance.run_ticks`; all environments of a vector step run in parallel
+threads, each to the end of its own action.
+
+The server stays tick-paused between decisions, so a step is exact and deterministic:
+the same map and the same actions give bit-identical observations
+(`test_same_map_and_actions_give_identical_observations`).
+
+**Observation string**: twelve `|`-separated sections of comma-separated numbers in the order
+of the spec's vocabularies - scalars (ticks since the start, research index and fraction,
+queue length and seconds, power capacity / demand / satisfaction, rocket parts, ready,
+launched, plus diagnostics) | stock | produced | consumed | machines | working | tech_done |
+ore | spots_free | mine_ok | site_ok | pole_need.  About 1.5 kB.  Numbers are written with
+`string.format("%d")` or a table of small integers: `tostring` / `table.concat` on numbers
+cost 0.7 µs each in the game's Lua, which made the first version of the observation take
+0.6 ms; it now takes 0.08 ms.
+
+**Sources of the `RawObs` fields**
+
+| field | source in the game |
+|---|---|
+| `t` | `game.tick` − tick of the reset |
+| `stock` | character main inventory (`get_contents`); fluids: the executor's fluid table |
+| `produced`, `consumed` | `force.get_item_production_statistics(surface)` / `get_fluid_production_statistics`: `input_counts` / `output_counts`.  Added by the executor because the game does not count them: manually mined items, the virtual water, and the *products* of hand crafts (section 6) |
+| `machines` | executor registry |
+| `working` | machines with `entity.status == working`, plus `power_sat` for each machine in `low_power` (fractional utilisation under a brown-out); offshore pumps count as working while water is below its cap |
+| `tech_done`, `research_cur`, `research_frac` | `LuaTechnology.researched`, `force.current_research`, `force.research_progress` |
+| `queue_len`, `queue_time` | `character.crafting_queue`: entries that are not prerequisites; Σ count × recipe time − progress of the first |
+| `power_cap` | min(engines that touch a supplied tile × 0.9 MW, boilers that have water and fuel × 1.8 MW), the prototype values of the running game |
+| `power_demand`, `power_sat` | `flow_last_tick` of the factory's electric network: `maximum_consumption × 60`, `consumption_satisfaction` |
+| `ore` | surveyed total per solid resource − production so far; crude oil: Σ `amount / normal_resource_amount` of the known wells |
+| `spots_free` | free drill slots per resource / wells without pumpjack |
+| `mine_ok` | a valid ore tile in the manual-mining list / a tree is left |
+| `site_ok`, `pole_need` | placement planner (section 5) |
+| `rocket_parts`, `rocket_ready`, `launched` | `silo.rocket_parts` (held at 100 once the silo leaves `building_rocket`), `rocket_silo_status == rocket_ready`, the `on_rocket_launched` event |
+
+## 3. Reset and map survey
+
+`RealBackend.reset` kills the server, generates a new freeplay map with
+`--create --map-gen-seed` (`RealConfig.map_gen`, default: vanilla generator without enemies
+and cliffs), starts the server and calls `macro_reset`.  Environment `e` plays its `k`-th
+episode on seed `seed + 2·(e + num_envs·k)`: seeds step by 2 because seeds 2n and 2n+1
+generate the same map.  `RealConfig(reseed=False)` replays one map per environment.
+
+The survey (`macro_survey.lua`), all relative to the spawn:
+
+* **Oil** is far away (docs/MAP_SURVEY.md), so chunks are generated in rings of 12, 20 and
+  32 chunks (384 / 640 / 1024 tiles) until at least 3 wells are known; the nearest 24 wells
+  are kept.
+* **Solid ore** within 384 tiles (the first ring): totals per resource, drill slots on the
+  block grid (section 5), and the 400 nearest tiles per resource for manual mining.
+* **Trees**: the nearest ones (up to 4000, searched in growing radii up to the whole
+  generated map) in order of distance; the list is refilled from further out when it runs dry.
+* **Shore**: land tiles next to the nearest water where `can_place_entity` accepts an offshore
+  pump (six positions).
+
+## 4. Virtual logistics
+
+The daemon (`macro_logistics.lua`) runs every 30 ticks (`cfg.period`).  Machines are served
+in rotating order; a machine whose cycle is longer than the period is served only every
+second or fourth run.
+
+* **Products out, under the cap.**  A product moves from the machine to the stockpile only
+  while `stock < cap` (`MacroCodec.caps`: `max(cap_base, 120 s × consumption of everything
+  built)`, recomputed on every build).  Otherwise it stays in the machine and the machine is
+  no longer fed; a recipe with several products is blocked when any of them is
+  (`test_stock_caps_stall_machines`: gears stop at 200-204, a refinery stops when heavy oil
+  is at its cap).  Without this rule a blocked assembler would go on until its output stack
+  is full (measured: 200 copper cables), far beyond the cap.
+* **Ingredients in, in whole crafts.**  The input buffer is topped up to what the machine can
+  use until its next service (twice that, at least one craft), and only if *every* ingredient
+  of a whole craft is available, so scarce items are not parked in machines that cannot use
+  them.
+* **Fuel**: an empty fuel slot of a burner drill, stone/steel furnace or boiler receives the
+  first fuel of `FUEL_PRIORITY` that is in stock (one or two items: what it burns in two
+  service intervals).
+* **Mining drills** drop into their chest (limited to one stack with the chest's bar; the
+  drill then waits like any drill with a full chest); the chest is emptied under the cap.
+  A drill that reports `no_minable_resources` is handed to the planner (section 5).
+  Pumpjacks' crude oil is taken from their fluid box the same way.
+* **Power plant**: boilers get water from the stockpile and fuel; their steam is handed to
+  the engines that have room (first boilers first, so at low load only some boilers burn).
+  Measured: the coal burnt equals the electric energy generated (0.2 MW of coal for 186 kW,
+  0.9 MW at full load of one engine).
+* **Labs** get the packs of the current research (three units ahead), the **silo** the
+  rocket-part ingredients - never more than the rocket still needs, so exactly 1000 of each
+  are consumed for the 100 parts.
+
+Buffers inside machines are therefore small but not zero: a machine holds one or two crafts
+of ingredients and, when its product is at the cap, a few finished items.
+
+## 5. Placement planner
+
+The agent only says *which kind*; the planner (`macro_plan.lua`) decides *where* and which
+electric poles that needs.
+
+**Lattice and blocks.**  The map is covered by a lattice of pole nodes with pitch 7 tiles.
+A small pole reaches 7.5 tiles (lattice neighbours are wired) and supplies 5×5 tiles, so
+every footprint of at least 3×3 tiles overlaps the supply square of a node.  The 7×7 tiles
+around a node form a block; node tiles are never used for machines.
+
+* **District.**  Machines that only need room fill blocks along a square spiral around the
+  spawn.  A block is claimed by one footprint class and packed greedily: four 3×3 machines
+  (assemblers, chemical plants, electric furnaces, labs), nine 2×2 furnaces, six boilers,
+  two steam engines, one refinery; the 9×9 silo takes 2×2 blocks.  Slots on water or on ore
+  are skipped.
+* **Ore.**  Blocks with ore are reserved at the survey.  Each has four drill slots, two
+  facing south and two facing north, dropping into a shared chest row; an electric drill
+  (3×3) uses the slot, a burner drill (2×2) the corner of the slot next to the same chest
+  tile.  The four 5×5 mining areas of a block cover all of its tiles.  Slots are used nearest
+  block ring first, richest first; a slot counts only while at least 1500 ore lie under the
+  electric drill's 5×5 area (300 under a burner drill).  When a planned slot runs dry
+  (`on_resource_depleted`) the plan moves on.
+* **Exhausted drills.**  In the macro MDP a drill mines "the resource", not twenty-five
+  tiles, so the executor keeps drills on ore the way a player would: (1) a burner drill
+  whose 2×2 tiles are empty gets the rest of its slot's ore gathered under it (the ore of
+  the 5×5 area is moved, not created); (2) a drill whose slot is empty is moved with its
+  chest to the next free slot of the resource at no cost - an electric drill only to a slot
+  that existing poles already supply; (3) if there is no such slot, drill and chest return
+  to the stockpile as items and `machines[kind]` drops by one, so the strategist sees the
+  lost capacity and can place the drill again (paying the poles of a new area).
+* **Wells and shore.**  A pumpjack sits on its well, nearest wells first; offshore pumps on
+  the surveyed shore positions.
+
+**Poles.**  Poles stand on lattice nodes and always form one connected network.  The pole
+plan of a placement is the cheapest path over usable nodes (A* over the lattice, around
+water) from the existing poles to a node whose supply square touches the new entity; if
+the only such node is unusable (under the entity itself, or water) one pole goes on a free
+tile next to the entity.  `pole_need[kind]` is the length of that plan and exactly what the
+BUILD consumes (checked on every build in the tests).  With no pole anywhere, the first
+electric consumer starts the network with a single pole wherever it is placed.
+
+**Steam engines** must touch a supplied tile too, but generator kinds never ask for poles
+(the contract in MACRO_SPEC section 4).  An engine is placed on a slot that an existing pole
+supplies when there is one; otherwise it is *pending* (not counted in `power_cap`).  A
+pending engine is hooked up by the pole plan of the next electric consumer, and - when a
+network exists already - by the executor itself as soon as the stockpile holds the poles for
+it (`hook_up_pending`: after every build and every 30 ticks from the daemon; the poles are
+paid for like all others).  Each consumer plan also adds at most one node towards the next
+four free engine slots, so later engines usually find supplied slots.  Consequences for the
+strategist: `power_cap` rises only when the engine is connected, i.e. when poles are in stock
+or a consumer is built after it; the first lab of a game typically needs 3 poles (engine
+hook-up + its own + one node ahead).
+
+Typical pole costs on seed 1234: the first lab 3; most district builds 0 or 1; the first
+electric drill of a resource 2-7; the first pumpjack 73 (well 354 tiles away, around a
+lake, including the hook-up of 20 engines), further pumpjacks 0-2.
+
+**Kinds.**  All 116 kinds of the spec can be built and work in the real game:
+`test_every_kind_can_be_built_and_works` places one machine of every kind with BUILD
+actions and checks, after five game minutes with every item at half its cap, that each of
+the 100 crafter kinds (12 furnace, 37 + 41 assembling-machine-1/-2, 10 chemical-plant and
+2 oil-refinery kinds) finished its recipe and delivered, each of the 8 drill kinds and the
+pumpjack delivered, the silo made rocket parts, the lab researched, the offshore pump,
+boilers and engines ran, and every electric entity was on the powered network.
+
+## 6. What the real game does differently from what one might expect
+
+Measured on 2.1.25 while building the executor; relevant for the simulator and for anyone
+who changes the mod.
+
+* A character **without a player** crafts normally, and the ingredients of its finished
+  crafts are counted as consumed, but the **products are not counted** in the production
+  statistics and do not fire `craft-item` **trigger technologies**.  The executor counts the
+  products itself (intermediates included, when each craft leaves the queue) and completes
+  trigger technologies as MACRO_SPEC defines them (prerequisites done and enough produced);
+  machine crafts trigger them natively.
+* `LuaFlowStatistics.on_flow` becomes visible one tick later; `set_input_count` at once.
+* `can_place_entity`: `script` checks nothing at all; `manual` is the player's rule set
+  (blocked by trees, rocks, water, entities, the character; a drill needs ore under it, a
+  pumpjack a well); `manual_ghost` with `forced = true` ignores trees and rocks **and
+  water**, so the planner adds a tile test.
+* Under a brown-out the network reports a demand 16/15 of the nominal draw (machines also
+  try to refill their buffers): `power_sat = cap / demand` is 0.567 for eight electric
+  furnaces on one engine while they really run at 0.605 of full speed.
+* An unconnected offshore pump reports `working` but pumps nothing; a boiler stops burning
+  when its steam is not taken (`full_output`).
+* A furnace's source slot takes one item type and 48 items more than a stack; assembling
+  machines accept script inserts up to a stack + 48.
+* `rocket_parts` restarts at 0 for the next rocket as soon as the 100th part is made, and
+  the silo would start the next rocket from leftover ingredients; the executor reports 100
+  from then on and stops feeding.
+* After `launch_rocket()` the rocket leaves 1164 ticks later; on a server without players
+  the victory shows as `game.finished_but_continuing`.
+* A mining drill that has run out of ore (`no_minable_resources`) does not notice resource
+  entities created under it later; `LuaEntity.update_connections()` makes it look again.
+* Numbers are slow to turn into strings in the game's Lua: `tostring(n)`, `n .. ""` and
+  `table.concat` on numbers cost about 0.7 µs each, `helpers.table_to_json` 1.7 µs per
+  number; `string.format("%d", n)` takes 0.1 µs.
+* The first map-generation ring (12 chunks) takes 0.8 s, the next two 2 s and 4.5 s.
+
+## 7. Differences from the surrogate simulator worth knowing
+
+* `pole_need` is 0 or 1 for most district builds (one pole serves four machines) but can
+  be 2-3 when engines are hooked up; in the simulator every district build costs one pole.
+* Engines produce nothing until a consumer has been built after them (section 5).
+* Machines keep one or two crafts of ingredients and the daemon serves them every 0.5-2 s;
+  the simulator is a fluid model.
+* Ore is not one pool: a patch offers a fixed number of slots (within 384 tiles: 226 iron
+  slots on 2257 ore tiles on seed 1234, 140 on 1487 on seed 100) and drills work through
+  them one after the other (section 5); `machines[drill kind]` can therefore *decrease* when
+  an exhausted drill has nowhere to go, which never happens in the simulator.
+* Manual mining of wood needs trees: 1251 within reach on seed 1234, 9 per action.
+* Wood is a fuel: when coal runs out, burners eat the wood that poles and chests need.
+
+## 7a. A complete game
+
+`scripts/play.py --backend real --policy <policy> --seed <seed> --max-hours 14` plays the
+real game through this executor, without cheats.  With the scripted strategist of
+`factorio_rl/baselines/scripted.py` (written against the simulator) and with a PPO policy
+trained only in the simulator (`runs/ppo_smoke_sim/ckpt_latest.pt`):
+
+| policy | map seed | result | game time | decisions | machines at the end | wall clock |
+|---|---|---|---|---|---|---|
+| scripted | 1234 | **rocket launched** | 8.45 h | 2586 (538 builds, 862 crafts, 305 manual minings, 43 researches) | 520 | 73 s |
+| scripted | 100 | **rocket launched** | 11.99 h | 2476 (420 builds) | 393 | 88 s |
+| PPO from the simulator | 100 | **rocket launched** | 8.71 h | 4138 (1300 builds, 1396 crafts, 1012 manual minings) | 1290 | 223 s |
+
+No action was invalid and no build was without effect; 18, 27 and 10 exhausted drills were
+picked up and placed again by the strategist.  These are wins of the macro MDP (virtual
+logistics), not unassisted wins.  The traces are `runs/play/real_scripted_s1234.jsonl`,
+`real_scripted_s100.jsonl` and `real_ppo_smoke_s100_recheck.jsonl`.
+
+The drill handling of section 5 was added because of two failed games.  With drills that
+stayed on their exhausted slots the same strategist reached 46 of 47 technologies in 14
+game hours on seed 1234 and no rocket: 12 of its 19 electric iron drills had no ore left
+under them while 2.4 M iron ore remained on the map, the stock of iron plates was 3 and of
+steel 0.  A policy trained in the simulator (trace `runs/play/real_ppo_smoke_s100.jsonl`)
+placed 47 burner drills and 6 electric drills on the 53 iron slots it then had within 256
+tiles; a burner drill only mined the 2×2 tiles under it, all iron drills were idle after
+seven hours with 39 % of the iron mined (130 k of 332 k) and 201 k stranded between the
+drills, iron plates and steel were at 0 from hour 5 on, 3 production science packs and no
+utility science pack were ever made, and the three technologies that need those packs
+stayed open.  In the simulator neither can happen: ore is one pool per resource.  With the
+drill handling (and ore surveyed out to 384 tiles: 140 iron slots) the same checkpoint on
+the same map mined 680 k iron ore and launched the rocket (third row of the table).
+
+## 8. Performance
+
+Measured with `scripts/real_bench.py` (fresh server processes, Factorio 2.1.25 headless,
+Ryzen 7800X3D with 16 hardware threads; other jobs kept the machine at a load average of
+5 - 8 during the run, so the wall-clock figures are slightly pessimistic; raw results in
+`runs/real_bench.json`).  Settings: `RealConfig` defaults, i.e. `update_threads=1`,
+`game_speed=100000` while ticks run, `idle_speed=100` between decisions, daemon period
+30 ticks; the codec on the CPU with one torch thread.
+
+**Reset** (new map): 2.1 - 2.2 s = `--create` 0.9 s + server start 0.35 s + survey 0.9 s
+when the first ring (12 chunks) contains oil, as on the four seeds measured; a map that
+needs the second ring took 4.2 s (seeds 1246 and 1248 of the well survey).  Eight games
+reset in parallel in 2.4 s.
+
+**Game speed and per-decision cost by factory size.**  The benchmark factory is built with
+BUILD actions from machines handed over by the cheat: per unit 7 electric drills, 7 electric
+furnaces, 15 assembling machines (gears, cables, circuits, both early science packs, ...)
+and 3 labs researching, plus the steam plant; about half of the machines are working at
+any time.  "CRAFT" is a 30-tick decision (a hand craft), "WAIT" a 600-tick one, both
+through `MacroVecEnv` (codec included).
+
+| machines (working) | game ticks / s | × real time | daemon, ms per run (share of the tick time) | `macro_obs` in Lua, ms (with re-planning) | `macro_obs` from Python, ms | CRAFT decision, ms (per s) | of that backend, ms | WAIT decision, ms |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 102 760 | 1713 | 0.006 (2 %) | 0.067 (0.37) | 0.24 | 2.03 (493) | 1.41 | 8.1 |
+| 42 (20) | 59 814 | 997 | 0.026 (5 %) | 0.103 (0.65) | 0.34 | 2.28 (439) | 1.30 | 11.4 |
+| 121 (58) | 56 274 | 938 | 0.054 (10 %) | 0.099 (0.59) | 0.34 | 2.36 (424) | 1.44 | 14.6 |
+| 319 (148) | 38 844 | 647 | 0.145 (19 %) | 0.135 (0.71) | 0.34 | 2.44 (409) | 1.49 | 15.6 |
+| 633 (303) | 26 990 | 450 | 0.149 (13 %) | 0.211 (0.67) | 0.36 | 2.74 (365) | 1.74 | 19.3 |
+
+The ticks per *CPU-second* of the server process (independent of the other jobs) are within
+3 % of the wall-clock column.  The observation is re-planned only after a build or when an
+ore tile runs out.  Of a 2.4 ms CRAFT decision about 0.9 ms are `MacroCodec` and the wrapper
+(mask 0.3 ms, reward 0.13 ms, encoding 0.09 ms for one env on the CPU), 0.35 ms the
+observation round trip, 0.5 ms the 30 ticks, the rest the step call and polling.
+
+A whole game: the scripted strategist's 8.45 game hours on seed 1234 (1.8 M ticks, 2586
+decisions, up to 520 machines) took 73 s of wall clock including the strategist's own
+planning, i.e. about 420 × real time end to end.
+
+**Update threads.**  Game ticks per second for `update_threads` = 1 / 2 / 4 / game default
+(one per core, 16 here):
+
+| machines | 1 | 2 | 4 | default |
+|---|---|---|---|---|
+| 0 | 102 760 | 33 931 | 32 272 | 8 456 |
+| 42 | 59 814 | 26 770 | 26 195 | 8 219 |
+| 121 | 56 274 | 26 780 | 26 943 | 10 178 |
+| 319 | 38 844 | 23 211 | 21 317 | 9 441 |
+| 633 | 26 990 | 14 111 | 16 837 | 8 458 |
+
+One update thread is the fastest setting at every size measured, by 3.2 × over the default
+even with 633 machines (more than any game of the scripted strategist builds); there is no
+crossover up to there.  The default costs 3 - 4 ms of thread hand-over per decision as
+well (CRAFT decision 4.6 - 5.8 ms).
+
+**Parallel games** (121 machines each, one update thread each): 58 076 ticks/s for one
+game, 116 032 in total for two, 226 782 for four, 369 188 for eight (46 149 per game) on
+the 16-thread machine that other jobs were using too.
+
+**Idle servers.**  A tick-paused server spins its main loop 60 × `game.speed` times per
+second: 100 % of a core at speed 100 000, 55 % at 1000, 8 - 10 % at 100, 0 % at 1 - but at
+speed 1 a command waits 16.7 ms.  `RealBackend` therefore raises the speed in `macro_step`
+and drops it to `RealConfig.idle_speed = 100` in `macro_obs`; the price is 0.1 ms of latency
+on the first command of a decision (RCON round trip 0.16 ms instead of 0.06 ms).
+
+## 9. Tests and scripts
+
+```bash
+.venv/bin/python -m pytest tests/test_real_macro.py -q          # 28 tests, instance ids 20-23, about 100 s
+.venv/bin/python scripts/real_smoke.py --render                 # the opening, runs/real_smoke.png
+.venv/bin/python scripts/real_rocket.py --render                # oil ... launch, runs/real_rocket.png
+.venv/bin/python scripts/real_bench.py                          # section 8, runs/real_bench.json
+.venv/bin/python scripts/real_threat.py --seeds 200 202 204     # section 11: enemies against the scripted strategist
+.venv/bin/python scripts/play.py --backend real --policy scripted --instance 10 --seed 0 --render
+```
+
+| test | what it establishes |
+|---|---|
+| `test_reset_gives_the_spec_start_state` | `RawObs` after reset equals `MacroCodec.blank_raw` plus the surveyed world; the first mask |
+| `test_mining_crafting_and_durations_are_exact` | MINE yields, depletion, statistics; CRAFT equals `MacroCodec.craft_execute` (consumption, delivery, queue); durations to the tick |
+| `test_burner_drill_and_furnace_run_on_real_fuel` | no cheats: drill → chest → furnace → plates at the spec's rates, fuel priority, the 50-plate trigger technology |
+| `test_legitimate_opening_reaches_a_researched_technology` | no cheats: the build order of `real_smoke.py` up to `automation` researched with hand-made packs (about 10 game minutes) |
+| `test_a_planned_drill_site_that_runs_dry_is_replaced` | the plan follows `on_resource_depleted` |
+| `test_drills_move_on_when_their_ore_is_exhausted` | exhausted burner and electric drills move to fresh (supplied) slots for free |
+| `test_an_exhausted_drill_without_a_free_slot_is_picked_up` | ... or return to the stockpile; `machines` drops |
+| `test_a_burner_drill_gets_at_the_whole_slot` | a burner drill mines its whole slot; the ore is conserved exactly |
+| `test_power_research_and_brownout` | pending engine, pole plan, 0.9 MW per engine, research at 0.1 unit/s per lab, medium poles, brown-out numbers, fuel = electricity |
+| `test_pumpjacks_on_every_well_with_a_pole_line` | the pole line to the oil field (354 tiles), a pole off the lattice, 10 crude/s per 100 % yield, the "mine crude oil" trigger technology |
+| `test_stock_caps_stall_machines` | caps, stalling, resuming, multi-product blocking |
+| `test_every_kind_can_be_built_and_works` | all 116 kinds (section 5) |
+| `test_silo_rocket_and_launch_end_the_episode` | 100 parts from exactly 1000 of each ingredient, LAUNCH only when ready, the game's victory state, termination and auto-reset of `MacroVecEnv` |
+| `test_random_valid_actions_are_never_refused` | 260 random mask-valid actions (and the pole line to the oil field): the executor refuses none, every build costs `pole_need` poles, all electric entities end up connected |
+| `test_same_map_and_actions_give_identical_observations` | determinism |
+| `test_an_episode_survives_saving_and_reloading_the_game` | the executor's state lives in the mod's `storage`: identical observation after save + restart, the episode goes on |
+| `test_two_envs_have_their_own_maps_clocks_and_resets` | vector stepping with different durations, partial reset, seeds |
+| `test_vector_env_truncation_starts_a_new_map` | truncation → new map, `final_obs` |
+| `test_an_engine_built_after_the_first_lab_is_wired_from_the_stockpile` | a pending engine is hooked up as soon as poles are in stock |
+| `test_a_map_poor_in_one_resource_gets_a_wider_ore_survey` | the ore survey widens (384 → 640 → 1024 tiles) until every resource has enough tiles |
+| `test_destroyed_buildings_are_unregistered_and_the_network_heals` | a machine, a drill's chest and poles die or are removed: no error, `machines` and `losses` follow, sites are reused, poles come back from the stockpile |
+| `test_the_agents_character_cannot_be_killed` | the stockpile's character takes no damage |
+| `test_enemy_mode_has_nests_pollution_and_reports_the_threat` | `RealConfig(enemies=True)`: nests, pollution, `evolution`, `kills`; the peaceful default has none of it |
+| `test_an_attack_on_a_defended_factory_is_repelled_from_the_stockpile` | 6 turrets placed by the policy stand among the furnaces; 25 small and 10 medium biters are killed without a loss; magazines come from the stockpile, better ones replace worse ones |
+| `test_turrets_without_ammunition_are_useless_and_machines_are_lost` | 12 small biters against 4 empty turrets: no kill, at least 6 machines lost, the book-keeping stays exact |
+| `test_damaged_buildings_are_repaired_with_packs_from_the_stockpile` | 60 health per daemon run and building, one pack per 600 health, nothing without packs |
+| `test_flamethrower_turrets_burn_fluid_from_the_stockpile` | 100 units of crude oil per turret from the fluid stock; a wave of 15 is burnt |
+| `test_a_long_random_run_with_enemies_survives_attacks` | 300 random valid actions with pollution and nests while four groups (91 units) attack: no refused action, no Lua error, consistent counters |
+
+## 10. Limits
+
+* Rung 1 only: logistics are virtual (section 1); a launch through this executor is not an
+  unassisted win.
+* Only drills are ever moved or picked up (section 5); every other machine stays where it
+  was built.  Moving a drill takes no game time.
+* One silo, six offshore-pump positions, 24 wells, ore within 384 tiles of the spawn.
+* Burner drills (2×2) and electric drills (3×3) only: a modded drill of another size gets
+  `site_ok = false`.
+* Poles are planned with the small pole's reach and supply area; medium poles are placed on
+  the same nodes.
+* One `macro_reset` per map (production statistics are per save); `RealBackend` always
+  starts from a freshly generated map.
+* An engine built where no pole reaches stays unconnected until the stockpile holds the
+  poles for the hook-up or an electric consumer is built.
+* With enemies: section 11.7.
+
+## 11. Defence: playing with enemies
+
+`RealBackend(MacroSpec(defence=True), n, cfg=RealConfig(enemies=True))` plays on maps with
+enemy bases (default enemy settings of the map generator, expansion on) and with pollution
+on.  The default (`enemies=False`) is unchanged: a peaceful map, pollution switched off.
+
+### 11.1 Buildings die: what the executor does
+
+Everything below also holds on peaceful maps (a script or a test can remove entities too).
+
+* **Machines.**  `on_entity_died` and `script_raised_destroy` are handled at once; entities that
+  vanish without an event are found by the daemon and by the next observation.  The machine is
+  taken out of every list, `machines[kind]` drops, the stock caps are recomputed, its slot,
+  well or shore position becomes free again (the next BUILD of the kind goes there), and
+  `losses` rises by one.  **A drill and its chest are one machine**: when either dies the
+  other is removed too and one loss is counted.  **Items inside a destroyed machine or chest
+  are lost**, as in the game.  If the silo dies before the launch, the rocket is gone with
+  it and another silo may be built.
+* **Poles** are not counted as losses.  A destroyed pole is put back on the same node as
+  soon as the stockpile holds a pole of `POLE_PRIORITY` (paid for like every pole; the daemon
+  does it every 30 ticks), so the network heals to what it was.  Until then the missing
+  poles are part of every electric kind's pole plan: `pole_need` includes them, so a
+  strategist that wants to build is told to bring them.
+* **The agent's character** - the stockpile and the hands - is part of the logistics
+  abstraction: it is indestructible (`LuaEntity.destructible = false`) and enemies do not
+  attack it.  The stockpile can therefore not be lost.
+* **Builds blocked by enemies.**  If enemy units (or a nest founded by an expansion party) stand
+  on the planned site at the moment of a BUILD the game refuses the placement.  The site is
+  then put **on hold** for `blocked_hold` = 7200 ticks (two game minutes) - neither offered nor
+  marked unusable - together with the free drill slots within `blocked_radius` = 12 tiles of
+  it (a drill next to a pack of biters is their next meal), and the same BUILD goes to the
+  next site at once (up to `blocked_tries` = 4 sites; needing more poles than the stockpile has
+  ends the attempt).  When the hold runs out the site is offered again, in the old order.
+  Only if every try met enemies does nothing happen: nothing is consumed, the step takes its
+  normal time and `RealBackend.blocked_actions` counts it - the only kind of action that the
+  mask allows and the executor may not carry out.  `macro_info` reports `held` and `blocked`.
+  Why the hold exists: biters that have eaten a drill stay where it stood, and a turret
+  without magazines does not chase them away.  Before the hold the same site was offered
+  for hours; a strategist that insists on placing the machine it holds (the scripted one
+  does) then did nothing else - in four of the first seven full games with enemies it
+  repeated one blocked BUILD 2 500 - 10 700 times while the factory ran out of magazines
+  and fuel (`tests/test_real_macro.py::test_a_build_goes_elsewhere_while_enemies_stand_on_the_site`).
+
+### 11.2 Observation
+
+`RawObs.evolution` = `game.forces.enemy.get_evolution_factor(surface)`; `kills` = the sum of
+`force.get_kill_count_statistics(surface).input_counts` (enemy units, worms and nests killed by
+the player force); `losses` = machines of spec kinds lost so far.  The op `macro_threat`
+(`RealBackend.threat(env)`) reports the enemy side in detail: pollution emitted / absorbed by
+source, nests and units in a radius, and - with executor cfg `threat_log` - every unit group
+when it sets off (size, unit types, target) and every loss with its killer.
+
+### 11.3 What the enemies do to an undefended factory (measured)
+
+`scripts/real_threat.py --seeds 200 202 204 --hours 5 --no-heal`: the scripted strategist
+(which built no turrets and makes poles only when a placement needs them) on three maps,
+default enemy settings, sampled every five game minutes.  These games were played before the
+strategist got a defence of its own and a peaceful mode (`ScriptedConfig(defend=False)`, which
+the script uses now): the peaceful mode does not replay them exactly - seed 202 without
+turrets gave its first loss at 1.5 h and 143 losses in a later run.
+
+| | seed 200 | seed 202 | seed 204 |
+|---|---|---|---|
+| enemy spawners within 1000 tiles at the start (nearest) | 69 (259 tiles) | 61 (246) | 53 (243) |
+| pollution emitted in the first 30 / 60 min | 4.4 k / 14.7 k | 4.9 k / 15.8 k | 4.8 k / 15.8 k |
+| evolution after 0.5 / 1 / 2 h | 0.011 / 0.027 / 0.044 | 0.012 / 0.028 / 0.047 | 0.011 / 0.028 / 0.055 |
+| first attack group sets off | 1.14 h | 1.27 h | 1.03 h |
+| first machine lost | 1.14 h | 1.28 h | 1.04 h |
+| attack groups in 5 h: sizes | 63, 19 | 5, 5 | 3, 5, 1, 3, 6, 6, 5 |
+| unit types | small biters only | small biters only | small biters only |
+| machines lost | 108 (the whole factory, within 15 min) | 173 (within 20 min) | 374 (two rounds: 172 in 20 min, 202 in 35 min, the strategist had rebuilt) |
+| machines lost per 5 min while under attack | 78, 25, 5 | 36, 62, 63, 12 | 26, 36, 75, 35 / 15, 49, 49, 2, 11, 60, 16 |
+| share of the losses within 60 tiles of the spawn | 94 % | 92 % | 95 % |
+| enemy units killed | 0 | 0 | 0 |
+
+* **Pollution.**  About 250 per minute on average in the first hour (60 - 100 machines), 350
+  per minute at the end of it.  Sources: burner drills 37 - 44 %, electric drills 23 - 39 %,
+  assembling machines 13 - 15 %, boilers 10 - 12 %, stone furnaces 10 %.  Almost all of it is
+  absorbed by the ground (about half) and by trees (45 %); the nests had absorbed only 41 - 331
+  units when they attacked.
+* **Evolution** follows time and pollution: 0.027 after one hour, then, with the factory dead,
+  +0.0125 per hour from the time factor alone.  Below 0.1 only small biters come.
+* **Attacks** start when pollution reaches a nest: after 1.0 - 1.3 hours in all three games,
+  from nests 240 - 260 tiles away; the group is at the factory less than a minute after
+  setting off.  Typical groups are 1 - 6 small biters; one group had gathered 63.
+* **Damage.**  Small biters go for whatever stands in the polluted district.  By damage
+  taken: stone furnaces 25 - 61 %, assembling machines 12 - 20 %, small poles 7 - 15 %, labs
+  5 - 7 %, steam engines 4 - 7 %, electric drills 3 - 6 %, chests 3 - 6 %.  Five to ten small
+  biters destroy 100 - 190 machines in 15 - 25 minutes (25 - 78 machines per five minutes);
+  nothing stops them, so the size of the group hardly matters.  When the factory is dead the
+  pollution stops and so do the attacks.
+* **Expansion.**  A settler party of 5 - 10 units sets off every 0.9 hours from 0.96 h on; the
+  nearest nest moved from 259 to 145 tiles (seed 200) and from 246 to 121 tiles (seed 202).
+
+### 11.4 Gun turrets against real attacks (measured)
+
+Two experiments with `scripts/real_threat.py`.  In both the turrets and 100 magazines per
+turret come from the cheat op, the turrets are placed with BUILD actions - i.e. by the policy
+of 11.5 - and the strategist plays its peaceful policy (`ScriptedConfig(defend=False)`).
+
+**(a) Controlled waves** (`--waves --give-at 50 --seeds 200 202 --turrets 0 8 24 60 --ammo
+firearm-magazine piercing-rounds-magazine`, `runs/real_threat_waves.json`).  The strategist
+plays 50 game minutes: 85 machines on seed 200, 99 on seed 202 - the district with the power
+plant and drills on the ore fields, up to 122 / 66 tiles from the middle.  Then all enemies
+are removed, the turrets are placed, and unit groups of one type and doubling size attack the
+middle of the factory (`attack_area`, distracted by anything; alternately from the side of the
+nearest nest and from the opposite side).  A wave has three game minutes; what is left of it
+is removed.  One game per row and unit type, so a row reads from left to right as one battle
+after another against the same, weakening defence.  No damage upgrade was researched.
+
+Cells: machines lost on seed 200, seed 202 / turrets lost on seed 200, seed 202; `*` = not all
+attackers were killed; `x` = the game had ended before (less than 30 % of the factory left).
+
+| small biters (15 health): turrets, magazines | 5 | 10 | 20 | 40 | 80 | 160 |
+|---|---|---|---|---|---|---|
+| 0 | 11, 15 | 13, 9 | 1, 5 | 18, 9 | 16, 10 | 11, 23 |
+| 8, firearm | 0, 0 / 0, 0 | 0, 0 / 0, 0 | 0, 0 / 0, 0 | 1, 1 / 0, 0 | 5, 6 / 4, 2 | 27, 10 / 4, 1 \* |
+| 8, piercing | 0, 0 / 0, 0 | 0, 1 / 0, 0 | 0, 1 / 0, 0 | 1, 0 / 0, 0 | 5, 1 / 4, 1 | 2, 1 / 0, 0 |
+| 24, firearm | 0, 0 / 0, 0 | 0, 0 / 0, 0 | 0, 0 / 0, 0 | 0, 0 / 0, 0 | 0, 0 / 3, 3 | 0, 0 / 3, 4 |
+| 24, piercing | 0, 0 / 0, 0 | 0, 0 / 0, 0 | 0, 0 / 0, 0 | 0, 0 / 0, 0 | 0, 0 / 2, 2 | 0, 1 / 2, 2 |
+| 60, firearm | 0, 0 / 0, 0 | 0, 0 / 0, 0 | 0, 0 / 0, 0 | 0, 0 / 0, 0 | 0, 0 / 1, 1 | 0, 0 / 4, 2 |
+| 60, piercing | 0, 0 / 0, 0 | 0, 0 / 0, 0 | 0, 0 / 0, 0 | 0, 0 / 0, 0 | 0, 0 / 0, 0 | 0, 0 / 2, 1 |
+
+| medium biters (75 health, armour 4 / 10 %): turrets, magazines | 5 | 10 | 20 | 40 | 80 |
+|---|---|---|---|---|---|
+| 0 | 11, 14 | 21, 15 | 0, 6 | 11, 12 | 16, 11 |
+| 8, firearm | 0, 0 / 2, 3 | 23, 2 / 6, 5 \* | 14, 18 / 0, 0 \* | 20, 19 / 0, 0 \* | 6, 11 / 0, 0 \* |
+| 8, piercing | 0, 0 / 0, 0 | 3, 0 / 0, 0 \* | 4, 1 / 3, 4 | 26, 46 / 4, 4 \* | 32, 19 / 1, 0 \* |
+| 24, firearm | 1, 2 / 3, 2 | 0, 0 / 3, 3 | 16, 1 / 12, 13 \* | 34, 22 / 2, 6 \* | 12, 23 / 0, 0 \* |
+| 24, piercing | 0, 0 / 0, 0 | 0, 0 / 0, 1 | 1, 0 / 6, 6 | 0, 2 / 5, 4 | 40, 35 / 9, 13 \* |
+| 60, firearm | 0, 0 / 0, 0 | 0, 0 / 3, 2 | 0, 0 / 13, 12 | 4, 2 / 12, 15 | 57, 39 / 23, 29 \* |
+| 60, piercing | 0, 0 / 0, 0 | 0, 0 / 0, 0 | 0, 0 / 3, 3 | 0, 0 / 5, 5 | 4, 3 / 13, 24 |
+
+| big biters (375 health, armour 8 / 10 %): turrets, magazines | 5 | 10 | 20 | 40 |
+|---|---|---|---|---|
+| 0 | 12, 15 | 18, 15 | 2, 6 | 19, 14 |
+| 8, firearm | 55, 11 / 8, 8 \* | 15, 15 / 0, 0 \* | x, 11 / x, 0 \* | x, 17 / x, 0 \* |
+| 8, piercing | 18, 48 / 8, 8 \* | 18, 11 / 0, 0 \* | 3, 12 / 0, 0 \* | 13, x / 0, x \* |
+| 24, firearm | 2, 19 / 18, 17 \* | 23, 17 / 0, 0 \* | 11, 10 / 0, 7 \* | 11, 12 / 0, 0 \* |
+| 24, piercing | 14, 16 / 18, 17 \* | 18, 28 / 0, 7 \* | 10, 12 / 0, 0 \* | 14, 13 / 0, 0 \* |
+| 60, firearm | 3, 30 / 29, 49 \* | 34, 10 / 10, 9 \* | 3, 5 / 0, 0 \* | 6, 20 / 6, 0 \* |
+| 60, piercing | 0, 1 / 15, 21 | 16, 39 / 28, 30 \* | 13, 13 / 0, 7 \* | 15, 15 / 6, 0 \* |
+
+* **No turrets:** a wave destroys 0 - 23 machines in its three minutes (median 12) whatever its
+  size and unit type: the buildings are eaten one after the other and the attackers spend
+  most of the time walking between them.
+* **Small biters** (the only attackers below evolution 0.2): 8 turrets kill groups of up to 40
+  without a loss worth mentioning (0 - 1 machine), a group of 80 costs 1 - 6 machines and 1 - 4
+  of the 8 turrets, a group of 160 breaks 8 turrets with firearm magazines (10 - 27 machines).
+  24 turrets lose at most one machine up to 160 attackers, but 2 - 4 turrets from 80 on.
+* **Medium biters** (from evolution 0.2 on; 75 health, 4 flat / 10 % physical armour) make
+  firearm magazines nearly useless: a round does 0.9 damage instead of 5, 8 - 13 magazines per
+  kill.  8 turrets with firearm magazines hold 5 of them and lose 2 - 3 turrets doing it; 24
+  hold 10; 60 hold 20 - 40 and lose 12 - 15 turrets.  With piercing rounds (3.6 damage, 1.4 - 4.4
+  magazines per kill) 8 turrets hold 5 - 10, 24 hold 40 (losing 4 - 6 turrets), 60 hold 80
+  (losing 13 - 24).
+* **Big biters** (from evolution 0.5; 375 health, 8 flat / 10 %) are beyond gun turrets without
+  damage upgrades: a piercing round does 0.45 damage (110 - 120 magazines per kill), a firearm
+  round 0.18 (about 280).  Five of them destroy 8 of 8, 17 - 18 of 24 or 15 - 49 of 60 turrets.
+* **Magazines per kill**, small biters: firearm 0.1 - 0.7 (median 0.3; a kill takes 3 rounds of
+  a magazine's 10), piercing 0.1 - 0.5 (median 0.2); the more turrets fire at once the more is
+  wasted on targets that are already dying.
+
+**(b) Whole games** (`--seeds 200 202 --hours 6 --turrets 0 8 24 60 --ammo firearm-magazine
+piercing-rounds-magazine`, `runs/real_threat_turrets.json`): six game hours of the strategist's
+peaceful policy; N turrets with 100 magazines each are handed over once, after 30 minutes
+(60 - 100 machines stand then), and placed at once.  The script crafts poles when the network
+has holes (11.7).  "Lost within 18 tiles of a turret" counts lost machines that stood in
+range of a turret that was still standing at the end.
+
+| seed | turrets (placed) | magazines | attack groups: units (largest) | killed | machines lost | 1st / 10th / 50th loss (h) | lost within 18 tiles of a turret | magazines per kill | turrets left | technologies / machines / working at 6 h |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 200 | 0 (0) | - | 6: 127 (63) | 0 | 571 | 1.14 / 1.15 / 1.15 | - | - | - | 28 / 31 / 0 |
+| 200 | 8 (8) | firearm | 14: 488 (106) | 488 | 150 | 1.60 / 5.72 / 5.74 | 13 (9 %) | 0.77 | 4 | 51 / 304 / 85 |
+| 200 | 8 (8) | piercing | 34: 791 (62) | 791 | 227 | 1.21 / 3.98 / 4.22 | 33 (15 %) | 0.39 | 5 | 50 / 280 / 24 |
+| 200 | 24 (24) | firearm | 73: 2124 (143) | 2075 | 445 | 3.54 / 3.73 / 3.78 | 26 (6 %) | 0.33 | 16 | 53 / 387 / 39 |
+| 200 | 24 (24) | piercing | 75: 3540 (200) | 3539 | 530 | 3.25 / 3.48 / 3.67 | 74 (14 %) | 0.27 | 21 | 55 / 352 / 38 |
+| 200 | 60 (60) | firearm | 108: 4224 (200) | 4219 | 317 | 3.16 / 3.37 / 3.38 | 67 (21 %) | 0.34 | 58 | 58 / 526 / 219 |
+| 200 | 60 (60) | piercing | 102: 7534 (200) | 7275 | 722 | 2.74 / 3.26 / 3.61 | 120 (17 %) | 0.17 | 49 | 59 / 449 / 68 |
+| 202 | 0 (0) | - | 2: 12 (6) | 0 | 143 | 1.50 / 1.51 / 1.62 | - | - | - | 30 / 48 / 1 |
+| 202 | 8 (8) | firearm | 18: 903 (200) | 677 | 116 | 1.14 / 1.75 / 2.40 | 15 (13 %) | 0.46 | 4 | 41 / 139 / 12 |
+| 202 | 8 (8) | piercing | 34: 2370 (200) | 2115 | 242 | 1.09 / 1.10 / 2.85 | 50 (21 %) | 0.31 | 4 | 47 / 262 / 46 |
+| 202 | 24 (24) | firearm | 25: 1816 (200) | 1668 | 187 | 1.11 / 1.12 / 4.51 | 33 (18 %) | 0.42 | 15 | 30 / 226 / 132 |
+| 202 | 24 (24) | piercing | 98: 4211 (200) | 3676 | 1270 | 3.38 / 3.51 / 3.67 | 91 (7 %) | 0.29 | 18 | 58 / 442 / 53 |
+| 202 | 60 (60) | firearm | 157: 10315 (200) | 9791 | 1563 | 1.41 / 2.05 / 2.46 | 289 (18 %) | 0.27 | 37 | 58 / 311 / 51 |
+| 202 | 60 (60) | piercing | 131: 3897 (200) | 3386 | 476 | 3.58 / 3.64 / 3.78 | 33 (7 %) | 0.22 | 58 | 59 / 609 / 398 |
+
+* **What holds, and for how long.**  Without turrets the factory is dead within minutes of
+  the first attack (1.1 - 1.5 h) and stays dead.  With turrets it lives on and keeps
+  researching (41 - 59 of 61 technologies after six hours in 11 of the 12 games, 30 in the
+  twelfth, against 28 - 30 without turrets), and most attackers are killed (488 - 9791 per game,
+  75 - 100 % of the units in the logged groups).  But no single batch of turrets kept the losses
+  away for six hours: the tenth machine was lost after 1.1 - 5.7 hours, and 116 - 1563 machines
+  were lost in all.
+* **Where the attackers get through.**  79 - 94 % of the machines lost stood more than 18 tiles
+  from every turret.  The batch covers the factory of minute 30; later the factory has up to
+  600 machines, most of them outside that cover, it pollutes up to 2200 per minute instead of
+  250, and the groups reach the game's limit of 200 units.  What is lost is mostly electric
+  drills, steel furnaces and assembling machines.  Of the turrets 3 - 4 of 8, 3 - 9 of 24 and
+  2 - 23 of 60 were lost in the six hours.
+* **Ammunition:** 0.17 - 0.77 magazines per kill (median 0.3) as in the waves; 12 - 82 magazines
+  per turret in six hours.
+* These games are chaotic: one early loss changes what the strategist builds and with it
+  every later attack, so two runs of one row can differ by a factor of two or more.  The
+  ordering of the rows carries no meaning beyond "0 turrets = dead"; the wave table (a) is
+  the reproducible measurement.
+
+**(c) A defence that grows with the factory** (`--defend --seeds 200 202 204 --hours 6`,
+`runs/real_threat_defend.json`).  The scripted strategist's own defence
+(`ScriptedConfig.defend`, written by the strategist's engineer while these measurements
+were running) makes turrets and firearm magazines itself, about 0.15 turrets per machine;
+nothing is handed over.  The executor places, loads and repairs them as described below.
+
+| seed | turrets standing after 1 / 2 / 3 / 6 h | attack groups: units (largest) | killed | machines lost (of them turrets) | first loss (h) | evolution at 6 h | technologies / machines / working at 6 h |
+|---|---|---|---|---|---|---|---|
+| 200 | 11 / 42 / 67 / 83 | 72: 1475 (87) | 1475 | 5 (2) | 2.48 | 0.18 | 52 / 544 / 212 |
+| 202 | 12 / 42 / 148 / 158 | 186: 10718 (200) | 24808 | 337 (137) | 2.57 | 0.42 | 55 / 889 / 500 |
+| 204 | 18 / 40 / 51 / 67 | 57: 1971 (87) | 1966 | 1 (1) | 4.62 | 0.24 | 53 / 383 / 145 |
+
+* On seeds 200 and 204 what attacked in six hours was killed (1475 of 1475 and 1966 of 1971
+  units in the logged groups) for the loss of 5 and 1 buildings - the policy of 11.5 keeps up
+  with the factory when turrets keep coming.
+* On seed 202 the factory grew to 950 machines, polluted 3400 per minute and was attacked by
+  more than 10 000 units; evolution reached 0.42 and with it spitters (3297 in the logged
+  groups) and medium biters (2036), against which firearm magazines do little (see (a)).  From the
+  fourth hour it lost 46, 138 and 139 buildings per hour, 137 of the 337 being turrets, while
+  killing 6400 - 8900 units per hour - and it still stood with 500 machines at work.  What
+  breaks a gun-turret defence in the end is therefore evolution, not numbers of small biters:
+  piercing rounds from evolution 0.2, damage upgrades or flamethrower turrets before 0.5.
+
+
+### 11.5 Where turrets go
+
+BUILD(`gun-turret`) and BUILD(`flamethrower-turret`) name no place; `macro_defence.lua` chooses
+it each time from the factory as it stands (the choice is cached while nothing changes; its
+cost was not measured separately).
+
+* **Assets.**  Every machine the agent has built weighs 1 + its pollution per minute / 6
+  (attack groups head for polluted places: a burner drill weighs 3, an electric drill 2.7, a
+  boiler 6, an assembling machine 1.7, a lab 1), times 1 ... 2 on the side of the factory that
+  faces the nests (the nests within `nest_radius` = 700 tiles of the spawn are listed at reset
+  and every five game minutes; nearer nests count more).  A place where a machine was lost in
+  the last 15 game minutes weighs 3 more, so new turrets follow the attacks.  Weights are
+  summed in cells of 6 tiles.
+* **Batteries.**  Turrets stand in groups: turrets within 8 tiles of a battery's first turret
+  belong to it, and a battery covers the assets within 14 tiles (a gun turret shoots 18).
+* **The next turret** goes where it adds most protection.  Assets covered by c turrets count as
+  protected to c / (c + 3); the turret either joins a battery or founds a new one (at least 12
+  tiles from the others), whichever raises the protected weight more.  A battery of one is
+  completed to a pair first, so turrets are always within reach of another one.  The effect:
+  the district gets the first turrets, and every other cluster that pollutes - each ore field
+  with drills, the power plant, the oil field - gets a pair long before the district has all
+  it could use.  Measured in the games of 11.4 (b), turrets placed at minute 30 on seeds 200 /
+  202: of 8 turrets 4 stand in the district (within 30 tiles of the spawn) and 2 + 2 at the
+  two nearest ore fields with drills; of 24, 12 / 15 in the district and 2 - 4 at each of three
+  to five other places; of 60, 34 / 31 in the district.
+* **The spot** is the free one nearest to the battery on a 3-tile grid (no water, no ore, no
+  pole node, nothing in the way; trees and rocks are cleared as for every build), so there is
+  a tile to walk between two turrets.  A district slot that a turret has taken is skipped by
+  the planner like any occupied slot.  Flamethrower turrets face away from the middle of the
+  factory.
+* `site_ok` of a turret kind is true while one of the 40 best places has a free spot within
+  12 tiles; gun turrets need no poles (`pole_need` = 0).  A turret that dies is a lost machine
+  (`losses`), its spot is free again.
+
+### 11.6 Ammunition, flamethrower fluid, repairs
+
+All of it is done by the daemon (every 30 ticks) from the stockpile, like the feeding of
+machines:
+
+* **Gun turrets** are kept at `turret_magazines` = 10 magazines (refilled when fewer than 5 are
+  left) of the best type of `ammo_priority` the stockpile holds - what an inserter would keep
+  in them.  The slot holds one type: when better magazines arrive, the worse ones go back to
+  the stockpile.  Magazines inside turrets are not part of `stock`; they are lost with the
+  turret.  Without magazines in the stockpile a turret does nothing (tested: 12 small biters
+  destroy the camp around four empty turrets).
+* **Flamethrower turrets** are refilled to 100 units when they hold fewer than 50, with the
+  first fluid of `turret_fluid_priority` that the fluid stock has; a turret keeps the kind of
+  fluid it holds.
+* **Repairs.**  Every damaged entity of the agent (machines, chests, poles, turrets) regains up
+  to `repair_hp_per_s` x 0.5 s = 60 health per daemon run, turrets first, as long as the
+  stockpile has `repair_item`.  One pack restores 600 health - the game's own value (durability
+  300 x repair speed 2); packs are taken from the stockpile as they are opened and counted
+  as consumed.  The rate of 120 health per second and building is an assumption: the game's
+  manual repair could not be driven from a script (`repair_state` of a player-less character
+  does nothing), so the rate at which a player repairs was not measured.
+
+### 11.7 Limits with enemies
+
+* Turrets are never moved.  A turret protects what stands within about 18 tiles of it at the
+  time of the attack; what is built later needs turrets of its own (11.4).
+* Gun turrets only shoot what comes to them; the executor has no action against nests, no
+  walls and no mines, so expansion parties settle nearer and nearer (11.3) and the attacks
+  grow with the factory's pollution.
+* The executor heals the pole network and re-wires machines only from the stockpile: an agent
+  that never makes poles keeps its holes.  `scripts/real_threat.py` therefore adds a reflex
+  that crafts poles for a broken network; the scripted strategist makes poles only when a
+  placement needs them.
+* A BUILD moves to another site while enemy units stand on the planned one (11.1).
+* The repair rate is assumed (11.6).  Flamethrower turrets are fed and tested against one
+  wave, but not part of the measurements of 11.4.
+* `kills` counts everything the player force kills - with turrets only units; nests and worms
+  never come into range.

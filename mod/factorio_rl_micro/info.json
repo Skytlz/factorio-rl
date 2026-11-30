@@ -1,0 +1,9 @@
+{
+  "name": "factorio_rl_micro",
+  "version": "0.1.0",
+  "title": "Factorio RL Micro (skill-level arenas)",
+  "author": "factorio_rl",
+  "description": "Hosts many small 'smelting cell' arenas on one surface and exposes batched primitive placement actions, action masks (surface.can_place_entity) and grid observations over RCON. Real physics, no virtual logistics. Not a gameplay mod: it adds no prototypes.",
+  "factorio_version": "2.1",
+  "dependencies": ["base >= 2.1.0"]
+}

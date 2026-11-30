@@ -1,0 +1,932 @@
+"""The macro-MDP contract ("strategist level") shared by the surrogate simulator and the real game.
+
+Everything an environment must agree on lives here, derived automatically from the
+installed game's prototype data (:class:`factorio_rl.gamedata.GameData`):
+
+* **Vocabularies** - items/fluids, build *kinds* (machine x recipe-or-resource), hand
+  recipes, technologies - obtained as the backward closure of the goal ("launch a
+  rocket") over the recipe and technology graphs.
+* **Action table** - WAIT / WAIT_LONG / MINE(resource) / CRAFT(recipe) / BUILD(kind) /
+  RESEARCH(tech) / LAUNCH, each with a fixed duration in game ticks.
+* **RawObs** - the environment-agnostic state summary both environments produce.
+* :class:`MacroCodec` - the single implementation of action masking, observation
+  encoding, reward shaping, stock caps and the hand-crafting planner, applied to
+  ``RawObs`` regardless of where it came from.  Sim and real therefore cannot drift in
+  how the agent sees and scores the world; only the *dynamics* differ.
+
+See docs/MACRO_SPEC.md for the prose version of the semantics.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from dataclasses import dataclass, field, fields
+from functools import cached_property
+
+import numpy as np
+import torch
+
+from .gamedata import GameData
+
+# ----------------------------------------------------------------------------- constants
+TICKS_PER_SECOND = 60
+
+# Action durations in game ticks (the game advances this much after the action is applied).
+DUR_WAIT = 600  # 10 s
+DUR_WAIT_LONG = 3600  # 60 s
+DUR_MINE = 600  # 10 s of manual mining
+DUR_CRAFT = 30  # queueing a hand craft
+DUR_BUILD = 120  # walk over and place one entity
+DUR_RESEARCH = 30
+DUR_LAUNCH = 60  # sim only; the real env runs until the rocket has left
+
+CRAFT_QUEUE_MAX = 8  # pending (non-intermediate) hand crafts
+CAP_SECONDS = 120.0  # dynamic stock cap = this many seconds of full-speed consumption
+CAP_SOLID, CAP_RAW, CAP_PLACEABLE, CAP_FLUID = 200.0, 1000.0, 50.0, 10000.0
+
+MINE_TARGETS = ("iron-ore", "copper-ore", "coal", "stone", "wood")
+RESOURCES = ("iron-ore", "copper-ore", "coal", "stone", "crude-oil")
+FUEL_PRIORITY = ("coal", "solid-fuel", "wood")  # what burner devices are fed, in order
+POLE_PRIORITY = ("small-electric-pole", "medium-electric-pole")
+CHEST_PRIORITY = ("wooden-chest", "iron-chest")  # mining drills drop into a chest
+# Freeplay's `created_items` (data/base/script/freeplay/freeplay.lua), minus combat gear.
+START_ITEMS = {"iron-plate": 8, "wood": 1, "burner-mining-drill": 1, "stone-furnace": 1}
+# Technologies outside the strict prerequisite closure of the goal that the agent may
+# still choose to research (it has to discover that they pay off).
+OPTIONAL_TECHS = ("electric-mining-drill", "research-speed-1", "research-speed-2")
+_EXCLUDED_SUBGROUPS = ("fill-barrel", "empty-barrel")
+_MACHINE_TYPES = ("assembling-machine", "furnace", "mining-drill", "lab", "rocket-silo", "boiler", "generator", "offshore-pump")
+
+# ---- defence extension (MacroSpec(defence=True)): playing with enemies switched on -----------
+# Technologies the agent may research for defence (their prerequisites are added automatically).
+DEFENCE_TECHS = ("gun-turret", "military", "military-2", "repair-pack", "stone-wall", "military-science-pack",
+                 "physical-projectile-damage-1", "physical-projectile-damage-2", "physical-projectile-damage-3",
+                 "weapon-shooting-speed-1", "weapon-shooting-speed-2", "weapon-shooting-speed-3",
+                 "flamethrower", "refined-flammables-1")
+DEFENCE_ITEMS = ("gun-turret", "flamethrower-turret", "firearm-magazine", "piercing-rounds-magazine", "repair-pack")
+_TURRET_TYPES = ("ammo-turret", "fluid-turret")
+AMMO_PRIORITY = ("piercing-rounds-magazine", "firearm-magazine")  # what gun turrets are loaded with, best first
+TURRET_FLUID_PRIORITY = ("light-oil", "heavy-oil", "crude-oil")  # what flamethrower turrets burn
+REPAIR_ITEM = "repair-pack"
+
+
+@dataclass(frozen=True)
+class Kind:
+    """One BUILD option: a machine dedicated to a recipe (or a resource)."""
+    index: int
+    name: str  # "assembling-machine-1:iron-gear-wheel", "electric-mining-drill:iron-ore", "boiler", ...
+    machine: str  # entity name == item name
+    role: str  # crafter | miner | pumpjack | offshore | boiler | generator | lab | silo
+    recipe: str | None = None
+    resource: str | None = None
+
+
+@dataclass
+class RewardConfig:
+    """Dense progress reward.  All terms except ``time`` are paid once per unit of progress, so
+    nothing can be farmed.  The research term is weighted by the raw-material value of the
+    science packs consumed (``MacroSpec.tech_value``): a unit of rocket-silo research is worth
+    ~80x a unit of the first automation research, mirroring the real work it embodies.  The
+    cost of time is deliberately small: with all other terms positive and a discount on game
+    time, "sooner is better" already follows, and a large time cost would make stopping after
+    the cheap milestones the best policy for an agent that has not yet seen a launch."""
+    machine_lost: float = 0.1  # penalty per machine destroyed by enemies (defence extension)
+    tech: float = 1.0  # per technology completed
+    research_total: float = 60.0  # spread over all research, weighted by science-pack value
+    first_item: float = 0.2  # first time an item of the vocabulary is produced
+    first_recipe_built: float = 0.3  # first machine built for a recipe/resource (any tier)
+    first_machine_type: float = 0.5  # first placement of each machine type
+    rocket_part: float = 0.4  # per rocket part (x100)
+    silo_built: float = 15.0
+    launch: float = 100.0
+    time_per_second: float = 1e-4
+    # Cost per decision (0: none).  The time between two decisions is the agent's choice (30 ticks for
+    # a hand craft, 600 or 3600 for a WAIT), and keeping the hands busy with one more craft is never
+    # quite useless - so without a cost a trained policy decides every second of an eight-hour game
+    # and never meets the end of it inside a training episode.  A small cost makes "wait" the
+    # filler.  Used for the defence policies (docs/PPO.md).
+    decision: float = 0.0
+
+
+@dataclass
+class RawObs:
+    """Environment-agnostic state summary. All tensors are batched (leading dim B)."""
+    t: torch.Tensor  # [B] game seconds since episode start
+    stock: torch.Tensor  # [B, I] stockpile (items and fluids)
+    produced: torch.Tensor  # [B, I] cumulative production (game production statistics)
+    consumed: torch.Tensor  # [B, I] cumulative consumption
+    machines: torch.Tensor  # [B, K] number of machines of each kind
+    working: torch.Tensor  # [B, K] how many of them are currently working (float)
+    tech_done: torch.Tensor  # [B, T] bool
+    research_cur: torch.Tensor  # [B] long, index into spec.techs or -1
+    research_frac: torch.Tensor  # [B] progress of the current research, 0..1
+    queue_len: torch.Tensor  # [B] pending hand crafts (final products)
+    queue_time: torch.Tensor  # [B] seconds of hand crafting left
+    power_cap: torch.Tensor  # [B] W, maximum electric generation
+    power_demand: torch.Tensor  # [B] W, current electric demand
+    power_sat: torch.Tensor  # [B] 0..1 satisfaction
+    ore: torch.Tensor  # [B, 5] remaining amount per RESOURCES (crude-oil: summed yield, 1.0 = 100%)
+    spots_free: torch.Tensor  # [B, 5] free drill/pumpjack positions per RESOURCES
+    mine_ok: torch.Tensor  # [B, 5] bool per MINE_TARGETS: something left to mine by hand
+    site_ok: torch.Tensor  # [B, K] bool: a valid placement exists for this kind
+    pole_need: torch.Tensor  # [B, K] electric poles the next placement of this kind consumes
+    rocket_parts: torch.Tensor  # [B]
+    rocket_ready: torch.Tensor  # [B] bool: silo holds a finished rocket
+    launched: torch.Tensor  # [B] bool: a rocket has been launched (victory)
+    # threat (all zero when the map has no enemies)
+    evolution: torch.Tensor  # [B] enemy evolution factor, 0..1
+    kills: torch.Tensor  # [B] cumulative enemy units and nests destroyed
+    losses: torch.Tensor  # [B] cumulative machines (kinds) lost to enemies
+
+    def to(self, device) -> "RawObs":
+        return RawObs(**{f.name: getattr(self, f.name).to(device) for f in fields(self)})
+
+    def index(self, idx) -> "RawObs":
+        return RawObs(**{f.name: getattr(self, f.name)[idx] for f in fields(self)})
+
+    @property
+    def batch(self) -> int:
+        return self.t.shape[0]
+
+
+@dataclass
+class ShapingState:
+    """Per-env memory needed to turn RawObs sequences into rewards and rate features."""
+    seen_item: torch.Tensor  # [B, I] bool
+    seen_recipe: torch.Tensor  # [B, NR] bool (recipe/resource groups)
+    seen_mtype: torch.Tensor  # [B, NM] bool (machine types)
+    tech_done: torch.Tensor  # [B, T] bool
+    research_units: torch.Tensor  # [B] research units completed (for statistics)
+    research_value: torch.Tensor  # [B] the same, weighted by science-pack value (for the reward)
+    rocket_parts: torch.Tensor  # [B]
+    launched: torch.Tensor  # [B] bool
+    t: torch.Tensor  # [B]
+    produced: torch.Tensor  # [B, I]
+    consumed: torch.Tensor  # [B, I]
+    rate_prod: torch.Tensor  # [B, I] EMA items/s
+    rate_cons: torch.Tensor  # [B, I]
+    kills: torch.Tensor  # [B]
+    losses: torch.Tensor  # [B]
+    rate_kills: torch.Tensor  # [B] EMA enemy kills per second (how hard the base is being attacked)
+    rate_losses: torch.Tensor  # [B] EMA machines lost per second
+
+
+class MacroSpec:
+    """Vocabularies + numeric tables of the macro MDP, derived from :class:`GameData`."""
+
+    def __init__(self, gd: GameData | None = None, *, goal_tech: str = "rocket-silo",
+                 optional_techs: tuple[str, ...] = OPTIONAL_TECHS, defence: bool = False):
+        self.gd = gd or GameData.load()
+        gd = self.gd
+        self.goal_tech = goal_tech
+        # defence=True adds what playing with enemies needs: turret kinds, ammunition, repair
+        # packs, the military technologies and science pack, and threat features.  The default
+        # (False) is the peaceful MDP; its vocabulary and encoding are unchanged by this flag.
+        self.defence = bool(defence)
+        if self.defence:
+            optional_techs = tuple(optional_techs) + tuple(t for t in DEFENCE_TECHS if t in gd.techs)
+
+        # ---- technologies -------------------------------------------------------------
+        closure = gd.tech_closure(goal_tech)
+        techs = list(closure)
+        for opt in optional_techs:
+            for t in gd.tech_closure(opt):
+                if t not in techs:
+                    techs.append(t)
+        self.techs: list[str] = techs
+        self.closure_techs = tuple(closure)
+        tset = set(techs)
+
+        def unlocked_by(recipe: str) -> list[str]:
+            return [t for t in techs if recipe in gd.techs[t].unlocks]
+
+        avail = {
+            r.name for r in gd.recipes.values()
+            if not r.hidden and r.subgroup not in _EXCLUDED_SUBGROUPS and (r.enabled or unlocked_by(r.name))
+        }
+
+        # ---- backward closure over recipes ---------------------------------------------
+        science = sorted({p for t in techs for p in gd.techs[t].unit_ingredients})
+        need_items: set[str] = set(science) | set(FUEL_PRIORITY) | set(START_ITEMS)
+        need_items |= {i for i in POLE_PRIORITY + CHEST_PRIORITY if i in avail}
+        need_items |= set(gd.recipes["rocket-part"].ingredients) | {"rocket-silo", "lab"}
+        need_items |= {"boiler", "steam-engine", "offshore-pump"}
+        if self.defence:
+            need_items |= {i for i in DEFENCE_ITEMS if i in avail}
+        machine_types = _MACHINE_TYPES + (_TURRET_TYPES if self.defence else ())
+        need_recipes: set[str] = {"rocket-part"}
+        raw_names = {p for r in gd.resources.values() for p in r.products} | {"water", "wood"}
+        changed = True
+        while changed:
+            changed = False
+            for item in list(need_items):
+                for r in gd.recipes_producing(item):
+                    if r.name in avail and r.name not in need_recipes:
+                        need_recipes.add(r.name)
+                        changed = True
+                        for ing in r.ingredients:
+                            if ing not in need_items:
+                                need_items.add(ing)
+            # machines that can run the needed recipe categories / mine the needed resources
+            cats = {c for r in need_recipes for c in gd.recipes[r].categories}
+            for m in gd.machines.values():
+                if m.proto_type not in machine_types or m.name not in avail or m.name in need_items:
+                    continue
+                useful = bool(set(m.crafting_categories) & cats) or m.proto_type == "mining-drill"
+                if useful and m.energy_source in ("electric", "burner", "void"):
+                    need_items.add(m.name)
+                    changed = True
+            # products of needed recipes join the vocabulary too (by-products such as heavy oil)
+            for r in list(need_recipes):
+                for p in gd.recipes[r].products:
+                    if p not in need_items and p != "rocket-part":
+                        need_items.add(p)
+                        changed = True
+        need_items |= {n for n in raw_names if n in gd.items and any(
+            n in gd.recipes[r].ingredients for r in need_recipes) or n in MINE_TARGETS or n in RESOURCES}
+        need_items.discard("rocket-part")
+        need_items.discard("uranium-ore")
+
+        def item_order(n: str):
+            it = gd.items[n]
+            return (it.is_fluid, n not in raw_names and n not in MINE_TARGETS, it.place_result is not None, n)
+
+        self.items: list[str] = sorted(need_items, key=item_order)
+        self.item_index = {n: i for i, n in enumerate(self.items)}
+        self.science_packs = science
+        self.recipes: list[str] = sorted(need_recipes)
+
+        # ---- build kinds --------------------------------------------------------------
+        kinds: list[Kind] = []
+
+        def add(machine: str, role: str, recipe: str | None = None, resource: str | None = None):
+            tag = recipe or resource
+            kinds.append(Kind(len(kinds), f"{machine}:{tag}" if tag else machine, machine, role, recipe, resource))
+
+        machines = [gd.machines[n] for n in self.items if n in gd.machines and gd.items[n].place_result == n]
+        by_type = lambda t: sorted((m for m in machines if m.proto_type == t), key=lambda m: (m.crafting_speed or m.mining_speed, m.name))
+        for m in by_type("mining-drill"):
+            for res in RESOURCES:
+                if gd.resources[res].category in m.resource_categories:
+                    add(m.name, "pumpjack" if gd.resources[res].category == "basic-fluid" else "miner", resource=res)
+        for m in by_type("offshore-pump"):
+            add(m.name, "offshore")
+        for m in by_type("boiler"):
+            add(m.name, "boiler")
+        for m in by_type("generator"):
+            add(m.name, "generator")
+        for m in by_type("lab"):
+            add(m.name, "lab")
+        for t in ("furnace", "assembling-machine"):
+            for m in by_type(t):
+                for r in self.recipes:
+                    if set(gd.recipes[r].categories) & set(m.crafting_categories):
+                        add(m.name, "crafter", recipe=r)
+        for m in by_type("rocket-silo"):
+            add(m.name, "silo", recipe=m.extra.get("fixed_recipe") or "rocket-part")
+        for t in _TURRET_TYPES:  # empty unless defence (turret items are not in the vocabulary otherwise)
+            for m in by_type(t):
+                add(m.name, "turret")
+        self.kinds: list[Kind] = kinds
+        self.kind_index = {k.name: k.index for k in kinds}
+
+        # ---- hand recipes --------------------------------------------------------------
+        ccats = set(gd.character["crafting_categories"])
+        self.hand: list[str] = [
+            r for r in self.recipes
+            if set(gd.recipes[r].categories) & ccats
+            and not any(gd.items[i].is_fluid for i in list(gd.recipes[r].ingredients) + list(gd.recipes[r].products))
+        ]
+        self.hand_index = {r: i for i, r in enumerate(self.hand)}
+
+        # ---- actions -------------------------------------------------------------------
+        self.research_techs: list[int] = [i for i, t in enumerate(techs) if gd.techs[t].trigger is None]
+        n = 0
+        self.A_WAIT, self.A_WAIT_LONG = 0, 1
+        n = 2
+        self.mine_slice = slice(n, n + len(MINE_TARGETS)); n = self.mine_slice.stop
+        self.craft_slice = slice(n, n + len(self.hand)); n = self.craft_slice.stop
+        self.build_slice = slice(n, n + len(kinds)); n = self.build_slice.stop
+        self.research_slice = slice(n, n + len(self.research_techs)); n = self.research_slice.stop
+        self.A_LAUNCH = n
+        self.n_actions = n + 1
+
+        self._build_tables()
+
+    # ------------------------------------------------------------------ numeric tables
+    def _build_tables(self) -> None:
+        gd, I, K, T, H = self.gd, len(self.items), len(self.kinds), len(self.techs), len(self.hand)
+        ix = self.item_index
+        f32 = np.float32
+
+        self.is_fluid = np.array([gd.items[n].is_fluid for n in self.items])
+        self.fuel_value = np.array([gd.items[n].fuel_value_j for n in self.items], f32)
+        self.fuel_idx = np.array([ix[f] for f in FUEL_PRIORITY if f in ix], np.int64)
+        self.pole_idx = np.array([ix[p] for p in POLE_PRIORITY if p in ix], np.int64)
+        self.chest_idx = np.array([ix[c] for c in CHEST_PRIORITY if c in ix], np.int64)
+        self.science_idx = np.array([ix[s] for s in self.science_packs], np.int64)
+        self.res_item_idx = np.array([ix[r] for r in RESOURCES], np.int64)
+        self.mine_item_idx = np.array([ix[r] for r in MINE_TARGETS], np.int64)
+        ms, tm = gd.character["mining_speed"], gd.tree_mining_time
+        secs = DUR_MINE / TICKS_PER_SECOND
+        self.mine_yield = np.array(
+            [math.floor(secs * ms / tm) * gd.tree_wood if r == "wood" else math.floor(secs * ms / gd.resources[r].mining_time)
+             for r in MINE_TARGETS], f32)
+        self.start_stock = np.zeros(I, f32)
+        for n, c in START_ITEMS.items():
+            self.start_stock[ix[n]] = c
+
+        # kinds
+        self.kind_in = np.zeros((K, I), f32)  # consumed per cycle
+        self.kind_out = np.zeros((K, I), f32)  # produced per cycle
+        self.kind_rate = np.zeros(K, f32)  # cycles per second per machine at full power
+        self.kind_elec_w = np.zeros(K, f32)  # electric draw while working
+        self.kind_drain_w = np.zeros(K, f32)  # electric draw while idle
+        self.kind_fuel_w = np.zeros(K, f32)  # burner power while working (J/s of fuel)
+        self.kind_item = np.zeros(K, np.int64)  # item consumed by BUILD
+        self.kind_res = np.full(K, -1, np.int64)  # index into RESOURCES for miners/pumpjacks
+        self.kind_recipe_group = np.zeros(K, np.int64)
+        self.kind_mtype = np.zeros(K, np.int64)
+        self.kind_is_electric = np.zeros(K, bool)
+        self.kind_needs_chest = np.zeros(K, bool)
+        self.kind_role: list[str] = [k.role for k in self.kinds]
+        groups: dict[str, int] = {}
+        mtypes: dict[str, int] = {}
+        for k in self.kinds:
+            m = gd.machines[k.machine]
+            self.kind_item[k.index] = ix[k.machine]
+            self.kind_mtype[k.index] = mtypes.setdefault(k.machine, len(mtypes))
+            self.kind_recipe_group[k.index] = groups.setdefault(k.recipe or k.resource or k.machine, len(groups))
+            if m.energy_source == "electric" and k.role != "generator":
+                self.kind_is_electric[k.index] = True
+                self.kind_elec_w[k.index] = m.energy_w
+                self.kind_drain_w[k.index] = m.drain_w
+            elif m.energy_source == "burner" and k.role != "boiler":
+                self.kind_fuel_w[k.index] = m.energy_w
+            if k.role == "crafter" or k.role == "silo":
+                r = gd.recipes[k.recipe]
+                self.kind_rate[k.index] = m.crafting_speed / r.time
+                for n, a in r.ingredients.items():
+                    self.kind_in[k.index, ix[n]] = a
+                for n, a in r.products.items():
+                    if n in ix:
+                        self.kind_out[k.index, ix[n]] = a
+            elif k.role in ("miner", "pumpjack"):
+                res = gd.resources[k.resource]
+                self.kind_res[k.index] = RESOURCES.index(k.resource)
+                self.kind_rate[k.index] = m.mining_speed / res.mining_time
+                for n, a in res.products.items():
+                    self.kind_out[k.index, ix[n]] = a
+                self.kind_needs_chest[k.index] = k.role == "miner"
+            elif k.role == "offshore":
+                self.kind_rate[k.index] = 1.0
+                self.kind_out[k.index, ix["water"]] = m.extra["pumping_speed_per_s"]
+        self.n_recipe_groups, self.n_mtypes = len(groups), len(mtypes)
+        self.recipe_group_names = list(groups)
+        self.mtype_names = list(mtypes)
+        role_idx = lambda role: np.array([k.index for k in self.kinds if k.role == role], np.int64)
+        self.boiler_kinds, self.generator_kinds = role_idx("boiler"), role_idx("generator")
+        self.lab_kinds, self.silo_kinds, self.offshore_kinds = role_idx("lab"), role_idx("silo"), role_idx("offshore")
+        self.turret_kinds = role_idx("turret")
+        # pollution a machine of each kind emits per minute at full work (boilers: at full load)
+        self.kind_pollution = np.array([gd.machines[k.machine].extra.get("pollution_per_min", 0.0) for k in self.kinds], f32)
+        self.ammo_idx = np.array([ix[a] for a in AMMO_PRIORITY if a in ix], np.int64)
+        self.repair_idx = ix.get(REPAIR_ITEM, -1)
+        self.boiler_w = np.array([gd.machines[self.kinds[k].machine].energy_w for k in self.boiler_kinds], f32)
+        self.generator_w = np.array([gd.machines[self.kinds[k].machine].energy_w for k in self.generator_kinds], f32)
+        self.lab_speed = np.array([gd.machines[self.kinds[k].machine].crafting_speed for k in self.lab_kinds], f32)
+        self.rocket_parts_required = gd.rocket_parts_required
+
+        # recipe unlocks: a recipe is usable once ANY of its unlocking techs is done
+        self.kind_enabled0 = np.ones(K, bool)
+        self.kind_unlock = np.zeros((T, K), bool)
+        for k in self.kinds:
+            if k.recipe is not None:
+                r = gd.recipes[k.recipe]
+                self.kind_enabled0[k.index] = r.enabled
+                for ti, t in enumerate(self.techs):
+                    if k.recipe in gd.techs[t].unlocks:
+                        self.kind_unlock[ti, k.index] = True
+                if not r.enabled and not self.kind_unlock[:, k.index].any():
+                    raise ValueError(f"kind {k.name}: recipe is never unlocked by the tech set")
+        self.hand_enabled0 = np.array([gd.recipes[r].enabled for r in self.hand])
+        self.hand_unlock = np.zeros((T, H), bool)
+        for hi, r in enumerate(self.hand):
+            for ti, t in enumerate(self.techs):
+                if r in gd.techs[t].unlocks:
+                    self.hand_unlock[ti, hi] = True
+
+        # technologies
+        self.tech_cost = np.array([gd.techs[t].unit_count for t in self.techs], f32)
+        self.tech_time = np.array([gd.techs[t].unit_time for t in self.techs], f32)
+        self.tech_packs = np.zeros((T, I), f32)
+        self.tech_prereq = np.zeros((T, T), bool)  # [t, p]: p is a prerequisite of t
+        self.tech_trigger_item = np.full(T, -1, np.int64)
+        self.tech_trigger_count = np.zeros(T, f32)
+        self.tech_lab_speed = np.zeros(T, f32)  # laboratory-speed modifier granted
+        # weapon upgrades granted (defence extension); the game multiplies (1 + sum) factors:
+        # gun turret damage = bullet * (1 + bullet_damage) * (1 + gun_turret_damage), rate * (1 + bullet_speed)
+        self.tech_bullet_damage, self.tech_gun_turret_damage = np.zeros(T, f32), np.zeros(T, f32)
+        self.tech_bullet_speed, self.tech_flame_turret_damage = np.zeros(T, f32), np.zeros(T, f32)
+        self.tech_in_closure = np.array([t in self.closure_techs for t in self.techs])
+        for ti, t in enumerate(self.techs):
+            tech = gd.techs[t]
+            for p, a in tech.unit_ingredients.items():
+                self.tech_packs[ti, ix[p]] = a
+            for p in tech.prerequisites:
+                self.tech_prereq[ti, self.techs.index(p)] = True
+            if tech.trigger is not None:
+                trig = tech.trigger
+                if trig["type"] == "craft-item":
+                    self.tech_trigger_item[ti] = ix[trig["item"]]
+                    self.tech_trigger_count[ti] = float(trig.get("count", 1))
+                elif trig["type"] == "mine-entity":
+                    prod = next(iter(gd.resources[trig["entities"][0] if "entities" in trig else trig["entity"]].products))
+                    self.tech_trigger_item[ti] = ix[prod]
+                    self.tech_trigger_count[ti] = 1.0
+                else:
+                    raise ValueError(f"unsupported research trigger {trig} for {t}")
+            for e in tech.other_effects:
+                if e["type"] == "laboratory-speed":
+                    self.tech_lab_speed[ti] += float(e["modifier"])
+                elif e["type"] == "turret-attack" and e.get("turret_id") == "gun-turret":
+                    self.tech_gun_turret_damage[ti] += float(e["modifier"])
+                elif e["type"] == "ammo-damage" and e.get("ammo_category") == "bullet":
+                    self.tech_bullet_damage[ti] += float(e["modifier"])
+                elif e["type"] == "gun-speed" and e.get("ammo_category") == "bullet":
+                    self.tech_bullet_speed[ti] += float(e["modifier"])
+                elif e["type"] == "turret-attack" and e.get("turret_id") == "flamethrower-turret":
+                    self.tech_flame_turret_damage[ti] += float(e["modifier"])
+        self.total_research_units = float(self.tech_cost.sum())
+        self.item_value = self._item_values()
+        # value of one research unit / of a whole technology, in raw-material units
+        self.tech_unit_value = (self.tech_packs @ self.item_value).astype(f32)
+        self.tech_value = (self.tech_cost * self.tech_unit_value).astype(f32)
+        self.total_research_value = float(self.tech_value.sum())
+
+        # hand crafting: per-item hand recipe (unique in vanilla) and DAG depth levels
+        self.hand_in = np.zeros((H, I), f32)
+        self.hand_out = np.zeros((H, I), f32)
+        self.hand_time = np.array([gd.recipes[r].time for r in self.hand], f32)
+        self.item_hand = np.full(I, -1, np.int64)  # hand recipe that makes item i (or -1)
+        for hi, r in enumerate(self.hand):
+            rec = gd.recipes[r]
+            for n, a in rec.ingredients.items():
+                self.hand_in[hi, ix[n]] = a
+            for n, a in rec.products.items():
+                self.hand_out[hi, ix[n]] = a
+            main = ix[rec.main_product]
+            if self.item_hand[main] == -1:
+                self.item_hand[main] = hi
+        depth = np.zeros(I, np.int64)  # longest chain from any hand product down to the item
+        for _ in range(I):
+            new = depth.copy()
+            for hi in range(H):
+                prods = np.nonzero(self.hand_out[hi])[0]
+                d = depth[prods].max() + 1
+                for i in np.nonzero(self.hand_in[hi])[0]:
+                    new[i] = max(new[i], d)
+            if (new == depth).all():
+                break
+            depth = new
+        else:
+            raise ValueError("cycle in hand-crafting graph")
+        hand_items = np.nonzero((self.hand_in.sum(0) > 0) | (self.hand_out.sum(0) > 0))[0]
+        self.hand_levels: list[np.ndarray] = [
+            hand_items[depth[hand_items] == d] for d in range(1, int(depth.max()) + 1)
+        ]
+        self.hand_levels = [lv for lv in self.hand_levels if len(lv)]
+
+        # stock caps
+        placeable = np.array([gd.items[n].place_result is not None for n in self.items])
+        raw = np.array([(n in MINE_TARGETS) or (n in RESOURCES) for n in self.items])
+        base = np.where(self.is_fluid, CAP_FLUID, np.where(raw, CAP_RAW, np.where(placeable, CAP_PLACEABLE, CAP_SOLID)))
+        static = 2.0 * np.maximum(self.kind_in.max(0), self.hand_in.max(0) if H else 0)
+        self.cap_base = np.maximum(base, static).astype(f32)
+        self.kind_cons_rate = (self.kind_rate[:, None] * self.kind_in).astype(f32)  # [K, I] per machine per second
+
+    def _item_values(self, time_cost: float = 0.05) -> np.ndarray:
+        """Raw-material value of every item: ore, coal, stone and wood count 1, crude oil 0.1 per
+        unit, water 0; a product costs its ingredients plus ``time_cost`` per second of crafting,
+        split evenly over the products of the recipe; the cheapest recipe wins.  (The same idea as
+        the game's own lualib/production-score.lua.)  Used to weight research progress."""
+        gd = self.gd
+        value = {n: 1.0 for n in ("iron-ore", "copper-ore", "coal", "stone", "wood")}
+        value["crude-oil"], value["water"] = 0.1, 0.0
+        recipes = [gd.recipes[r] for r in self.recipes if r != "rocket-part"]
+        for _ in range(len(recipes) + 2):
+            changed = False
+            for r in recipes:
+                if not all(i in value for i in r.ingredients):
+                    continue
+                cost = sum(value[i] * a for i, a in r.ingredients.items()) + time_cost * r.time
+                for prod, amount in r.products.items():
+                    cand = cost / len(r.products) / amount
+                    if cand < value.get(prod, float("inf")) - 1e-9:
+                        value[prod] = cand
+                        changed = True
+            if not changed:
+                break
+        missing = [n for n in self.items if n not in value]
+        if missing:
+            raise ValueError(f"no value could be derived for {missing}")
+        return np.array([value[n] for n in self.items], np.float32)
+
+    # ------------------------------------------------------------------ helpers
+    @property
+    def n_items(self) -> int:
+        return len(self.items)
+
+    @property
+    def n_kinds(self) -> int:
+        return len(self.kinds)
+
+    @property
+    def n_techs(self) -> int:
+        return len(self.techs)
+
+    @property
+    def n_hand(self) -> int:
+        return len(self.hand)
+
+    def action_duration(self, a: int) -> int:
+        if a == self.A_WAIT:
+            return DUR_WAIT
+        if a == self.A_WAIT_LONG:
+            return DUR_WAIT_LONG
+        if self.mine_slice.start <= a < self.mine_slice.stop:
+            return DUR_MINE
+        if self.craft_slice.start <= a < self.craft_slice.stop:
+            return DUR_CRAFT
+        if self.build_slice.start <= a < self.build_slice.stop:
+            return DUR_BUILD
+        if self.research_slice.start <= a < self.research_slice.stop:
+            return DUR_RESEARCH
+        return DUR_LAUNCH
+
+    @cached_property
+    def action_durations(self) -> np.ndarray:
+        return np.array([self.action_duration(a) for a in range(self.n_actions)], np.int64)
+
+    def decode_action(self, a: int) -> tuple[str, str | None]:
+        """-> (verb, argument name)."""
+        a = int(a)
+        if a == self.A_WAIT:
+            return "wait", None
+        if a == self.A_WAIT_LONG:
+            return "wait_long", None
+        if self.mine_slice.start <= a < self.mine_slice.stop:
+            return "mine", MINE_TARGETS[a - self.mine_slice.start]
+        if self.craft_slice.start <= a < self.craft_slice.stop:
+            return "craft", self.hand[a - self.craft_slice.start]
+        if self.build_slice.start <= a < self.build_slice.stop:
+            return "build", self.kinds[a - self.build_slice.start].name
+        if self.research_slice.start <= a < self.research_slice.stop:
+            return "research", self.techs[self.research_techs[a - self.research_slice.start]]
+        if a == self.A_LAUNCH:
+            return "launch", None
+        raise IndexError(a)
+
+    def encode_action(self, verb: str, arg: str | None = None) -> int:
+        if verb == "wait":
+            return self.A_WAIT
+        if verb == "wait_long":
+            return self.A_WAIT_LONG
+        if verb == "mine":
+            return self.mine_slice.start + MINE_TARGETS.index(arg)
+        if verb == "craft":
+            return self.craft_slice.start + self.hand_index[arg]
+        if verb == "build":
+            return self.build_slice.start + self.kind_index[arg]
+        if verb == "research":
+            return self.research_slice.start + self.research_techs.index(self.techs.index(arg))
+        if verb == "launch":
+            return self.A_LAUNCH
+        raise ValueError(verb)
+
+    def describe_action(self, a: int) -> str:
+        verb, arg = self.decode_action(a)
+        return verb if arg is None else f"{verb}({arg})"
+
+    def to_json(self) -> dict:
+        """Everything the bridge mod needs to act as the executor (sent on reset)."""
+        gd = self.gd
+        sparse = lambda row: {self.items[i]: float(row[i]) for i in np.nonzero(row)[0]}
+        return {
+            "version": gd.version,
+            "items": [{"name": n, "fluid": bool(self.is_fluid[i]), "cap_base": float(self.cap_base[i])} for i, n in enumerate(self.items)],
+            "kinds": [
+                {"name": k.name, "machine": k.machine, "role": k.role, "recipe": k.recipe, "resource": k.resource,
+                 "rate": float(self.kind_rate[k.index]), "in": sparse(self.kind_in[k.index]),
+                 "electric": bool(self.kind_is_electric[k.index]), "needs_chest": bool(self.kind_needs_chest[k.index])}
+                for k in self.kinds
+            ],
+            "hand": list(self.hand),
+            "techs": list(self.techs),
+            "mine_targets": list(MINE_TARGETS),
+            "mine_yield": [float(x) for x in self.mine_yield],
+            "resources": list(RESOURCES),
+            "fuel_priority": [f for f in FUEL_PRIORITY if f in self.item_index],
+            "pole_priority": [p for p in POLE_PRIORITY if p in self.item_index],
+            "chest_priority": [c for c in CHEST_PRIORITY if c in self.item_index],
+            "science_packs": list(self.science_packs),
+            "start_items": dict(START_ITEMS),
+            "cap_seconds": CAP_SECONDS,
+            "craft_queue_max": CRAFT_QUEUE_MAX,
+            "rocket_parts_required": self.rocket_parts_required,
+            "defence": self.defence,
+            "ammo_priority": [a for a in AMMO_PRIORITY if a in self.item_index],
+            "turret_fluid_priority": [f for f in TURRET_FLUID_PRIORITY if f in self.item_index],
+            "repair_item": REPAIR_ITEM if REPAIR_ITEM in self.item_index else None,
+        }
+
+    @cached_property
+    def fingerprint(self) -> str:
+        blob = json.dumps({"items": self.items, "kinds": [k.name for k in self.kinds], "hand": self.hand,
+                           "techs": self.techs, "n_actions": self.n_actions, "version": self.gd.version}, sort_keys=True)
+        return hashlib.sha1(blob.encode()).hexdigest()[:12]
+
+    def summary(self) -> str:
+        return (f"MacroSpec[{self.gd.version}{' +defence' if self.defence else ''}] items={self.n_items} kinds={self.n_kinds} hand={self.n_hand} "
+                f"techs={self.n_techs} (researchable {len(self.research_techs)}) actions={self.n_actions} "
+                f"fingerprint={self.fingerprint}")
+
+
+class MacroCodec:
+    """Masking, observation encoding, reward shaping and shared mechanics on torch tensors."""
+
+    RATE_TAU = 60.0  # seconds, EMA time constant of the production-rate features
+
+    def __init__(self, spec: MacroSpec, device: torch.device | str = "cpu", reward: RewardConfig | None = None):
+        self.spec, self.device, self.rw = spec, torch.device(device), reward or RewardConfig()
+        t = lambda a, dtype=None: torch.as_tensor(np.asarray(a), device=self.device, dtype=dtype)
+        s = spec
+        self.kind_in, self.kind_out, self.kind_rate = t(s.kind_in), t(s.kind_out), t(s.kind_rate)
+        self.kind_cons_rate = t(s.kind_cons_rate)
+        self.kind_item = t(s.kind_item)
+        self.kind_is_electric, self.kind_needs_chest = t(s.kind_is_electric), t(s.kind_needs_chest)
+        self.kind_enabled0, self.kind_unlock = t(s.kind_enabled0), t(s.kind_unlock, torch.float32)
+        self.hand_enabled0, self.hand_unlock = t(s.hand_enabled0), t(s.hand_unlock, torch.float32)
+        self.hand_in, self.hand_out, self.hand_time = t(s.hand_in), t(s.hand_out), t(s.hand_time)
+        self.item_hand = t(s.item_hand)
+        self.hand_levels = [t(lv) for lv in s.hand_levels]
+        self.tech_cost, self.tech_prereq = t(s.tech_cost), t(s.tech_prereq, torch.float32)
+        self.tech_value = t(s.tech_value)
+        self.tech_in_closure = t(s.tech_in_closure)
+        self.research_techs = t(np.array(s.research_techs, np.int64))
+        self.pole_idx, self.chest_idx = t(s.pole_idx), t(s.chest_idx)
+        self.cap_base = t(s.cap_base)
+        self.kind_recipe_group, self.kind_mtype = t(s.kind_recipe_group), t(s.kind_mtype)
+        self.silo_kinds, self.lab_kinds = t(s.silo_kinds), t(s.lab_kinds)
+        self.mine_item_idx = t(s.mine_item_idx)
+        self.action_ticks = t(s.action_durations)
+        # per-item: hand yield of its own recipe, and that recipe's ingredient row
+        H, I = s.n_hand, s.n_items
+        ih = s.item_hand
+        self.item_yield = t(np.array([s.hand_out[ih[i], i] if ih[i] >= 0 else 1.0 for i in range(I)], np.float32))
+        self.item_time = t(np.array([s.hand_time[ih[i]] if ih[i] >= 0 else 0.0 for i in range(I)], np.float32))
+        self.item_ing = t(np.stack([s.hand_in[ih[i]] if ih[i] >= 0 else np.zeros(I, np.float32) for i in range(I)]))
+        self.obs_dim = 3 * I + 4 * s.n_kinds + 3 * s.n_techs + 22 + (4 if s.defence else 0)
+
+    def blank_raw(self, batch: int = 1) -> RawObs:
+        """A RawObs for the very first tick of an episode (freeplay start inventory, nothing built)."""
+        s, d = self.spec, self.device
+        z = lambda *shape: torch.zeros(batch, *shape, device=d)
+        zb = lambda *shape: torch.zeros(batch, *shape, dtype=torch.bool, device=d)
+        stock = torch.as_tensor(s.start_stock, device=d).repeat(batch, 1)
+        return RawObs(
+            t=z(), stock=stock, produced=z(s.n_items), consumed=z(s.n_items), machines=z(s.n_kinds), working=z(s.n_kinds),
+            tech_done=zb(s.n_techs), research_cur=torch.full((batch,), -1, dtype=torch.long, device=d), research_frac=z(),
+            queue_len=torch.zeros(batch, dtype=torch.long, device=d), queue_time=z(), power_cap=z(), power_demand=z(),
+            power_sat=torch.ones(batch, device=d), ore=z(len(RESOURCES)), spots_free=z(len(RESOURCES)),
+            mine_ok=torch.ones(batch, len(MINE_TARGETS), dtype=torch.bool, device=d),
+            site_ok=torch.ones(batch, s.n_kinds, dtype=torch.bool, device=d), pole_need=z(s.n_kinds),
+            rocket_parts=z(), rocket_ready=zb(), launched=zb(),
+            evolution=z(), kills=z(), losses=z(),
+        )
+
+    # ------------------------------------------------------------------ unlock state
+    def kinds_unlocked(self, tech_done: torch.Tensor) -> torch.Tensor:
+        return self.kind_enabled0 | ((tech_done.float() @ self.kind_unlock) > 0)
+
+    def hand_unlocked(self, tech_done: torch.Tensor) -> torch.Tensor:
+        return self.hand_enabled0 | ((tech_done.float() @ self.hand_unlock) > 0)
+
+    def tech_available(self, tech_done: torch.Tensor) -> torch.Tensor:
+        """[B, T] bool: not done and all prerequisites done."""
+        missing = (~tech_done).float() @ self.tech_prereq.T  # number of unmet prerequisites
+        return (~tech_done) & (missing == 0)
+
+    # ------------------------------------------------------------------ stock caps
+    def caps(self, machines: torch.Tensor) -> torch.Tensor:
+        """[B, I] stock level above which machine output of an item stays in the machine."""
+        dyn = CAP_SECONDS * (machines.float() @ self.kind_cons_rate)
+        return torch.maximum(self.cap_base.expand_as(dyn), dyn)
+
+    # ------------------------------------------------------------------ hand crafting
+    def hand_plan(self, stock: torch.Tensor, need: torch.Tensor, hand_ok: torch.Tensor, want_flows: bool = True):
+        """Resolve hand crafts the way the game does: use what is in the inventory first,
+        craft missing intermediates (recursively) from what is left.
+
+        stock [B, I]; need [B, X, I] direct ingredient needs of X candidate crafts per env
+        (candidates are evaluated independently); hand_ok [B, H] unlocked hand recipes.
+        Returns (feasible [B, X], consume [B, X, I], extra [B, X, I], seconds [B, X]) where
+        ``consume`` is what leaves the stockpile immediately, ``extra`` are surplus
+        intermediates that come back when the craft completes (e.g. the 4th copper cable).
+        """
+        B, X, I = need.shape
+        need = need.clone()
+        avail = stock.unsqueeze(1).expand(B, X, I)
+        item_ok = torch.zeros(B, I, dtype=torch.bool, device=stock.device)
+        has = self.item_hand >= 0
+        item_ok[:, has] = hand_ok[:, self.item_hand[has]]
+        feasible = torch.ones(B, X, dtype=torch.bool, device=stock.device)
+        seconds = torch.zeros(B, X, device=stock.device)
+        consume = torch.zeros(B, X, I, device=stock.device) if want_flows else None
+        extra = torch.zeros(B, X, I, device=stock.device) if want_flows else None
+        # depth-0 items are final products only; walk down the DAG level by level
+        for lv in self.hand_levels:
+            n = need[:, :, lv]
+            use = torch.minimum(n, avail[:, :, lv])
+            deficit = n - use
+            can = item_ok[:, lv].unsqueeze(1)
+            crafts = torch.where(can, torch.ceil(deficit / self.item_yield[lv] - 1e-6), torch.zeros_like(deficit))
+            feasible &= ((deficit <= 1e-6) | can).all(-1)
+            need = need + crafts @ self.item_ing[lv]
+            seconds = seconds + (crafts * self.item_time[lv]).sum(-1)
+            if want_flows:
+                consume[:, :, lv] = use
+                extra[:, :, lv] = crafts * self.item_yield[lv] - torch.where(can, deficit, torch.zeros_like(deficit))
+        return feasible, consume, extra, seconds
+
+    def craft_feasible(self, stock: torch.Tensor, tech_done: torch.Tensor) -> torch.Tensor:
+        """[B, H] bool: can each hand recipe be queued right now (exactly as the game decides)."""
+        hand_ok = self.hand_unlocked(tech_done)
+        B = stock.shape[0]
+        need = self.hand_in.unsqueeze(0).expand(B, -1, -1)
+        feasible, _, _, _ = self.hand_plan(stock, need, hand_ok, want_flows=False)
+        return feasible & hand_ok
+
+    def craft_execute(self, stock: torch.Tensor, tech_done: torch.Tensor, h: torch.Tensor):
+        """Plan one craft of hand recipe ``h`` [B]. -> (ok [B], consume [B, I], gain [B, I], seconds [B]).
+        ``gain`` = product of the recipe plus surplus intermediates, delivered on completion."""
+        hand_ok = self.hand_unlocked(tech_done)
+        need = self.hand_in[h].unsqueeze(1)
+        ok, consume, extra, seconds = self.hand_plan(stock, need, hand_ok)
+        ok = ok[:, 0] & hand_ok.gather(1, h.unsqueeze(1))[:, 0]
+        gain = extra[:, 0] + self.hand_out[h]
+        return ok, consume[:, 0], gain, seconds[:, 0] + self.hand_time[h]
+
+    # ------------------------------------------------------------------ action mask
+    def action_mask(self, raw: RawObs) -> torch.Tensor:
+        s, B = self.spec, raw.batch
+        mask = torch.zeros(B, s.n_actions, dtype=torch.bool, device=raw.stock.device)
+        mask[:, s.A_WAIT] = True
+        mask[:, s.A_WAIT_LONG] = True
+        mask[:, s.mine_slice] = raw.mine_ok
+        mask[:, s.craft_slice] = self.craft_feasible(raw.stock, raw.tech_done) & (raw.queue_len < CRAFT_QUEUE_MAX).unsqueeze(1)
+        have_item = raw.stock[:, self.kind_item] >= 1.0
+        poles = raw.stock[:, self.pole_idx]  # [B, n_pole_types]
+        pole_ok = (raw.pole_need <= 0) | (poles.unsqueeze(1) >= raw.pole_need.unsqueeze(2)).any(-1)
+        chest_ok = (~self.kind_needs_chest) | (raw.stock[:, self.chest_idx] >= 1.0).any(-1, keepdim=True)
+        build = self.kinds_unlocked(raw.tech_done) & have_item & raw.site_ok & pole_ok & chest_ok
+        if len(self.silo_kinds):
+            one_silo = raw.machines[:, self.silo_kinds].sum(-1, keepdim=True) < 1
+            build[:, self.silo_kinds] &= one_silo
+        mask[:, s.build_slice] = build
+        labs = raw.machines[:, self.lab_kinds].sum(-1) > 0
+        can_research = self.tech_available(raw.tech_done)[:, self.research_techs]
+        mask[:, s.research_slice] = can_research & (raw.research_cur < 0).unsqueeze(1) & labs.unsqueeze(1)
+        mask[:, s.A_LAUNCH] = raw.rocket_ready & ~raw.launched
+        return mask
+
+    # ------------------------------------------------------------------ shaping state
+    def _research_sum(self, raw: RawObs, weight: torch.Tensor) -> torch.Tensor:
+        done = (raw.tech_done.float() * weight).sum(-1)
+        cur = raw.research_cur.clamp(min=0)
+        return done + torch.where(raw.research_cur >= 0, raw.research_frac * weight[cur], torch.zeros_like(raw.research_frac))
+
+    def research_units(self, raw: RawObs) -> torch.Tensor:
+        """[B] research units completed so far (finished technologies + the current one's progress)."""
+        return self._research_sum(raw, self.tech_cost)
+
+    def research_value(self, raw: RawObs) -> torch.Tensor:
+        """[B] the same progress weighted by the raw-material value of the science packs consumed."""
+        return self._research_sum(raw, self.tech_value)
+
+    def _seen_groups(self, machines: torch.Tensor, group: torch.Tensor, n: int) -> torch.Tensor:
+        out = torch.zeros(machines.shape[0], n, device=machines.device)
+        out.index_add_(1, group, (machines > 0).float())
+        return out > 0
+
+    def init_state(self, raw: RawObs) -> ShapingState:
+        s = self.spec
+        return ShapingState(
+            seen_item=(raw.produced > 0) | (raw.stock > 0),
+            seen_recipe=self._seen_groups(raw.machines, self.kind_recipe_group, s.n_recipe_groups),
+            seen_mtype=self._seen_groups(raw.machines, self.kind_mtype, s.n_mtypes),
+            tech_done=raw.tech_done.clone(), research_units=self.research_units(raw),
+            research_value=self.research_value(raw),
+            rocket_parts=raw.rocket_parts.clone().float(), launched=raw.launched.clone(), t=raw.t.clone(),
+            produced=raw.produced.clone(), consumed=raw.consumed.clone(),
+            rate_prod=torch.zeros_like(raw.stock), rate_cons=torch.zeros_like(raw.stock),
+            kills=raw.kills.clone().float(), losses=raw.losses.clone().float(),
+            rate_kills=torch.zeros_like(raw.t), rate_losses=torch.zeros_like(raw.t),
+        )
+
+    def step_state(self, st: ShapingState, raw: RawObs) -> tuple[torch.Tensor, ShapingState, dict]:
+        """Reward for the transition ``st -> raw`` plus the updated shaping state."""
+        s, rw = self.spec, self.rw
+        dt = (raw.t - st.t).clamp(min=0.0)
+        seen_item = st.seen_item | (raw.produced > 0) | (raw.stock > 0)
+        seen_recipe = st.seen_recipe | self._seen_groups(raw.machines, self.kind_recipe_group, s.n_recipe_groups)
+        seen_mtype = st.seen_mtype | self._seen_groups(raw.machines, self.kind_mtype, s.n_mtypes)
+        units = self.research_units(raw)
+        value = self.research_value(raw)
+        new_tech = (raw.tech_done & ~st.tech_done).float().sum(-1)
+        parts = raw.rocket_parts.float()
+        silo_now = seen_mtype[:, self.kind_mtype[self.silo_kinds[0]]] if len(self.silo_kinds) else torch.zeros_like(raw.launched)
+        silo_before = st.seen_mtype[:, self.kind_mtype[self.silo_kinds[0]]] if len(self.silo_kinds) else silo_now
+        launch = raw.launched & ~st.launched
+        terms = {
+            "tech": rw.tech * new_tech,
+            "research": rw.research_total * (value - st.research_value).clamp(min=0) / s.total_research_value,
+            "first_item": rw.first_item * (seen_item & ~st.seen_item).float().sum(-1),
+            "first_recipe": rw.first_recipe_built * (seen_recipe & ~st.seen_recipe).float().sum(-1),
+            "first_machine": rw.first_machine_type * (seen_mtype & ~st.seen_mtype).float().sum(-1),
+            "rocket_part": rw.rocket_part * (parts - st.rocket_parts).clamp(min=0),
+            "silo": rw.silo_built * (silo_now & ~silo_before).float(),
+            "launch": rw.launch * launch.float(),
+            "time": -rw.time_per_second * dt,
+        }
+        lost = (raw.losses.float() - st.losses).clamp(min=0)
+        if s.defence:
+            terms["lost"] = -rw.machine_lost * lost
+        if rw.decision:
+            terms["decision"] = torch.full_like(dt, -rw.decision)
+        reward = sum(terms.values())
+        alpha = (1.0 - torch.exp(-dt / self.RATE_TAU)).unsqueeze(1)
+        safe_dt = dt.clamp(min=1e-6).unsqueeze(1)
+        inst_p = (raw.produced - st.produced).clamp(min=0) / safe_dt
+        inst_c = (raw.consumed - st.consumed).clamp(min=0) / safe_dt
+        new = ShapingState(
+            seen_item=seen_item, seen_recipe=seen_recipe, seen_mtype=seen_mtype, tech_done=raw.tech_done.clone(),
+            research_units=units, research_value=value, rocket_parts=parts.clone(), launched=raw.launched.clone(), t=raw.t.clone(),
+            produced=raw.produced.clone(), consumed=raw.consumed.clone(),
+            rate_prod=st.rate_prod + alpha * (inst_p - st.rate_prod),
+            rate_cons=st.rate_cons + alpha * (inst_c - st.rate_cons),
+            kills=raw.kills.clone().float(), losses=raw.losses.clone().float(),
+            rate_kills=st.rate_kills + alpha[:, 0] * ((raw.kills.float() - st.kills).clamp(min=0) / safe_dt[:, 0] - st.rate_kills),
+            rate_losses=st.rate_losses + alpha[:, 0] * (lost / safe_dt[:, 0] - st.rate_losses),
+        )
+        return reward, new, terms
+
+    # ------------------------------------------------------------------ observation
+    def encode(self, raw: RawObs, st: ShapingState, max_seconds: float = 36000.0) -> torch.Tensor:
+        """[B, obs_dim] float32 observation. Layout: items(3I) | kinds(4K) | techs(3T) | globals(22)."""
+        f = lambda x: x.float()
+        n_mach = f(raw.machines)
+        cur = torch.zeros_like(f(raw.tech_done))
+        has_cur = raw.research_cur >= 0
+        if has_cur.any():
+            cur[has_cur, raw.research_cur[has_cur]] = 1.0
+        items = torch.cat([
+            torch.log1p(raw.stock.clamp(min=0)) / 10.0,
+            torch.log1p(st.rate_prod * 60.0) / 8.0,
+            torch.log1p(st.rate_cons * 60.0) / 8.0,
+        ], -1)
+        kinds = torch.cat([
+            torch.log1p(n_mach) / 5.0,
+            f(raw.working) / n_mach.clamp(min=1.0),
+            (f(raw.pole_need) / 20.0).clamp(max=2.0),
+            f(raw.site_ok),
+        ], -1)
+        techs = torch.cat([f(raw.tech_done), cur, f(self.tech_available(raw.tech_done))], -1)
+        fuel_j = (raw.stock[:, self.spec.fuel_idx] * torch.as_tensor(self.spec.fuel_value[self.spec.fuel_idx], device=raw.stock.device)).sum(-1)
+        glob = torch.stack([
+            raw.t / max_seconds,
+            raw.research_frac,
+            f(has_cur),
+            f(raw.queue_len) / CRAFT_QUEUE_MAX,
+            (raw.queue_time / 60.0).clamp(max=5.0),
+            torch.log1p(raw.power_cap / 1e6) / 5.0,
+            torch.log1p(raw.power_demand / 1e6) / 5.0,
+            raw.power_sat,
+            torch.log1p(fuel_j / 1e6) / 10.0,
+            f(raw.rocket_parts) / max(1.0, float(self.spec.rocket_parts_required)),
+            f(raw.rocket_ready),
+            f(raw.launched),
+        ], -1)
+        res = torch.cat([torch.log1p(raw.ore.clamp(min=0)) / 15.0, (f(raw.spots_free) / 50.0).clamp(max=2.0)], -1)
+        parts = [items, kinds, techs, glob, res]
+        if self.spec.defence:  # threat: evolution, attack intensity (kills / lost machines per minute), total losses
+            parts.append(torch.stack([
+                f(raw.evolution),
+                torch.log1p(st.rate_kills * 60.0) / 5.0,
+                torch.log1p(st.rate_losses * 60.0) / 3.0,
+                torch.log1p(f(raw.losses)) / 6.0,
+            ], -1))
+        out = torch.cat(parts, -1)
+        assert out.shape[-1] == self.obs_dim, (out.shape, self.obs_dim)
+        return out

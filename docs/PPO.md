@@ -1,0 +1,612 @@
+# PPO agent (strategist level)
+
+Proximal Policy Optimisation with invalid-action masking, written from scratch in PyTorch for
+the vectorised macro environment (`factorio_rl/envs/macro_vec.py`).  Acting, storage, advantage
+computation and the updates run on the environment's device: with the simulator on the GPU the
+observations and batches never leave it (only scalar statistics and episode summaries do).
+
+| file | content |
+|---|---|
+| `factorio_rl/agent/distributions.py` | masked categorical: log-probabilities, entropy, sampling, arg-max |
+| `factorio_rl/agent/model.py` | `ActorCritic` (MLP), `ActorCriticLike` (what a custom network must offer), `Policy` (deployment wrapper) |
+| `factorio_rl/agent/rollout.py` | `RolloutBuffer`, `compute_gae` |
+| `factorio_rl/agent/normalizers.py` | `ReturnScaler` (reward scaling statistics) |
+| `factorio_rl/agent/ppo.py` | `PPOConfig`, `PPO` (trainer), `EpisodeStagger`, `evaluate`, `summarize_episodes` |
+| `factorio_rl/agent/logger.py` | `RunLogger` (stdout, `progress.csv`, TensorBoard), `read_progress` |
+| `factorio_rl/agent/toy_envs.py` | small vector envs with the same interface, for tests and benchmarks |
+| `factorio_rl/train_macro.py` | command line: train / resume / evaluate |
+| `scripts/ppo_bench.py`, `scripts/ppo_curve.py` | throughput benchmark; learning curve of a run as a text table |
+| `tests/test_ppo.py` | 26 tests, CPU only, 25 - 35 s |
+
+## 1. Quick start
+
+```bash
+# train on the simulator (GPU), 4096 envs x 64 decisions per update
+.venv/bin/python -m factorio_rl.train_macro --backend sim --num-envs 4096 --total-steps 2e8 --run-name sim_v1
+# continue the same run with a larger budget (all other settings are read from runs/sim_v1/run.json)
+.venv/bin/python -m factorio_rl.train_macro --resume runs/sim_v1 --total-steps 4e8
+# evaluate a checkpoint: 256 episodes with sampled actions and 256 with arg-max actions
+.venv/bin/python -m factorio_rl.train_macro --resume runs/sim_v1 --eval-only --eval-episodes 256
+# look at the curve
+.venv/bin/python scripts/ppo_curve.py runs/sim_v1            # text table
+.venv/bin/python scripts/plot_training.py runs/sim_v1        # picture
+tensorboard --logdir runs
+# the algorithm without simulator or game (about 20 s on the CPU)
+.venv/bin/python -m factorio_rl.train_macro --backend toy-techtree --num-envs 256 --total-steps 1.2e6 \
+    --device cpu --hidden-size 128 --num-layers 2 --lr 1e-3 --minibatch-size 4096 --final-eval --run-name toy
+```
+
+Every field of `PPOConfig` is a command-line option (`--gamma 0.9995`, `--no-duration-discount`,
+`--update-epochs 2` ...); `--env-cfg key=value ...` and `--sim-cfg key=value ...` set fields of
+`EnvConfig` and of the simulator's `SimConfig`; `--max-game-hours`, `--max-steps` and
+`--stall-minutes` are shortcuts for the episode limits.  `--help` lists everything.
+
+From Python:
+
+```python
+from factorio_rl.agent import PPO, PPOConfig, Policy, evaluate, summarize_episodes
+
+trainer = PPO(env, PPOConfig(total_steps=50_000_000), run_dir="runs/x")   # env: MacroVecEnv or a toy env
+trainer.learn()                                                           # logs, checkpoints
+policy = Policy.load("runs/x/ckpt_latest.pt", device="cpu", spec=spec)    # no training code needed
+action = policy.act(obs, mask)            # LongTensor [B] (or [] for a single state); sampled
+stats = summarize_episodes(evaluate(eval_env, policy, episodes=64))
+
+trainer = PPO(env, cfg, model=MyConvNet(...), run_dir="runs/y")           # another network (section 3.2)
+policy = Policy.load("runs/y/ckpt_latest.pt", model=MyConvNet(...))       # ... needs the module to load
+```
+
+## 2. What the trainer expects from an environment
+
+The interface of `MacroVecEnv`; the toy envs implement the same.
+
+* attributes `num_envs`, `obs_dim`, `n_actions`, `device`;
+* `reset() -> (obs [B, obs_dim] float32, mask [B, n_actions] bool)`;
+* `step(actions [B] long) -> (obs, mask, reward [B], done [B] bool, info)`; finished envs are
+  reset automatically, so `obs` / `mask` already belong to the next episode;
+* `info["terminated"]`, `info["truncated"]` (`[B]` bool, `done` is their union);
+  `info["final_obs"]` (present whenever an env finished: the observation *before* the reset);
+  `info["episodes"]` (list of summary dicts: `env`, `return`, `length`, `game_hours`, `launched`,
+  `techs`, `rocket_parts`, `research_units`, `invalid`, `stalled`); `info["terms"]`
+  (`{name: [B]}` reward decomposition, logged as `reward/<name>`);
+* optional `action_seconds(actions) -> [B]` (enables duration-aware discounting),
+  `spec.fingerprint` (stored in checkpoints), `ep_len` with `cfg.max_steps` /
+  `cfg.max_game_seconds` (used by the reset staggering, section 3.6).
+
+Observations are used as they come (the codec already scales them to about `[0, 2]`); the
+trainer does not normalise observations.
+
+## 3. Algorithm
+
+### 3.1 Masked policy
+
+The network outputs one logit per action.  Invalid actions get the logit `-inf` *before* the
+softmax, so their probability is exactly 0 and log-probabilities, entropy and KL are those of
+the distribution over the valid actions only (`distributions.masked_log_probs`, `entropy`).
+The gradient with respect to a masked logit is exactly 0, and a state with a single valid
+action contributes no policy gradient.  Sampling uses the Gumbel-max trick on the masked
+log-probabilities.  Two guards make "an invalid action is never emitted" unconditional: a row
+without any valid action is treated as all-valid instead of producing NaN, and an action
+that is not allowed by the mask (possible only if the network produced NaN) is replaced by the
+first valid one.  In training on the real macro wrapper the count of invalid actions
+(`episode/invalid_mean`) has always been 0.
+
+### 3.2 Network
+
+`ActorCritic(obs_dim, n_actions)`: by default two separate trunks (policy / value) of 3 x 512
+units, each layer `Linear -> LayerNorm -> ReLU`; orthogonal initialisation with gain sqrt(2) in
+the trunks, 0.01 for the policy head (the initial policy is uniform over the valid actions) and
+1 for the value head.  2.2 M parameters for the macro env (1013 inputs, 203 actions).  Separate
+trunks keep value gradients out of the policy features; `--no-separate-value-trunk` halves the
+cost of an update.
+
+Another network can be trained instead: `PPO(env, cfg, model=my_module)` accepts any
+`nn.Module` with the five methods of `ActorCriticLike`
+
+```python
+act(obs, mask, deterministic=False, generator=None) -> (action [B], log_prob [B], value [B])
+value(obs) -> value [B]
+evaluate_actions(obs, mask, actions) -> (log_prob [B], entropy [B], value [B])     # differentiable
+scale_value_head(factor)        # multiply all future value predictions by factor, exactly
+config_dict() -> dict           # constructor arguments as plain data (stored in checkpoints)
+```
+
+It receives observations exactly as the env delivers them (flat `[B, obs_dim]`; a
+convolutional network reshapes them itself, as `tests/test_ppo.py::TinyConvAC` does) and should
+build its distribution with `agent.distributions` so that masking keeps its guarantees.  The
+network fields of `PPOConfig` are ignored in that case.  The module is moved to `env.device`.
+
+### 3.3 Rollouts, termination, truncation, GAE
+
+One update uses `rollout_len` decisions of every env (`[T, B]` tensors preallocated on the
+device).  For step `t`: `terminated[t]` means the successor state is terminal (rocket launched,
+value 0); `truncated[t]` means the episode was cut by a limit (time, steps, stall) and the
+successor is an ordinary state whose value is `V(final_obs)`.  In both cases the next stored
+observation belongs to a new episode and is never bootstrapped from.
+
+```
+V_next[t] = 0 if terminated[t], V(final_obs[t]) if truncated[t], else V(obs[t+1])
+delta[t]  = r[t] + disc[t] * V_next[t] - V(obs[t])
+A[t]      = delta[t] + disc[t] * lambda * (1 - done[t]) * A[t+1]
+target[t] = A[t] + V(obs[t])
+```
+
+`--no-bootstrap-truncation` treats truncations as terminations (value 0), the common but
+biased shortcut; with it a critic that should learn `V = 10` learns `3.7` in the test.
+
+How an episode can end, what the learner does with it and where it shows up in the logs:
+
+| end of the episode | env signal | learner | statistics |
+|---|---|---|---|
+| rocket launched | `terminated` | value 0 after the last step | `episode/launched_rate` |
+| game-time or step limit | `truncated` | bootstrap from `V(final_obs)` | the rest: `1 - launched_rate - stalled_rate`; `episode/length_mean` at `max_steps` or `episode/game_hours_mean` at the time limit tells which limit binds |
+| stall rule (`--stall-minutes`: no reward other than the time cost for that much game time; off by default) | `truncated`, `info["stalled"]`, `"stalled": True` in the episode summary | exactly like any other truncation: bootstrapped, no extra penalty | `episode/stalled_rate` |
+| first-episode budget of the stagger (section 3.6) | `truncated` (forced by the trainer) | bootstrapped | not counted: the summary is dropped |
+
+`episode/*` are means over the last `stat_window` (512) *complete* episodes of the training
+envs; `episode/count` is the number that finished in the update.  Evaluation envs are built
+without the stall rule, so evaluation episodes run to the launch or to the time / step limit;
+their `stalled_rate` is always 0.  The number of truncated or terminated transitions per update
+is not logged separately.
+
+### 3.4 Duration-aware discounting (semi-MDP)
+
+Macro actions last between 0.5 s (queue a craft) and 60 s (long wait).  With a fixed discount
+per *decision* a policy is rewarded for packing reward into few decisions, not for reaching it
+early in game time.  With `duration_discount` (default) the discount of step `t` is
+
+```
+disc[t] = gamma ** (action_seconds[t] / tau)          # defaults: gamma = 0.999, tau = 10 s
+```
+
+i.e. `gamma` per `tau` seconds of game time (horizon `tau / (1 - gamma)` = 10 000 s = 2.8 game
+hours, half-life 1.9 hours), in the returns, in GAE and in the reward-scaling statistics.  The
+reward of a decision is credited at the moment of the decision (no discounting inside an
+action); for the longest action that neglects at most `1 - 0.999^6` = 0.6 %.  `lambda` stays
+per decision.  The test `test_duration_aware_discounting_maximises_reward_rate` shows the
+difference: an action paying 1 per second against one paying 3 per 20 seconds - the
+duration-aware agent collects 200 (the optimum), the per-decision agent 30.
+
+### 3.5 Reward scaling
+
+Rewards are divided by the running standard deviation of the discounted return
+(`R <- disc * R + r` per env, reset at episode ends; statistics over all data seen so far), as
+in the usual PPO implementations, times `reward_scale`.  The scale is constant within a
+rollout and updated after it.  Whenever it changes, the value head is rescaled by the same
+factor (`rescale_value_head`) and so are the values stored in the buffer, so the critic's
+predictions *in raw reward units* do not move - without this, every change of the scale would
+be a small error injected into the critic.  `Policy.value()` returns raw units (the factor
+`value_denorm` is stored in the checkpoint).  Rewards are not clipped by default
+(`reward_clip`): the launch reward (100) is a legitimate signal.
+
+### 3.6 Staggered resets
+
+All envs start their first episode together.  With a step or game-time limit they would also
+be truncated together, again and again: every rollout would contain one phase of the game (all
+envs in the first hour, later all in the tenth) and each phase would be trained on once per
+episode length - for the macro env once per 78 updates.  `EpisodeStagger` gives every env a
+random budget for its *first* episode: the fraction `f ~ U(0, 1]` of the step limit **and** of
+the game-time limit, whichever is used up first.  Afterwards the envs keep their phase shift.
+The forced truncations are ordinary truncations for the learner (bootstrapped); their episode
+summaries are kept out of the statistics, so `episode/*` only describes complete episodes.
+
+Consequence for monitoring: with the default limits the first complete episodes finish after
+about `max_steps` decisions per env (5000 decisions = 78 updates = 20 M steps), until then the
+`episode/*` columns are empty.  The `live/*` columns (technologies, machines, rocket parts of
+the episodes that are currently running) and `reward/*` show progress from the first update.
+
+The mechanism needs the env's step counter: a truncation is forced by setting `env.ep_len` to
+`max_steps - 1` right before the step.  It is switched off with `--no-stagger-resets` and does
+nothing for envs without limits.  On the toy tech tree it removes most KL early stops and
+gives slightly better returns (section 7).
+
+### 3.7 Loss and optimisation
+
+Clipped surrogate (`clip_coef` 0.2) on advantages normalised over the whole batch, value loss
+`0.5 * (V - target)^2` (`vf_coef` 0.5; optional PPO-style clipping with `--clip-vloss`), entropy
+bonus over the valid actions (`ent_coef` 0.01 annealed linearly to 0.002).  Adam (`lr` 3e-4
+annealed linearly to 10 %, `eps` 1e-5), 4 epochs over minibatches of 8192, global gradient-norm
+clipping at 0.5.  Before every gradient step the approximate KL divergence to the rollout
+policy is measured on the minibatch; if it exceeds `1.5 * target_kl` (0.03) the update stops
+(`loss/kl_stop`).  A non-finite loss raises immediately instead of destroying the weights.
+
+## 4. Hyper-parameters (`PPOConfig`)
+
+| field | default | meaning |
+|---|---|---|
+| `rollout_len` | 64 | decisions per env between updates; batch = `rollout_len * num_envs` |
+| `total_steps` | 2e7 | env decisions (summed over envs) after which `learn()` stops; also the length of the schedules |
+| `stagger_resets` | True | section 3.6 |
+| `gamma`, `tau` | 0.999, 10.0 | discount per `tau` game seconds (per decision without `duration_discount`) |
+| `gae_lambda` | 0.95 | GAE lambda, per decision |
+| `duration_discount` | True | section 3.4 |
+| `bootstrap_truncation` | True | bootstrap from `V(final_obs)` at truncations |
+| `norm_reward`, `reward_scale`, `reward_clip` | True, 1.0, 0 (off) | section 3.5 |
+| `rescale_value_head` | True | keep value predictions consistent when the reward scale moves |
+| `lr`, `lr_schedule`, `lr_end_frac`, `lr_warmup_frac` | 3e-4, linear, 0.1, 0 | `constant`, `linear` or `cosine` |
+| `adam_eps` | 1e-5 | |
+| `update_epochs`, `minibatch_size` | 4, 8192 | |
+| `clip_coef`, `norm_adv` | 0.2, True | |
+| `vf_coef`, `clip_vloss`, `vf_clip_coef` | 0.5, False, 0.2 | |
+| `ent_coef`, `ent_coef_final`, `ent_schedule` | 0.01, 0.002, linear | |
+| `max_grad_norm` | 0.5 | 0 = off |
+| `target_kl` | 0.02 | stop the update at 1.5 x this; 0 = off |
+| `hidden_size`, `num_layers`, `activation`, `layer_norm` | 512, 3, relu, True | default network |
+| `separate_value_trunk`, `policy_head_gain` | True, 0.01 | |
+| `seed`, `stat_window`, `log_interval`, `save_interval` | 0, 512, 1, 25 | episode statistics are means over the last `stat_window` episodes |
+
+These defaults are reasoned, verified on the toy tasks, and were used unchanged for the one
+training run on the simulator (section 9), where they were sufficient.  They have **not** been
+tuned: no sweep, one seed.
+
+## 5. Runs: logs and checkpoints
+
+```
+runs/<name>/run.json        resolved settings of the command line (what --resume reads)
+runs/<name>/config.json     PPOConfig, network, env description
+runs/<name>/progress.csv    one row per update, all scalars
+runs/<name>/tb/             TensorBoard event files
+runs/<name>/ckpt_latest.pt  written every save_interval updates and at the end (atomic replace)
+runs/<name>/ckpt_best.pt    best mean episode return so far (needs at least 20 finished episodes)
+runs/<name>/eval_log.json   periodic / final evaluations;  eval.json: the last --eval-only
+```
+
+Columns of `progress.csv` (the stdout line shows the most important ones):
+
+* `steps`, `update`, `fps`, `collect_s`, `update_s`, `wall_s`;
+* `episode/return_mean`, `length_mean`, `game_hours_mean`, `launched_rate`, `techs_mean`,
+  `techs_max`, `rocket_parts_mean`, `rocket_parts_max`, `research_units_mean`, `invalid_mean`,
+  `stalled_rate` - over the last `stat_window` complete episodes - `episode/count` (finished
+  in this update), `episode/total`;
+* `reward/step_mean` and one `reward/<term>` per reward term (mean per decision),
+  `reward/return_std`, `reward/scale`;
+* `loss/policy_loss`, `value_loss`, `entropy`, `approx_kl`, `clip_frac`, `explained_var`,
+  `grad_norm`, `kl_stop`, `minibatches`; `opt/lr`, `opt/ent_coef`; `value/mean_raw`;
+  `policy/valid_actions` (mean number of valid actions);
+* macro env only: `actions/wait|mine|craft|build|research|launch` (share of the decisions) and
+  `live/techs_mean`, `live/techs_max`, `live/machines_mean`, `live/rocket_parts_max`,
+  `live/game_hours_mean` (state of the running episodes).
+
+A checkpoint is a plain dict (loadable with `torch.load(..., weights_only=True)`): network
+weights, network class and constructor arguments, optimiser state, reward-scaling statistics,
+`reward_scale` / `value_denorm`, the full `PPOConfig`, the spec fingerprint, counters and the
+window of recent episodes.  `PPO.load` restores all of it; the environment state is not part
+of a checkpoint, so a resumed run starts fresh episodes.  Resuming with a larger
+`--total-steps` moves the learning-rate / entropy schedules back accordingly (they are
+functions of `steps / total_steps`).
+
+`Policy.load(path, device, spec=...)` rebuilds the default MLP from the checkpoint alone and
+refuses a checkpoint trained for a different spec fingerprint (`strict_spec=False` overrides).
+A checkpoint of a custom network needs the network: `Policy.load(path, model=MyNet(...))` or
+`model=<callable(config_dict) -> module>`.
+
+`Policy` methods: `act(obs, mask, deterministic=False)`, `act_info(...)` (action, log-prob,
+value, probabilities, entropy), `probs(obs, mask)`, `value(obs)` (raw reward units).  Inputs
+may be tensors or numpy arrays, batched or a single state, on any device.
+
+## 6. Evaluation: sample, do not take the arg-max
+
+`evaluate(env, policy, episodes, deterministic=False)` resets the env and returns the summaries
+of exactly `episodes` episodes; every env contributes a fixed quota, so short episodes are not
+over-represented.  Evaluation envs never use the stall truncation.
+
+PPO optimises the *stochastic* policy, and that is what should be evaluated and deployed.  The
+arg-max of the same network is sometimes slightly better and sometimes far worse, because it
+can get caught in a loop: where two actions have similar probability it keeps choosing one
+that changes nothing, which the sampled policy leaves within a step or two.  (Diagnosed on the
+toy tech tree: 208 consecutive "mine" decisions into a full stockpile, chosen with a
+probability of 0.45 - 0.48 each time.)  Measured:
+
+* toy tech tree, 600 k steps, 5 seeds: sampled return 86.9 - 87.3 in every seed (oracle 87.4);
+  arg-max 87.3 - 87.4 in three seeds and 9.7 in two (stuck);
+* simulator run of section 9, 256 episodes each: the sampled policy launches the rocket in
+  92.6 % of the episodes (return 287.1), the arg-max policy in 0.8 % (return 68.0; its episodes
+  use up all 5000 decisions within 4.5 game hours and stop at 34 technologies - where exactly
+  it loops there was not analysed);
+* the same checkpoint sampled at a lower temperature (logits divided by `T`, 256 episodes
+  each, `runs/ppo_smoke_sim/recheck_from_file.json`): `T = 0.5` launches in 28.9 % of the
+  episodes, `T = 0.25` in 13.3 %.  Sharpening the distribution is not a compromise - this
+  policy needs its full randomness.
+
+`train_macro` therefore reports both modes (`--eval-mode both`).  `scripts/play.py` uses the
+arg-max unless `--sample` is given; a trained checkpoint should be played with `--sample`.
+
+## 7. Tests and what they establish
+
+`.venv/bin/python -m pytest tests/test_ppo.py -q` - 26 tests, CPU only, no game, 25 - 35 s.
+
+| area | tests | what is checked |
+|---|---|---|
+| GAE | 3 | a hand-computed example with a continuing, a truncated and a terminated env; variable discounts; random episodes against a slow forward-view reference (float64, 1e-10) |
+| masking | 8 | masked probabilities are exactly 0 and sum to 1; 409 600 sampled and arg-max actions never contain an invalid one, also with strongly preferred invalid logits and single-action rows; sampling frequencies match the probabilities (5 sigma); entropy 0 for one valid action and `log k` for `k`; gradients finite and exactly 0 on masked logits; all-invalid rows; even a network that outputs NaN cannot emit a masked action; the initial policy is uniform |
+| plumbing | 6 | `Policy` API (numpy / tensors, batch / single state, shape errors); reward-scale statistics against numpy; value-head rescaling keeps raw values; schedules; `evaluate` quotas; rollout storage against the env stream (masks, discounts, final values, stored log-probs) |
+| staggering | 1 | first truncations land exactly on the per-env budgets for a step limit and for a game-time limit, later episodes are full length, shortened episodes are not counted |
+| value learning | 1 | 8-step episodes with reward 1: the critic learns `(1 - g^(8-k)) / (1 - g)` when they terminate and `1 / (1 - g)` when they are truncated (3 % tolerance; measured error < 0.1 %) |
+| learning | 3 | see below |
+| integration | 4 | checkpoint round trip (same actions / probabilities / values, resume restores optimiser, statistics and counters, wrong spec or wrong network is refused, checkpoints from before the `model_class` key load); a custom convolutional module through train / save / resume / deploy; the trainer on the real `MacroVecEnv` + `MacroCodec` with stand-in dynamics; the command line (train, resume, evaluate) |
+
+Learning results of the test runs (seed 0, 4 CPU threads):
+
+| task | PPO | reference |
+|---|---|---|
+| `TechTreeEnv`: 30-technology chain behind masks plus 6 decoys, a mined resource, labs as up-front investment, 10 % research failures, actions of 2 - 60 s, truncation at 400 decisions; 600 k steps, 8 s | return 87.09, goal reached in 100 % of 128 episodes, 238 decisions | scripted oracle 87.40 (216 decisions); random policy 13.70, never reaches the goal |
+| `SometimesValidEnv`: the best action is valid half of the time, a jackpot action 10 % of the time; 150 k steps | 0.962 per step sampled, 0.970 arg-max; the learnt preference order jackpot > best > good is checked directly | optimum 0.975; random 0.12 |
+| `RateEnv` (section 3.4); 120 k steps | 200 with duration-aware discounting, 30 without | optimum 200 |
+| real `MacroVecEnv` wrapper, stand-in dynamics (rocket ready after 100 s, launch wins); 40 k steps | launches in 100 % of the episodes after 3.3 decisions / 129 s (arg-max: 3 decisions / 121 s = optimum) | random: 23 decisions / 209 s, 93 % |
+
+Ablations on the tech tree (5 seeds each, 600 k steps, 128 sampled evaluation episodes;
+`/` separates the range over seeds).  One toy task and a short budget: read it as a sanity
+check of the components, not as tuning for the real task.
+
+| variant | return (sampled) | goal rate | updates stopped by KL (of 37) | seeds whose arg-max policy got stuck |
+|---|---|---|---|---|
+| default | 86.94 / 87.33 | 1.00 | 0 | 2 of 5 |
+| `--no-stagger-resets` | 86.22 / 87.16 | 0.99 / 1.00 | 4 / 5 | 2 |
+| `--no-norm-reward` | 84.22 / 86.44 | 0.95 / 0.99 | 0 | 0 |
+| `--no-norm-adv` | 86.33 / 86.52 | 1.00 | 0 / 1 | 2 |
+| `--no-layer-norm` | 85.71 / 86.72 | 1.00 | 0 | 5 |
+| `--activation tanh` | 86.68 / 87.13 | 1.00 | 0 | 4 |
+| `--no-separate-value-trunk` | 86.74 / 87.23 | 1.00 | 0 | 1 |
+| `--no-rescale-value-head` | 87.08 / 87.22 | 1.00 | 0 / 1 | 3 |
+| `--no-bootstrap-truncation` | 87.05 / 87.35 | 1.00 | 0 | 1 |
+| `--no-duration-discount` | 87.18 / 87.34 | 1.00 | 0 / 1 | 0 |
+| `--clip-vloss` | 87.11 / 87.21 | 1.00 | 0 / 2 | 0 |
+| `--target-kl 0` | identical to the default (the stop never triggered) | | | |
+
+Reward scaling, advantage normalisation, LayerNorm and the staggering help visibly; the other
+switches are within seed noise *on this task* - their effect is what the dedicated tests show
+(`RateEnv` for the discounting, the constant-reward env for truncation bootstrapping).
+
+## 8. Throughput
+
+`scripts/ppo_bench.py` (dummy env with the macro shapes: 1013 inputs, 203 actions; default
+network, 2.2 M parameters; 4096 envs x 64 decisions = 262 144 samples per update, 4 epochs of
+minibatches of 8192).  RTX 4070 SUPER shared with a desktop session, 16 CPU threads:
+
+| | rollout (acting + env + storage + GAE) | update (4 epochs) | total | memory |
+|---|---|---|---|---|
+| cuda | 0.10 s = 2.6 M samples/s | 0.69 s = 379 k samples/s (1.5 M sample passes/s) | 0.79 s = 330 k samples/s | buffer 1.07 GiB, peak 1.43 GiB |
+| cpu | 3.6 s = 72 k samples/s | 20.4 s = 12.9 k samples/s | 24.0 s = 10.9 k samples/s | buffer 1.07 GiB |
+
+The update is bound by the GPU's matrix multiplications (5.4 ms per gradient step of 8192
+samples through two 3 x 512 trunks).  Alternatives for the gradient step, measured in a
+separate micro-benchmark (800 inputs, same 5.4 ms baseline): bfloat16 autocast 4.6 ms,
+`torch.compile` 4.8 ms, a shared trunk 2.95 ms; minibatches of 16 384 or 32 768 are slower per
+sample (1.34 M and 1.27 M sample passes/s against 1.51 M).  None of them is enabled:
+with the simulator in the loop the rollout is the larger part (table below), and autocast would
+have to be applied identically while acting and while updating to keep the probability ratios
+exact.  The cheap levers, if the update becomes the bottleneck: `--update-epochs 2..3`,
+`--no-separate-value-trunk`.
+
+With `--backend sim` the benchmark measures the same quantities with the simulator in the loop
+(`.venv/bin/python scripts/ppo_bench.py --devices cuda --backend sim --updates 3`, simulator
+state of section 9, GPU otherwise idle):
+
+| | env alone, random valid actions | rollout | update | total | memory |
+|---|---|---|---|---|---|
+| cuda, `MacroVecEnv` + `FactorySim`, 4096 envs | 328 k steps/s | 1.11 s = 237 k samples/s | 0.70 s = 374 k samples/s | 1.81 s = 145 k samples/s | peak 1.46 GiB |
+
+So in real training about 60 % of the time is the simulator and 40 % the PPO update; acting,
+storage and GAE are negligible.  The training run of section 9 logged 147 - 159 k steps/s while
+it had the GPU to itself and 55 - 100 k while other jobs were using it.
+
+## 9. The training run on the simulator (smoke test)
+
+One run, made as a smoke test of the whole pipeline with the default hyper-parameters:
+
+```bash
+.venv/bin/python -m factorio_rl.train_macro --backend sim --num-envs 4096 --total-steps 6e7 \
+    --run-name ppo_smoke_sim --final-eval --eval-episodes 256 --seed 0
+```
+
+* started 2026-11-26 14:21, with the agent code as it is now (the last change to
+  `factorio_rl/agent/` and `train_macro.py` was at 14:13); everything is in
+  `runs/ppo_smoke_sim/` (`run.json` holds the command line, `progress.csv` the curve,
+  `eval_log.json` the evaluation, two checkpoints);
+* simulator state: `factorio_rl/sim/factory_sim.py` of 14:09:26 (40 822 bytes, sha1
+  `e69b22d801b78b79e51523811a52583cdbe68910`), `spec.py` sha1 `adff8031...`, `macro_vec.py` sha1
+  `fc666bfa...`, spec fingerprint `55897a13be6c`; default `SimConfig` (randomised maps) and
+  default `EnvConfig` (12 game hours, 5000 decisions, no stall rule), default `RewardConfig`;
+* 229 updates = 60.03 M decisions in 590 s of collecting and updating on a GPU that other jobs
+  used during part of the run.
+
+Curve (`scripts/ppo_curve.py runs/ppo_smoke_sim`).  The episode columns are means over the last
+512 complete training episodes (sampled actions); the last column describes the episodes that
+are running at that moment.  No complete episode exists before update 72 (section 3.6).
+
+| update | decisions | wall-clock | complete episodes | return | decisions per episode | game hours | launch rate | technologies | rocket parts (mean / max) | running: technologies (mean / max) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 0.26 M | 3 s | 0 | | | | | | | 0.6 / 3 |
+| 21 | 5.5 M | 62 s | 0 | | | | | | | 8.1 / 14 |
+| 41 | 10.7 M | 120 s | 0 | | | | | | | 17.7 / 32 |
+| 60 | 15.7 M | 160 s | 0 | | | | | | | 28.5 / 44 |
+| 80 | 21.0 M | 194 s | 153 | 69.1 | 4945 | 9.91 | 0 | 34.3 | 0 / 0 | 31.8 / 46 |
+| 100 | 26.2 M | 229 s | 2 005 | 99.8 | 4217 | 10.84 | 0 | 41.9 | 0.1 / 23 | 32.1 / 47 |
+| 120 | 31.5 M | 264 s | 4 107 | 121.4 | 3257 | 11.85 | 0 | 45.3 | 0.3 / 40 | 33.6 / 47 |
+| 140 | 36.7 M | 314 s | 5 296 | 154.6 | 3094 | 11.95 | 0 | 46.8 | 6.4 / 54 | 39.3 / 47 |
+| 160 | 41.9 M | 369 s | 6 155 | 163.3 | 3624 | 11.98 | 0.006 | 46.9 | 21.2 / 100 | 42.2 / 47 |
+| 179 | 46.9 M | 428 s | 7 149 | 180.4 | 4232 | 11.93 | 0.080 | 47.0 | 43.8 / 100 | 40.3 / 47 |
+| 199 | 52.2 M | 496 s | 8 804 | 201.5 | 4341 | 11.39 | 0.240 | 47.0 | 56.0 / 100 | 36.8 / 47 |
+| 209 | 54.8 M | 528 s | 10 064 | 261.6 | 3341 | 10.40 | 0.715 | 47.0 | 87.1 / 100 | 32.6 / 47 |
+| 219 | 57.4 M | 560 s | 11 282 | 269.0 | 2912 | 9.41 | 0.771 | 47.0 | 90.8 / 100 | 31.4 / 47 |
+| 229 | 60.0 M | 590 s | 12 261 | 284.4 | 2489 | 8.53 | 0.900 | 47.0 | 96.5 / 100 | 33.7 / 47 |
+
+The first launch in a complete training episode appears at update 158 (41.4 M decisions).  One
+of the 229 updates was stopped by the KL rule; `episode/invalid_mean` and
+`episode/stalled_rate` are 0 throughout.
+
+Final evaluation (`eval_log.json`; 256 fresh episodes per mode in a separate env of 256
+simulator instances with another seed, the network as it was after the last update):
+
+| actions | launch rate | return | game hours | decisions | technologies | rocket parts (mean) | invalid actions |
+|---|---|---|---|---|---|---|---|
+| sampled | 0.9258 (237 of 256) | 287.07 | 7.69 | 2469 | 46.98 | 97.39 | 0 |
+| arg-max | 0.0078 (2 of 256) | 67.95 | 4.53 | 4987 | 34.22 | 0.78 | 0 |
+
+The checkpoint file reproduces this: loaded in a fresh process with `Policy.load` and evaluated
+on the same simulator state with another seed (256 sampled episodes), `ckpt_latest.pt` launches
+in 0.9258 of the episodes again (return 287.2, 7.63 game hours, 2425 decisions; recorded in
+`runs/ppo_smoke_sim/recheck_from_file.json`, which is not an output of the training run).  And
+`scripts/play.py --backend sim --policy ckpt:runs/ppo_smoke_sim/ckpt_latest.pt --sample --seed 3`
+launches after 7.38 game hours and 1844 decisions (return 296.5; trace in
+`runs/play/ppo_smoke_sim_sampled_s3.jsonl`).
+
+What this run establishes:
+
+* trainer, command line, logging, checkpoints and `Policy` work with the real `MacroVecEnv` +
+  `FactorySim` on the GPU at 4096 envs, from the first update to a loaded checkpoint playing an
+  episode in another script;
+* in *this simulator state*, PPO with the unchanged defaults learns within 60 M decisions (ten
+  minutes) to research all 47 technologies, build the silo and launch the rocket in 93 % of the
+  evaluation episodes, without ever choosing an invalid action;
+* the policy has to be sampled at temperature 1: its arg-max is useless and sharpened versions
+  are much worse (section 6).
+
+What it does not establish:
+
+* anything about the real game - the policy has never seen it, the simulator's fidelity was not
+  examined here, and a policy trained in a surrogate may exploit its approximations;
+* robustness - one seed, one run, no comparison of hyper-parameters, and the simulator was
+  still being developed: when its dynamics change the run has to be repeated;
+* convergence or quality of play - the launch rate was still rising when the budget (and with
+  it the learning-rate schedule) ended, the 7 % of episodes without a launch were not analysed,
+  and the 7.7 game hours were not compared with a scripted or human reference (the scripted
+  strategist in `factorio_rl/baselines/` was still being written).
+
+Before that run the trainer had been exercised for 30 M decisions on the previous, unfinished
+state of the simulator (its `step()` still referenced an attribute that did not exist yet; the
+attribute was supplied on the instance in a scratch script).  That probe is not a result.
+
+## 10. Limitations and open points
+
+* **Deploy the sampled policy** (section 6).  `Policy.act` samples by default; there is no
+  temperature parameter.
+* **Hyper-parameters are untuned** on the simulator (one run, one seed).
+* **Stall truncations are bootstrapped** like time limits: stalling costs the agent only the
+  discounting of what comes later.  If idling policies appear, treating `info["stalled"]` as a
+  termination in `PPO.collect` is the obvious experiment.
+* **The staggering reaches into the env** (`env.ep_len`, `cfg.max_steps`, `cfg.max_game_seconds`);
+  an env that renames them silently loses the staggering (`EpisodeStagger.create` returns `None`).
+* **Feed-forward network**: the observation is assumed to be a sufficient state.
+* **`gae_lambda` is per decision**, not per second of game time, although decisions last from
+  0.5 s to 60 s.
+* **The reward-scaling statistics never forget**: late in a long run the scale follows changes
+  of the return distribution slowly (the value head is rescaled consistently, so this affects
+  the size of the targets, not their correctness).
+* **Resuming** restores network, optimiser, statistics and counters, not the environments; the
+  columns of `progress.csv` are fixed by its first row (a resumed run with different columns
+  starts a new table and keeps the old one as `progress.1.csv`).
+* **One device**: env, rollout buffer (1.07 GiB for 4096 x 64 x 1013) and network live on
+  `env.device`; training on the CPU is about 30 times slower (section 8).
+
+## 11. Training with enemies: what went wrong, in order
+
+The defence MDP (`--defence`, docs/MACRO_SPEC.md section 8) was trained on 27 Nov with the same
+trainer and hyper-parameters.  Each row below failed, or half failed, for a reason that is a
+property of the problem, not of that day.  Percentages are shares of launches among the last
+512 training episodes unless an evaluation is named; "real" is the real game with enemies on
+8 maps, limits 14 game hours and 20 000 decisions.  Which version of the simulator's attack
+model a run used is not recorded in the run directory; it follows from the run's start time
+and the history at the end of docs/SIM.md.  (An independent reader re-computed the numbers of
+rows `v0` - `v6` and `ws` from the logs and traces; where it corrected the first version of this
+section, the corrected number stands here.)
+
+| run | what was different | simulator | real game with enemies |
+|---|---|---|---|
+| `sim_defence_v0` | first attack model (before it was fitted to the turret measurements), episodes of 5000 decisions, 160 M steps | 66 % of 256 evaluation games | 0 of 4; two factories down within 40 minutes, two stuck at 58 and 60 technologies |
+| `sim_defence_v1` | fitted attack model, 9000 decisions, 240 M steps | **0 %**: every episode ends at 9000 decisions after 3.05 game hours, 56 of 61 technologies | - |
+| `sim_defence_v2` | `v1` + a cost per decision (`--reward-cfg decision=0.003`), 94 M more steps | 0 %, unchanged | - |
+| `sim_defence_v3` | `v2` + episodes of 20 000 decisions | first launches after 178 M more steps; 51 % at the checkpoint of 609 M (`ckpt_mid_a.pt`: 67 % of 128 evaluation games without the stall rule, launches after 8.4 h on average); then down to 1 % | that checkpoint: **1 launch in 8 games** (seed 300, 11.06 h) |
+| `sim_defence_v4` | from that checkpoint with the stall rule repaired | 81 % at 734 M (the last checkpoint; 88 % in the last log line) | 0 of 8 |
+| `sim_defence_v5` | from `v4`, attack model with bounded repairs and attackers that stay | 95 % at 852 M (`ckpt_best`), launches after 6.5 h; 40 - 55 % from 930 M on | best checkpoint: 0 of 8; three factories lost to the first attack, five at the limit with 53 - 61 technologies, four of those without iron |
+| `sim_defence_v6` | from the best `v5` checkpoint with `--stall-is-terminal` | 94 - 98 % for 73 M steps, 1 % after 97 M | - |
+| `sim_defence_v7` | from the best `v5` checkpoint, attack model with victims by pollution and earlier attacks, learning rate halved | down to 2 % while it re-learned, 75 - 90 % at 970 - 1010 M (`ckpt_1010M.pt`: 66 % of the last 512 episodes, launches after 6.2 h), 0 % at 1108 M | that checkpoint: 0 of 8, **no factory lost**: all eight stand with 52 - 61 technologies and 350 - 800 turrets; seven ended on the 20 000 decisions after 5.5 - 12.7 game hours.  Again with 45 000 decisions: **1 launch in 8** (seed 200, 9.15 h, 21 256 decisions) |
+| `sim_defence_v8` | from `ckpt_1010M` without the stall rule, penalty per lost machine 0.02 instead of 0.1 | 66 % → 0 % within 95 M steps: every episode ends on the 20 000 decisions after 6 game hours | - |
+| `sim_defence_v9` | as `v8`, and no bootstrap at any limit (`--no-bootstrap-truncation`) | the same curve as `v8` to the percent: 0 % within 95 M steps | - |
+| `sim_defence_v10` | from `ckpt_1010M` with the settings of `v7` and a decision cost of 0.03 | 0 % within 35 M steps: episodes end on the stall rule after 3 - 4.5 game hours | - |
+| `sim_defence_ws` | `scripts/warm_start.py`: imitation of the scripted strategist (DAgger, 3.07 M labelled states), critic warm-up, PPO with a third of the usual learning rate and entropy bonus | imitation alone: 64 % of 128 games (the mixed games during data collection: 96 %); PPO took it to 96 % after 40 M steps, kept it above 90 % for another 37 M, and lost it all by 185 M | imitation alone: 0 of 4.  Its factories built 190 - 370 labs and no boiler: no power, no research, and - with nothing polluting - no attack either |
+
+1. **A model that is too mild trains a policy that dies** (`v0`).
+2. **The decision rate.**  A hand craft takes 30 ticks, a WAIT 600.  Keeping the hands busy
+   with one more craft is never quite useless, and under attack a hand-made repair pack is
+   worth real reward, so the policy of `v1` decided every 1.2 game seconds: 40 000 decisions
+   for a game.  Training episodes were truncated at 9000 decisions, bootstrapped correctly -
+   and the last hours of the game, where 155 of the 300 points are, were never visited.
+   Longer episodes fix that (`v3`); a cost per decision alone does not (`v2`).  With both, the
+   mean episode fell from 11 500 to 7 400 decisions while the share of launches rose from a
+   quarter to 88 % - for a while (item 7).
+3. **The stall rule compared the wrong sum.**  `MacroVecEnv` ends an episode after 45 game
+   minutes without progress, "progress" being a positive sum of the reward terms other than
+   time.  With a decision cost of 0.003 and a loss penalty in that sum, the slow research of a
+   half-second step no longer counted, and episodes were cut off in the middle of the
+   rocket-silo research: 30 - 72 % of the episodes of `v3` ended that way while it was
+   launching in 13 - 59 %, and all of them at its end.  Progress is now the sum of the terms
+   that reward getting somewhere (`COST_TERMS` are excluded; `tests/test_macro_vec.py`).
+4. **Imitation is not a shortcut here.**  The scripted strategist is a planner with memory;
+   60 % of its decisions can be predicted from the observation, which is enough to launch in
+   the simulator when the strategist takes every other decision, and in 64 % of the games when
+   it takes none.  The clone is brittle where it matters: in the real game it never built a
+   boiler.  PPO started from it did well for 80 M steps and then lost the launch like every
+   other run (item 7); the policy that launched in the real game was trained from scratch.
+5. **What the simulator lets a policy get away with, it will do.**  The eight real games of
+   the `v3` checkpoint showed one such thing at once: four factories met their first attack
+   with 0 - 23 turrets and no magazines, and answered it by hand-crafting repair packs
+   (150 - 350 such decisions in the first hour).  In the simulator repairs undid 60 - 95 % of any
+   damage while packs lasted and attackers that nobody shot left after ten minutes; in the
+   game thirty biters take a building down faster than anything can mend it, and they stay.
+   The attack model was corrected (docs/SIM.md section 12.1, `repair_rate`, `chew_dps`,
+   `raid_seconds`) and training continued on it (`v5`).  This is the loop of section 7.3 of
+   DESIGN.md again: play real games, find what the simulator forgives, fix the simulator.
+6. **... and the next thing, and the next.**  Sixteen more real games (`v4`, `v5`) gave no
+   launch and two more findings.  *Decoys:* victims were drawn in proportion to machine counts, so
+   the policies kept hundreds of idle copper and coal drills (up to 519 of one kind, 1 - 5 at
+   work) that absorbed the simulated losses; real biters go for what pollutes, ate the iron
+   drills, which were at work, and four of five factories that reached the limit ended with
+   0 - 8 iron drills and no iron plates.  *Onset:* the model's first attack was fitted to a
+   strategist with 60 - 100 machines in the first hour (1.0 - 1.3 h); the learned policies have
+   60 - 209 machines after 20 minutes in 21 of 24 games, and their first contact came after
+   18 - 67 minutes (median 29), in 7 games before the first turret stood.  Both are corrected
+   (`victim_idle`, `map_absorb`, `cloud_seconds`), and the correction did what it should: the
+   `v7` checkpoint lost no factory in eight real games.
+7. **The runs are not stable, and the limit on decisions is the reason to suspect.**  Five
+   times a policy that launched in 51 - 95 % of the simulated games lost half or more of its
+   launches - four times all of them - within 50 - 100 M steps (`v3`, `v5`, `v6`, `v7`, `v8`; `ws` took 120 M), each time
+   by deciding more and more often until its episodes ended - on the stall rule after 3.4 -
+   5 game hours, or, without that rule, on the 20 000 decisions after 6 (`v8`).  For `v3` the
+   broken stall rule explains it.  For the others the suspect is what every one of these
+   limits has in common: the policy can reach it at will, and the episode is then cut off
+   with the critic's value of the cut-off state as if it were a time limit.  Nothing after
+   the cut ever corrects that value, so a policy can drift towards a cut-off that the critic
+   likes.  A limit on game time is not reachable at will; a limit on decisions or on
+   "progress" is.  Two fixes were tried and did not help: ending stalled episodes without a
+   bootstrap (`v6`, `PPOConfig.stall_is_terminal`) and removing the stall rule together with
+   most of the loss penalty, which at 0.1 per machine cost 60 - 450 points in the real games
+   of `v7` against 155 for the rocket (`v8`).  A third refutes the suspicion as the whole
+   story: with no bootstrap at any limit (`v9`) the run followed `v8` to the percent.  In `v9`
+   hand crafts went from 57 % to 80 % of all decisions within 25 M steps while ten-second
+   mining fell from 13 % to 2 % and WAIT to nothing.  What remains is the plainest
+   explanation: a cost of 0.003 per decision is far below the noise of the advantage
+   estimates, and the entropy bonus pulls towards the uniform policy, in which nearly every
+   valid action is a half-second craft or a two-second build.  A cost ten times as large
+   (`v10`) is felt at once - and with the stall rule on, the policy stops making progress
+   and lets the episode end.  The decision rate wants a structural answer (hand crafts that
+   take longer, or queue a batch), not a price.  Until a recipe is stable, checkpoints
+   are picked by hand from the training curve (`ckpt_mid_a.pt`, `ckpt_1010M.pt`) or by
+   `ckpt_best.pt`, which is saved whenever the mean return of the last 512 episodes peaks
+   but inherits its record from the run it was resumed from.
+8. **The real game needs more decisions than the simulator.**  The `v7` checkpoint launches
+   after 8 900 decisions and 6.2 game hours in the simulator.  In the real game it used all
+   20 000 decisions in 5.5 - 12.7 game hours without a rocket, and with 45 000 allowed it
+   launched once in eight games (21 256 decisions, 9.15 h): there it decides about twice as
+   often and progresses more slowly.  Why is not yet known.
+
+Both real launches are audited like the others (`scripts/audit_trace.py`, exit status 0).
+`runs/play/real_defence_v7b_enemies_s200.jsonl`: 9.15 game hours, 21 256 decisions, all 61
+technologies, 70 442 enemies killed, 2 338 machines lost, 2 802 gun turrets made (1 159
+standing at the end) and 76 flamethrower turrets, 66 158 magazines, 2 467 repair packs,
+evolution 0.59.  The launch of the `v3` checkpoint on seed 300 is audited like the others
+(`scripts/audit_trace.py runs/play/real_defence_v3a_enemies_s300.jsonl`): 11.06 game hours,
+16 552 decisions, all 61 technologies including the military ones, 51 964 enemies killed,
+1 556 machines lost and rebuilt - the silo among them, with 55 rocket parts in it - 332 gun
+turrets made (274 placed) and 378 flamethrower turrets (81 placed), evolution 0.58 at the
+launch.

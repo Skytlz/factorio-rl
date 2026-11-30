@@ -1,0 +1,408 @@
+-- Virtual logistics of the macro executor: the one rule of the game that is abstracted.
+--
+-- Every `period` ticks the daemon moves items and fluids between the *stockpile* (the
+-- inventory of the agent's character plus a table of fluid amounts) and the machines the
+-- agent has built, instead of belts, inserters and pipes:
+--
+--   * products leave a machine while the stockpile holds less than the item's cap
+--     (docs/MACRO_SPEC.md section 3); above the cap they stay inside and the machine is no
+--     longer fed, so it stalls like any machine whose output is blocked (a recipe with
+--     several products stalls when any of them is blocked),
+--   * ingredients are topped up to a small buffer (what the machine can use until the next
+--     run, at least one craft) and only in whole crafts, so scarce items are not parked in
+--     machines that cannot use them; machines are served in rotating order,
+--   * burner machines get the first fuel of the priority list that is in stock,
+--   * mining drills drop into their chest (limited to one stack), which is emptied here;
+--     a drill that has emptied the ore under it is moved to the next free slot of its resource
+--     or, if there is none, picked up into the stockpile,
+--   * boilers get water, their steam goes to the steam engines,
+--   * every offshore pump adds its pumping speed in water to the stockpile,
+--   * labs get the science packs of the current research, the silo its rocket-part
+--     ingredients until the rocket is complete.
+--
+-- Everything else (crafting, burning fuel, mining, power, research, the rocket) is done by
+-- the game engine itself.
+local logistics = {}
+
+local floor, ceil, max, min = math.floor, math.ceil, math.max, math.min
+local BUILDING_ROCKET = defines.rocket_silo_status.building_rocket
+local NO_MINABLE = defines.entity_status.no_minable_resources
+
+-- Set by scripts/macro.lua (they need the placement planner):
+logistics.relocate = nil -- function(S, machine), called for a drill without ore
+logistics.lost = nil -- function(S, machine), called for a machine whose entity is gone
+
+local function pick_fuel(S, stock)
+  for _, f in ipairs(S.fuel_priority) do
+    if (stock[f] or 0) >= 1 then return f end
+  end
+  return nil
+end
+
+--- Keep a burner's fuel slot from running empty.
+local function refuel(S, m, stock, inv)
+  if not m.fuel.is_empty() then return end
+  local f = pick_fuel(S, stock)
+  if not f then return end
+  local n = min(m.fuel_n[f] or 1, stock[f])
+  local ins = m.fuel.insert{ name = f, count = n }
+  if ins > 0 then
+    inv.remove{ name = f, count = ins }
+    stock[f] = stock[f] - ins
+  end
+end
+
+--- Move finished products to the stockpile.  -> true when some product is blocked by its cap.
+local function collect(S, m, stock, fluid, inv, cap)
+  local blocked = false
+  local e = m.e
+  if m.prod_items then
+    local out = m.out
+    for _, p in ipairs(m.prod_items) do
+      if (stock[p] or 0) < cap[p] then
+        local n = out.get_item_count(p)
+        if n > 0 then
+          local ins = inv.insert{ name = p, count = n }
+          if ins > 0 then
+            out.remove{ name = p, count = ins }
+            stock[p] = (stock[p] or 0) + ins
+            m.moved = m.moved + ins
+          end
+        end
+      else
+        blocked = true
+      end
+    end
+  end
+  if m.prod_fluids then
+    for _, pf in ipairs(m.prod_fluids) do
+      local p = pf[1]
+      if fluid[p] < cap[p] then
+        local r = e.remove_fluid(pf[2], 1e9)
+        if r then
+          fluid[p] = fluid[p] + r.amount
+          m.moved = m.moved + r.amount
+        end
+      else
+        blocked = true
+      end
+    end
+  end
+  return blocked
+end
+
+--- Top the ingredient buffer up to `cycles` whole crafts (never a partial craft).
+local function feed(S, m, stock, fluid, inv, cycles)
+  local e, ing = m.e, m.ing
+  local n = #ing
+  if n == 0 then return end
+  local inp = m.inp
+  local have = m.have
+  for k = 1, n do
+    local g = ing[k]
+    local h, avail
+    if g[3] then
+      h = e.get_fluid_count(g[1])
+      avail = h + fluid[g[1]]
+    else
+      h = inp.get_item_count(g[1])
+      avail = h + (stock[g[1]] or 0)
+    end
+    have[k] = h
+    local c = floor(avail / g[2] + 1e-9)
+    if c < cycles then cycles = c end
+  end
+  if cycles < 1 then return end
+  for k = 1, n do
+    local g = ing[k]
+    local need = cycles * g[2] - have[k]
+    if need > 1e-9 then
+      if g[3] then
+        local ins = e.insert_fluid{ name = g[1], amount = min(need, fluid[g[1]]) }
+        fluid[g[1]] = max(0, fluid[g[1]] - ins)
+      else
+        need = ceil(need - 1e-9)
+        local ins = inp.insert{ name = g[1], count = need }
+        if ins > 0 then
+          inv.remove{ name = g[1], count = ins }
+          stock[g[1]] = stock[g[1]] - ins
+        end
+      end
+    end
+  end
+end
+
+-- ------------------------------------------------------------------ book-keeping
+-- The agent's body is a character without a player.  The engine runs its crafting queue
+-- normally and counts the ingredients of every finished craft as consumed, but (unlike for
+-- a player) it neither counts the products in the force's production statistics nor lets
+-- them complete "craft-item" trigger technologies.  The executor adds those two things:
+
+local function product_amount(p)
+  return (p.amount or ((p.amount_min + p.amount_max) / 2)) * (p.probability or 1)
+end
+
+--- Count the products of the hand crafts (intermediates included) that finished since the
+--- last call.
+function logistics.sync_crafts(S)
+  local now = {}
+  for _, it in ipairs(S.char.crafting_queue or {}) do now[it.recipe] = (now[it.recipe] or 0) + it.count end
+  for recipe, pending in pairs(S.hq) do
+    local done = pending - (now[recipe] or 0)
+    if done > 0 then
+      for _, p in ipairs(prototypes.recipe[recipe].products) do
+        if p.type == "item" then S.istats.on_flow(p.name, product_amount(p) * done) end
+      end
+    end
+  end
+  S.hq = now
+end
+
+--- Trigger technologies as docs/MACRO_SPEC.md defines them: done once the prerequisites
+--- are researched and enough of the trigger item has been produced.
+function logistics.check_triggers(S)
+  local open = false
+  for _, tr in ipairs(S.triggers) do
+    local tech = tr.tech
+    if not tech.researched then
+      local ready = true
+      for _, p in ipairs(tr.prereqs) do
+        if not p.researched then ready = false; break end
+      end
+      if ready then
+        local made = tr.fluid and S.fstats.get_input_count(tr.item) or S.istats.get_input_count(tr.item)
+        if made >= tr.count then tech.researched = true else open = true end
+      else
+        open = true
+      end
+    end
+  end
+  S.triggers_open = open
+end
+
+--- One run of the daemon.
+function logistics.run(S)
+  local inv = S.inv
+  if not (inv and inv.valid) then return end
+  if next(S.hq) then logistics.sync_crafts(S) end
+  if S.triggers_open then logistics.check_triggers(S) end
+  local stock, fluid, cap = {}, S.fluid, S.cap
+  for _, st in ipairs(inv.get_contents()) do stock[st.name] = (stock[st.name] or 0) + st.count end
+  local machines = S.mach
+  local n = #machines
+  local dt = S.period / 60
+
+  -- water from offshore pumps
+  if S.n_offshore > 0 then
+    local room = cap.water - fluid.water
+    if room > 0 then
+      local add = min(room, S.n_offshore * S.pump_per_s * dt)
+      fluid.water = fluid.water + add
+      S.fstats.on_flow("water", add)
+    end
+  end
+
+  -- the current research decides what labs are fed
+  local cur = S.force.current_research
+  local cur_name = cur and cur.name or false
+  if cur_name ~= S.lab_tech then
+    S.lab_tech = cur_name
+    local ing = {}
+    if cur then
+      for _, p in ipairs(cur.research_unit_ingredients) do ing[#ing + 1] = { p.name, p.amount, false } end
+    end
+    S.lab_ing = ing
+  end
+  local lab_ing = S.lab_ing
+
+  local run = S.runs
+  local start = S.rot % max(n, 1)
+  S.rot = S.rot + 17
+  for k = 1, n do
+    local m = machines[(start + k - 1) % n + 1]
+    local role = m.role
+    if m.dead or (run + m.phase) % m.every ~= 0 then
+      -- not this machine's turn (slow machines are served every 2nd or 4th run)
+    elseif not m.e.valid or (m.chest_entity and not m.chest_entity.valid) then
+      logistics.lost(S, m) -- destroyed without the executor having been told
+    elseif role == "crafter" then
+      local blocked = collect(S, m, stock, fluid, inv, cap)
+      if m.fuel then refuel(S, m, stock, inv) end
+      if not blocked then feed(S, m, stock, fluid, inv, m.cyc) end
+    elseif role == "miner" then
+      local chest = m.chest
+      if not chest.is_empty() then
+        for _, st in ipairs(chest.get_contents()) do
+          local p = st.name
+          local c = cap[p]
+          if c and (stock[p] or 0) < c then
+            local ins = inv.insert{ name = p, count = st.count }
+            if ins > 0 then
+              chest.remove{ name = p, count = ins }
+              stock[p] = (stock[p] or 0) + ins
+              m.moved = m.moved + ins
+            end
+          end
+        end
+      end
+      if m.fuel then refuel(S, m, stock, inv) end
+      -- the ore under the drill is gone: the executor moves it to a fresh slot or picks it up
+      if m.e.status == NO_MINABLE and logistics.relocate then logistics.relocate(S, m) end
+    elseif role == "lab" then
+      if #lab_ing > 0 then
+        m.ing = lab_ing
+        feed(S, m, stock, fluid, inv, 3)
+      end
+    elseif role == "boiler" then
+      refuel(S, m, stock, inv)
+      local e = m.e
+      local w = e.get_fluid_count("water")
+      if w < 100 and fluid.water > 0 then
+        local ins = e.insert_fluid{ name = "water", amount = min(200 - w, fluid.water) }
+        fluid.water = max(0, fluid.water - ins)
+      end
+    elseif role == "pumpjack" then
+      for _, pf in ipairs(m.prod_fluids) do
+        local p = pf[1]
+        if fluid[p] < cap[p] then
+          local r = m.e.remove_fluid(pf[2], 1e9)
+          if r then
+            fluid[p] = fluid[p] + r.amount
+            m.moved = m.moved + r.amount
+          end
+        end
+      end
+    elseif role == "turret" then
+      local e = m.e
+      if m.ammo then
+        -- keep the gun loaded with the best ammunition the stockpile has (a slot holds one type)
+        local slot = m.ammo[1]
+        local cur = slot.valid_for_read and slot.name or nil
+        local best
+        for _, a in ipairs(S.ammo_priority) do
+          if (stock[a] or 0) >= 1 then best = a; break end
+        end
+        if cur and best and best ~= cur and S.ammo_rank[best] < S.ammo_rank[cur] then
+          local back = inv.insert(slot) -- better magazines have arrived: the old ones go back
+          if back > 0 then
+            stock[cur] = (stock[cur] or 0) + back
+            if back >= slot.count then slot.clear() else slot.count = slot.count - back end
+          end
+          cur = slot.valid_for_read and slot.name or nil
+        end
+        local want = cur or best
+        if want and (stock[want] or 0) >= 1 then
+          local have = cur and slot.count or 0
+          if have < S.cfg.turret_magazines / 2 then
+            local ins = m.ammo.insert{ name = want, count = min(S.cfg.turret_magazines - have, stock[want]) }
+            if ins > 0 then
+              inv.remove{ name = want, count = ins }
+              stock[want] = stock[want] - ins
+            end
+          end
+        end
+      else
+        -- flamethrower turret: fluid from the fluid stockpile (it keeps the fluid it holds)
+        local have = e.get_fluid_count()
+        if have < 50 then
+          local f = have > 0 and e.get_fluid(1) or nil
+          local name = f and f.name
+          if not name then
+            for _, cand in ipairs(S.turret_fluids) do
+              if (fluid[cand] or 0) >= 1 then name = cand; break end
+            end
+          end
+          if name and (fluid[name] or 0) > 0 then
+            local ins = e.insert_fluid{ name = name, amount = min(100 - have, fluid[name]) }
+            fluid[name] = max(0, fluid[name] - ins)
+          end
+        end
+      end
+    elseif role == "silo" then
+      if not S.rocket_done then
+        local e = m.e
+        if e.rocket_silo_status ~= BUILDING_ROCKET then
+          S.rocket_done = true -- all parts made: the silo is assembling / holding the rocket
+        else
+          -- never feed more than the rocket still needs
+          local left = S.rocket_parts_required - e.rocket_parts - (e.is_crafting() and 1 or 0)
+          if left > 0 then feed(S, m, stock, fluid, inv, min(m.cyc, left)) end
+        end
+      end
+    end
+  end
+
+  -- steam: from the boilers to the engines that have room (an engine holds 400 ticks of steam)
+  local engines, boilers = S.engines, S.boilers
+  if #engines > 0 and #boilers > 0 and run % 2 == 0 then
+    local bi, nb = 1, #boilers
+    local estart = S.rot % #engines
+    for k = 1, #engines do
+      local g = engines[(estart + k - 1) % #engines + 1]
+      local e = g.e
+      local room = e.valid and g.vol - e.get_fluid_count() or 0
+      while room > 1 and bi <= nb do
+        local b = boilers[bi]
+        local asked = room
+        local r = b.e.valid and b.e.remove_fluid(b.steam_box, asked)
+        if r and r.amount > 0 then
+          room = room - e.insert_fluid(r)
+          if r.amount < asked - 1e-6 then bi = bi + 1 end -- this boiler is drained
+        else
+          bi = bi + 1
+        end
+      end
+      if bi > nb then break end
+    end
+  end
+  -- repairs: every damaged building regains health at the rate of one repair, paid for with
+  -- repair packs from the stockpile (one pack = the game's durability x speed); turrets first
+  if S.repair_item and next(S.damaged) then
+    local packs = stock[S.repair_item] or 0
+    local credit, used = S.repair_credit, 0
+    local per = S.cfg.repair_hp_per_s * dt
+    for pass = 1, 2 do
+      for unit, e in pairs(S.damaged) do
+        if not e.valid then
+          S.damaged[unit] = nil
+        else
+          local turret = e.type == "ammo-turret" or e.type == "fluid-turret"
+          if turret == (pass == 1) then
+            local missing = e.max_health - e.health
+            if missing <= 0 then
+              S.damaged[unit] = nil
+            else
+              local heal = min(missing, per)
+              while credit < heal and packs > 0 do
+                packs, used, credit = packs - 1, used + 1, credit + S.repair_hp
+              end
+              heal = min(heal, credit)
+              if heal > 0 then
+                e.health = e.health + heal
+                credit = credit - heal
+              end
+            end
+          end
+        end
+      end
+    end
+    S.repair_credit = credit
+    if used > 0 then
+      inv.remove{ name = S.repair_item, count = used }
+      S.istats.on_flow(S.repair_item, -used)
+      S.repairs_used = S.repairs_used + used
+    end
+  end
+
+  if S.compact then -- drills were picked up: drop their records
+    local keep = {}
+    for _, m in ipairs(machines) do
+      if not m.dead then keep[#keep + 1] = m end
+    end
+    S.mach = keep
+    S.compact = false
+  end
+  S.runs = S.runs + 1
+end
+
+return logistics

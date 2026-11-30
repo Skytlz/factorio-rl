@@ -1,0 +1,171 @@
+"""Vectorised macro environment: one wrapper for both the surrogate simulator and the real game.
+
+A *backend* owns the dynamics (``FactorySim`` on tensors, or ``RealBackend`` driving N
+headless Factorio servers); this wrapper owns everything the agent sees: observation
+encoding, action masks, rewards, episode bookkeeping and auto-reset.  Because the same
+wrapper + :class:`~factorio_rl.spec.MacroCodec` are used for both backends, a policy
+trained in the simulator can be dropped onto the real game unchanged.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, fields
+from typing import Protocol
+
+import torch
+
+from ..spec import MacroCodec, RawObs, ShapingState, TICKS_PER_SECOND
+
+
+COST_TERMS = ("time", "decision", "lost")  # reward terms that are never positive
+
+
+class MacroBackend(Protocol):
+    """Dynamics provider. All tensors live on ``device`` and are batched over ``num_envs``."""
+
+    num_envs: int
+    device: torch.device
+
+    def reset(self, env_ids: torch.Tensor | None = None) -> None:
+        """Start a fresh episode in the given envs (all when None)."""
+
+    def raw(self) -> RawObs:
+        """Current state summary of every env."""
+
+    def step(self, actions: torch.Tensor) -> None:
+        """Apply one (valid) action per env and advance each env by that action's duration."""
+
+    def close(self) -> None: ...
+
+
+@dataclass
+class EnvConfig:
+    max_game_seconds: float = 12 * 3600.0  # truncate the episode after this much game time
+    max_steps: int = 5000  # ...or after this many decisions
+    # ...or when nothing has been achieved (no positive reward term) for this much game time.
+    # Stuck episodes are cut short so that experience concentrates on the agent's frontier
+    # instead of hours of idling; None disables it (always disabled for evaluation).
+    stall_seconds: float | None = None
+    obs_time_scale: float = 36000.0  # normalisation of the elapsed-time feature
+    # Append the action mask to the observation.  Several preconditions (e.g. whether a hand
+    # craft is feasible through intermediates) are expensive to infer from raw quantities;
+    # giving the mask to the policy *and the value function* as features makes them explicit.
+    mask_in_obs: bool = True
+
+
+class MacroVecEnv:
+    def __init__(self, backend: MacroBackend, codec: MacroCodec, cfg: EnvConfig | None = None):
+        self.backend, self.codec, self.cfg = backend, codec, cfg or EnvConfig()
+        self.spec = codec.spec
+        self.num_envs, self.device = backend.num_envs, backend.device
+        self.n_actions = self.spec.n_actions
+        self.obs_dim = codec.obs_dim + (self.n_actions if self.cfg.mask_in_obs else 0)
+        self._state: ShapingState | None = None
+        self._raw: RawObs | None = None
+        self._mask: torch.Tensor | None = None
+        z = lambda dtype=torch.float32: torch.zeros(self.num_envs, device=self.device, dtype=dtype)
+        self.ep_return, self.ep_len, self.ep_invalid = z(), z(torch.long), z(torch.long)
+        self.last_progress_t = z()
+        # Optional hook ``f(env_ids, episode_dicts)`` called when episodes end, *before* the
+        # backend resets those envs (e.g. to save or render the final state of a real game).
+        self.on_episode_end = None
+
+    # ------------------------------------------------------------------ helpers
+    def _encode(self, raw: RawObs, state: ShapingState, mask: torch.Tensor) -> torch.Tensor:
+        obs = self.codec.encode(raw, state, self.cfg.obs_time_scale)
+        return torch.cat([obs, mask.float()], -1) if self.cfg.mask_in_obs else obs
+
+    def _observe(self) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self._raw is not None and self._state is not None
+        self._mask = self.codec.action_mask(self._raw)
+        return self._encode(self._raw, self._state, self._mask), self._mask
+
+    @property
+    def raw(self) -> RawObs:
+        assert self._raw is not None, "call reset() first"
+        return self._raw
+
+    @property
+    def mask(self) -> torch.Tensor:
+        assert self._mask is not None, "call reset() first"
+        return self._mask
+
+    # ------------------------------------------------------------------ API
+    def reset(self) -> tuple[torch.Tensor, torch.Tensor]:
+        self.backend.reset(None)
+        self._raw = self.backend.raw()
+        self._state = self.codec.init_state(self._raw)
+        self.ep_return.zero_(); self.ep_len.zero_(); self.ep_invalid.zero_()
+        self.last_progress_t = self._raw.t.clone()
+        return self._observe()
+
+    def step(self, actions: torch.Tensor):
+        """-> obs, mask, reward, done, info
+
+        ``done`` = terminated | truncated; finished envs are reset automatically and
+        ``obs``/``mask`` then belong to the new episode.  ``info`` carries
+        ``terminated``, ``truncated``, ``final_obs`` (observation before the reset, for
+        value bootstrapping on truncation), ``terms`` (reward decomposition) and
+        ``episodes`` (a list of summary dicts for the envs that just finished).
+        """
+        assert self._raw is not None and self._state is not None and self._mask is not None
+        actions = actions.to(self.device).long()
+        ok = self._mask.gather(1, actions.unsqueeze(1))[:, 0]
+        if not bool(ok.all()):  # never let an invalid action reach the game; count it and wait instead
+            self.ep_invalid += (~ok).long()
+            actions = torch.where(ok, actions, torch.full_like(actions, self.spec.A_WAIT))
+        self.backend.step(actions)
+        raw = self.backend.raw()
+        reward, state, terms = self.codec.step_state(self._state, raw)
+        self.ep_return += reward
+        self.ep_len += 1
+        # progress = any reward that is paid for getting somewhere; the costs (time, decisions, machines
+        # lost) must not hide it, or a policy that decides often looks stalled while its research runs
+        progress = sum(v for k, v in terms.items() if k not in COST_TERMS) > 1e-6
+        self.last_progress_t = torch.where(progress, raw.t, self.last_progress_t)
+        terminated = raw.launched.clone()
+        truncated = (raw.t >= self.cfg.max_game_seconds) | (self.ep_len >= self.cfg.max_steps)
+        stalled = torch.zeros_like(truncated)
+        if self.cfg.stall_seconds is not None:
+            stalled = (raw.t - self.last_progress_t) >= self.cfg.stall_seconds
+        truncated = ~terminated & (truncated | stalled)
+        done = terminated | truncated
+        self._raw, self._state = raw, state
+        info: dict = {"terminated": terminated, "truncated": truncated, "stalled": stalled & truncated, "terms": terms, "episodes": []}
+        if bool(done.any()):
+            info["final_obs"] = self._encode(raw, state, self.codec.action_mask(raw))
+            ids = torch.nonzero(done).flatten()
+            # one host transfer for all finished episodes (per-element .item() calls would
+            # synchronise the GPU hundreds of times per step with thousands of envs)
+            cols = torch.stack([
+                self.ep_return[ids], self.ep_len[ids].float(), raw.t[ids] / 3600.0, raw.launched[ids].float(),
+                raw.tech_done[ids].sum(-1).float(), raw.rocket_parts[ids].float(), state.research_units[ids],
+                self.ep_invalid[ids].float(), (stalled & truncated)[ids].float(),
+            ], 1).tolist()
+            for i, c in zip(ids.tolist(), cols):
+                info["episodes"].append({
+                    "env": i, "return": c[0], "length": int(c[1]), "game_hours": c[2], "launched": bool(c[3]),
+                    "techs": int(c[4]), "rocket_parts": c[5], "research_units": c[6], "invalid": int(c[7]),
+                    "stalled": bool(c[8]),
+                })
+            if self.on_episode_end is not None:
+                self.on_episode_end(ids, info["episodes"])
+            self.backend.reset(ids)
+            # raw() always describes the current state of *all* envs, so take it wholesale
+            # (never write into tensors a backend may still own).
+            fresh = self.backend.raw()
+            fresh_state = self.codec.init_state(fresh)
+            self._raw = fresh
+            for f in fields(ShapingState):
+                getattr(self._state, f.name)[ids] = getattr(fresh_state, f.name)[ids]
+            self.ep_return[ids] = 0.0
+            self.ep_len[ids] = 0
+            self.ep_invalid[ids] = 0
+            self.last_progress_t[ids] = fresh.t[ids]
+        obs, mask = self._observe()
+        return obs, mask, reward, done, info
+
+    def action_seconds(self, actions: torch.Tensor) -> torch.Tensor:
+        return self.codec.action_ticks[actions].float() / TICKS_PER_SECOND
+
+    def close(self) -> None:
+        self.backend.close()

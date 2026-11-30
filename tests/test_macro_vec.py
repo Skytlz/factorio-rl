@@ -1,0 +1,140 @@
+"""MacroVecEnv bookkeeping, tested against a trivial fake backend (no game, no simulator)."""
+import pytest
+import torch
+
+from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv
+from factorio_rl.spec import MacroCodec, MacroSpec, RewardConfig, TICKS_PER_SECOND
+
+
+class FakeBackend:
+    """Time passes per action duration; the rocket is 'ready' after 100 s; LAUNCH wins."""
+
+    def __init__(self, codec: MacroCodec, num_envs: int):
+        self.codec, self.num_envs, self.device = codec, num_envs, torch.device("cpu")
+        self.t = torch.zeros(num_envs)
+        self.launched = torch.zeros(num_envs, dtype=torch.bool)
+        self.resets = 0
+        self.parts_rate = None
+
+    def reset(self, env_ids=None):
+        ids = torch.arange(self.num_envs) if env_ids is None else env_ids
+        self.t[ids] = 0.0
+        self.launched[ids] = False
+        self.resets += len(ids)
+
+    def raw(self):
+        raw = self.codec.blank_raw(self.num_envs)
+        raw.t = self.t.clone()
+        raw.rocket_ready = self.t >= 100.0
+        raw.launched = self.launched.clone()
+        if self.parts_rate is not None:  # slow, steady progress (rocket parts per second)
+            raw.rocket_parts = (self.t * self.parts_rate).to(raw.rocket_parts.dtype)
+        return raw
+
+    def step(self, actions):
+        self.t += self.codec.action_ticks[actions].float() / TICKS_PER_SECOND
+        self.launched |= actions == self.codec.spec.A_LAUNCH
+
+    def close(self):
+        pass
+
+
+@pytest.fixture(scope="module")
+def codec():
+    return MacroCodec(MacroSpec())
+
+
+def test_time_reward_termination_and_autoreset(codec):
+    spec = codec.spec
+    env = MacroVecEnv(FakeBackend(codec, 3), codec, EnvConfig(max_game_seconds=1e9, max_steps=10**9))
+    obs, mask = env.reset()
+    assert obs.shape == (3, env.obs_dim) and mask.shape == (3, env.n_actions)
+    assert not mask[:, spec.A_LAUNCH].any()
+    a = torch.tensor([spec.A_WAIT_LONG, spec.A_WAIT, spec.A_WAIT])
+    obs, mask, r, done, info = env.step(a)
+    c = codec.rw.time_per_second
+    assert r.tolist() == pytest.approx([-60 * c, -10 * c, -10 * c])
+    assert not done.any() and "final_obs" not in info
+    env.step(a)  # env 0 is now at 120 s -> rocket ready
+    assert env.mask[0, spec.A_LAUNCH] and not env.mask[1, spec.A_LAUNCH]
+    a = torch.tensor([spec.A_LAUNCH, spec.A_WAIT, spec.A_WAIT])
+    obs, mask, r, done, info = env.step(a)
+    assert done.tolist() == [True, False, False] and info["terminated"].tolist() == [True, False, False]
+    assert r[0].item() == pytest.approx(codec.rw.launch - codec.rw.time_per_second * 1.0)
+    ep = info["episodes"][0]
+    assert ep["launched"] and ep["length"] == 3 and ep["game_hours"] == pytest.approx(121 / 3600)
+    assert ep["return"] == pytest.approx(codec.rw.launch - codec.rw.time_per_second * 121)
+    # auto-reset: env 0 starts over, the others keep running
+    assert env.raw.t.tolist() == pytest.approx([0.0, 30.0, 30.0])
+    assert not env.mask[0, spec.A_LAUNCH]
+    assert info["final_obs"].shape == obs.shape and not torch.equal(info["final_obs"][0], obs[0])
+    assert env.ep_len.tolist() == [0, 3, 3]
+    # the first step of the new episode is rewarded like any other (no leakage from the old one)
+    _, _, r, _, _ = env.step(torch.full((3,), spec.A_WAIT))
+    assert r.tolist() == pytest.approx([-10 * c, -10 * c, -10 * c])
+
+
+def test_truncation_and_invalid_actions(codec):
+    spec = codec.spec
+    env = MacroVecEnv(FakeBackend(codec, 2), codec, EnvConfig(max_game_seconds=25.0, max_steps=10**9))
+    env.reset()
+    # LAUNCH is invalid at t=0: it must be replaced by WAIT, counted, and never reach the backend
+    obs, mask, r, done, info = env.step(torch.tensor([spec.A_LAUNCH, spec.A_WAIT]))
+    assert env.backend.launched.sum() == 0 and env.ep_invalid.tolist() == [1, 0]
+    assert env.raw.t.tolist() == pytest.approx([10.0, 10.0])
+    env.step(torch.full((2,), spec.A_WAIT))
+    obs, mask, r, done, info = env.step(torch.full((2,), spec.A_WAIT))
+    assert done.all() and info["truncated"].all() and not info["terminated"].any()
+    assert [e["invalid"] for e in info["episodes"]] == [1, 0]
+    assert env.ep_invalid.tolist() == [0, 0]
+
+    env = MacroVecEnv(FakeBackend(codec, 2), codec, EnvConfig(max_game_seconds=1e9, max_steps=2))
+    env.reset()
+    env.step(torch.full((2,), spec.A_WAIT))
+    _, _, _, done, info = env.step(torch.full((2,), spec.A_WAIT))
+    assert done.all() and info["truncated"].all()
+
+
+def test_stall_truncation(codec):
+    """Episodes without any positive reward term for `stall_seconds` are truncated."""
+    spec = codec.spec
+    env = MacroVecEnv(FakeBackend(codec, 2), codec, EnvConfig(max_game_seconds=1e9, max_steps=10**9, stall_seconds=120.0))
+    env.reset()
+    a = torch.full((2,), spec.A_WAIT_LONG)
+    _, _, _, done, info = env.step(a)
+    assert not done.any()
+    _, _, _, done, info = env.step(a)  # 120 s without progress
+    assert done.all() and info["truncated"].all() and info["stalled"].all()
+    assert all(e["stalled"] for e in info["episodes"])
+    # after the auto-reset the stall clock starts again
+    _, _, _, done, _ = env.step(a)
+    assert not done.any()
+    # progress resets the clock: env 0 launches (reward) and terminates, env 1 stalls
+    env = MacroVecEnv(FakeBackend(codec, 2), codec, EnvConfig(max_game_seconds=1e9, max_steps=10**9, stall_seconds=150.0))
+    env.reset()
+    env.step(a)
+    _, _, _, done, info = env.step(a)
+    assert not done.any()
+    _, _, _, done, info = env.step(torch.tensor([spec.A_LAUNCH, spec.A_WAIT_LONG]))
+    assert info["terminated"].tolist() == [True, False] and info["truncated"].tolist() == [False, True]
+    assert info["stalled"].tolist() == [False, True]
+
+
+def test_costs_do_not_hide_progress_from_the_stall_clock():
+    """The cost of a decision is larger than the progress of one step of slow research or rocket
+    building.  The stall clock must see that progress all the same: when it compared the sum of
+    all terms with zero, a policy that paid a decision cost was cut off 45 game minutes after its
+    last technology - in the middle of the rocket-silo research (runs/sim_defence_v3)."""
+    spec = MacroSpec()
+    codec = MacroCodec(spec, reward=RewardConfig(decision=0.003))
+    be = FakeBackend(codec, 2)
+    be.parts_rate = torch.tensor([1e-4, 0.0])  # env 0: 0.4 * 1e-4 * 10 s = 0.0004 reward per WAIT; env 1: nothing
+    env = MacroVecEnv(be, codec, EnvConfig(max_game_seconds=1e9, max_steps=10**9, stall_seconds=30.0))
+    env.reset()
+    a = torch.full((2,), spec.A_WAIT)
+    for _ in range(2):
+        _, _, reward, done, info = env.step(a)
+        assert not done.any() and (reward < 0).all()  # the decision cost outweighs the progress of the step
+        assert info["terms"]["decision"].tolist() == pytest.approx([-0.003, -0.003])
+    _, _, _, done, info = env.step(a)  # 30 s: env 1 has stalled, env 0 is making its rocket
+    assert done.tolist() == [False, True] and info["stalled"].tolist() == [False, True]

@@ -1,0 +1,193 @@
+# Macro-MDP specification (strategist level)
+
+This is the contract between the three implementations of the strategist-level MDP:
+
+| piece | file | role |
+|---|---|---|
+| `MacroSpec`, `MacroCodec`, `RawObs` | `factorio_rl/spec.py` | vocabularies, tables, masks, observation encoding, rewards, hand-craft planner (**single source of truth**) |
+| `FactorySim` | `factorio_rl/sim/factory_sim.py` | fast vectorised *surrogate* dynamics (torch) |
+| bridge mod + `RealBackend` | `mod/factorio_rl_bridge/`, `factorio_rl/envs/real_backend.py` | the *real game* as a backend |
+
+Both backends implement `MacroBackend` (`factorio_rl/envs/macro_vec.py`): `reset(env_ids)`,
+`raw() -> RawObs`, `step(actions)`.  `MacroVecEnv` wraps either one and does all encoding,
+masking, reward and episode bookkeeping, so the agent cannot tell the backends apart except
+through the dynamics.  **The real game is the ground truth**; the simulator approximates it.
+
+All numbers below come from the installed game's prototypes (`GameData`), never from memory.
+Build `MacroSpec()` and read its tables (`python -c "from factorio_rl.spec import MacroSpec; print(MacroSpec().summary())"`).
+For Factorio 2.1.25 base: 61 items, 116 kinds, 36 hand recipes, 47 technologies, 203 actions.
+The observation is 1013 floats: `MacroCodec.encode` (810) plus the action mask (203).
+
+## 1. The abstraction
+
+* **Goal**: launch a rocket (`on_rocket_launched` in a freeplay game = the base game's victory
+  condition, see `data/core/lualib/silo-script.lua`).
+* **Stockpile**: the factory has one logical inventory holding every item and fluid of the
+  vocabulary (`spec.items`).
+* **Virtual logistics**: items and fluids move between the stockpile and machines without
+  belts, pipes or inserters.  This is the *only* rule of the game that is abstracted away.
+  Everything else is real: entities are really placed and cost real items, recipes take
+  their real time and ingredients, burner machines need real fuel, electric machines need a
+  real, connected and sufficiently supplied electric network, ore patches deplete, research
+  needs real science packs in real labs, the rocket needs its 100 real rocket parts.
+* **Machines**: every placed machine belongs to exactly one *kind* (`spec.kinds`): a machine
+  type dedicated to one recipe (crafters, silo) or one resource (drills, pumpjack), or a
+  utility role (offshore pump, boiler, steam engine, lab).  A machine never changes kind.
+* **No combat by default**: maps are generated without enemies.  `MacroSpec(defence=True)` is
+  the same MDP with enemies in it (section 8).
+
+## 2. Actions
+
+`spec.decode_action(a)` gives `(verb, argument)`.  The **precondition** of every action is
+exactly `MacroCodec.action_mask(raw)`; backends may assume they only ever receive valid
+actions.  After applying the action the game advances by the action's **duration**.
+
+| action | effect at the moment of the action | duration (ticks) |
+|---|---|---|
+| `wait`, `wait_long` | nothing | 600, 3600 |
+| `mine(target)` | `spec.mine_yield[target]` units of the target (iron-ore, copper-ore, coal, stone: 5; wood: 36) are added to the stockpile, the resource is depleted by the same amount, `produced[target]` grows | 600 |
+| `craft(recipe)` | one hand craft is queued exactly like the game's crafting queue: the ingredients leave the stockpile now, missing intermediates are crafted first (`MacroCodec.craft_execute`), the product arrives when the queue reaches it | 30 |
+| `build(kind)` | consumes 1 machine item, plus 1 chest for mining drills (first available of `CHEST_PRIORITY`), plus `pole_need[kind]` electric poles (the first type of `POLE_PRIORITY` of which enough are in stock); `machines[kind] += 1` | 120 |
+| `research(tech)` | the technology becomes the current research | 30 |
+| `launch` | launches the finished rocket; `launched` becomes true | sim: 60; real: until the rocket has left (`on_rocket_launched`), at most 3600 |
+
+Game time is `t = ticks since episode start / 60`.
+
+## 3. Dynamics while time passes
+
+1. **Crafter kinds** run `kind_rate[k]` cycles per machine per second at full speed; a cycle
+   consumes `kind_in[k]` and produces `kind_out[k]`.  They are limited by
+   (a) ingredients available in the stockpile - shared fairly between competing consumers,
+   (b) **output room**: a product only moves to the stockpile while `stock < cap`
+       (`MacroCodec.caps(machines)`: `max(cap_base, 120 s x full-speed consumption)`); above the cap
+       it stays inside the machine, which stalls exactly like a machine with a blocked output.
+       A recipe with several products stalls when *any* product is blocked (oil refineries!),
+   (c) electricity satisfaction (electric machines), (d) fuel (burner machines).
+2. **Mining drills** produce their resource at `kind_rate` while the patch has ore, under the
+   same cap / power / fuel limits.  Pumpjacks produce `10 x yield` crude oil per cycle.
+3. **Water**: each offshore pump delivers 1200 water/s to the stockpile, up to the cap.
+4. **Electricity**: generation capacity is `min(boilers x 1.8 MW, steam engines x 0.9 MW)`
+   and needs at least one offshore pump and fuel.  Boilers burn fuel worth exactly the
+   electric energy generated.  Demand is the draw of working electric machines plus idle
+   drain.  If demand exceeds capacity every electric machine slows down proportionally
+   (`power_sat = capacity / demand`).
+5. **Fuel**: burner drills, stone/steel furnaces and boilers are fed the first fuel of
+   `FUEL_PRIORITY` (coal, solid-fuel, wood) that the stockpile holds.
+6. **Research**: labs consume the science packs of the current research,
+   `labs x lab_speed x (1 + researched laboratory-speed bonuses) / unit_time` units per second
+   at full power, limited by the packs in stock.  When the unit count is reached the
+   technology is done and there is no current research.  **Trigger technologies**
+   (`tech_trigger_item >= 0`) complete by themselves once their prerequisites are done and
+   `produced[item] >= count` (e.g. steam-power: 50 iron plates; oil-processing: any crude oil).
+7. **Rocket**: the silo turns rocket-part ingredients into `rocket_parts`; at
+   `spec.rocket_parts_required` (100) the rocket is ready and the silo stops.
+8. **Hand-crafting queue**: FIFO, one craft at a time at crafting speed 1.
+
+## 4. `RawObs` fields
+
+| field | meaning | real game source |
+|---|---|---|
+| `t` | game seconds since episode start | `game.tick` |
+| `stock[I]` | stockpile | character inventory + fluid table |
+| `produced[I]`, `consumed[I]` | cumulative production / consumption | `force.get_item_production_statistics` / `get_fluid_production_statistics` (plus anything the game does not count itself, e.g. hand-mined resources if needed) |
+| `machines[K]` | machines per kind | executor registry |
+| `working[K]` | of those, how many are in status *working* right now (sim: fractional utilisation) | `entity.status` |
+| `tech_done[T]`, `research_cur`, `research_frac` | technology state | `force.technologies`, `force.current_research`, `force.research_progress` |
+| `queue_len`, `queue_time` | pending non-intermediate hand crafts; seconds of crafting left | `character.crafting_queue` |
+| `power_cap`, `power_demand`, `power_sat` | W, W, 0..1 | electric network statistics of the factory network |
+| `ore[5]` | ore left in the ground per `RESOURCES`, whether a drill can reach it or not; crude-oil: sum of well yields (1.0 = 100 %) | resource entities known to the executor |
+| `spots_free[5]` | free drill slots (shared by burner and electric drills) / wells without a pumpjack | placement planner |
+| `mine_ok[5]` | per `MINE_TARGETS`: something is left to mine by hand | planner |
+| `site_ok[K]` | a valid position exists for the next machine of this kind | planner |
+| `pole_need[K]` | electric poles the next placement of this kind will consume (0 for non-electric kinds) | planner |
+| `rocket_parts`, `rocket_ready`, `launched` | silo progress / rocket waiting / victory | silo entity, `on_rocket_launched` |
+
+## 5. Episodes
+
+Start: stockpile = `START_ITEMS` (freeplay's `created_items` without the combat gear), no
+technology, nothing built.  An episode terminates when `launched`; `MacroVecEnv` truncates it
+after `EnvConfig.max_game_seconds` / `max_steps`.
+
+## 6. Ore, drill slots and what the simulator randomises
+
+A patch does not hand its ore to whoever mines it: a drill mines the ore under its own
+*slot*, and a resource offers a finite number of slots (burner and electric drills share them).
+
+* **Real game** (`docs/EXECUTOR.md`): slots lie on the planner's block grid; an electric drill
+  (5x5 mining area) reaches its whole slot, a burner drill (2x2) a third of it - the executor
+  gathers the rest of the slot's ore under an exhausted burner drill, moves a drill whose slot
+  is empty to the next free slot (an electric one only to a slot the pole network already
+  supplies) and hands it back to the stockpile when there is none, so `machines[kind]` can
+  decrease.  The ore survey covers 384 tiles around the spawn and widens (640, 1024) while a
+  resource offers too little.
+* **Simulator** (`docs/SIM.md`): per episode it samples, for every solid resource, the number of
+  slots and the ore per slot; a drill takes a slot and adds `slot_ore` (electric) or
+  `burner_share x slot_ore` (burner) to the *reach* of its kind; a kind mines only its own
+  reach and stands idle when that is used up, even while `ore[r]` (everything left in the
+  ground, stranded ore included) is large.  This is deliberately stricter than the executor:
+  drills do not move on by themselves.
+* The simulator also samples the number of oil wells and their yield, the wood within reach,
+  and the pole-line length to each resource.  In the simulator `pole_need` is 1 for every
+  electric kind built in the district and, for electric drills / pumpjacks, the pole-line
+  length of that resource for the first one and 1 afterwards.  In the game the planner's
+  lattice makes most district builds cost 0 or 1 pole, the first lab up to 3 and the first
+  pumpjack 40-75; steam engines never *require* poles but are wired up from the stockpile as
+  soon as it holds the poles (a few, once).
+* `produced` contains what the game's production statistics do not count for a character
+  without a player: hand-crafted products, hand-mined items and the offshore pump's water are
+  added by the executor, which also completes trigger technologies for hand crafts.
+
+The ranges of the randomisation are measured on real maps (`scripts/slot_survey.py`,
+`scripts/map_survey.py`, `docs/MAP_SURVEY.md`).
+
+## 7. Known, accepted simulator-vs-game differences
+
+* The simulator is a fluid-flow model (fractional crafts, shared stockpile, sub-stepped);
+  the game crafts whole items in individual machines with small internal buffers.
+* Reach is pooled per miner kind in the simulator (a new drill "revives" its kind, every slot
+  holds the same amount); in the game slots differ (2k-40k ore) and drills move on.
+* Oil-well yield decays slowly in the game; the simulator uses a constant yield.
+* Steam engines count as soon as they are built in the simulator; in the game they need a
+  supplied tile (see section 6).
+* The simulator delivers hand-crafted products at the end of the queue entry; the game also
+  returns surplus intermediates then, but counts intermediate crafts in its statistics.
+
+## 8. The defence extension: `MacroSpec(defence=True)`
+
+The peaceful spec is unchanged by it (fingerprint `55897a13be6c`); the defence spec is a
+superset with its own fingerprint (`b6eec2a0d3cf`): 69 items, 134 kinds, 61 technologies, 243
+actions, observation 952 + mask 243.  Policies are not interchangeable between the two.
+
+* **Items**: `firearm-magazine`, `piercing-rounds-magazine`, `repair-pack`, `gun-turret`,
+  `flamethrower-turret`, `stone-wall`, `grenade`, `military-science-pack` (the last three are
+  ingredients of the military science chain; walls cannot be placed).
+* **Technologies**: `gun-turret`, `military`, `military-2`, `repair-pack`, `stone-wall`,
+  `military-science-pack`, `physical-projectile-damage-1..3`, `weapon-shooting-speed-1..3`,
+  `flamethrower`, `refined-flammables-1`.  The damage and speed upgrades act on the turrets as
+  in the game (`tech_bullet_damage`, `tech_gun_turret_damage`, `tech_bullet_speed`,
+  `tech_flame_turret_damage`).
+* **Kinds**: assembling-machine kinds for the new recipes, and two kinds with role `turret`:
+  `gun-turret` and `flamethrower-turret`.  `BUILD(gun-turret)` names no place, like every
+  BUILD: the executor decides where the turret protects most (docs/EXECUTOR.md §11.5).
+* **Dynamics**.  Machines emit pollution; nests absorb it, evolve and send attack groups;
+  buildings are damaged and destroyed.  A destroyed machine leaves `machines[kind]`, its slot
+  is free again, what it held is lost.  Turrets fire while they have ammunition: the executor
+  keeps ten magazines of the best type in stock (`AMMO_PRIORITY`: piercing rounds, then
+  firearm magazines) in every gun turret and a turret fluid (`TURRET_FLUID_PRIORITY`: light,
+  heavy, crude oil) in every flamethrower turret; magazines inside a turret are not part of
+  `stock`.  While `REPAIR_ITEM` (repair packs) is in stock, damaged buildings are repaired.
+  The agent's character - the stockpile and the hands - cannot be hurt.  A BUILD whose site
+  enemies stand on goes to another site; if there is none, nothing happens (the one case in
+  which a mask-valid action is not carried out).
+* **`RawObs`**: `evolution` (the enemy force's evolution factor, 0..1), `kills` (enemy units
+  killed so far), `losses` (machines lost so far; a drill and its chest count once, poles do
+  not count).  The codec adds four threat features to the observation: evolution, kill and
+  loss rates, and the total losses.
+* **Reward**: `machine_lost` (0.1) per machine lost.  Optional `decision` cost per decision
+  (default 0; see docs/PPO.md).
+* **Real game**: `RealConfig(enemies=True)` - the map generator's default enemy bases,
+  pollution, evolution and expansion on.  **Simulator**: `SimConfig.enemies` (default on for
+  the defence spec; docs/SIM.md §12).
+
+Differences found during calibration are recorded in `docs/SIM.md` (section 7 and 12) and
+`docs/EXECUTOR.md` (sections 6, 7 and 11).

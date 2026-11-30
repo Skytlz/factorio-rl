@@ -1,0 +1,303 @@
+"""Train / resume / evaluate the strategist-level PPO policy.
+
+    python -m factorio_rl.train_macro --backend sim --num-envs 4096 --total-steps 5e7 --run-name sim_v1
+    python -m factorio_rl.train_macro --resume runs/sim_v1 --total-steps 1e8          # continue a run
+    python -m factorio_rl.train_macro --resume runs/sim_v1 --eval-only --eval-episodes 256
+
+Backends: ``sim`` (the surrogate simulator ``factorio_rl.sim.factory_sim.FactorySim`` wrapped
+in ``MacroVecEnv``) and the toy environments of ``factorio_rl.agent.toy_envs``
+(``toy-techtree``, ``toy-sometimes``, ``toy-rate``, ``dummy``) for testing the algorithm.
+Every field of :class:`factorio_rl.agent.PPOConfig` is a command-line option
+(``--rollout-len``, ``--gamma``, ``--no-duration-discount``, ...); see ``docs/PPO.md``.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import dataclasses
+import inspect
+import json
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+from . import paths
+from .agent import PPO, Policy, PPOConfig, evaluate, summarize_episodes
+
+TOY_BACKENDS = ("toy-techtree", "toy-sometimes", "toy-rate", "dummy")
+
+
+# ---------------------------------------------------------------------------- arguments
+def _int(s: str) -> int:
+    return int(float(s))  # accepts 5e6
+
+
+def _kv(pairs: list[str] | None) -> dict:
+    """['a=1', 'b=None', 'c=x'] -> {'a': 1, 'b': None, 'c': 'x'} (values parsed as Python literals)."""
+    out = {}
+    for p in pairs or []:
+        if "=" not in p:
+            raise SystemExit(f"expected key=value, got {p!r}")
+        k, v = p.split("=", 1)
+        try:
+            out[k.strip().replace("-", "_")] = ast.literal_eval(v)
+        except (ValueError, SyntaxError):
+            out[k.strip().replace("-", "_")] = {"true": True, "false": False, "none": None}.get(v.lower(), v)
+    return out
+
+
+def build_parser() -> argparse.ArgumentParser:
+    S = argparse.SUPPRESS  # options that were not given stay absent, so a resumed run keeps its settings
+    p = argparse.ArgumentParser(prog="python -m factorio_rl.train_macro", description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    g = p.add_argument_group("run")
+    g.add_argument("--backend", choices=("sim",) + TOY_BACKENDS, default=S, help="environment backend (default: sim)")
+    g.add_argument("--num-envs", type=_int, default=S, help="parallel environments (default: 4096)")
+    g.add_argument("--device", default=S, help="torch device of env and model (default: cuda if available)")
+    g.add_argument("--run-name", default=None, help="directory under --runs-dir (default: <backend>_<time>, or the resumed run)")
+    g.add_argument("--runs-dir", default=str(paths.RUNS_DIR), help="parent directory of all runs")
+    g.add_argument("--resume", default=None, help="checkpoint file or run directory (uses ckpt_latest.pt) to continue from")
+    g.add_argument("--eval-only", action="store_true", help="evaluate the --resume checkpoint, do not train")
+    g.add_argument("--eval-episodes", type=_int, default=64, help="episodes for --eval-only / the final evaluation")
+    g.add_argument("--eval-envs", type=_int, default=0, help="envs of the evaluation env (default: min(num_envs, eval_episodes))")
+    g.add_argument("--eval-interval", type=_int, default=0, help="evaluate every N updates during training (0 = never)")
+    g.add_argument("--eval-mode", choices=("deterministic", "stochastic", "both"), default="both",
+                   help="evaluate with the arg-max action, with sampled actions, or both")
+    g.add_argument("--final-eval", action="store_true", help="evaluate once when training ends")
+    g.add_argument("--no-tensorboard", action="store_true")
+    g.add_argument("--threads", type=int, default=0, help="torch CPU threads (0 = leave the default)")
+    g = p.add_argument_group("environment")
+    g.add_argument("--max-game-hours", type=float, default=S, help="truncate episodes after this much game time (EnvConfig default)")
+    g.add_argument("--max-steps", type=_int, default=S, help="truncate episodes after this many decisions (EnvConfig default)")
+    g.add_argument("--stall-minutes", type=float, default=S, help="truncate episodes without progress for this long (off by default)")
+    g.add_argument("--defence", action=argparse.BooleanOptionalAction, default=S,
+                   help="train the defence MDP (MacroSpec(defence=True): turrets, ammunition, enemies in the simulator)")
+    g.add_argument("--env-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="further EnvConfig fields, e.g. mask_in_obs=False")
+    g.add_argument("--sim-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="fields of the simulator's config dataclass")
+    g.add_argument("--reward-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="fields of RewardConfig, e.g. decision=0.002")
+    g = p.add_argument_group("PPO hyper-parameters (defaults: PPOConfig, or the resumed run's values)")
+    defaults = PPOConfig()
+    for f in dataclasses.fields(PPOConfig):
+        name, d = "--" + f.name.replace("_", "-"), getattr(defaults, f.name)
+        if isinstance(d, bool):
+            g.add_argument(name, action=argparse.BooleanOptionalAction, default=S, help=f"(default: {d})")
+        else:
+            g.add_argument(name, type=_int if isinstance(d, int) else type(d), default=S, help=f"(default: {d})")
+    return p
+
+
+# ---------------------------------------------------------------------------- environments
+def _dataclass_from(cls, values: dict, what: str):
+    names = {f.name for f in dataclasses.fields(cls)}
+    unknown = sorted(set(values) - names)
+    if unknown:
+        raise SystemExit(f"unknown {what} field(s) {unknown}; available: {sorted(names)}")
+    return cls(**values)
+
+
+def build_env(settings: dict, num_envs: int, device: torch.device, seed: int, *, evaluation: bool = False):
+    """Create the vector env described by ``settings`` (the resolved run settings)."""
+    backend = settings["backend"]
+    if backend in TOY_BACKENDS:
+        from .agent import toy_envs
+
+        cls = {"toy-techtree": toy_envs.TechTreeEnv, "toy-sometimes": toy_envs.SometimesValidEnv,
+               "toy-rate": toy_envs.RateEnv, "dummy": toy_envs.DummyVecEnv}[backend]
+        kw = dict(settings.get("env_cfg") or {})
+        if "max_steps" in settings and "max_steps" in inspect.signature(cls.__init__).parameters:
+            kw["max_steps"] = settings["max_steps"]
+        return cls(num_envs, device, seed, **kw)
+
+    from .envs.macro_vec import EnvConfig, MacroVecEnv
+    from .spec import MacroCodec, MacroSpec
+
+    try:
+        from .sim import factory_sim
+    except ImportError as e:
+        raise SystemExit(f"--backend sim needs factorio_rl/sim/factory_sim.py, which cannot be imported: {e}") from e
+    env_kw = dict(settings.get("env_cfg") or {})
+    if "max_game_hours" in settings:
+        env_kw["max_game_seconds"] = float(settings["max_game_hours"]) * 3600.0
+    if "max_steps" in settings:
+        env_kw["max_steps"] = int(settings["max_steps"])
+    if settings.get("stall_minutes"):
+        env_kw["stall_seconds"] = float(settings["stall_minutes"]) * 60.0
+    if evaluation and "stall_seconds" in {f.name for f in dataclasses.fields(EnvConfig)}:
+        env_kw["stall_seconds"] = None  # evaluation episodes always run to the goal or the time limit
+    env_cfg = _dataclass_from(EnvConfig, env_kw, "EnvConfig")
+    sim_cfg = None
+    sim_kw = dict(settings.get("sim_cfg") or {})
+    if sim_kw:
+        ann = inspect.signature(factory_sim.FactorySim.__init__).parameters.get("cfg")
+        cfg_cls = next((c for c in vars(factory_sim).values() if dataclasses.is_dataclass(c) and isinstance(c, type)
+                        and (ann is None or c.__name__ in str(ann.annotation))), None)
+        if cfg_cls is None:
+            raise SystemExit("--sim-cfg given, but factory_sim defines no config dataclass")
+        sim_cfg = _dataclass_from(cfg_cls, sim_kw, cfg_cls.__name__)
+    spec = MacroSpec(defence=bool(settings.get("defence", False)))
+    reward_kw = dict(settings.get("reward_cfg") or {})
+    if evaluation:
+        reward_kw.pop("decision", None)  # evaluation returns stay comparable between runs: the documented reward
+    from .spec import RewardConfig
+
+    codec = MacroCodec(spec, device, _dataclass_from(RewardConfig, reward_kw, "RewardConfig") if reward_kw else None)
+    sim = factory_sim.FactorySim(spec, num_envs, device, sim_cfg, seed)
+    return MacroVecEnv(sim, codec, env_cfg)
+
+
+def macro_action_groups(env) -> dict[str, tuple[int, int]] | None:
+    spec = getattr(env, "spec", None)
+    if spec is None or not hasattr(spec, "build_slice"):
+        return None
+    sl = lambda s: (s.start, s.stop)
+    return {"wait": (0, 2), "mine": sl(spec.mine_slice), "craft": sl(spec.craft_slice), "build": sl(spec.build_slice),
+            "research": sl(spec.research_slice), "launch": (spec.A_LAUNCH, spec.A_LAUNCH + 1)}
+
+
+def macro_live_stats(trainer: PPO) -> dict[str, float]:
+    """State of the episodes that are currently running (useful while episodes are too long to finish often)."""
+    raw = getattr(trainer.env, "raw", None)
+    if raw is None or not hasattr(raw, "tech_done"):
+        return {}
+    techs = raw.tech_done.sum(-1).float()
+    return {"live/techs_mean": float(techs.mean()), "live/techs_max": float(techs.max()),
+            "live/machines_mean": float(raw.machines.sum(-1).float().mean()),
+            "live/rocket_parts_max": float(raw.rocket_parts.max()), "live/game_hours_mean": float(raw.t.mean()) / 3600.0}
+
+
+# ---------------------------------------------------------------------------- main
+def _resolve_checkpoint(path: str) -> Path:
+    p = Path(path)
+    if p.is_dir():
+        p = p / "ckpt_latest.pt"
+    if not p.exists():
+        raise SystemExit(f"checkpoint not found: {p}")
+    return p
+
+
+def run_evaluation(env, policy, episodes: int, mode: str, tag: str = "eval") -> dict[str, dict]:
+    """Evaluate in the requested mode(s) -> {"deterministic" | "stochastic": {"summary": ..., "episodes": [...]}}."""
+    out = {}
+    for m in ("deterministic", "stochastic") if mode == "both" else (mode,):
+        t0 = time.perf_counter()
+        eps = evaluate(env, policy, episodes, deterministic=(m == "deterministic"))
+        s = summarize_episodes(eps)
+        s["episodes"] = len(eps)
+        s["seconds"] = time.perf_counter() - t0
+        print(f"{tag} [{m}]: " + " ".join(f"{k}={v:.4g}" for k, v in s.items()), flush=True)
+        out[m] = {"summary": s, "episodes": eps}
+    return out
+
+
+def main(argv: list[str] | None = None) -> dict:
+    """Entry point; returns a summary dict (also usable from Python: ``main(["--backend", "toy-techtree", ...])``)."""
+    given = vars(build_parser().parse_args(argv))
+    ppo_fields = {f.name for f in dataclasses.fields(PPOConfig)}
+    run_keys = ("backend", "num_envs", "max_game_hours", "max_steps", "stall_minutes", "defence")
+
+    ckpt_path, saved = None, {}
+    if given["resume"]:
+        ckpt_path = _resolve_checkpoint(given["resume"])
+        saved_file = ckpt_path.parent / "run.json"
+        if saved_file.exists():
+            saved = json.loads(saved_file.read_text())
+    elif given["eval_only"]:
+        raise SystemExit("--eval-only needs --resume <checkpoint or run directory>")
+
+    # settings: built-in defaults < settings of the resumed run < options given on the command line
+    settings: dict = {"backend": "sim", "num_envs": 4096}
+    settings.update({k: v for k, v in saved.get("settings", {}).items()})
+    settings.update({k: given[k] for k in run_keys if k in given})
+    for k in ("env_cfg", "sim_cfg", "reward_cfg"):
+        if k in given:
+            settings[k] = {**(settings.get(k) or {}), **_kv(given[k])}
+    cfg_dict = dataclasses.asdict(PPOConfig())
+    cfg_dict.update(saved.get("ppo", {}))
+    if ckpt_path is not None and not saved:
+        cfg_dict.update(torch.load(ckpt_path, map_location="cpu", weights_only=True)["config"])
+    cfg_dict.update({k: v for k, v in given.items() if k in ppo_fields})
+    cfg = PPOConfig.from_dict(cfg_dict)
+
+    device = torch.device(given.get("device") or saved.get("device") or ("cuda" if torch.cuda.is_available() else "cpu"))
+    if given["threads"] > 0:
+        torch.set_num_threads(given["threads"])
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")  # TF32 matmuls: faster, accurate enough for PPO
+
+    # ---- evaluation only
+    if given["eval_only"]:
+        n_eval = given["eval_episodes"]
+        env = build_env(settings, given["eval_envs"] or min(settings["num_envs"], n_eval), device, cfg.seed + 10_000, evaluation=True)
+        policy = Policy.load(ckpt_path, device, spec=getattr(env, "spec", None), seed=cfg.seed)
+        results = run_evaluation(env, policy, n_eval, given["eval_mode"], tag=f"eval {ckpt_path}")
+        out = {"checkpoint": str(ckpt_path), "global_step": policy.meta.get("global_step"), **results}
+        (ckpt_path.parent / "eval.json").write_text(json.dumps(out, indent=1))
+        env.close()
+        return {"eval": {m: r["summary"] for m, r in results.items()}, "episodes": {m: r["episodes"] for m, r in results.items()}}
+
+    # ---- training
+    if given["run_name"]:
+        run_dir = Path(given["runs_dir"]) / given["run_name"]
+    elif ckpt_path is not None:
+        run_dir = ckpt_path.parent
+    else:
+        run_dir = Path(given["runs_dir"]) / f"{settings['backend']}_{time.strftime('%Y%m%d_%H%M%S')}"
+    env = build_env(settings, settings["num_envs"], device, cfg.seed)
+    trainer = PPO(env, cfg, run_dir=run_dir, action_groups=macro_action_groups(env), stats_hook=macro_live_stats,
+                  tensorboard=not given["no_tensorboard"])
+    if ckpt_path is not None:
+        trainer.load(ckpt_path)
+        print(f"resumed {ckpt_path} at step {trainer.global_step} (update {trainer.update_idx})", flush=True)
+        if trainer.global_step >= cfg.total_steps:
+            print(f"nothing to do: --total-steps {cfg.total_steps} is not beyond the checkpoint's {trainer.global_step} steps", flush=True)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "run.json").write_text(json.dumps(
+        {"settings": settings, "ppo": dataclasses.asdict(cfg), "device": str(device), "argv": list(sys.argv if argv is None else argv)},
+        indent=1, sort_keys=True))
+    info = trainer.describe()
+    print(f"run {run_dir} | env {info['env']} x{info['num_envs']} obs {info['obs_dim']} actions {info['n_actions']} "
+          f"device {device} | params {info['parameters']:,} | batch {trainer.buffer.size:,} "
+          f"(buffer {trainer.buffer.nbytes() / 2 ** 20:.0f} MiB) | spec {info['spec_fingerprint']}", flush=True)
+
+    eval_env, eval_log = None, []
+
+    def run_eval(tag: str) -> dict:
+        nonlocal eval_env
+        n_eval = given["eval_episodes"]
+        if eval_env is None:
+            eval_env = build_env(settings, given["eval_envs"] or min(settings["num_envs"], n_eval), device,
+                                 cfg.seed + 10_000, evaluation=True)
+        results = run_evaluation(eval_env, trainer.policy, n_eval, given["eval_mode"], tag=tag)
+        entry = {"steps": trainer.global_step, "update": trainer.update_idx, **{m: r["summary"] for m, r in results.items()}}
+        eval_log.append(entry)
+        for m, r in results.items():
+            trainer.logger.scalars(trainer.global_step, {f"eval_{m}/{k}": v for k, v in r["summary"].items()})
+        (run_dir / "eval_log.json").write_text(json.dumps(eval_log, indent=1))
+        return entry
+
+    def callback(tr: PPO, row: dict):
+        if given["eval_interval"] > 0 and tr.update_idx % given["eval_interval"] == 0:
+            run_eval(f"eval @ {tr.global_step}")
+
+    t0 = time.perf_counter()
+    try:
+        row = trainer.learn(callback=callback)
+    except KeyboardInterrupt:
+        print("interrupted: saving checkpoint", flush=True)
+        trainer.save(run_dir / "ckpt_latest.pt")
+        row = trainer.history[-1] if trainer.history else {}
+    result = {"run_dir": str(run_dir), "global_step": trainer.global_step, "updates": trainer.update_idx,
+              "train_seconds": time.perf_counter() - t0, "last": row, "checkpoint": str(run_dir / "ckpt_latest.pt")}
+    if given["final_eval"]:
+        result["eval"] = run_eval("final eval")
+    trainer.close()
+    env.close()
+    if eval_env is not None:
+        eval_env.close()
+    return result
+
+
+if __name__ == "__main__":
+    main()

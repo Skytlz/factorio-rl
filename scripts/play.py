@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Play one macro-level episode with a policy on either backend and record its trace.
+
+    # scripted strategist in the simulator
+    .venv/bin/python scripts/play.py --backend sim --policy scripted
+    # a trained checkpoint (sampled, as trained) in the REAL game, with a picture of the factory
+    .venv/bin/python scripts/play.py --backend real --policy ckpt:runs/x/ckpt_latest.pt --render
+    # random valid actions (baseline)
+    .venv/bin/python scripts/play.py --backend sim --policy random --max-hours 2
+
+Writes runs/play/<name>.jsonl (the trace; see factorio_rl/trace.py), prints the milestone
+timeline and the reward decomposition.
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv  # noqa: E402
+from factorio_rl.spec import MacroCodec, MacroSpec  # noqa: E402
+from factorio_rl.trace import record_episode  # noqa: E402
+
+
+def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Namespace):
+    if kind == "sim":
+        from factorio_rl.sim.factory_sim import FactorySim
+
+        return FactorySim(spec, 1, codec.device, None, seed=a.seed)
+    if kind == "real":
+        from factorio_rl.envs.real_backend import RealBackend, RealConfig
+
+        executor = {"disable_pollution": not a.enemies}
+        if a.ore_radius:
+            executor["ore_radius"] = a.ore_radius
+        return RealBackend(spec, 1, instance_ids=[a.instance], seed=a.seed,
+                           cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor))
+    raise ValueError(kind)
+
+
+def make_policy(name: str, spec: MacroSpec, env: MacroVecEnv, a: argparse.Namespace):
+    """-> callable(raw, mask, obs) -> actions [B]"""
+    if name == "random":
+        g = torch.Generator(device=env.device).manual_seed(a.seed)
+        return lambda raw, mask, obs: torch.multinomial(mask.float(), 1, generator=g)[:, 0]
+    if name == "scripted":
+        from factorio_rl.baselines.scripted import ScriptedStrategist
+
+        strat = ScriptedStrategist(spec)
+        return lambda raw, mask, obs: strat.act(raw, mask)
+    if name.startswith("ckpt:"):
+        from factorio_rl.agent.model import Policy
+
+        pol = Policy.load(name[5:], device=env.device, spec=spec, seed=a.seed)
+        # Trained policies are stochastic and must be sampled: the arg-max of the same network
+        # gets stuck repeating a quick no-op-like action (measured: 2/256 launches vs 237/256).
+        return lambda raw, mask, obs: pol.act(obs, mask, deterministic=a.greedy)
+    raise ValueError(f"unknown policy {name!r} (random | scripted | ckpt:<path>)")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--backend", choices=("sim", "real"), default="sim")
+    ap.add_argument("--policy", default="scripted")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--instance", type=int, default=1, help="Factorio instance id for the real backend")
+    ap.add_argument("--max-hours", type=float, default=12.0, help="game-time limit")
+    ap.add_argument("--max-steps", type=int, default=20000)
+    ap.add_argument("--greedy", action="store_true", help="arg-max instead of sampling a checkpoint policy (not recommended)")
+    ap.add_argument("--sample", action="store_true", help=argparse.SUPPRESS)  # kept for compatibility: sampling is the default
+    ap.add_argument("--name", default=None)
+    ap.add_argument("--ore-radius", type=int, default=0, help="real backend: override the executor's ore survey radius (0: its default, which widens by itself)")
+    ap.add_argument("--defence", action="store_true", help="use the defence MDP, MacroSpec(defence=True) (needed for policies trained with --defence)")
+    ap.add_argument("--enemies", action="store_true", help="real backend: generate the map with biters and leave pollution on")
+    ap.add_argument("--render", action="store_true", help="real backend: save a picture of the final factory")
+    ap.add_argument("--render-radius", type=int, default=600)
+    ap.add_argument("--quiet", action="store_true")
+    a = ap.parse_args()
+
+    spec = MacroSpec(defence=a.defence)
+    device = "cpu"
+    codec = MacroCodec(spec, device)
+    backend = make_backend(a.backend, spec, codec, a)
+    env = MacroVecEnv(backend, codec, EnvConfig(max_game_seconds=a.max_hours * 3600.0, max_steps=a.max_steps))
+    policy = make_policy(a.policy, spec, env, a)
+    name = a.name or f"{a.backend}_{a.policy.split(':')[0]}_s{a.seed}"
+    out = Path("runs/play") / f"{name}.jsonl"
+
+    t0 = time.time()
+    last = [t0]
+    ground: dict = {}
+
+    def ground_ore(mark: bool = False) -> dict:
+        """Ore really lying in the ground (the game's own resource entities) - an executor-independent
+        number for scripts/audit_trace.py.
+
+        Counted over the chunks that existed at the first call (``mark``): with pollution on, the
+        cloud and the biters make the game generate new chunks during the episode, and ore patches in
+        those would otherwise show up as ore that "appeared"."""
+        import json as _json
+
+        code = 'local s = game.surfaces.nauvis '
+        if mark:
+            code += ('__rl_audit_chunks = {} for c in s.get_chunks() do if s.is_chunk_generated(c) then '
+                     '__rl_audit_chunks[#__rl_audit_chunks + 1] = {c.x, c.y} end end ')
+        code += ('local out = {["iron-ore"] = 0, ["copper-ore"] = 0, coal = 0, stone = 0} '
+                 'for _, c in ipairs(__rl_audit_chunks) do local x, y = c[1] * 32, c[2] * 32 '
+                 'for _, e in ipairs(s.find_entities_filtered{area = {{x, y}, {x + 32, y + 32}}, type = "resource"}) do '
+                 'local p = e.position if out[e.name] and p.x >= x and p.x < x + 32 and p.y >= y and p.y < y + 32 then '
+                 'out[e.name] = out[e.name] + e.amount end end end '
+                 'out.chunks = #__rl_audit_chunks local n = 0 for c in s.get_chunks() do if s.is_chunk_generated(c) then n = n + 1 end end '
+                 'out.chunks_now = n rcon.print(helpers.table_to_json(out))')
+        return _json.loads(backend.instances[0].lua(code, timeout=300))
+
+    def on_step(i: int, step: dict) -> None:
+        if a.quiet:
+            return
+        now = time.time()
+        if now - last[0] > 20 or step["after"].get("launched"):
+            last[0] = now
+            s = step["after"]
+            print(f"  step {i:5d}  game {s['t'] / 3600:5.2f} h  techs {len(s['techs']):2d}  machines {int(sum(s['machines'].values())):4d}  "
+                  f"power {s['power_demand_mw']:.1f}/{s['power_cap_mw']:.1f} MW  parts {s['rocket_parts']:.0f}  "
+                  f"[{step['action']}]  ({now - t0:.0f}s wall)", flush=True)
+
+    try:
+        if a.backend == "real":
+            def at_end(ids, episodes, _prev=None) -> None:
+                ground["end"] = ground_ore()
+
+            env.on_episode_end = at_end
+        if a.backend == "real" and a.render:
+            # render the factory when the episode ends, before the backend resets the server
+            from factorio_rl.render import dump_world, render_world
+
+            def render(ids, episodes) -> None:
+                ground["end"] = ground_ore()
+                inst = backend.instances[0]
+                path = render_world(dump_world(inst, radius=a.render_radius), out.with_suffix(".png"))
+                print(f"factory picture: {path}")
+
+            env.on_episode_end = render
+        if a.backend == "real":
+            inner_policy = policy
+
+            def policy(raw, mask, obs, _inner=inner_policy):  # first decision: the map is fresh
+                if "start" not in ground:
+                    ground["start"] = ground_ore(mark=True)
+                return _inner(raw, mask, obs)
+
+        tr = record_episode(env, policy, backend_name=a.backend, max_steps=a.max_steps,
+                            meta={"policy": a.policy, "seed": a.seed, "max_hours": a.max_hours}, on_step=on_step)
+        if ground:
+            tr.meta["ground_ore"] = ground
+        tr.save(out)
+    finally:
+        env.close()
+
+    print(f"\n=== {a.policy} on {a.backend} (seed {a.seed}) ===")
+    print(tr.timeline())
+    ep = tr.episode or {}
+    end = tr.steps[-1]["after"]
+    print(f"\nresult: launched={end['launched']}  game time {end['t'] / 3600:.2f} h  decisions {len(tr.steps)}  "
+          f"techs {len(end['techs'])}/{spec.n_techs}  return {tr.total_reward():.1f}  wall {time.time() - t0:.0f}s")
+    print("reward terms:", {k: round(v, 2) for k, v in sorted(tr.reward_terms().items(), key=lambda kv: -abs(kv[1]))})
+    if ep:
+        print("episode summary:", ep)
+    print(f"trace: {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,9 @@
+{
+  "name": "factorio_rl_bridge",
+  "version": "0.1.0",
+  "title": "Factorio RL Bridge",
+  "author": "factorio_rl",
+  "description": "RCON bridge that exposes observations and actions of a reinforcement-learning agent through the Lua API. Not a gameplay mod: it adds no prototypes.",
+  "factorio_version": "2.1",
+  "dependencies": ["base >= 2.1.0"]
+}

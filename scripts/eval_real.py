@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Evaluate a policy on several REAL maps (one headless Factorio server per episode, in parallel).
+
+    .venv/bin/python scripts/eval_real.py --policy ckpt:runs/sim_slots_v1/ckpt_latest.pt --seeds 100 200 300 400 \
+        --parallel 4 --tag slots_v1
+    .venv/bin/python scripts/eval_real.py --policy scripted --first-seed 1000 --n 8 --parallel 4 --tag scripted
+
+Every episode is one `scripts/play.py --backend real` process (trace, log and picture under
+runs/play/); this script only schedules them and tabulates the outcomes into
+runs/eval_real_<tag>.json.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from factorio_rl.trace import Trace  # noqa: E402
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--policy", required=True)
+    ap.add_argument("--seeds", type=int, nargs="*", default=None)
+    ap.add_argument("--first-seed", type=int, default=1000)
+    ap.add_argument("--n", type=int, default=8)
+    ap.add_argument("--parallel", type=int, default=4)
+    ap.add_argument("--instance-base", type=int, default=1)
+    ap.add_argument("--max-hours", type=float, default=14.0)
+    ap.add_argument("--max-steps", type=int, default=9000)
+    ap.add_argument("--tag", default="eval")
+    ap.add_argument("--enemies", action="store_true")
+    ap.add_argument("--defence", action="store_true", help="the defence MDP (policies trained with --defence)")
+    ap.add_argument("--no-render", action="store_true")
+    a = ap.parse_args()
+
+    seeds = a.seeds if a.seeds else [a.first_seed + 2 * i for i in range(a.n)]  # seeds 2n and 2n+1 are the same map
+    py = str(ROOT / ".venv" / "bin" / "python")
+    pending = list(seeds)
+    running: dict[int, tuple[subprocess.Popen, int, float]] = {}
+    free = list(range(a.instance_base, a.instance_base + a.parallel))
+    walls: dict[int, float] = {}
+    t0 = time.time()
+    while pending or running:
+        while pending and free:
+            seed, inst = pending.pop(0), free.pop(0)
+            name = f"real_{a.tag}_s{seed}"
+            cmd = [py, str(ROOT / "scripts" / "play.py"), "--backend", "real", "--policy", a.policy, "--instance", str(inst),
+                   "--seed", str(seed), "--max-hours", str(a.max_hours), "--max-steps", str(a.max_steps), "--quiet", "--name", name]
+            if not a.no_render:
+                cmd.append("--render")
+            if a.enemies:
+                cmd.append("--enemies")
+            if a.defence:
+                cmd.append("--defence")
+            log = open(ROOT / "runs" / "play" / f"{name}.log", "w")
+            running[seed] = (subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT), inst, time.time())
+        time.sleep(1.0)
+        for seed, (proc, inst, started) in list(running.items()):
+            if proc.poll() is not None:
+                walls[seed] = time.time() - started
+                free.append(inst)
+                del running[seed]
+                print(f"  seed {seed} finished ({walls[seed]:.0f}s, exit {proc.returncode}); {len(pending)} pending, {len(running)} running", flush=True)
+
+    rows = []
+    for seed in seeds:
+        path = ROOT / "runs" / "play" / f"real_{a.tag}_s{seed}.jsonl"
+        if not path.exists():
+            rows.append({"seed": seed, "error": "no trace (see the .log)"})
+            continue
+        tr = Trace.load(path)
+        end = tr.steps[-1]["after"]
+        last_full = tr.steps[-2]["after"] if len(tr.steps) > 1 else end
+        rows.append({
+            "seed": seed, "launched": bool(end["launched"]), "game_hours": end["t"] / 3600.0, "decisions": len(tr.steps),
+            "techs": len(end["techs"]), "rocket_parts": end["rocket_parts"], "return": tr.total_reward(),
+            "machines": int(sum(last_full["machines"].values())), "invalid": sum(1 for s in tr.steps if not s["valid"]),
+            "iron_ore_mined": last_full["produced"].get("iron-ore", 0.0), "wall_s": walls.get(seed),
+            "start_slots": tr.start.get("spots_free"),
+            # with enemies: what the defence cost and what it held
+            "evolution": last_full.get("evolution", 0.0), "kills": last_full.get("kills", 0.0), "losses": last_full.get("losses", 0.0),
+            "turrets": int(sum(n for k, n in last_full["machines"].items() if k in ("gun-turret", "flamethrower-turret"))),
+            "magazines": last_full["produced"].get("firearm-magazine", 0.0) + last_full["produced"].get("piercing-rounds-magazine", 0.0),
+        })
+    out = ROOT / "runs" / f"eval_real_{a.tag}.json"
+    out.write_text(json.dumps({"policy": a.policy, "enemies": a.enemies, "max_hours": a.max_hours, "max_steps": a.max_steps, "episodes": rows}, indent=1))
+
+    print(f"\n{a.policy} on {len(seeds)} real maps  ({time.time() - t0:.0f}s wall, {a.parallel} servers in parallel)")
+    war = "  evol  kills  lost turrets" if a.enemies else ""
+    print(f"{'seed':>6s} {'launched':>9s} {'game h':>7s} {'decisions':>10s} {'techs':>6s} {'parts':>6s} {'machines':>9s} {'return':>8s} {'wall s':>7s}{war}")
+    for r in rows:
+        if "error" in r:
+            print(f"{r['seed']:6d}  {r['error']}")
+            continue
+        print(f"{r['seed']:6d} {str(r['launched']):>9s} {r['game_hours']:7.2f} {r['decisions']:10d} {r['techs']:6d} {r['rocket_parts']:6.0f} "
+              f"{r['machines']:9d} {r['return']:8.1f} {r['wall_s'] or 0:7.0f}"
+              + (f"  {r['evolution']:.2f} {r['kills']:6.0f} {r['losses']:5.0f} {r['turrets']:7d}" if a.enemies else ""))
+    ok = [r for r in rows if r.get("launched")]
+    print(f"\nlaunched {len(ok)}/{len(rows)}" + (f"; game hours of the launches: median {statistics.median(r['game_hours'] for r in ok):.2f}, "
+          f"min {min(r['game_hours'] for r in ok):.2f}, max {max(r['game_hours'] for r in ok):.2f}" if ok else ""))
+    print(f"summary: {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
