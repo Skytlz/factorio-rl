@@ -85,6 +85,44 @@ hand-crafting planner equals the game's crafting queue).
 Trained policies are stochastic and must be sampled (the default of `play.py`); the arg-max
 of the same network gets stuck.
 
+### Evaluating a checkpoint
+
+The two evaluations a checkpoint of the defence MDP gets: 256 sampled games in the simulator,
+and the eight real maps with biters.  Run them from the project root; they can run at the same
+time, and a trailing `&` puts either one in the background.  Results are written under `NAME`,
+and `runs/` is not under version control - so pick a name that has not been used.  Both
+commands refuse to start if it has.
+
+```bash
+CKPT=runs/sim_defence_v7/ckpt_best.pt    # the checkpoint to evaluate
+NAME=v7best                              # names the results; must be new (this one was used on 30 Nov)
+
+# simulator: 256 sampled games (about 8 minutes on the GPU).  --eval-only writes eval.json next to
+# the checkpoint and reads the run.json beside it, so the checkpoint gets a directory of its own
+mkdir runs/sim_defence_${NAME}_eval && \
+cp "$CKPT" "$(dirname "$CKPT")/run.json" runs/sim_defence_${NAME}_eval/ && \
+.venv/bin/python -m factorio_rl.train_macro --resume "runs/sim_defence_${NAME}_eval/$(basename "$CKPT")" \
+    --eval-only --eval-episodes 256 --eval-mode stochastic > runs/sim_defence_${NAME}_eval/eval.log 2>&1
+
+# real game with biters: eight maps, one headless server each (20 - 25 minutes); 14 game hours and
+# 20 000 decisions are the limits of the eight-map series in DESIGN.md section 9
+test ! -e runs/eval_real_defence_${NAME}_enemies.log && \
+.venv/bin/python scripts/eval_real.py --policy "ckpt:$CKPT" --defence --enemies \
+    --seeds 100 200 300 400 500 600 700 800 --parallel 8 --max-hours 14 --max-steps 20000 \
+    --tag defence_${NAME}_enemies > runs/eval_real_defence_${NAME}_enemies.log 2>&1
+
+# progress and results
+cat runs/sim_defence_${NAME}_eval/eval.log        # one summary line (launched_rate ...); every game is in eval.json beside it
+cat runs/eval_real_defence_${NAME}_enemies.log    # one line per finished game, then the table (also in the .json of the same name)
+ls runs/play/real_defence_${NAME}_enemies_s*      # trace, log, picture and counts of each game
+```
+
+If most real games stop at the 20 000 decisions without a launch, the same real-game command
+with `--max-steps 45000` and another tag (`defence_${NAME}45k_enemies`, in `--tag` and in both
+log paths) shows whether the limit was what ended them.  For a checkpoint trained without
+`--defence`, leave out `--defence --enemies` and use `--max-steps 9000`, the limits of
+DESIGN.md section 7.2.
+
 ## Tools
 
 ```bash
