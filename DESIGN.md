@@ -432,8 +432,9 @@ builds the scaffolding for the next one, *can RL learn the spatial half too?*
 between machines without belts, inserters and pipes.  A rocket launched this way is a launch
 in the real engine under real recipes, power, research and resource constraints, but it is
 **not** an unassisted win and must not be reported as one.  Enemies are off in the main
-results and handled by an extension that is not yet reliable (section 9).  Out of scope:
-modules/beacons, nuclear power, trains, Space Age.
+results and handled by an extension that is not yet reliable (section 9).  Out of scope of
+the prototype: modules/beacons, nuclear power, trains, Space Age.  What is on the list beyond
+the prototype is entered at the end of this section.
 
 **Why this cut and not another.**  It separates *what/when* (learned here) from
 *where/how-to-connect* (the part every published Factorio agent fails at, see
@@ -451,6 +452,16 @@ unchanged strategist:
 The skill-level environment exists precisely to make rung 3 concrete: it has the same
 vectorised interface as the strategist environment, runs in the real engine with real
 physics, and the same PPO implementation trains on it.
+
+**Beyond the first rocket: goals on the list, not yet scoped.**  Three goals lie past
+everything above.  They are entered here so that they are not lost.  None of them has a
+design yet; each gets its own scope when the work reaches it.
+
+| goal | what is meant | what it touches in the present design |
+|---|---|---|
+| megabase | a factory judged by what it sustains - science packs per minute, long after the launch - and not by reaching the launch | the objective (a rate to hold, where today the launch ends the episode); logistics at scale; and most of what is out of scope today: modules and beacons, trains, nuclear power |
+| Space Age | the expansion, which is installed with the game here and switched off in everything reported | the goal itself: there the game is won when a space platform reaches the edge of the solar system (`data/core/lualib/space-finish-script.lua`), not by the first rocket; and the vocabularies, the simulator and the executor, which are all generated for the base game's data |
+| achievements | earning as many of the game's own achievements as possible; the base game's data defines 59, the expansion adds more | objectives and restrictions beside the launch: finishing within 15 and within 8 game hours, limits on hand crafting, on what may be built and on what may make power, production rates, all technologies; and the way the agent acts at all - the game disables achievements once a Lua console command has been used, which the launcher does at every start, counts those of a modded game separately, and disables some of them when enemy or pollution settings are easier than the defaults |
 
 ## 11. Reproducing
 
