@@ -481,7 +481,10 @@ attribute was supplied on the instance in a scratch script).  That probe is not 
 
 * **Deploy the sampled policy** (section 6).  `Policy.act` samples by default; there is no
   temperature parameter.
-* **Hyper-parameters are untuned** on the simulator (one run, one seed).
+* **Hyper-parameters are untuned** on the simulator.  The recipe of `sim_slots_v1` has been
+  run with two seeds: with the second the policy learns to launch within the 5 000 decisions
+  of an episode and loses that again before the schedule ends, with the default MDP and with
+  research switching (DESIGN.md section 7.5).
 * **Stall truncations are bootstrapped** like time limits: stalling costs the agent only the
   discounting of what comes later.  If idling policies appear, treating `info["stalled"]` as a
   termination in `PPO.collect` is the obvious experiment.

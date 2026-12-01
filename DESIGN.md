@@ -129,7 +129,7 @@ Full specification: `docs/MACRO_SPEC.md`.  Summary:
 * **Research switching** (opt-in, `MacroSpec(research_switch=True)`, `--research-switch`): a
   RESEARCH may replace a running research, as the game allows; the interrupted technology keeps
   its progress, which the observation then shows per technology (`docs/MACRO_SPEC.md` section 9).
-  It is a variant with its own fingerprint; no policy has been trained or evaluated with it yet.
+  It is a variant with its own fingerprint; section 7.5 has the first policies trained with it.
 * **Observation (~1000 floats)**: per item stock and production/consumption rate; per kind
   machine count, utilisation, pole cost, site availability; per technology done / current /
   available; power capacity, demand, satisfaction; fuel; resources left; crafting queue; rocket
@@ -195,7 +195,8 @@ The curve has the expected staircase: the trigger technologies within the first 
 decisions, 20 technologies by 15 M, all 47 by 40 M, the first rocket parts by 25 M, the first
 launch at 76 M, 88 % of training games launching at 120 M.  The scripted strategist launches in
 50 of 50 simulated games (median 4.5 game hours), so the learned policy is slower than the
-heuristic *in the simulator*.
+heuristic *in the simulator*.  The 95 % is what seed 1 gives when its schedule ends: with
+seed 2 the same recipe learns to launch sooner and has lost it again at 120 M (section 7.5).
 
 Two properties of the learned policy matter for deployment: it must be **sampled** (the
 arg-max of the same network launches in 2 of 256 games: it locks into repeating a cheap
@@ -268,6 +269,75 @@ largest is that the real executor is now *more* forgiving about ore than the sim
 | new real map (generate, start, survey) | 2.1 s |
 | simulator, 4096 envs on the GPU | 180 k–280 k decisions/s including masks, encoding and reward |
 | PPO on the simulator | ≈ 145 k decisions/s end to end; 120 M decisions in 14 minutes |
+
+### 7.5 Research switching, and a second seed
+
+The variant of section 4 (`--research-switch`) was trained with the recipe of section 7.1
+beside the default MDP, with seeds 1 and 2 each, and the three runs that did not launch at
+the end were continued from 120 M to 200 M decisions (`--resume` with `--total-steps 2.0e8`:
+learning rate and entropy coefficient then follow the longer schedule, so both rise again at
+the resume).  Evaluation as in section 7.1: 256 fresh simulated games, sampled actions, at
+most 5 000 decisions (`runs/sim_rswitch*`, `runs/sim_ctrl_default_s*`).
+
+| MDP | seed | training games that launch: first 1 % · peak | evaluation at 120 M | evaluation at 200 M |
+|---|---|---|---|---|
+| default | 1 | at 91 M · 95 % at 117 M | 244 / 256 = 95.3 % (`sim_slots_v1`) | not continued |
+| default | 2 | at 57 M · 52 % at 68 M | 0 / 256, 38 of 47 technologies | 0 / 256, 24 technologies |
+| research switching | 1 | at 142 M · 94 % at 193 M | 0 / 256, 47 technologies, 29 rocket parts | 240 / 256 = 93.8 % |
+| research switching | 2 | at 55 M · 64 % at 86 M | 0 / 256, 44 technologies | 0 / 256, 25 technologies |
+
+* **Research switching can be learned, and the policy transfers.**  The run of seed 1 at
+  200 M (`runs/sim_rswitch_to200M`) launches in 93.8 % of the simulated games; a game takes
+  6.5 game hours and 3 520 decisions on average (default MDP, seed 1: 95.3 %, 7.1 h, 2 991).
+  In the real game, on the eight maps and with the limits of section 7.2, it launched on 5 of
+  8 maps, median 5.6 game hours (`runs/eval_real_rswitch_to200M.json`; the policy of section
+  7.2: 6 of 8, 6.0 h).  Maps 100 and 800 fail for both policies, map 500 for this one only; on
+  maps 200, 400, 600 and 700 it launched sooner (5.1 – 5.8 h against 6.0 – 6.4 h), on map 300
+  later (7.1 h against 5.5 h).  One game per cell, and the table of section 7.2 was measured
+  with the executor of 26 Nov, whose survey at the start found other numbers of drill slots
+  on maps 300, 500 and 800: on those three the two policies did not start alike.
+* **What the policy does with the switch** (the 200 M policy; 256 simulated games with at most
+  20 000 decisions): 11.5 switches per game (median 10, between 1 and 51).  In these games
+  every switch falls in the first four game hours and every interrupted technology was taken
+  up again and finished.  39 % of the switches are undone by the next one; 21 % move the
+  laboratories from a technology that lacks a science pack to one whose packs are all in
+  stock.  The eight real games have 8 to 97 switches (median 15.5), none after 4.3 game hours.
+* **The recipe is not stable, with or without research switching.**  A run repeats exactly:
+  the default MDP with seed 1, run again on the code of 30 Nov (`runs/sim_ctrl_default_s1`),
+  follows `sim_slots_v1` update for update (checked for this one seed, on this machine), so
+  what differs between two runs is the seed and the MDP.  With seed 2 both MDPs learned to
+  launch about 35 M decisions *earlier* than the default MDP with seed 1 and peaked at 52 %
+  and 64 % of their training games; 20 – 30 M decisions after the peak fewer than 1 % of the
+  training games launched.  The policy decides more and more often until an episode is 5 000
+  decisions in a few game hours - the drift that section 9 and `docs/PPO.md` section 11
+  (item 7) describe for the runs with enemies.  Given 20 000 decisions, the research-switching
+  policy of 120 M still launches in 50.4 % of the games, the default one in none.  Continued
+  to 200 M both got worse: at the end 82 – 85 % of all decisions are hand crafts, 5 000
+  decisions cover 1.3 – 1.6 game hours, and neither launches with 20 000 decisions either.
+  The checkpoints the trainer kept as best (`ckpt_best.pt`, saved at 79 M and 85 M) launch in
+  55.9 % and 51.6 % of 256 games.  So the 95 % of section 7.1 is seed 1 at the moment its
+  schedule ends, not a property of the recipe, and the last checkpoint of a run has to be
+  evaluated before it is used.
+* **Whether research switching slows learning is open.**  With seed 1 the research-switching
+  run learned the end-game about 50 M decisions later than the default run (1 % of the training
+  games at 142 M against 91 M) - and only in the continuation, whose learning rate had been
+  raised again, so the two are not like for like; with seed 2 both learned it at the same time
+  (55 M against 57 M).  What the variant measurably does to training is early: in the first
+  10 M decisions RESEARCH actions are 11 – 14 % of all decisions (default MDP: under 1 %),
+  because several of them are valid at every decision once a laboratory stands.
+* **The checkpoint at 120 M of seed 1** shows a policy that has not learned the end-game yet
+  (three samples of 256 games with at most 20 000 decisions; the analysis was re-measured
+  independently).  It launches in 62 – 69 % of them.  It has the rocket silo researched no
+  later than the default policy (after 5.1 against 5.5 game hours) and, once the silo stands,
+  needs about 8 500 decisions for the 100 rocket parts where the default policy needs 600: it
+  goes on building machines (5 000 – 5 250 standing at the end against 900, 5 % of them at
+  work) and, with a rocket ready, chooses LAUNCH with a probability of 0.007 per decision
+  (default policy: 0.8).  Being able to switch during a game is not what makes it slow: the
+  same weights played without the switch launch as often (161 against 159 of 256 games), with
+  the rocket-silo research 22 game minutes later.  Whether training with the variant produced
+  this behaviour is the open question of the previous point.  In the real game this
+  checkpoint had 69 of 100 rocket parts on map 300 when its game ended at the limit of 12
+  game hours (8 391 machines; `runs/play/real_rswitch_s300.*`).
 
 ## 8. Skill level: primitive placement learned in the real engine
 
