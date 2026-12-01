@@ -180,6 +180,41 @@ function logistics.check_triggers(S)
   S.triggers_open = open
 end
 
+--- What the labs are fed: the science packs of the current research (looked up when the research changes).
+local function lab_ingredients(S)
+  local cur = S.force.current_research
+  local cur_name = cur and cur.name or false
+  if cur_name ~= S.lab_tech then
+    S.lab_tech = cur_name
+    local ing = {}
+    if cur then
+      for _, p in ipairs(cur.research_unit_ingredients) do ing[#ing + 1] = { p.name, p.amount, false } end
+    end
+    S.lab_ing = ing
+  end
+  return S.lab_ing
+end
+
+--- Research switching (do_research in scripts/macro.lua): the research has just been replaced, and every
+--- lab gets the packs of the new one now instead of on its next turn.  A turn comes every fourth run and a
+--- RESEARCH lasts one run, so decisions that go back and forth between two technologies would otherwise
+--- show each lab the same technology on every turn of its own: half of the labs would never be given the
+--- packs the other technology needs, for as long as the pattern lasts.
+function logistics.feed_labs(S)
+  local inv = S.inv
+  if not (inv and inv.valid) then return end
+  local lab_ing = lab_ingredients(S)
+  if #lab_ing == 0 then return end
+  local stock, fluid = {}, S.fluid
+  for _, st in ipairs(inv.get_contents()) do stock[st.name] = (stock[st.name] or 0) + st.count end
+  for _, m in ipairs(S.mach) do
+    if m.role == "lab" and not m.dead and m.e.valid then
+      m.ing = lab_ing
+      feed(S, m, stock, fluid, inv, 3)
+    end
+  end
+end
+
 --- One run of the daemon.
 function logistics.run(S)
   local inv = S.inv
@@ -203,17 +238,7 @@ function logistics.run(S)
   end
 
   -- the current research decides what labs are fed
-  local cur = S.force.current_research
-  local cur_name = cur and cur.name or false
-  if cur_name ~= S.lab_tech then
-    S.lab_tech = cur_name
-    local ing = {}
-    if cur then
-      for _, p in ipairs(cur.research_unit_ingredients) do ing[#ing + 1] = { p.name, p.amount, false } end
-    end
-    S.lab_ing = ing
-  end
-  local lab_ing = S.lab_ing
+  local lab_ing = lab_ingredients(S)
 
   local run = S.runs
   local start = S.rot % max(n, 1)

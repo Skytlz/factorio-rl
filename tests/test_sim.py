@@ -1544,3 +1544,269 @@ def test_enemies_on_cuda(dspec, dcodec):
     env._state = env.codec.init_state(env._raw)
     fuzz(env, sim, dspec, 150, seed=10)
     assert int(sim.invalid_count.sum()) == 0 and float(sim.threat.waves.min()) >= 1 and float(sim.threat.kills.sum()) > 100
+
+
+# ============================================================================= research switching (MacroSpec(research_switch=True))
+@pytest.fixture(scope="module")
+def sspec(spec):
+    return MacroSpec(spec.gd, research_switch=True)
+
+
+SCIENCE = {"automation-science-pack": 500, "logistic-science-pack": 500, "coal": 500}
+# with these done, technologies that cost red packs and technologies that cost red and green packs are available
+GREEN_TECHS = ["electronics", "steam-power", "automation-science-pack", "logistic-science-pack", "steel-processing"]
+
+
+def research_state(sim, env=0):
+    """(current research or None, {technology: share done} of the unfinished technologies that have been started)."""
+    raw, names = sim.raw(), sim.spec.techs
+    cur, tp = int(raw.research_cur[env]), raw.tech_progress
+    assert bool((tp >= 0).all()) and bool((tp < 1).all()) and not bool((tp * raw.tech_done).any())
+    assert cur < 0 or float(tp[env, cur]) == float(raw.research_frac[env])  # the current research: its own progress
+    return (names[cur] if cur >= 0 else None), {names[i]: float(tp[env, i]) for i in torch.nonzero(tp[env]).flatten().tolist()}
+
+
+def test_a_research_that_is_switched_away_from_keeps_its_progress(sspec):
+    """a (red packs) runs, b (red and green packs) takes the laboratories over, a comes back and is finished, then b:
+    each continues from where it was left, every unit of research is paid for with packs once and rewarded once."""
+    spec = sspec
+    a, b, red, green = "logistics", "engine", "automation-science-pack", "logistic-science-pack"
+    ia, ib = spec.techs.index(a), spec.techs.index(b)
+    assert spec.tech_packs[ia, spec.item_index[green]] == 0 and spec.tech_packs[ib, spec.item_index[green]] == 1
+    labs = 2
+    rate = lambda tech: labs * float(spec.lab_speed[0]) / lab_seconds(spec, tech)  # share of a technology per second
+    sim = make(spec)
+    sim.set_state(stock=SCIENCE, machines={"lab": labs, **POWER}, techs=GREEN_TECHS)
+    codec = sim.codec
+    book = {"st": codec.init_state(sim.raw()), "paid": 0.0}
+    units0 = float(book["st"].research_units)  # (the technologies the state starts with)
+
+    def go(verb, arg=None, n=1):
+        for _ in range(n):
+            act(sim, verb, arg)
+            _, book["st"], terms = codec.step_state(book["st"], sim.raw())
+            book["paid"] += float(terms["research"])
+        return research_state(sim)
+
+    assert research_state(sim) == (None, {})
+    go("research", a)
+    cur, prog = go("wait", n=3)
+    assert cur == a and prog == pytest.approx({a: 30.5 * rate(a)})
+    mask = codec.action_mask(sim.raw())[0]
+    assert not mask[spec.encode_action("research", a)] and mask[spec.encode_action("research", b)]
+    # b takes over: a keeps exactly what it has, b starts from nothing (and makes the half second of the action)
+    left_a = prog[a]
+    cur, prog = go("research", b)
+    assert cur == b and prog[a] == left_a and prog == pytest.approx({a: left_a, b: 0.5 * rate(b)})
+    cur, prog = go("wait", n=5)
+    assert cur == b and prog[a] == left_a and prog == pytest.approx({a: left_a, b: 50.5 * rate(b)})
+    assert counter(sim.raw().consumed, spec, green) == pytest.approx(50.5 * rate(b) * spec.tech_cost[ib], rel=1e-4)  # the labs work on b
+    # back to a: it goes on from where it was left, b waits with what it has
+    left_b = prog[b]
+    cur, prog = go("research", a)
+    assert cur == a and prog[b] == left_b and prog == pytest.approx({a: left_a + 0.5 * rate(a), b: left_b})
+    # a needs (1 - 0.2067) / rate = 119 s more: from nothing it would need 150 s
+    cur, prog = go("wait_long")
+    assert cur == a and not bool(sim.raw().tech_done[0, ia])
+    cur, prog = go("wait_long")
+    assert cur is None and prog == {b: left_b} and bool(sim.raw().tech_done[0, ia])
+    assert counter(sim.raw().consumed, spec, red) == pytest.approx(spec.tech_cost[ia] + left_b * spec.tech_cost[ib], rel=1e-4)
+    # b resumes: 699 s are left of its 750 s
+    cur, prog = go("research", b)
+    assert cur == b and prog == pytest.approx({b: left_b + 0.5 * rate(b)})
+    cur, prog = go("wait_long", n=11)
+    assert cur == b and prog == pytest.approx({b: left_b + 660.5 * rate(b)}, rel=1e-4) and prog[b] > 0.94
+    cur, prog = go("wait_long")
+    raw = sim.raw()
+    assert cur is None and prog == {} and bool(raw.tech_done[0, ia]) and bool(raw.tech_done[0, ib])
+    assert float(sim.research_left.abs().sum()) == 0.0
+    # every unit was paid for with packs once ...
+    assert counter(raw.consumed, spec, red) == pytest.approx(spec.tech_cost[ia] + spec.tech_cost[ib], rel=1e-4)
+    assert counter(raw.consumed, spec, green) == pytest.approx(spec.tech_cost[ib], rel=1e-4)
+    # ... and rewarded once: the research terms of the whole story are the value of the two technologies
+    value = float(spec.tech_value[ia] + spec.tech_value[ib])
+    assert book["paid"] == pytest.approx(codec.rw.research_total * value / spec.total_research_value, rel=1e-4)
+    assert float(book["st"].research_units) - units0 == pytest.approx(float(spec.tech_cost[ia] + spec.tech_cost[ib]), rel=1e-5)
+
+
+def test_research_switching_is_decided_env_by_env(sspec):
+    """One batch, five stories: switch, stay, switch and switch back, start late, no laboratory."""
+    spec = sspec
+    a, b = "logistics", "radar"  # both cost red packs
+    sa, sb = lab_seconds(spec, a), lab_seconds(spec, b)
+    sim = make(spec, 5)
+    sim.set_state(stock=SCIENCE, machines={"lab": 1, **POWER}, techs=GREEN_TECHS)
+    sim.set_state(4, machines={"lab": 0})
+    A, B, W = spec.encode_action("research", a), spec.encode_action("research", b), spec.A_WAIT
+    state = lambda: [research_state(sim, e) for e in range(5)]
+    sim.step(torch.tensor([A, A, B, W, A]))
+    assert sim.last_valid.tolist() == [True, True, True, True, False]  # no research without a laboratory
+    sim.step(torch.tensor([W, W, W, W, W]))
+    assert state() == [(a, pytest.approx({a: 10.5 / sa})), (a, pytest.approx({a: 10.5 / sa})), (b, pytest.approx({b: 10.5 / sb})), (None, {}), (None, {})]
+    sim.step(torch.tensor([B, W, A, A, W]))
+    assert bool(sim.last_valid.all())
+    assert state() == [(b, pytest.approx({a: 10.5 / sa, b: 0.5 / sb})), (a, pytest.approx({a: 20.5 / sa})),
+                       (a, pytest.approx({a: 0.5 / sa, b: 10.5 / sb})), (a, pytest.approx({a: 0.5 / sa})), (None, {})]
+    sim.step(torch.tensor([B, B, B, W, W]))
+    assert sim.last_valid.tolist() == [False, True, True, True, True]  # env 0: b is the current research already
+    assert state() == [(b, pytest.approx({a: 10.5 / sa, b: 1.0 / sb})), (b, pytest.approx({a: 20.5 / sa, b: 0.5 / sb})),
+                       (b, pytest.approx({a: 0.5 / sa, b: 11.0 / sb})), (a, pytest.approx({a: 10.5 / sa})), (None, {})]
+    assert sim.invalid_count.tolist() == [1, 0, 0, 0, 1]
+    # a new episode starts without anything left over; the other envs keep theirs
+    left = sim.research_left.clone()
+    assert bool((left[:3].sum(1) > 0).all())
+    sim.reset(torch.tensor([0, 2]))
+    assert state()[0] == (None, {}) and state()[2] == (None, {}) and state()[1][0] == b
+    assert torch.equal(sim.research_left[[1, 3, 4]], left[[1, 3, 4]]) and float(sim.research_left[[0, 2]].abs().sum()) == 0.0
+
+
+def test_without_research_switching_a_running_research_holds_the_laboratories(spec):
+    """The default MDP: RESEARCH during a research is invalid and changes nothing; tech_progress is filled all the same."""
+    a, b = "logistics", "radar"
+    sim = make(spec)
+    sim.set_state(stock=SCIENCE, machines={"lab": 1, **POWER}, techs=GREEN_TECHS)
+    assert not spec.research_switch
+    act(sim, "research", a)
+    act(sim, "wait")
+    assert research_state(sim) == (a, pytest.approx({a: 10.5 / lab_seconds(spec, a)}))
+    raw = sim.raw()
+    assert not sim.codec.action_mask(raw)[0, spec.research_slice].any()
+    act(sim, "research", b, check=False)  # (past the mask)
+    assert not bool(sim.last_valid[0]) and int(sim.invalid_count[0]) == 1
+    # only time has passed: a went on for the half second of the refused action
+    assert research_state(sim) == (a, pytest.approx({a: 11.0 / lab_seconds(spec, a)}))
+    assert float(sim.research_left.abs().sum()) == 0.0
+    act(sim, "wait_long", n=5)
+    assert research_state(sim) == (None, {}) and bool(sim.raw().tech_done[0, spec.techs.index(a)])
+
+
+@pytest.mark.parametrize("defence", [False, True])
+def test_fuzz_with_research_switching(spec, defence):
+    """Random valid actions under the variant's mask: the simulator accepts every one (mask => precondition), a
+    switch makes the chosen technology the current one and leaves the other its progress, no progress is ever lost.
+    Also on the defence spec, while attack groups arrive every minute and laboratories are destroyed."""
+    spec = MacroSpec(spec.gd, defence=defence, research_switch=True)
+    codec = MacroCodec(spec)
+    hot = dict(map_absorb=0.0, nest_share=(0.5, 1.0), wave_seconds=(60.0, 120.0), wave_min=1.0) if defence else {}
+    sim = make(spec, 48, seed=16, cfg=SimConfig(**hot))
+    rich_state(sim, spec, seed=6)
+    late = [spec.techs.index(t) for t in spec.techs if spec.tech_packs[spec.techs.index(t), spec.item_index["logistic-science-pack"]] > 0]
+    sim.tech_done[:, late[len(late) // 2:]] = False  # leave research to do: something is available nearly everywhere
+    done0 = int(sim.tech_done.sum())
+    env = MacroVecEnv(sim, codec, EnvConfig(max_steps=10**9, max_game_seconds=1e12))
+    env._raw = sim.raw()
+    env._state = codec.init_state(env._raw)
+    assert env.obs_dim == codec.obs_dim + spec.n_actions
+    seen = {"cur": env.raw.research_cur.clone(), "frac": env.raw.research_frac.clone(), "units": codec.research_units(env.raw),
+            "value": codec.research_value(env.raw), "switches": 0, "resumed": 0}
+
+    def check(i, a, done):
+        raw = env.raw
+        tp, cur = raw.tech_progress, raw.research_cur
+        assert bool((tp >= 0).all()) and bool((tp < 1).all()) and not bool((tp * raw.tech_done).any())
+        has = cur >= 0
+        assert torch.equal(tp.gather(1, cur.clamp(min=0).unsqueeze(1))[:, 0][has], raw.research_frac[has])
+        tech = sim.act_tech[a]
+        switched = (sim.act_type[a] == 4) & (seen["cur"] >= 0) & ~done
+        done_now = raw.tech_done.gather(1, tech.unsqueeze(1))[:, 0]
+        assert bool(((cur == tech) | done_now)[switched].all())  # the chosen technology runs (or was a moment from being finished)
+        old = tp.gather(1, seen["cur"].clamp(min=0).unsqueeze(1))[:, 0]
+        assert torch.equal(old[switched], seen["frac"][switched])  # ... and the interrupted one has what it had
+        units, value = codec.research_units(raw), codec.research_value(raw)
+        # The measure never falls, not by a rounding error: the reward pays its rises, so a dip that is made up again would be paid twice.
+        assert bool((units >= seen["units"])[~done].all()) and bool((value >= seen["value"])[~done].all())
+        seen["switches"] += int(switched.sum())
+        seen["resumed"] += int((switched & (raw.research_frac > 0.02) & ~done_now).sum())
+        seen.update(cur=cur.clone(), frac=raw.research_frac.clone(), units=units, value=value)
+
+    types = fuzz(env, sim, spec, 400, seed=9, per_step=check)
+    assert bool((types[:5] > 0).all()) and int(sim.invalid_count.sum()) == 0
+    assert seen["switches"] > 500 and seen["resumed"] > 50, seen
+    assert float(sim.research_left.sum()) > 0 and int(sim.tech_done.sum()) > done0  # research is left waiting, research gets done
+    assert not defence or float(sim.threat.losses.sum()) > 100
+
+
+@pytest.mark.parametrize("defence", [False, True])
+def test_without_a_switch_research_switching_plays_the_default_game(spec, defence):
+    """The variant differs from the default MDP in one thing: what a RESEARCH given during a research does.  Played
+    with actions that the default mask allows - never such a RESEARCH - the two are the same game bit for bit:
+    simulator state, RawObs, the default's part of the observation; and they pay the same reward."""
+    base = MacroSpec(spec.gd, defence=defence)
+    var = MacroSpec(spec.gd, defence=defence, research_switch=True)
+    envs = []
+    for sp in (base, var):
+        sim = make(sp, 8, seed=18, cfg=SimConfig())
+        open_techs = [t for t in sp.techs if sp.techs.index(t) in sp.research_techs]
+        sim.set_state(stock={**{p: 3000.0 for p in sp.science_packs}, "coal": 3000.0}, machines={"lab": 30, **POWER},
+                      techs=[t for t in sp.techs if t not in open_techs])  # everything is left to research, and the means to do it
+        env = MacroVecEnv(sim, MacroCodec(sp), EnvConfig(max_steps=200, max_game_seconds=1e12))  # (an episode end is part of it)
+        env._raw = sim.raw()
+        env._state = env.codec.init_state(env._raw)
+        envs.append(env)
+    eb, ev = envs
+    (ob, mb), (ov, mv) = eb._observe(), ev._observe()
+    D, T, rs = eb.codec.obs_dim, base.n_techs, base.research_slice
+    assert ev.codec.obs_dim == D + T and ev.obs_dim == eb.obs_dim + T
+    other = torch.ones(base.n_actions, dtype=torch.bool)
+    other[rs] = False
+    g = torch.Generator().manual_seed(8)
+    paid = torch.zeros(2, 8, dtype=torch.float64)
+    researches = wider = ended = 0
+    for step in range(250):
+        # the observation: the default's features, then where every technology stands (then the mask)
+        assert torch.equal(ov[:, :D], ob[:, :D]) and torch.equal(ov[:, D:D + T], ev.raw.tech_progress), step
+        # the mask: equal outside the research actions; there the variant offers what the default offers, and the switches
+        assert torch.equal(mv[:, other], mb[:, other]) and bool((mv | ~mb).all()), step
+        wider += int((mv & ~mb).any(1).sum())
+        only_research = torch.zeros_like(mb)
+        only_research[:, rs] = mb[:, rs]
+        prefer = (torch.rand(8, generator=g) < 0.5) & mb[:, rs].any(1)  # a new research half of the times one may be started
+        a = torch.multinomial(torch.where(prefer.unsqueeze(1), only_research, mb).float(), 1, generator=g)[:, 0]
+        researches += int(((a >= rs.start) & (a < rs.stop)).sum())
+        ob, mb, _, db, ib = eb.step(a)
+        ov, mv, _, dv, iv = ev.step(a)
+        ended += int(db.sum())
+        assert torch.equal(eb.backend.S, ev.backend.S) and torch.equal(db, dv), step
+        for f in vars(eb.raw):
+            assert torch.equal(getattr(eb.raw, f), getattr(ev.raw, f)), (step, f)
+        assert float(ev.backend.research_left.abs().sum()) == 0.0  # nothing is ever left waiting
+        for k, term in ib["terms"].items():
+            if k == "research":  # two formulas for the same number: they differ by float32 rounding
+                assert torch.allclose(term, iv["terms"][k], rtol=0, atol=1e-5), step
+            else:
+                assert torch.equal(term, iv["terms"][k]), (step, k)
+        paid[0] += ib["terms"]["research"].double()
+        paid[1] += iv["terms"]["research"].double()
+    assert int(eb.backend.invalid_count.sum()) == 0 and int(ev.backend.invalid_count.sum()) == 0
+    assert researches > 100 and wider > 1000 and ended == 8, (researches, wider, ended)  # many researches, and the variant offered switches all along
+    assert float(paid[0].min()) > 1.0 and torch.allclose(paid[0], paid[1], rtol=1e-5, atol=0)
+
+
+def test_the_simulator_and_the_codec_are_of_one_spec(spec, sspec, codec):
+    """Research switching changes no tensor shape, so a simulator of one variant under the mask of the other would run -
+    and refuse the switches the mask offers (or never be offered the ones it could do).  It is refused instead."""
+    scodec = MacroCodec(sspec)
+    with pytest.raises(ValueError, match="another spec"):
+        FactorySim(spec, 1, "cpu", SimConfig.deterministic(), codec=scodec)
+    with pytest.raises(ValueError, match="another spec"):
+        FactorySim(sspec, 1, "cpu", SimConfig.deterministic(), codec=codec)
+    with pytest.raises(ValueError, match="different specs"):
+        MacroVecEnv(make(spec), scodec)
+    with pytest.raises(ValueError, match="different specs"):
+        MacroVecEnv(make(sspec), codec)
+    # a spec built a second time is the same MDP (same fingerprint)
+    again = MacroSpec(spec.gd, research_switch=True)
+    assert again is not sspec and FactorySim(again, 1, "cpu", SimConfig.deterministic(), codec=scodec).codec is scodec
+    assert MacroVecEnv(make(again), scodec).spec is sspec and MacroVecEnv(make(spec), codec).spec is spec
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_research_switching_on_cuda(sspec):
+    cpu, acts = run_fixed(sspec, "cpu", seed=17, steps=150)
+    gpu, _ = run_fixed(sspec, "cuda", seed=17, steps=150, actions=acts)
+    assert int(cpu.invalid_count.sum()) == 0 and int(gpu.invalid_count.sum()) == 0
+    ra, rb = cpu.raw(), gpu.raw().to("cpu")
+    for f in vars(ra):
+        x, y = getattr(ra, f), getattr(rb, f)
+        assert x.dtype == y.dtype and torch.allclose(x.double(), y.double(), rtol=2e-4, atol=2e-3), f
+    assert float(cpu.research_left.sum()) > 0 and torch.allclose(cpu.research_left, gpu.research_left.cpu(), rtol=2e-4, atol=2e-3)

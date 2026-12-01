@@ -7,6 +7,7 @@ all production, electricity, research and the rocket are real engine mechanics.
 
 Instance ids 20-22.  The whole file takes about three minutes.
 """
+import json
 import sys
 from collections import Counter
 from dataclasses import fields
@@ -1152,3 +1153,414 @@ def test_a_long_random_run_with_enemies_survives_attacks(enemy_backend, dspec, d
     assert th["n_groups"] >= 4 and raw.evolution.item() > 0
     assert 0 < info["turret_ammo"] + float(raw.stock[0, spec.item_index["firearm-magazine"]]) < 150  # ammunition was used
     assert all(e["health"] > 0 for e in info["entities"])
+
+
+# ----------------------------------------------------------------------------- research switching (MacroSpec(research_switch=True))
+RED, GREEN, PACKS = "automation-science-pack", "logistic-science-pack", 200
+RESEARCH = ("local f = game.forces.player local out = {cur = f.current_research and f.current_research.name or false, "
+            "progress = f.research_progress, queue = {}, saved = {}, labs = {}} "
+            "for _, t in ipairs(f.research_queue) do out.queue[#out.queue + 1] = t.name end "
+            "for name, t in pairs(f.technologies) do if t.saved_progress ~= 0 then out.saved[name] = t.saved_progress end end "
+            "for _, e in ipairs(game.surfaces.nauvis.find_entities_filtered{type = 'lab'}) do local c = {} "
+            "for _, s in ipairs(e.get_inventory(defines.inventory.lab_input).get_contents()) do c[s.name] = s.count end "
+            "out.labs[#out.labs + 1] = c end rcon.print(helpers.table_to_json(out))")
+
+
+def _research(be):
+    """What the game itself says: the current research and its progress (LuaForce), the research queue, the progress
+    it has saved for other technologies (LuaTechnology.saved_progress), the science packs in every laboratory."""
+    out = json.loads(be.instances[0].lua(RESEARCH))
+    out["queue"], out["labs"] = list(out["queue"]), list(out["labs"])  # (an empty Lua table arrives as {})
+    return out
+
+
+GREEN_TECHS = POWER_TECHS + ["logistic-science-pack", "steel-processing"]
+PLANT = {"offshore-pump": 1, "boiler": 1, "steam-engine": 1}
+
+
+def _laboratories(game, labs, techs=(), items=None):
+    """Steam power, laboratories and science packs; technologies that cost red packs and red + green packs are open."""
+    game.be.cheat(0, techs=GREEN_TECHS + list(techs),
+                  items={**PLANT, "lab": labs, "small-electric-pole": 30, "coal": 300, RED: PACKS, GREEN: PACKS, **(items or {})})
+    for kind in list(PLANT) + ["lab"] * labs:
+        game.build(kind)
+    return game.do("wait")
+
+
+def _run_out(game, seconds):
+    """WAIT_LONG and WAIT for `seconds` (plus half a second, rounded up to whole WAITs): time for a research to finish."""
+    seconds += 0.5
+    game.do("wait_long", n=int(seconds // 60))
+    return game.do("wait", n=int(seconds % 60 // 10) + 1)
+
+
+def _packs(game, g, item):
+    """Science packs of one type: in the stockpile, used up, inside the laboratories."""
+    return game.stock(item), game.consumed(item), sum(lab.get(item, 0) for lab in g["labs"])
+
+
+@pytest.fixture(scope="module")
+def sspec(spec):
+    return MacroSpec(spec.gd, research_switch=True)
+
+
+@pytest.fixture(scope="module")
+def scodec(sspec):
+    return MacroCodec(sspec)
+
+
+@pytest.fixture()
+def switch_game(sspec, scodec):
+    """A game on the map of `backend`, played with research switching.  The backend is opened for the one test:
+    instance 21 also serves the two-env test, whenever that runs."""
+    with RealBackend(sspec, 1, instance_ids=[21], seed=SEED, cfg=RealConfig(reseed=False)) as be:
+        be.reset()
+        yield Game(be, scodec)
+
+
+def test_research_switching_keeps_the_progress_of_the_interrupted_technology(switch_game, sspec):
+    """a (red packs) runs, b (red and green packs) takes the laboratories over, a comes back and is finished, then b.
+    The game itself keeps what an interrupted technology has reached and RawObs.tech_progress reports it; the packs
+    in the laboratories stay there; every unit of research is paid for once."""
+    game, be, spec = switch_game, switch_game.be, sspec
+    a, b, labs = "logistics", "engine", 2
+    ia, ib = spec.techs.index(a), spec.techs.index(b)
+    assert spec.tech_packs[ia, spec.item_index[GREEN]] == 0 and spec.tech_packs[ib, spec.item_index[GREEN]] == 1
+    ra, rb = (labs * float(spec.lab_speed[0]) / float(spec.tech_cost[i] * spec.tech_time[i]) for i in (ia, ib))  # share per second
+    tick = 1 / 60
+    _laboratories(game, labs)
+    # after a start from idle a laboratory waits for its first packs: the daemon serves it every fourth run
+    wait = (4 * be.info(0)["period"] + 6) * tick
+    assert not game.raw.tech_progress.any() and _research(be)["cur"] is False
+    game.do("research", a)
+    raw = game.do("wait", n=3)
+    g = _research(be)
+    pa = raw.research_frac.item()
+    assert raw.research_cur.item() == ia and (30.5 - wait) * ra <= pa <= 30.5 * ra
+    assert g["cur"] == a and g["queue"] == [a] and g["progress"] == pytest.approx(pa, abs=1e-6) and not g["saved"]
+    assert raw.tech_progress[0, ia].item() == pa and raw.tech_progress.count_nonzero() == 1
+    assert not game.valid("research", a) and game.valid("research", b)
+    # b takes over: the game keeps what a has reached (LuaTechnology.saved_progress) and RawObs reports it
+    raw = game.do("research", b)
+    g = _research(be)
+    assert raw.research_cur.item() == ib and g["cur"] == b and g["queue"] == [b]
+    assert g["saved"] == {a: pytest.approx(pa, abs=1e-6)} and raw.tech_progress[0, ia].item() == pytest.approx(pa, abs=1e-6)
+    assert raw.tech_progress[0, ib].item() == raw.research_frac.item() == pytest.approx(g["progress"], abs=1e-6)
+    # the labs keep their red packs and are handed the green ones with the switch: they work on b from the first tick
+    assert all(lab.get(RED, 0) >= 1 and lab.get(GREEN, 0) >= 1 for lab in g["labs"])
+    assert raw.research_frac.item() == pytest.approx(0.5 * rb, abs=tick * rb + 2e-6)
+    raw = game.do("wait", n=5)
+    g = _research(be)
+    pb = raw.research_frac.item()
+    assert raw.research_cur.item() == ib and pb == pytest.approx(50.5 * rb, abs=tick * rb + 2e-6)
+    assert g["progress"] == pytest.approx(pb, abs=1e-6) and g["saved"] == {a: pytest.approx(pa, abs=1e-6)}
+    assert raw.tech_progress[0, ia].item() == pytest.approx(pa, abs=1e-6) and raw.tech_progress[0, ib].item() == pb
+    assert game.working("lab") == labs and game.consumed(GREEN) >= pb * spec.tech_cost[ib] - 1  # the labs work on b now
+    # back to a: it goes on from where it was left - at once, the labs still hold red packs - and b waits with what it has
+    raw = game.do("research", a)
+    g = _research(be)
+    assert raw.research_cur.item() == ia and g["cur"] == a and g["queue"] == [a]
+    assert raw.research_frac.item() == pytest.approx(pa + 0.5 * ra, abs=2 * tick * ra + 2e-6)
+    assert g["progress"] == pytest.approx(raw.research_frac.item(), abs=1e-6) and g["saved"] == {b: pytest.approx(pb, abs=1e-6)}
+    assert raw.tech_progress[0, ib].item() == pytest.approx(pb, abs=1e-6) and raw.tech_progress.count_nonzero() == 2
+    # the green packs stay in the labs, which a does not use: none is lost and none goes back to the stockpile
+    for item in (RED, GREEN):
+        stock, used, in_labs = _packs(game, g, item)
+        assert stock + used + in_labs == PACKS and in_labs >= labs, item
+    # a is finished in the time that was left of it (121 s; from nothing it takes 150 s) ...
+    raw = _run_out(game, (1 - raw.research_frac.item()) / ra)
+    g = _research(be)
+    assert game.tech(a) and raw.research_cur.item() == -1 and g["cur"] is False and g["queue"] == []
+    assert g["saved"] == {b: pytest.approx(pb, abs=1e-6)} and raw.tech_progress[0, ia].item() == 0
+    assert raw.tech_progress[0, ib].item() == pytest.approx(pb, abs=1e-6) and raw.tech_progress.count_nonzero() == 1
+    # ... and b, chosen again, in what was left of b (700 s of its 750 s)
+    raw = game.do("research", b)
+    assert raw.research_frac.item() == pytest.approx(pb + 0.5 * rb, abs=2 * tick * rb + 2e-6) and not _research(be)["saved"]
+    raw = _run_out(game, (1 - raw.research_frac.item()) / rb)
+    g = _research(be)
+    assert game.tech(a) and game.tech(b) and raw.research_cur.item() == -1 and not raw.tech_progress.any() and not g["saved"]
+    # every unit of research was paid for once (a lab may have started one more pack when a research was done)
+    units = spec.tech_cost[ia] + spec.tech_cost[ib]
+    assert units <= game.consumed(RED) <= units + labs and spec.tech_cost[ib] <= game.consumed(GREEN) <= spec.tech_cost[ib] + labs
+    for item in (RED, GREEN):
+        stock, used, in_labs = _packs(game, g, item)
+        assert stock + used + in_labs == PACKS, item
+    assert be.info(0)["rejects"] == 0
+
+
+def test_without_research_switching_the_executor_refuses_a_second_research(game, spec):
+    """The default MDP: the mask offers no RESEARCH while one runs and the executor refuses one that comes all the
+    same.  The per-technology progress is reported there too."""
+    be = game.be
+    a, b = "logistics", "radar"
+    ia = spec.techs.index(a)
+    ra = float(spec.lab_speed[0]) / float(spec.tech_cost[ia] * spec.tech_time[ia])
+    _laboratories(game, 1)
+    game.do("research", a)
+    raw = game.do("wait", n=2)
+    p = raw.research_frac.item()
+    assert p > 0.03 and not game.valid("research", a) and not game.valid("research", b)
+    assert raw.tech_progress[0, ia].item() == p and raw.tech_progress.count_nonzero() == 1
+    be.do(0, "research", b)  # (past the mask)
+    assert be.rejected_actions[0] == 1 and "another research is running" in be.last_reject[0]
+    raw, g = game.raw, _research(be)
+    assert raw.research_cur.item() == ia and g["cur"] == a and g["queue"] == [a] and not g["saved"]
+    assert raw.research_frac.item() == pytest.approx(p + 0.5 * ra, abs=2 / 60 * ra + 2e-6)  # a went on for the action's half second
+    assert raw.tech_progress[0, ia].item() == raw.research_frac.item() and raw.tech_progress.count_nonzero() == 1
+    be.rejected_actions[0] = 0
+
+
+def test_with_research_switching_the_executor_refuses_what_the_mask_excludes(switch_game, sspec):
+    """The variant's rule - a laboratory, an available technology, not the current research - is checked by the
+    executor on the game's own state.  What breaks it is refused and changes nothing: not the research, not the
+    queue, not what the game has saved of an interrupted technology, not the packs in the laboratories.  Among them
+    is the one request the game itself would accept: behind a running research it queues a technology that waits
+    for that research, and the switch would then end with no research at all."""
+    game, be, spec = switch_game, switch_game.be, sspec
+    inst = be.instances[0]
+
+    def refused(tech, why):
+        """RESEARCH past the mask, as the action alone (no tick is run): the reason, and the game is as it was."""
+        assert not game.valid("research", tech)
+        before, count = _research(be), be.info(0)["rejects"]
+        res = inst.call("macro_step", v="research", arg=tech, ticks=0)
+        assert res["ok"] is False and _research(be) == before, (tech, res)
+        assert res["err"] == f"research {tech}: {why}" and be.info(0)["rejects"] == count + 1, res
+        return before
+
+    # no laboratory: neither a start ...
+    be.cheat(0, techs=GREEN_TECHS)
+    start = refused("automation", "no laboratory")
+    assert start["cur"] is False and start["queue"] == [] and start["labs"] == []
+    # ... nor, with a research running, a switch (the research is put there by the test: no action can start it)
+    inst.lua("game.forces.player.add_research('automation')")
+    assert refused("radar", "no laboratory")["queue"] == ["automation"]
+    inst.lua("game.forces.player.research_queue = {}")
+    # two laboratories; radar is left with some progress, logistics runs
+    a, b = "logistics", "radar"
+    _laboratories(game, 2)
+    game.do("research", b)
+    game.do("wait")
+    game.do("research", a)
+    game.do("wait", n=2)
+    was = refused(a, "it is the current research")
+    assert was["cur"] == a and was["queue"] == [a] and was["progress"] > 0.05 and set(was["saved"]) == {b} and was["saved"][b] > 0.05
+    assert all(lab.get(RED, 0) >= 1 for lab in was["labs"])
+    refused("logistics-2", "a prerequisite is not researched")  # it waits for the current research: the game would queue it
+    refused("concrete", "a prerequisite is not researched")  # ... and one that waits for technologies nobody is researching
+    refused("steel-processing", "the game refuses")  # finished
+    assert _research(be) == was
+    # through the backend: counted, time passes, the research goes on
+    ia = spec.techs.index(a)
+    ra = 2 * float(spec.lab_speed[0]) / float(spec.tech_cost[ia] * spec.tech_time[ia])
+    for n, (tech, why) in enumerate([("logistics-2", "a prerequisite is not researched"), (a, "it is the current research")], 1):
+        be.do(0, "research", tech)
+        assert be.rejected_actions[0] == n and be.last_reject[0] == f"research({tech}): research {tech}: {why}"
+    raw, now = game.raw, _research(be)
+    assert raw.research_cur.item() == ia and now["cur"] == a and now["queue"] == [a] and now["saved"] == was["saved"]
+    assert now["progress"] == pytest.approx(was["progress"] + 2 * 0.5 * ra, abs=2 / 60 * ra)
+    assert raw.tech_progress[0, spec.techs.index(b)].item() == pytest.approx(was["saved"][b], abs=1e-6) and raw.tech_progress.count_nonzero() == 2
+    # The whole rule in this state, technology by technology: what the mask offers is carried out (the executor's own
+    # checks refuse nothing that is valid), everything else is refused.
+    taken = 0
+    for tech in (spec.techs[i] for i in spec.research_techs):
+        offered = game.valid("research", tech)
+        res = inst.call("macro_step", v="research", arg=tech, ticks=0)
+        assert res["ok"] is offered, (tech, res)
+        if offered:  # ... and back to a, which is on offer now
+            be._obs[0] = be._read_obs(0, 0)
+            assert _research(be)["cur"] == tech and game.valid("research", a) and not game.valid("research", tech)
+            assert inst.call("macro_step", v="research", arg=a, ticks=0)["ok"] is True
+            taken += 1
+        be._obs[0] = be._read_obs(0, 0)
+    now = _research(be)
+    assert taken >= 5 and now["cur"] == a and now["queue"] == [a] and now["saved"] == was["saved"]
+
+
+def test_the_simulator_and_the_game_agree_on_a_switching_sequence(switch_game, sspec, scodec):
+    """The same actions in both backends: the same current research and the same research actions on offer after
+    every one, and per-technology progress that differs by nothing but the laboratories' wait for their first packs."""
+    from factorio_rl.sim import FactorySim, SimConfig
+
+    game, be, spec = switch_game, switch_game.be, sspec
+    a, b, labs = "logistics", "engine", 2
+    _laboratories(game, labs)
+    sim = FactorySim(spec, 1, "cpu", SimConfig.deterministic())
+    sim.set_state(stock={RED: PACKS, GREEN: PACKS, "coal": 300}, machines={**PLANT, "lab": labs}, techs=GREEN_TECHS)
+    # Tolerance.  The simulator's laboratories work from the moment a technology is chosen.  So do the game's when a
+    # research is replaced: the executor hands them the packs with the switch.  After a start from idle they begin
+    # when the daemon has brought the packs, and it serves a laboratory every fourth run.  Here a is started and b is
+    # only ever switched to: in a the game is behind by at most that wait in every laboratory and never ahead, in b
+    # the two agree (2e-6: the observation string has six decimals).
+    wait = (4 * be.info(0)["period"] + 6) / 60
+    behind = torch.zeros(spec.n_techs)
+    ia = spec.techs.index(a)
+    behind[ia] = labs * float(spec.lab_speed[0]) * wait / float(spec.tech_cost[ia] * spec.tech_time[ia])
+    plan = [("research", a), ("wait", None), ("wait", None), ("research", b), ("wait", None), ("wait", None), ("wait", None),
+            ("research", a), ("wait", None), ("research", b), ("wait", None), ("wait", None), ("research", a)]
+    plan += [("research", b), ("research", a)] * 10 + [("wait_long", None)]  # (switching every half second costs no laboratory time)
+    sl = spec.research_slice
+    for step, (verb, arg) in enumerate(plan):
+        game.do(verb, arg)
+        sim.step(torch.tensor([spec.encode_action(verb, arg)]))
+        assert bool(sim.last_valid[0]), (step, verb, arg)
+        real, model = game.raw, sim.raw()
+        assert real.research_cur.item() == model.research_cur.item() and torch.equal(real.tech_done, model.tech_done), step
+        assert torch.equal(scodec.action_mask(real)[:, sl], scodec.action_mask(model)[:, sl]), step
+        diff = (model.tech_progress - real.tech_progress)[0]
+        assert bool((diff >= -2e-6).all()) and bool((diff <= behind + 2e-6).all()), (step, verb, arg, diff[diff != 0])
+    ib = spec.techs.index(b)
+    assert real.research_cur.item() == ia and real.tech_progress[0, ia] > 0.5 and real.tech_progress[0, ib] > 0.03  # a runs, b waits
+    assert real.tech_progress.count_nonzero() == 2 and be.rejected_actions[0] == 0
+
+
+def test_the_laboratories_keep_up_when_the_research_goes_back_and_forth(switch_game, sspec, scodec):
+    """A RESEARCH lasts one run of the logistics daemon, and a laboratory's turn comes every fourth run.  Decisions
+    that go back and forth between two technologies - one RESEARCH per decision, or with a hand craft in between -
+    show every laboratory the same technology on each of its turns, so the daemon alone would never bring half of
+    them the pack that only the other technology needs: that technology would be researched at half the simulator's
+    speed for as long as the rhythm lasts.  The executor hands every laboratory the packs of the new research with
+    the switch, and the game keeps up with the simulator."""
+    from factorio_rl.sim import FactorySim, SimConfig
+
+    game, be, spec = switch_game, switch_game.be, sspec
+    labs = 4  # one for each of the daemon's four turns
+    a, b, c = "solar-energy", "processing-unit", "productivity-module-3"
+    blue, purple = "chemical-science-pack", "production-science-pack"
+    techs = [blue, purple, "productivity-module-2"]  # (with these done, b and c are open)
+    items = {blue: PACKS, purple: PACKS, "iron-plate": 400}
+    ia, ib, ic = (spec.techs.index(t) for t in (a, b, c))
+    packs = lambda i: {spec.items[j] for j in spec.tech_packs[i].nonzero()[0]}
+    assert packs(ib) - packs(ia) == {blue} and packs(ic) - packs(ia) == {blue, purple}  # what a laboratory does not hold from a
+    lab_seconds = lambda i: float(spec.tech_cost[i] * spec.tech_time[i])
+    _laboratories(game, labs, techs, items)
+    sim = FactorySim(spec, 1, "cpu", SimConfig.deterministic())
+    sim.set_state(stock={RED: PACKS, GREEN: PACKS, "coal": 300, **items}, machines={**PLANT, "lab": labs}, techs=GREEN_TECHS + techs)
+    # a is started from idle, where the laboratories wait for the daemon once; b and c are only ever switched to
+    wait = (4 * be.info(0)["period"] + 6) / 60
+    behind = torch.zeros(spec.n_techs)
+    behind[ia] = labs * float(spec.lab_speed[0]) * wait / lab_seconds(ia)
+    sl = spec.research_slice
+
+    def play(plan):
+        for step, (verb, arg) in enumerate(plan):
+            game.do(verb, arg)
+            sim.step(torch.tensor([spec.encode_action(verb, arg)]))
+            assert bool(sim.last_valid[0]), (step, verb, arg)
+            real, model = game.raw, sim.raw()
+            assert real.research_cur.item() == model.research_cur.item() and torch.equal(real.tech_done, model.tech_done), step
+            assert torch.equal(scodec.action_mask(real)[:, sl], scodec.action_mask(model)[:, sl]), step
+            diff = (model.tech_progress - real.tech_progress)[0]
+            assert bool((diff >= -2e-6).all()) and bool((diff <= behind + 2e-6).all()), (step, verb, arg, diff[diff != 0])
+        return game.raw, _research(be)
+
+    play([("research", a), ("wait", None)])
+    pairs = 150
+    raw, g = play([("research", b), ("research", a)] * pairs)  # the rhythm repeats every 2 runs of the daemon
+    assert raw.tech_progress[0, ib].item() == pytest.approx(labs * pairs * 0.5 / lab_seconds(ib), abs=2e-6)  # every laboratory, all the time
+    assert all(lab.get(blue, 0) >= 1 for lab in g["labs"])
+    craft = ("craft", "iron-gear-wheel")
+    raw, g = play([("research", c), craft, ("research", a), craft] * (pairs // 2))  # ... every 4 runs
+    assert raw.tech_progress[0, ic].item() == pytest.approx(labs * (pairs // 2) * 1.0 / lab_seconds(ic), abs=2e-6)
+    assert all(lab.get(purple, 0) >= 1 for lab in g["labs"])
+    assert raw.tech_progress[0, ib].item() == pytest.approx(labs * pairs * 0.5 / lab_seconds(ib), abs=2e-6) and raw.research_cur.item() == ia
+    # no pack is lost on the way: in the stockpile, used up, or in a laboratory
+    for item in (RED, GREEN, blue, purple):
+        stock, used, in_labs = _packs(game, g, item)
+        assert stock + used + in_labs == PACKS and labs <= in_labs <= 4 * labs, item
+    assert be.info(0)["rejects"] == 0
+
+
+def test_random_research_switches_are_never_refused(switch_game, sspec, scodec):
+    """Whatever RESEARCH the variant's mask allows, the game carries out - while interrupted technologies pile up,
+    get finished and unlock others - and RawObs agrees with the game's own book-keeping after every action."""
+    game, be, spec = switch_game, switch_game.be, sspec
+    _laboratories(game, 4)
+    be.cheat(0, items={RED: 400, GREEN: 400})
+    g = torch.Generator().manual_seed(3)
+    sl = spec.research_slice
+    raw = game.raw
+    units, done0, switches, chosen = scodec.research_units(raw).item(), int(raw.tech_done.sum()), 0, set()
+    for _ in range(120):
+        options = torch.nonzero(scodec.action_mask(raw)[0, sl]).flatten() + sl.start
+        if len(options) and torch.rand(1, generator=g).item() < 0.5:
+            verb, arg = spec.decode_action(int(options[torch.randint(len(options), (1,), generator=g)]))
+            switches += int(raw.research_cur.item() >= 0)
+            chosen.add(arg)
+        else:
+            verb, arg = "wait", None
+        raw = game.do(verb, arg)  # (checks the mask and that nothing was refused)
+        book = _research(be)
+        cur = raw.research_cur.item()
+        assert (spec.techs[cur] if cur >= 0 else False) == book["cur"] and book["queue"] == ([book["cur"]] if book["cur"] else [])
+        assert verb != "research" or book["cur"] == arg or game.tech(arg)  # it runs (or was half a second from being finished)
+        want = torch.zeros(spec.n_techs)
+        for name, share in book["saved"].items():
+            want[spec.techs.index(name)] = share
+        if cur >= 0:
+            want[cur] = book["progress"]
+        assert torch.allclose(raw.tech_progress[0], want, atol=1e-6) and not (raw.tech_progress * raw.tech_done).any()
+        now = scodec.research_units(raw).item()
+        assert now >= units  # never down, not by a rounding error: what the game saves of a technology is what it had, to the last digit
+        units = now
+    assert switches >= 30 and len(chosen) >= 6 and int(raw.tech_done.sum()) > done0 and raw.tech_progress.count_nonzero() >= 3
+    assert be.info(0)["rejects"] == 0
+
+
+def test_an_interrupted_research_survives_saving_and_reloading(switch_game, sspec):
+    """What a technology was left with is part of the game's state, and the executor's setting of the mod's storage."""
+    game, be, spec = switch_game, switch_game.be, sspec
+    a, b = "logistics", "radar"
+    ia, ib = spec.techs.index(a), spec.techs.index(b)
+    _laboratories(game, 1)
+    game.do("research", a)
+    game.do("wait", n=2)
+    game.do("research", b)
+    game.do("wait")
+    before = be.raw()
+    assert before.research_cur.item() == ib and before.tech_progress[0, ia] > 0.03 and before.tech_progress.count_nonzero() == 2
+    inst = be.instances[0]
+    inst.stop(save=True)  # the server writes the save and quits
+    inst.start(inst.saves_dir / "macro.zip")
+    be._obs[0] = be._read_obs(0, 0)
+    after = be.raw()
+    for f in fields(RawObs):
+        assert torch.equal(getattr(before, f.name), getattr(after, f.name)), f.name
+    raw = game.do("research", a)  # still a switch, and a goes on from where it was left
+    ra = float(spec.lab_speed[0]) / float(spec.tech_cost[ia] * spec.tech_time[ia])
+    assert raw.research_cur.item() == ia and raw.research_frac.item() == pytest.approx(before.tech_progress[0, ia].item() + 0.5 * ra, abs=2 / 60 * ra + 2e-6)
+    assert raw.tech_progress[0, ib].item() == pytest.approx(before.research_frac.item(), abs=1e-6) and be.info(0)["rejects"] == 0
+
+
+def test_a_research_about_to_finish_reads_as_complete_and_is_not(switch_game, sspec, scodec):
+    """RawObs.tech_progress has the six decimals of the observation string: a research within 5e-7 of its completion
+    reads 1.0 and is not done - and, left for another research just then, goes on reading 1.0 for as long as it waits.
+    Mask and progress measure take that as it comes (tests/test_spec.py); the game finishes it when it is chosen again."""
+    game, be, spec = switch_game, switch_game.be, sspec
+    a, b = "logistics", "radar"
+    ia, ib = spec.techs.index(a), spec.techs.index(b)
+    measure = lambda raw: scodec.research_units(raw).item()
+    _laboratories(game, 1)
+    game.do("research", a)
+    # (a research gets there by itself when one tick of the laboratories is less than 5e-7 of it - rocket-silo with
+    # one laboratory moves 2.8e-7 a tick - and otherwise by chance; here the game is told)
+    be.instances[0].lua("game.forces.player.research_progress = 0.9999997")
+    be._obs[0] = be._read_obs(0, 0)
+    raw = game.raw
+    assert raw.research_cur.item() == ia and raw.research_frac.item() == 1.0 and raw.tech_progress[0, ia].item() == 1.0
+    assert not game.tech(a) and _research(be)["cur"] == a
+    m0 = measure(raw)
+    raw = game.do("research", b)  # a is left where it is: the game saves it, and RawObs goes on reading 1.0 for it
+    g = _research(be)
+    assert g["cur"] == b and g["saved"] == {a: pytest.approx(0.9999997, abs=1e-9)}
+    assert raw.tech_progress[0, ia].item() == 1.0 and not game.tech(a) and game.valid("research", a)
+    m1 = measure(raw)
+    raw = game.do("wait")
+    assert raw.tech_progress[0, ia].item() == 1.0 and not game.tech(a) and raw.tech_progress[0, ib] > 0.03
+    m2 = measure(raw)
+    raw = game.do("research", a)  # the laboratory holds red packs: a is finished in the first tick
+    g = _research(be)
+    assert game.tech(a) and raw.research_cur.item() == -1 and raw.tech_progress[0, ia].item() == 0
+    assert g["cur"] is False and g["queue"] == [] and set(g["saved"]) == {b}
+    assert measure(raw) == m2 and m2 > m1 >= m0  # finishing it adds nothing: it counted in full already
+    assert be.info(0)["rejects"] == 0

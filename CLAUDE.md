@@ -37,7 +37,10 @@ export FACTORIO_HOME=~/.local/share/Steam/steamapps/common/Factorio   # auto-det
 ```
 
 Add `--defence` (MDP with turrets, ammo and repairs) and `--enemies` (biters on in the real game)
-for the enemy variant. See README.md for the full set of script invocations.
+for the enemy variant. `--research-switch` (train_macro, play.py, eval_real.py) selects the opt-in
+variant in which RESEARCH may replace a running research (`MacroSpec(research_switch=True)`,
+docs/MACRO_SPEC.md section 9); the scripted strategist does not support it. See README.md for
+the full set of script invocations.
 
 ## Architecture (the big picture)
 
@@ -64,9 +67,11 @@ game update. `tests/test_spec_vs_game.py` and `tests/test_handcraft_vs_game.py` 
 tables and the crafting planner against the running game.
 
 **Checkpoints are tied to the spec.** `MacroSpec.fingerprint` hashes the vocabularies, the
-action count and the game version. PPO checkpoints store it and refuse to load against a
-different spec. Changing the vocabularies or the action set (including `--defence`) invalidates
-existing checkpoints.
+action count and the game version, plus the `research_switch` flag when it is set (the default
+spec's fingerprint is unchanged by it). PPO checkpoints store it and refuse to load against a
+different spec. Changing the vocabularies or the action set (including `--defence`) or the
+research-switching variant invalidates existing checkpoints. `MacroVecEnv` and `FactorySim`
+refuse a backend or codec built from another spec.
 
 **Talking to the game.** Start Factorio only through `factorio_rl.instance.FactorioInstance`.
 Each instance gets a private write dir `.instances/instNN` (flock-guarded, one Python owner)

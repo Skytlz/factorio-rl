@@ -15,6 +15,9 @@ cuda in float32.  There is no per-env Python loop in :meth:`FactorySim.step` or
   and rocket parts are *pseudo items* on an extended item axis, and the laboratories are
   *virtual kinds* (one per researchable technology), so that depletion, "research is finished",
   "the rocket is complete" and science-pack rationing all come out of the same three rules.
+* The progress column belongs to the current research.  With ``MacroSpec(research_switch=True)`` a
+  RESEARCH given while another one runs replaces it: what the interrupted technology has reached is
+  kept (``research_left``, per technology) and put back when that technology is chosen again.
 * Ore is *not* pooled per resource: a patch offers a number of drill slots, every drill adds the
   ore under its own slot to the pool of its kind (a burner drill only reaches about a third of
   it) and a kind whose pool is empty stands idle, whatever is left in the ground elsewhere.
@@ -146,6 +149,8 @@ class FactorySim:
         self.cfg = cfg or SimConfig()
         if not self.cfg.substep_seconds > 0:
             raise ValueError("substep_seconds must be positive")
+        if codec is not None and codec.spec.fingerprint != spec.fingerprint:  # (e.g. a codec with research switching)
+            raise ValueError(f"the codec is built from another spec ({codec.spec.fingerprint}) than the simulator ({spec.fingerprint})")
         same = codec is not None and torch.device(codec.device) == self.device
         self.codec = codec if same else MacroCodec(spec, self.device)
         self.seed = int(seed)
@@ -393,6 +398,9 @@ class FactorySim:
         self.produced, self.consumed = z(self.I), z(self.I)
         self.tech_done = z(self.T, dtype=torch.bool)
         self.research_cur = torch.full((B,), -1, device=dev, dtype=torch.long)
+        # research units an interrupted technology was left with (spec.research_switch; all zero without it: the
+        # progress of the current research is the pseudo item RES, and a research that cannot be left has no other)
+        self.research_left = z(self.T)
         self.tick = z(dtype=torch.long)
         self.launched, self.launching = z(dtype=torch.bool), z(dtype=torch.bool)
         self.electrified = z(self.NRES, dtype=torch.bool)  # an electric machine already stands on the patch
@@ -465,6 +473,7 @@ class FactorySim:
         self.consumed[ids] = 0.0
         self.tech_done[ids] = False
         self.research_cur[ids] = -1
+        self.research_left[ids] = 0.0
         self.tick[ids] = 0
         self.QF[ids] = _SENT
         self.launched[ids] = False
@@ -510,6 +519,8 @@ class FactorySim:
         cur = self.research_cur
         cost = self.tech_cost[cur.clamp(min=0)]
         frac = torch.where(cur >= 0, X[:, self.RES] / cost.clamp(min=1.0), torch.zeros_like(cost)).clamp_(max=1.0)
+        # per technology: what an interrupted one was left with, and the current one's progress (its own entry is 0)
+        progress = self.research_left / self.tech_cost.clamp(min=1.0) + (cur.unsqueeze(1) == self.tech_ids) * frac.unsqueeze(1)
         active = self.QF < _SENT
         last = torch.where(active, self.QF, self.tick.unsqueeze(1)).amax(1)
         st = self.machines @ self.kstat
@@ -521,7 +532,7 @@ class FactorySim:
             t=self._seconds(self.tick),
             stock=self.whole_stock(), produced=self.produced.clone(), consumed=self.consumed.clone(),
             machines=self.machines.clone(), working=self.working.clone(),
-            tech_done=self.tech_done.clone(), research_cur=cur.clone(), research_frac=frac,
+            tech_done=self.tech_done.clone(), research_cur=cur.clone(), research_frac=frac, tech_progress=progress,
             queue_len=active.sum(1), queue_time=self._seconds((last - self.tick).clamp_(min=0)),
             power_cap=pcap / _MW, power_demand=self.p_demand / _MW, power_sat=self.p_sat.clone(),
             ore=ground, spots_free=spots_free,
@@ -585,10 +596,22 @@ class FactorySim:
         X.scatter_add_(1, self.act_pool[a].unsqueeze(1), reach.unsqueeze(1))
         # ---- RESEARCH
         tech = self.act_tech[a]
-        start = (is_res & (self.research_cur < 0) & (st[:, 0] > 0)
+        cur = self.research_cur
+        switch = self.spec.research_switch
+        free = (cur != tech) if switch else (cur < 0)  # research switching: any technology but the current one; else: none is running
+        start = (is_res & free & (st[:, 0] > 0)
                  & codec.tech_available(self.tech_done).gather(1, tech.unsqueeze(1))[:, 0])
-        self.research_cur = torch.where(start, tech, self.research_cur)
-        X[:, self.RES] *= (~start).to(_F32)
+        self.research_cur = torch.where(start, tech, cur)
+        if switch:
+            # the interrupted technology keeps its progress (the pseudo item RES belongs to the current research),
+            # the new one continues from what it was left with
+            left, new, old = self.research_left, tech.unsqueeze(1), cur.clamp(min=0).unsqueeze(1)
+            left.scatter_(1, old, torch.where(start & (cur >= 0), X[:, self.RES], left.gather(1, old)[:, 0]).unsqueeze(1))
+            resume = left.gather(1, new)[:, 0]
+            X[:, self.RES] = torch.where(start, resume, X[:, self.RES])
+            left.scatter_(1, new, torch.where(start, torch.zeros_like(resume), resume).unsqueeze(1))
+        else:
+            X[:, self.RES] *= (~start).to(_F32)
         # ---- LAUNCH (takes effect after the action's duration)
         self.launching = is_launch & self._rocket_ready(X[:, self.RKT])
         valid = ~(is_mine | is_build | is_res | is_launch | is_craft) | mine | build | start | self.launching
@@ -817,6 +840,7 @@ class FactorySim:
             self.S[env, s.item_index[name]] = float(v)
         for name in techs or []:
             self.tech_done[env, s.techs.index(name)] = True
+            self.research_left[env, s.techs.index(name)] = 0.0  # (a finished technology has no progress left over)
         for name, v in (slots or {}).items():
             self.slots[env, RESOURCES.index(name)] = float(v)
         for name, v in (slot_ore or {}).items():
@@ -850,6 +874,7 @@ class FactorySim:
         if research is not None:
             self.research_cur[env] = s.techs.index(research)
             self.S[env, self.RES] = 0.0
+            self.research_left[env, s.techs.index(research)] = 0.0
         if rocket_parts is not None:
             self.S[env, self.RKT] = float(rocket_parts)
         given = {"threat": threat, "evolution": evolution, "cloud": cloud, "nest_bank": nest_bank, "next_wave": next_wave,

@@ -48,7 +48,7 @@ actions.  After applying the action the game advances by the action's **duration
 | `mine(target)` | `spec.mine_yield[target]` units of the target (iron-ore, copper-ore, coal, stone: 5; wood: 36) are added to the stockpile, the resource is depleted by the same amount, `produced[target]` grows | 600 |
 | `craft(recipe)` | one hand craft is queued exactly like the game's crafting queue: the ingredients leave the stockpile now, missing intermediates are crafted first (`MacroCodec.craft_execute`), the product arrives when the queue reaches it | 30 |
 | `build(kind)` | consumes 1 machine item, plus 1 chest for mining drills (first available of `CHEST_PRIORITY`), plus `pole_need[kind]` electric poles (the first type of `POLE_PRIORITY` of which enough are in stock); `machines[kind] += 1` | 120 |
-| `research(tech)` | the technology becomes the current research | 30 |
+| `research(tech)` | the technology becomes the current research (with `MacroSpec(research_switch=True)` it may replace a running one, section 9) | 30 |
 | `launch` | launches the finished rocket; `launched` becomes true | sim: 60; real: until the rocket has left (`on_rocket_launched`), at most 3600 |
 
 Game time is `t = ticks since episode start / 60`.
@@ -76,7 +76,8 @@ Game time is `t = ticks since episode start / 60`.
 6. **Research**: labs consume the science packs of the current research,
    `labs x lab_speed x (1 + researched laboratory-speed bonuses) / unit_time` units per second
    at full power, limited by the packs in stock.  When the unit count is reached the
-   technology is done and there is no current research.  **Trigger technologies**
+   technology is done and there is no current research.  A running research cannot be
+   interrupted (except in the research-switching variant, section 9).  **Trigger technologies**
    (`tech_trigger_item >= 0`) complete by themselves once their prerequisites are done and
    `produced[item] >= count` (e.g. steam-power: 50 iron plates; oil-processing: any crude oil).
 7. **Rocket**: the silo turns rocket-part ingredients into `rocket_parts`; at
@@ -93,6 +94,7 @@ Game time is `t = ticks since episode start / 60`.
 | `machines[K]` | machines per kind | executor registry |
 | `working[K]` | of those, how many are in status *working* right now (sim: fractional utilisation) | `entity.status` |
 | `tech_done[T]`, `research_cur`, `research_frac` | technology state | `force.technologies`, `force.current_research`, `force.research_progress` |
+| `tech_progress[T]` | share of each unfinished technology already researched: `research_frac` for the current research, the progress an interrupted one was left with (section 9), else 0 (finished or never started); filled by both backends in every variant | `force.research_progress` (current), `LuaTechnology.saved_progress` (others) |
 | `queue_len`, `queue_time` | pending non-intermediate hand crafts; seconds of crafting left | `character.crafting_queue` |
 | `power_cap`, `power_demand`, `power_sat` | W, W, 0..1 | electric network statistics of the factory network |
 | `ore[5]` | ore left in the ground per `RESOURCES`, whether a drill can reach it or not; crude-oil: sum of well yields (1.0 = 100 %) | resource entities known to the executor |
@@ -191,3 +193,34 @@ actions, observation 952 + mask 243.  Policies are not interchangeable between t
 
 Differences found during calibration are recorded in `docs/SIM.md` (section 7 and 12) and
 `docs/EXECUTOR.md` (sections 6, 7 and 11).
+
+## 9. The research-switching variant: `MacroSpec(research_switch=True)`
+
+Opt-in, combinable with `defence`.  The default (`False`) is the MDP of sections 1-8, unchanged
+in fingerprint, mask, observation, reward and backend behaviour.  Vocabularies and actions are
+the same; what differs:
+
+* **RESEARCH** is valid iff a lab stands, the technology is available (not done, prerequisites
+  done) and it is not the current research - also while another research runs (default: only
+  while none runs).  It replaces the current research, as the game's research screen allows at
+  any time: the interrupted technology keeps its progress and continues from it when it is
+  chosen again.  Science packs already inside labs stay there.
+* **`RawObs.tech_progress`** (section 4) carries where every technology was left.  It lies in
+  [0, 1]: the real game reports six decimals, so a research within 5e-7 of completion reads 1.0
+  while `tech_done` is still false.
+* **Observation**: `MacroCodec.encode` appends `tech_progress` (T features) after everything
+  else, so its first features are the default encoding.  Peaceful: 857 + mask 203; with
+  `defence`: 1013 + mask 243.
+* **Reward and statistics**: the progress measure behind `research_units`, `research_value`
+  and the research reward is the sum over *all* technologies of weight x (1 if done, else
+  `tech_progress`) instead of "finished technologies + the current one's progress".  A switch
+  leaves it unchanged, and progress on a technology that is left and resumed is paid once.
+* **Fingerprint**: the hashed blob also contains the flag, so the variant has its own
+  (`bd71220efd8c` peaceful, `e87ffc8938e4` with defence) and checkpoints of the two variants
+  cannot be mixed up.  `to_json()` passes `research_switch` to the bridge mod; `summary()`
+  shows `+research-switch`.
+* **Backend and codec of one spec**: both variants have the same tensor shapes, so
+  `MacroVecEnv` raises `ValueError` when `backend.spec` and `codec.spec` have different
+  fingerprints, and `FactorySim` raises for a codec of another spec.
+* How the backends switch: `docs/SIM.md` (sections 1, 2) and `docs/EXECUTOR.md` (section 4a).
+  The scripted strategist does not know the variant (`docs/SIM.md` section 10).

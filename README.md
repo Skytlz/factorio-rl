@@ -77,6 +77,11 @@ hand-crafting planner equals the game's crafting queue).
 .venv/bin/python -m factorio_rl.train_macro --backend sim --defence --num-envs 4096 --total-steps 2.4e8 --max-steps 9000 --run-name sim_defence
 .venv/bin/python scripts/real_threat.py --seeds 200 202 204 --hours 5 --no-heal   # what biters do to an undefended factory
 
+# research switching (opt-in MDP variant: RESEARCH may replace a running research, which keeps its progress)
+.venv/bin/python -m factorio_rl.train_macro --backend sim --research-switch --num-envs 4096 --total-steps 1.2e8 \
+    --stall-minutes 45 --final-eval --eval-mode stochastic --run-name sim_rswitch --seed 1
+.venv/bin/python scripts/play.py --backend real --policy ckpt:runs/sim_rswitch/ckpt_latest.pt --research-switch --seed 300
+
 # skill level (real engine, primitive placements)
 .venv/bin/python scripts/micro_baselines.py
 .venv/bin/python scripts/micro_train.py --minutes 3 --model grid
@@ -84,6 +89,13 @@ hand-crafting planner equals the game's crafting queue).
 
 Trained policies are stochastic and must be sampled (the default of `play.py`); the arg-max
 of the same network gets stuck.
+
+`--research-switch` (in `train_macro.py`, stored in `run.json` and inherited on resume;
+`play.py`; `eval_real.py`) selects `MacroSpec(research_switch=True)`, a variant with its own
+fingerprint that combines with `--defence` (docs/MACRO_SPEC.md section 9); no policy has been
+trained with it yet.  The scripted strategist does not know it: `play.py` and `eval_real.py`
+refuse `--policy scripted --research-switch`, and `sim_scripted.py` and `warm_start.py` have no
+such option, so a policy of the variant can only be trained from scratch.
 
 ### Evaluating a checkpoint
 

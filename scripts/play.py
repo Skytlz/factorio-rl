@@ -75,13 +75,22 @@ def main() -> int:
     ap.add_argument("--name", default=None)
     ap.add_argument("--ore-radius", type=int, default=0, help="real backend: override the executor's ore survey radius (0: its default, which widens by itself)")
     ap.add_argument("--defence", action="store_true", help="use the defence MDP, MacroSpec(defence=True) (needed for policies trained with --defence)")
+    ap.add_argument("--research-switch", action="store_true",
+                    help="use the MDP with research switching, MacroSpec(research_switch=True) (needed for policies trained with "
+                         "--research-switch; not for --policy scripted, which does not know it)")
     ap.add_argument("--enemies", action="store_true", help="real backend: generate the map with biters and leave pollution on")
     ap.add_argument("--render", action="store_true", help="real backend: save a picture of the final factory")
     ap.add_argument("--render-radius", type=int, default=600)
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
+    if a.research_switch and a.policy == "scripted":
+        # ScriptedStrategist._research takes the best technology the mask offers and counts on a mask that offers
+        # none while a research runs.  With research switching it offers one at nearly every decision.
+        ap.error("--policy scripted cannot be played with --research-switch: the scripted strategist would replace the "
+                 "running research at almost every decision.  Its baseline is the game without --research-switch (it "
+                 "never switches a research).")
 
-    spec = MacroSpec(defence=a.defence)
+    spec = MacroSpec(defence=a.defence, research_switch=a.research_switch)
     device = "cpu"
     codec = MacroCodec(spec, device)
     backend = make_backend(a.backend, spec, codec, a)

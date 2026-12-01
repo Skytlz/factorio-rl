@@ -74,6 +74,9 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--stall-minutes", type=float, default=S, help="truncate episodes without progress for this long (off by default)")
     g.add_argument("--defence", action=argparse.BooleanOptionalAction, default=S,
                    help="train the defence MDP (MacroSpec(defence=True): turrets, ammunition, enemies in the simulator)")
+    g.add_argument("--research-switch", action=argparse.BooleanOptionalAction, default=S,
+                   help="train the MDP with research switching (MacroSpec(research_switch=True): RESEARCH may replace a running "
+                        "research, which keeps its progress)")
     g.add_argument("--env-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="further EnvConfig fields, e.g. mask_in_obs=False")
     g.add_argument("--sim-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="fields of the simulator's config dataclass")
     g.add_argument("--reward-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="fields of RewardConfig, e.g. decision=0.002")
@@ -136,7 +139,7 @@ def build_env(settings: dict, num_envs: int, device: torch.device, seed: int, *,
         if cfg_cls is None:
             raise SystemExit("--sim-cfg given, but factory_sim defines no config dataclass")
         sim_cfg = _dataclass_from(cfg_cls, sim_kw, cfg_cls.__name__)
-    spec = MacroSpec(defence=bool(settings.get("defence", False)))
+    spec = MacroSpec(defence=bool(settings.get("defence", False)), research_switch=bool(settings.get("research_switch", False)))
     reward_kw = dict(settings.get("reward_cfg") or {})
     if evaluation:
         reward_kw.pop("decision", None)  # evaluation returns stay comparable between runs: the documented reward
@@ -195,7 +198,7 @@ def main(argv: list[str] | None = None) -> dict:
     """Entry point; returns a summary dict (also usable from Python: ``main(["--backend", "toy-techtree", ...])``)."""
     given = vars(build_parser().parse_args(argv))
     ppo_fields = {f.name for f in dataclasses.fields(PPOConfig)}
-    run_keys = ("backend", "num_envs", "max_game_hours", "max_steps", "stall_minutes", "defence")
+    run_keys = ("backend", "num_envs", "max_game_hours", "max_steps", "stall_minutes", "defence", "research_switch")
 
     ckpt_path, saved = None, {}
     if given["resume"]:

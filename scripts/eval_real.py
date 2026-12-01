@@ -37,8 +37,13 @@ def main() -> int:
     ap.add_argument("--tag", default="eval")
     ap.add_argument("--enemies", action="store_true")
     ap.add_argument("--defence", action="store_true", help="the defence MDP (policies trained with --defence)")
+    ap.add_argument("--research-switch", action="store_true",
+                    help="the MDP with research switching (policies trained with --research-switch; not for --policy scripted)")
     ap.add_argument("--no-render", action="store_true")
     a = ap.parse_args()
+    if a.research_switch and a.policy == "scripted":  # play.py refuses it (see there); say so before a game is started
+        ap.error("--policy scripted cannot be evaluated with --research-switch: the scripted strategist would replace the "
+                 "running research at almost every decision.  Its baseline is the evaluation without --research-switch.")
 
     seeds = a.seeds if a.seeds else [a.first_seed + 2 * i for i in range(a.n)]  # seeds 2n and 2n+1 are the same map
     py = str(ROOT / ".venv" / "bin" / "python")
@@ -59,6 +64,8 @@ def main() -> int:
                 cmd.append("--enemies")
             if a.defence:
                 cmd.append("--defence")
+            if a.research_switch:
+                cmd.append("--research-switch")
             log = open(ROOT / "runs" / "play" / f"{name}.log", "w")
             running[seed] = (subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT), inst, time.time())
         time.sleep(1.0)

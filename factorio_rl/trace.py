@@ -25,7 +25,7 @@ def snapshot(spec: MacroSpec, raw: RawObs, i: int = 0) -> dict:
     nz = lambda names, row, digits=2: {names[j]: round(float(row[j]), digits) for j in torch.nonzero(row).flatten().tolist()}
     kinds = [k.name for k in spec.kinds]
     cur = int(raw.research_cur[i])
-    return {
+    out = {
         "t": round(float(raw.t[i]), 2),
         "stock": nz(spec.items, raw.stock[i]),
         "produced": nz(spec.items, raw.produced[i], 1),
@@ -47,6 +47,9 @@ def snapshot(spec: MacroSpec, raw: RawObs, i: int = 0) -> dict:
         "rocket_ready": bool(raw.rocket_ready[i]),
         "launched": bool(raw.launched[i]),
     }
+    if spec.research_switch:  # where every technology was left (without switching: "research" and "research_frac" say it all)
+        out["tech_progress"] = nz(spec.techs, raw.tech_progress[i], 4)
+    return out
 
 
 @dataclass

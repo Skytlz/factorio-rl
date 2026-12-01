@@ -121,6 +121,12 @@ class RawObs:
     tech_done: torch.Tensor  # [B, T] bool
     research_cur: torch.Tensor  # [B] long, index into spec.techs or -1
     research_frac: torch.Tensor  # [B] progress of the current research, 0..1
+    # [B, T] share of each unfinished technology that is researched already: research_frac for the current research,
+    # what it was left with for an interrupted one (MacroSpec(research_switch=True)), else 0 (also for finished ones).
+    # 0 <= f <= 1, and f < 1 but for one case: the real game reports six decimals, so a research within 5e-7 of its
+    # completion reads 1.0 while tech_done is still False - for the tick or two that lasts or, when it is left for
+    # another research just then, for as long as it waits.  (The simulator finishes a research before it gets there.)
+    tech_progress: torch.Tensor
     queue_len: torch.Tensor  # [B] pending hand crafts (final products)
     queue_time: torch.Tensor  # [B] seconds of hand crafting left
     power_cap: torch.Tensor  # [B] W, maximum electric generation
@@ -176,7 +182,7 @@ class MacroSpec:
     """Vocabularies + numeric tables of the macro MDP, derived from :class:`GameData`."""
 
     def __init__(self, gd: GameData | None = None, *, goal_tech: str = "rocket-silo",
-                 optional_techs: tuple[str, ...] = OPTIONAL_TECHS, defence: bool = False):
+                 optional_techs: tuple[str, ...] = OPTIONAL_TECHS, defence: bool = False, research_switch: bool = False):
         self.gd = gd or GameData.load()
         gd = self.gd
         self.goal_tech = goal_tech
@@ -184,6 +190,12 @@ class MacroSpec:
         # packs, the military technologies and science pack, and threat features.  The default
         # (False) is the peaceful MDP; its vocabulary and encoding are unchanged by this flag.
         self.defence = bool(defence)
+        # research_switch=True lets RESEARCH replace a research that is running, as the game does at
+        # any time: the interrupted technology keeps its progress and continues from it when it is
+        # chosen again.  Vocabularies and actions are the same; the mask, the research reward and the
+        # observation (+ RawObs.tech_progress) differ, so the variant has a fingerprint of its own.
+        # The default (False) is the MDP in which a research holds the laboratories until it is done.
+        self.research_switch = bool(research_switch)
         if self.defence:
             optional_techs = tuple(optional_techs) + tuple(t for t in DEFENCE_TECHS if t in gd.techs)
 
@@ -636,6 +648,7 @@ class MacroSpec:
             "craft_queue_max": CRAFT_QUEUE_MAX,
             "rocket_parts_required": self.rocket_parts_required,
             "defence": self.defence,
+            "research_switch": self.research_switch,
             "ammo_priority": [a for a in AMMO_PRIORITY if a in self.item_index],
             "turret_fluid_priority": [f for f in TURRET_FLUID_PRIORITY if f in self.item_index],
             "repair_item": REPAIR_ITEM if REPAIR_ITEM in self.item_index else None,
@@ -643,12 +656,16 @@ class MacroSpec:
 
     @cached_property
     def fingerprint(self) -> str:
-        blob = json.dumps({"items": self.items, "kinds": [k.name for k in self.kinds], "hand": self.hand,
-                           "techs": self.techs, "n_actions": self.n_actions, "version": self.gd.version}, sort_keys=True)
+        parts = {"items": self.items, "kinds": [k.name for k in self.kinds], "hand": self.hand,
+                 "techs": self.techs, "n_actions": self.n_actions, "version": self.gd.version}
+        if self.research_switch:  # same vocabularies, another MDP (only then: the other fingerprints stay what they were)
+            parts["research_switch"] = True
+        blob = json.dumps(parts, sort_keys=True)
         return hashlib.sha1(blob.encode()).hexdigest()[:12]
 
     def summary(self) -> str:
-        return (f"MacroSpec[{self.gd.version}{' +defence' if self.defence else ''}] items={self.n_items} kinds={self.n_kinds} hand={self.n_hand} "
+        variant = (" +defence" if self.defence else "") + (" +research-switch" if self.research_switch else "")
+        return (f"MacroSpec[{self.gd.version}{variant}] items={self.n_items} kinds={self.n_kinds} hand={self.n_hand} "
                 f"techs={self.n_techs} (researchable {len(self.research_techs)}) actions={self.n_actions} "
                 f"fingerprint={self.fingerprint}")
 
@@ -687,7 +704,7 @@ class MacroCodec:
         self.item_yield = t(np.array([s.hand_out[ih[i], i] if ih[i] >= 0 else 1.0 for i in range(I)], np.float32))
         self.item_time = t(np.array([s.hand_time[ih[i]] if ih[i] >= 0 else 0.0 for i in range(I)], np.float32))
         self.item_ing = t(np.stack([s.hand_in[ih[i]] if ih[i] >= 0 else np.zeros(I, np.float32) for i in range(I)]))
-        self.obs_dim = 3 * I + 4 * s.n_kinds + 3 * s.n_techs + 22 + (4 if s.defence else 0)
+        self.obs_dim = 3 * I + 4 * s.n_kinds + 3 * s.n_techs + 22 + (4 if s.defence else 0) + (s.n_techs if s.research_switch else 0)
 
     def blank_raw(self, batch: int = 1) -> RawObs:
         """A RawObs for the very first tick of an episode (freeplay start inventory, nothing built)."""
@@ -698,6 +715,7 @@ class MacroCodec:
         return RawObs(
             t=z(), stock=stock, produced=z(s.n_items), consumed=z(s.n_items), machines=z(s.n_kinds), working=z(s.n_kinds),
             tech_done=zb(s.n_techs), research_cur=torch.full((batch,), -1, dtype=torch.long, device=d), research_frac=z(),
+            tech_progress=z(s.n_techs),
             queue_len=torch.zeros(batch, dtype=torch.long, device=d), queue_time=z(), power_cap=z(), power_demand=z(),
             power_sat=torch.ones(batch, device=d), ore=z(len(RESOURCES)), spots_free=z(len(RESOURCES)),
             mine_ok=torch.ones(batch, len(MINE_TARGETS), dtype=torch.bool, device=d),
@@ -797,18 +815,29 @@ class MacroCodec:
         mask[:, s.build_slice] = build
         labs = raw.machines[:, self.lab_kinds].sum(-1) > 0
         can_research = self.tech_available(raw.tech_done)[:, self.research_techs]
-        mask[:, s.research_slice] = can_research & (raw.research_cur < 0).unsqueeze(1) & labs.unsqueeze(1)
+        if s.research_switch:  # any available technology but the one that is being researched
+            free = raw.research_cur.unsqueeze(1) != self.research_techs
+        else:  # one research at a time: only while none is running
+            free = (raw.research_cur < 0).unsqueeze(1)
+        mask[:, s.research_slice] = can_research & free & labs.unsqueeze(1)
         mask[:, s.A_LAUNCH] = raw.rocket_ready & ~raw.launched
         return mask
 
     # ------------------------------------------------------------------ shaping state
     def _research_sum(self, raw: RawObs, weight: torch.Tensor) -> torch.Tensor:
+        if self.spec.research_switch:
+            # Every technology counts with the share of it that is done, whether it is the current research
+            # or was left for another one.  A switch then changes nothing, and a technology that is left and
+            # resumed is not paid twice - which "finished + the current one's progress" would do.
+            share = torch.where(raw.tech_done, torch.ones_like(raw.tech_progress), raw.tech_progress)
+            return (share * weight).sum(-1)
         done = (raw.tech_done.float() * weight).sum(-1)
         cur = raw.research_cur.clamp(min=0)
         return done + torch.where(raw.research_cur >= 0, raw.research_frac * weight[cur], torch.zeros_like(raw.research_frac))
 
     def research_units(self, raw: RawObs) -> torch.Tensor:
-        """[B] research units completed so far (finished technologies + the current one's progress)."""
+        """[B] research units completed so far (finished technologies + the current one's progress; with
+        ``spec.research_switch`` also the progress that interrupted technologies were left with)."""
         return self._research_sum(raw, self.tech_cost)
 
     def research_value(self, raw: RawObs) -> torch.Tensor:
@@ -884,7 +913,8 @@ class MacroCodec:
 
     # ------------------------------------------------------------------ observation
     def encode(self, raw: RawObs, st: ShapingState, max_seconds: float = 36000.0) -> torch.Tensor:
-        """[B, obs_dim] float32 observation. Layout: items(3I) | kinds(4K) | techs(3T) | globals(22)."""
+        """[B, obs_dim] float32 observation. Layout: items(3I) | kinds(4K) | techs(3T) | globals(22), then
+        threat(4) with ``spec.defence`` and, last, tech_progress(T) with ``spec.research_switch``."""
         f = lambda x: x.float()
         n_mach = f(raw.machines)
         cur = torch.zeros_like(f(raw.tech_done))
@@ -927,6 +957,8 @@ class MacroCodec:
                 torch.log1p(st.rate_losses * 60.0) / 3.0,
                 torch.log1p(f(raw.losses)) / 6.0,
             ], -1))
+        if self.spec.research_switch:  # where every technology was left (appended: the features before it are the default layout)
+            parts.append(f(raw.tech_progress))
         out = torch.cat(parts, -1)
         assert out.shape[-1] == self.obs_dim, (out.shape, self.obs_dim)
         return out

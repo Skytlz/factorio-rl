@@ -32,3 +32,18 @@ def test_record_save_load_compare(tmp_path):
     assert c["launched"] == (True, True) and c["end_t"] == (121.0, 121.0) and c["techs"] == []
     ts, vs = back.series("stock", "iron-plate")
     assert ts[0] == 60.0 and vs[0] == 8.0
+
+
+def test_snapshot_shows_where_technologies_were_left_only_with_research_switching():
+    from factorio_rl.trace import snapshot
+
+    plain = MacroSpec()
+    switch = MacroSpec(plain.gd, research_switch=True)
+    raw = MacroCodec(switch).blank_raw(1)
+    a, b = switch.techs.index("automation"), switch.techs.index("logistics")
+    raw.research_cur[0], raw.research_frac[0] = a, 0.25
+    raw.tech_progress[0, a], raw.tech_progress[0, b] = 0.25, 0.4
+    snap = snapshot(switch, raw)
+    assert snap["research"] == "automation" and snap["research_frac"] == 0.25
+    assert snap["tech_progress"] == {"automation": 0.25, "logistics": 0.4}
+    assert set(snap) - set(snapshot(plain, raw)) == {"tech_progress"}  # the traces of the default MDP are what they were

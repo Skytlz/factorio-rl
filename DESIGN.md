@@ -126,6 +126,10 @@ Full specification: `docs/MACRO_SPEC.md`.  Summary:
 * **Invalid-action masking**: the mask is the exact precondition of each action (item in
   stock, recipe unlocked, a valid site exists, enough poles, research slot free, hand craft
   feasible exactly as the game would decide it …).
+* **Research switching** (opt-in, `MacroSpec(research_switch=True)`, `--research-switch`): a
+  RESEARCH may replace a running research, as the game allows; the interrupted technology keeps
+  its progress, which the observation then shows per technology (`docs/MACRO_SPEC.md` section 9).
+  It is a variant with its own fingerprint; no policy has been trained or evaluated with it yet.
 * **Observation (~1000 floats)**: per item stock and production/consumption rate; per kind
   machine count, utilisation, pole cost, site availability; per technology done / current /
   available; power capacity, demand, satisfaction; fuel; resources left; crafting queue; rocket

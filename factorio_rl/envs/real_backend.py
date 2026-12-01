@@ -116,8 +116,9 @@ class RealBackend:
         self.blocked_actions = [0] * self.num_envs  # builds that enemy units on the site prevented (enemy mode)
         self.env_ticks = [0] * self.num_envs  # game ticks run by step(), per env
         self.env_step_seconds = [0.0] * self.num_envs  # wall-clock time spent in step(), per env
+        # sections of the observation string (see _parse); the per-technology progress is the last one
         self._sizes = (len(_SCALARS), spec.n_items, spec.n_items, spec.n_items, spec.n_kinds, spec.n_kinds, spec.n_techs,
-                       len(RESOURCES), len(RESOURCES), len(MINE_TARGETS), spec.n_kinds, spec.n_kinds)
+                       len(RESOURCES), len(RESOURCES), len(MINE_TARGETS), spec.n_kinds, spec.n_kinds, spec.n_techs)
         self._closed = False
 
     # ------------------------------------------------------------------ protocol
@@ -142,6 +143,7 @@ class RealBackend:
             t=col("t", f32), stock=col("stock", f32), produced=col("produced", f32), consumed=col("consumed", f32),
             machines=col("machines", f32), working=col("working", f32), tech_done=col("tech_done", b),
             research_cur=col("research_cur", torch.long), research_frac=col("research_frac", f32),
+            tech_progress=col("tech_progress", f32),
             queue_len=col("queue_len", torch.long), queue_time=col("queue_time", f32),
             power_cap=col("power_cap", f32), power_demand=col("power_demand", f32), power_sat=col("power_sat", f32),
             ore=col("ore", f32), spots_free=col("spots_free", f32), mine_ok=col("mine_ok", b),
@@ -311,12 +313,12 @@ class RealBackend:
             if a.shape[0] != n:
                 raise BridgeError(f"observation section has {a.shape[0]} values, expected {n}")
             arrs.append(a)
-        sc, stock, produced, consumed, machines, working, tech, ore, spots, mine_ok, site_ok, pole_need = arrs
+        sc, stock, produced, consumed, machines, working, tech, ore, spots, mine_ok, site_ok, pole_need, tech_progress = arrs
         out = {name: sc[j] for j, name in enumerate(_SCALARS)}
         out["t"] = out["t"] / TICKS_PER_SECOND  # sent as ticks since the episode started
         out.update(stock=stock, produced=produced, consumed=consumed, machines=machines, working=working,
                    tech_done=tech > 0.5, ore=ore, spots_free=spots, mine_ok=mine_ok > 0.5, site_ok=site_ok > 0.5,
-                   pole_need=pole_need)
+                   pole_need=pole_need, tech_progress=tech_progress)
         for k in ("research_cur", "queue_len"):
             out[k] = np.int64(round(float(out[k])))
         for k in ("rocket_ready", "launched"):

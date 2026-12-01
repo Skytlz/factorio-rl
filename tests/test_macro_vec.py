@@ -138,3 +138,20 @@ def test_costs_do_not_hide_progress_from_the_stall_clock():
         assert info["terms"]["decision"].tolist() == pytest.approx([-0.003, -0.003])
     _, _, _, done, info = env.step(a)  # 30 s: env 1 has stalled, env 0 is making its rocket
     assert done.tolist() == [False, True] and info["stalled"].tolist() == [False, True]
+
+
+def test_a_backend_of_another_spec_is_refused(codec):
+    """Mask, observation and reward come from the codec, the dynamics from the backend: both have to be built from
+    the same spec.  A variant that changes no tensor shape (research switching) would otherwise run under the other
+    one's mask, and what the mask offers would silently not happen."""
+    spec = codec.spec
+    be = FakeBackend(codec, 2)
+    be.spec = MacroSpec(spec.gd, research_switch=True)
+    with pytest.raises(ValueError, match="different specs"):
+        MacroVecEnv(be, codec)
+    be.spec = MacroSpec(spec.gd, defence=True)
+    with pytest.raises(ValueError, match="different specs"):
+        MacroVecEnv(be, codec)
+    be.spec = MacroSpec(spec.gd)  # the same MDP, built a second time
+    assert be.spec is not spec and MacroVecEnv(be, codec).spec is spec
+    assert MacroVecEnv(FakeBackend(codec, 2), codec).spec is spec  # (a backend that names no spec is taken on trust)

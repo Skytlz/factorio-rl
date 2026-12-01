@@ -56,6 +56,13 @@ class MacroVecEnv:
     def __init__(self, backend: MacroBackend, codec: MacroCodec, cfg: EnvConfig | None = None):
         self.backend, self.codec, self.cfg = backend, codec, cfg or EnvConfig()
         self.spec = codec.spec
+        # A backend of another variant of the MDP would not do what this codec's mask offers.  With the defence
+        # variant the tensor shapes give it away; with research switching they are the same, and the switches
+        # would silently be refused.
+        theirs = getattr(backend, "spec", None)
+        if theirs is not None and theirs.fingerprint != self.spec.fingerprint:
+            raise ValueError(f"the backend and the codec are built from different specs ({theirs.fingerprint} and "
+                             f"{self.spec.fingerprint}): {theirs.summary()} / {self.spec.summary()}")
         self.num_envs, self.device = backend.num_envs, backend.device
         self.n_actions = self.spec.n_actions
         self.obs_dim = codec.obs_dim + (self.n_actions if self.cfg.mask_in_obs else 0)

@@ -1,4 +1,7 @@
 """The macro-MDP contract: vocabularies, masks, hand-crafting planner, rewards, encoding."""
+import hashlib
+import json
+
 import pytest
 import torch
 
@@ -199,3 +202,170 @@ def test_caps_grow_with_consumers(spec, codec):
 def test_start_items_match_spec(spec):
     assert all(n in spec.item_index for n in START_ITEMS)
     assert spec.start_stock.sum() == sum(START_ITEMS.values())
+
+
+# ----------------------------------------------------------------------------- research switching (MacroSpec(research_switch=True))
+@pytest.fixture(scope="module")
+def sspec(spec):
+    return MacroSpec(spec.gd, research_switch=True)
+
+
+@pytest.fixture(scope="module")
+def scodec(sspec):
+    return MacroCodec(sspec)
+
+
+def researching(codec, cur=None, labs=1, done=("electronics", "steam-power", "automation-science-pack"), **progress):
+    """A RawObs with laboratories, finished technologies, a current research and per-technology progress."""
+    s = codec.spec
+    raw = codec.blank_raw(1)
+    raw.machines[0, s.kind_index["lab"]] = labs
+    raw.tech_done[0, [s.techs.index(t) for t in done]] = True
+    for name, frac in progress.items():
+        raw.tech_progress[0, s.techs.index(name.replace("_", "-"))] = frac
+    if cur is not None:
+        raw.research_cur[0] = s.techs.index(cur)
+        raw.research_frac[0] = raw.tech_progress[0, s.techs.index(cur)]
+    return raw
+
+
+def test_the_default_spec_knows_no_research_switching(spec, codec):
+    """The flag is opt-in: without it the fingerprint, the observation and the masks are what they were."""
+    assert spec.research_switch is False and spec.to_json()["research_switch"] is False
+    assert "research-switch" not in spec.summary()
+    # the hashed blob is the one from before the flag existed, so every checkpoint still loads
+    blob = json.dumps({"items": spec.items, "kinds": [k.name for k in spec.kinds], "hand": spec.hand, "techs": spec.techs,
+                       "n_actions": spec.n_actions, "version": spec.gd.version}, sort_keys=True)
+    assert spec.fingerprint == hashlib.sha1(blob.encode()).hexdigest()[:12] == MacroSpec(spec.gd, research_switch=False).fingerprint
+    assert codec.obs_dim == 3 * spec.n_items + 4 * spec.n_kinds + 3 * spec.n_techs + 22
+    raw = researching(codec, cur="automation", automation=0.4)
+    assert not codec.action_mask(raw)[0, spec.research_slice].any()  # one research at a time
+    # the progress measure is "finished + the current one's progress", whatever tech_progress says
+    raw.tech_progress[0, spec.techs.index("logistics")] = 0.5
+    ia = spec.techs.index("automation")
+    assert codec.research_units(raw).item() == pytest.approx(0.4 * spec.tech_cost[ia])
+    assert codec.research_value(raw).item() == pytest.approx(0.4 * spec.tech_value[ia])
+    assert codec.encode(raw, codec.init_state(raw)).shape == (1, codec.obs_dim)
+
+
+def test_research_switch_is_a_variant_with_its_own_fingerprint(spec, codec, sspec, scodec):
+    assert sspec.research_switch is True and sspec.to_json()["research_switch"] is True and "+research-switch" in sspec.summary()
+    # the same vocabularies and actions ...
+    assert (sspec.items, sspec.techs, sspec.hand, [k.name for k in sspec.kinds]) == (spec.items, spec.techs, spec.hand, [k.name for k in spec.kinds])
+    assert sspec.n_actions == spec.n_actions and sspec.research_slice == spec.research_slice
+    assert [sspec.describe_action(a) for a in range(sspec.n_actions)] == [spec.describe_action(a) for a in range(spec.n_actions)]
+    # ... but another MDP: checkpoints of the two cannot be mixed up
+    defence, both = MacroSpec(spec.gd, defence=True), MacroSpec(spec.gd, defence=True, research_switch=True)
+    assert len({spec.fingerprint, sspec.fingerprint, defence.fingerprint, both.fingerprint}) == 4
+    assert "+defence +research-switch" in both.summary()
+    # the observation gains one feature per technology, after everything else
+    assert scodec.obs_dim == codec.obs_dim + spec.n_techs
+    assert MacroCodec(both).obs_dim == MacroCodec(defence).obs_dim + both.n_techs
+    raw = researching(scodec, cur="logistics", logistics=0.25, automation=0.4)
+    raw.stock[0, spec.item_index["iron-plate"]] = 37
+    obs, plain = scodec.encode(raw, scodec.init_state(raw)), codec.encode(raw, codec.init_state(raw))
+    assert obs.shape == (1, scodec.obs_dim) and torch.equal(obs[:, :codec.obs_dim], plain)
+    assert torch.equal(obs[:, codec.obs_dim:], raw.tech_progress) and obs[0, codec.obs_dim + spec.techs.index("automation")] == 0.4
+
+
+def test_research_switch_mask(spec, codec, sspec, scodec):
+    """A research action is valid iff there is a lab, the technology is available and it is not the current research."""
+    research = lambda raw: {x for x in valid(sspec, scodec, raw) if x.startswith("research(")}
+    idle = researching(scodec)
+    start = research(idle)
+    assert start == {x for x in valid(spec, codec, idle) if x.startswith("research(")}  # nothing runs: as without the flag
+    assert {"research(automation)", "research(logistics)", "research(logistic-science-pack)"} <= start
+    busy = researching(scodec, cur="automation", automation=0.4)
+    assert research(busy) == start - {"research(automation)"}  # everything else can take the laboratories over
+    assert "research(automation-2)" not in research(busy)  # prerequisites missing
+    done = researching(scodec, cur="automation", done=("electronics", "steam-power", "automation-science-pack", "logistics"))
+    assert "research(logistics)" not in research(done) and "research(logistics-2)" not in research(done)  # finished / still locked
+    assert not research(researching(scodec, cur="automation", labs=0)) and not research(researching(scodec, labs=0))
+    # all states at once: the rule, and nothing but the research actions differs from the default mask
+    g = torch.Generator().manual_seed(0)
+    B = 256
+    raw = scodec.blank_raw(B)
+    raw.tech_done = torch.rand(B, spec.n_techs, generator=g) < 0.5
+    raw.machines[:, spec.kind_index["lab"]] = (torch.rand(B, generator=g) < 0.8).float()
+    raw.research_cur = torch.randint(-1, spec.n_techs, (B,), generator=g)
+    ids = torch.as_tensor(spec.research_techs)
+    avail = scodec.tech_available(raw.tech_done)[:, ids] & (raw.machines[:, spec.kind_index["lab"]] > 0).unsqueeze(1)
+    mask, plain = scodec.action_mask(raw), codec.action_mask(raw)
+    sl = spec.research_slice
+    assert torch.equal(mask[:, sl], avail & (ids != raw.research_cur.unsqueeze(1)))
+    assert torch.equal(plain[:, sl], avail & (raw.research_cur < 0).unsqueeze(1))
+    assert torch.equal(mask[:, :sl.start], plain[:, :sl.start]) and torch.equal(mask[:, sl.stop:], plain[:, sl.stop:])
+    assert mask[:, sl].any(1).sum() > plain[:, sl].any(1).sum() > 0
+
+
+def test_research_switch_reward_pays_every_unit_of_progress_once(spec, codec, sspec, scodec):
+    """Start A, progress, switch to B, progress, back to A, finish: the research terms add up to the progress measure
+    of the end - the sum over all technologies of value x share done - and the switches themselves pay nothing."""
+    a, b = "logistics", "automation"
+    ia, ib = spec.techs.index(a), spec.techs.index(b)
+    rw, total = scodec.rw, sspec.total_research_value
+    finished = ("electronics", "steam-power", "automation-science-pack", a)
+    steps = [("start a", researching(scodec, cur=a)),
+             ("progress", researching(scodec, cur=a, logistics=0.4)),
+             ("switch to b", researching(scodec, cur=b, logistics=0.4)),
+             ("progress", researching(scodec, cur=b, logistics=0.4, automation=0.25)),
+             ("switch back", researching(scodec, cur=a, logistics=0.4, automation=0.25)),
+             ("progress", researching(scodec, cur=a, logistics=0.9, automation=0.25)),
+             ("a is done", researching(scodec, done=finished, automation=0.25))]
+    st = scodec.init_state(researching(scodec))
+    paid, values = [], []
+    for name, raw in steps:
+        reward, st, terms = scodec.step_state(st, raw)
+        paid.append(terms["research"].item())
+        values.append(scodec.research_value(raw).item())
+        assert reward.item() == pytest.approx(terms["research"].item() + (rw.tech if name == "a is done" else 0.0))
+        if name.startswith("switch"):
+            assert terms["research"].item() == 0.0, name
+    va, vb = float(sspec.tech_value[ia]), float(sspec.tech_value[ib])
+    measure = va + 0.25 * vb  # a finished, a quarter of b
+    assert values == sorted(values) and values[-1] == pytest.approx(measure)
+    assert sum(paid) == pytest.approx(rw.research_total * measure / total, rel=1e-5)  # (float32 sums)
+    assert paid[1] == pytest.approx(rw.research_total * 0.4 * va / total, rel=1e-5)
+    assert st.research_units.item() == pytest.approx(float(sspec.tech_cost[ia] + 0.25 * sspec.tech_cost[ib]))
+    # Why the measure differs: "finished + the current one's progress" (the default, which never meets a switch)
+    # would take b's quarter back and pay for a's first 40 % a second time - 0.4 + 0.4 + 0.5 + 0.1 of a.
+    st, plain = codec.init_state(researching(codec)), 0.0
+    for _, raw in steps:
+        _, st, terms = codec.step_state(st, raw)
+        plain += terms["research"].item()
+    assert 0.25 * vb < 0.4 * va and plain == pytest.approx(codec.rw.research_total * 1.4 * va / spec.total_research_value, rel=1e-5)
+
+
+def test_a_research_that_reads_as_complete_is_still_to_be_finished(spec, codec, sspec, scodec):
+    """RawObs.tech_progress is the share of an unfinished technology, and the real game reports it with six decimals:
+    a research within 5e-7 of its completion reads 1.0 while tech_done is still False - also one that is left for
+    another research just then, for as long as it waits.  The codec takes the 1.0 as it comes: the technology stays
+    on offer, it counts in full, and finishing it adds nothing to the progress measure."""
+    a, b = "logistics", "automation"
+    ia = spec.techs.index(a)
+    finished = ("electronics", "steam-power", "automation-science-pack", a)
+    research = lambda raw: {x for x in valid(sspec, scodec, raw) if x.startswith("research(")}
+    almost = researching(scodec, cur=a, logistics=1.0)
+    assert almost.research_frac.item() == 1.0 and not almost.tech_done[0, ia]
+    assert f"research({a})" not in research(almost) and f"research({b})" in research(almost)  # it is the current research
+    left = researching(scodec, cur=b, logistics=1.0)  # ... left at that point: it is not done, so it can be taken up again
+    assert f"research({a})" in research(left) and f"research({b})" not in research(left)
+    obs = scodec.encode(left, scodec.init_state(left))
+    assert obs[0, codec.obs_dim + ia] == 1.0 and obs[0, 3 * spec.n_items + 4 * spec.n_kinds + ia] == 0.0  # progress 1, not done
+    steps = [researching(scodec, cur=a, logistics=0.6), almost, left, researching(scodec, cur=a, logistics=1.0),
+             researching(scodec, done=finished)]
+    st = scodec.init_state(researching(scodec))
+    paid, units = [], []
+    for raw in steps:
+        reward, st, terms = scodec.step_state(st, raw)
+        paid.append(terms["research"].item())
+        units.append(scodec.research_units(raw).item())
+    cost, share = float(sspec.tech_cost[ia]), scodec.rw.research_total * float(sspec.tech_value[ia]) / sspec.total_research_value
+    assert units == pytest.approx([0.6 * cost, cost, cost, cost, cost]) and units == sorted(units)
+    assert paid == pytest.approx([0.6 * share, 0.4 * share, 0.0, 0.0, 0.0], abs=1e-7)  # paid when it was researched, not when it was done
+    assert reward.item() == pytest.approx(scodec.rw.tech)  # (finishing it earns what every finished technology earns)
+    # the default MDP meets the same reading in research_frac, and takes it the same way
+    st = codec.init_state(researching(codec))
+    plain = [codec.step_state(st, raw)[2]["research"].item() for raw in (researching(codec, cur=a, logistics=1.0),)]
+    assert plain == pytest.approx([share], abs=1e-7) and codec.research_units(researching(codec, cur=a, logistics=1.0)).item() == pytest.approx(cost)
+    assert codec.research_units(researching(codec, done=finished)).item() == pytest.approx(cost)

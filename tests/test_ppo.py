@@ -770,3 +770,35 @@ def test_train_macro_cli_train_resume_evaluate(tmp_path):
     assert (run / "eval.json").exists()
     with pytest.raises(SystemExit):
         train_macro.main(["--eval-only", *common])
+
+
+def test_train_macro_cli_research_switch_is_a_setting_of_the_run(tmp_path):
+    """--research-switch selects the MDP variant like --defence does: it is stored with the run, a resumed run
+    inherits it, and the checkpoint belongs to the variant's spec (a few hundred decisions in the simulator)."""
+    import json
+
+    from factorio_rl import train_macro
+    from factorio_rl.spec import MacroCodec, MacroSpec
+
+    common = ["--runs-dir", str(tmp_path), "--device", "cpu", "--no-tensorboard"]
+    tiny = ["--backend", "sim", "--num-envs", "8", "--rollout-len", "8", "--hidden-size", "32", "--num-layers", "1",
+            "--minibatch-size", "32", "--max-steps", "50", "--seed", "1"]
+    plain, switch = MacroSpec(), MacroSpec(research_switch=True)
+    settings = lambda name: json.loads((tmp_path / name / "run.json").read_text())["settings"]
+    res = train_macro.main([*tiny, "--research-switch", "--total-steps", "128", "--run-name", "switch", *common])
+    assert res["global_step"] == 128 and settings("switch")["research_switch"] is True
+    policy = Policy.load(tmp_path / "switch" / "ckpt_latest.pt", "cpu", spec=switch)
+    assert policy.spec_fingerprint == switch.fingerprint != plain.fingerprint
+    assert policy.obs_dim == MacroCodec(switch).obs_dim + switch.n_actions == MacroCodec(plain).obs_dim + plain.n_techs + plain.n_actions
+    with pytest.raises(ValueError):
+        Policy.load(tmp_path / "switch" / "ckpt_latest.pt", "cpu", spec=plain)
+    # resumed without the option: the variant of the run
+    res = train_macro.main(["--resume", str(tmp_path / "switch"), "--total-steps", "256", *common])
+    assert res["global_step"] == 256 and settings("switch")["research_switch"] is True
+    # ... and never the other one: the checkpoint refuses the default MDP
+    with pytest.raises(ValueError):
+        train_macro.main(["--resume", str(tmp_path / "switch"), "--no-research-switch", "--total-steps", "384", *common])
+    # without the option nothing changes: the default spec, no such setting
+    train_macro.main([*tiny, "--total-steps", "128", "--run-name", "plain", *common])
+    assert "research_switch" not in settings("plain")
+    assert Policy.load(tmp_path / "plain" / "ckpt_latest.pt", "cpu", spec=plain).spec_fingerprint == plain.fingerprint

@@ -1,5 +1,9 @@
 """The scripted strategist: mask-valid decisions derived from the spec tables that launch the rocket
 in the simulator (factorio_rl/baselines/scripted.py).  CPU; the full episodes take about a minute."""
+import importlib.util
+import sys
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
@@ -8,6 +12,7 @@ from factorio_rl.baselines import ScriptedConfig, ScriptedStrategist
 from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv
 from factorio_rl.sim import FactorySim, SimConfig
 from factorio_rl.spec import CRAFT_QUEUE_MAX, RESOURCES, MacroCodec, MacroSpec
+from factorio_rl.trace import Trace
 
 
 @pytest.fixture(scope="module")
@@ -464,3 +469,75 @@ def test_without_its_defence_the_strategist_loses_the_factory(dspec):
     episodes, trace, env, _ = play(dspec, MacroCodec(dspec), sim, agent=agent, max_decisions=1500, env_cfg=EnvConfig(max_steps=12000))
     assert episodes[0] is None and float(env.raw.t[0]) > 3600
     assert float(env.raw.losses[0]) > 100 and float(env.raw.machines[0, dspec.kind_index["gun-turret"]]) == 0 and float(env.raw.kills[0]) == 0
+
+
+# ----------------------------------------------------------------------------- research switching (MacroSpec(research_switch=True))
+def _script(name):
+    """A script of scripts/ as a module (they are no package)."""
+    path = Path(__file__).resolve().parent.parent / "scripts" / f"{name}.py"
+    module_spec = importlib.util.spec_from_file_location(f"script_{name}", path)
+    module = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(module)
+    return module
+
+
+def test_the_strategist_does_not_know_research_switching(spec):
+    """Why scripts/play.py and scripts/eval_real.py refuse the strategist on the MDP with research switching.  It starts
+    the best research the mask offers and counts on a mask that offers none while a research runs; that mask always
+    offers one, so the strategist replaces a research that has only just begun, at every decision.  (When it learns to
+    leave a running research alone, this test and the two refusals go.)"""
+    sspec = MacroSpec(spec.gd, research_switch=True)
+    lab = dict(techs=["electronics", "steam-power", "automation-science-pack"], machines={"lab": 2, "offshore-pump": 1, "boiler": 1, "steam-engine": 2},
+               stock={"automation-science-pack": 500, "coal": 500})
+    picks = {}
+    for sp in (spec, sspec):
+        agent = ScriptedStrategist(sp)
+        sim, raw, v, ts = state(sp, agent, research="logistics", **lab)
+        assert v.research_cur == sp.techs.index("logistics")
+        picks[sp.research_switch] = agent._research(v, ts, sim.codec.action_mask(raw)[0].numpy())
+    assert picks[False] is None
+    assert picks[True] is not None, "the strategist leaves a running research alone: scripts/play.py and scripts/eval_real.py need not refuse it any more"
+    assert sspec.decode_action(picks[True])[0] == "research"
+    # ... and so it goes on: every decision is a RESEARCH, and nothing gets finished
+    agent, codec = ScriptedStrategist(sspec), MacroCodec(sspec)
+    sim = FactorySim(sspec, 1, "cpu", SimConfig.deterministic(), seed=0)
+    sim.set_state(**lab)
+    chosen = []
+    for _ in range(40):
+        raw = sim.raw()
+        a = agent.act(raw, codec.action_mask(raw))
+        chosen.append(sspec.decode_action(int(a[0])))
+        sim.step(a)
+    assert [verb for verb, _ in chosen] == ["research"] * 40 and len({tech for _, tech in chosen}) == 2
+    assert int(sim.invalid_count[0]) == 0 and int(sim.raw().tech_done.sum()) == len(lab["techs"])
+
+
+def test_play_refuses_the_strategist_with_research_switching(spec, monkeypatch, tmp_path, capsys):
+    """... instead of recording a game of it.  The other policies play the variant, the strategist plays the default."""
+    monkeypatch.chdir(tmp_path)  # play.py writes runs/play/<name>.jsonl under the working directory
+    play_script = _script("play")
+    short = ["--backend", "sim", "--max-steps", "8", "--quiet"]
+    monkeypatch.setattr(sys, "argv", ["play.py", "--policy", "scripted", "--research-switch", *short])
+    with pytest.raises(SystemExit) as stop:
+        play_script.main()
+    assert stop.value.code == 2 and "cannot be played with --research-switch" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())  # nothing was started or written
+    monkeypatch.setattr(sys, "argv", ["play.py", "--policy", "random", "--research-switch", "--name", "variant", *short])
+    assert play_script.main() == 0
+    monkeypatch.setattr(sys, "argv", ["play.py", "--policy", "scripted", "--name", "default", *short])
+    assert play_script.main() == 0
+    variant, default = (Trace.load(tmp_path / "runs" / "play" / f"{name}.jsonl") for name in ("variant", "default"))
+    assert variant.spec_fingerprint == MacroSpec(spec.gd, research_switch=True).fingerprint and "tech_progress" in variant.start
+    assert default.spec_fingerprint == spec.fingerprint and "tech_progress" not in default.start
+    assert len(variant.steps) == len(default.steps) == 8
+
+
+def test_eval_real_refuses_it_before_a_game_is_started(monkeypatch, tmp_path, capsys):
+    eval_script = _script("eval_real")
+    monkeypatch.setattr(eval_script, "ROOT", tmp_path)  # (were the refusal missing: no log under runs/, no server)
+    monkeypatch.setattr(eval_script.subprocess, "Popen", lambda *a, **kw: pytest.fail("a game was started"))
+    monkeypatch.setattr(sys, "argv", ["eval_real.py", "--policy", "scripted", "--research-switch", "--seeds", "1"])
+    with pytest.raises(SystemExit) as stop:
+        eval_script.main()
+    assert stop.value.code == 2 and "cannot be evaluated with --research-switch" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())

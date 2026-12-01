@@ -50,6 +50,10 @@ loops over envs.
   are an ingredient running out or a product reaching its cap.
 * `machines[B, K]`, `tech_done[B, T]`, `research_cur[B]`, `tick[B]` (integer game ticks),
   `launched[B]`, counters `produced`/`consumed[B, I]`.
+* `research_left[B, T]`: the research units an interrupted technology was left with
+  (`MacroSpec(research_switch=True)`; all zero otherwise).  The progress column above belongs to
+  the current research only.  `raw()` reports `tech_progress = research_left / unit count`, plus
+  `research_frac` at the current research's index.
 * Hand-crafting queue: `CRAFT_QUEUE_MAX` slots per env with a completion tick and a gain vector.
 * The map of the episode: drill slots, ore per slot and pole-line length per resource, the share
   of a slot that a burner drill reaches, mean well yield.
@@ -63,7 +67,10 @@ loops over envs.
    the ground and counts them as produced.  BUILD takes 1 machine item, 1 chest for drills (first
    available of `CHEST_PRIORITY`), `pole_need` poles (first type of `POLE_PRIORITY` with enough in
    stock) and adds a machine; a mining drill also takes a slot and adds the ore of that slot to
-   the reach of its kind (section 4).  RESEARCH sets the current research.  CRAFT calls
+   the reach of its kind (section 4).  RESEARCH sets the current research; with
+   `research_switch` it may replace a running one: the progress column is saved into
+   `research_left` of the interrupted technology, loaded from the new one's entry, and that
+   entry is cleared (gather / scatter, no loop).  CRAFT calls
    `MacroCodec.craft_execute` on the whole-item stock: the ingredients leave at once, the product
    (plus surplus intermediates) is queued with completion tick `max(now, end of the queue) +
    seconds x 60`.  LAUNCH marks the env; `launched` becomes true after the action's duration.
@@ -310,9 +317,10 @@ far as the executor implements the spec), found while writing the baseline:
    converted, and from then on takes crude oil in proportion to its capacity (fair rationing) at
    45 petroleum gas per 100 crude instead of 97.5 with advanced processing and cracking.  The
    strategist limits it to one refinery and, where oil is scarce, out-builds it with advanced ones.
-4. **Research cannot be switched.**  RESEARCH is only valid while nothing is being researched, so a
-   technology started before its science packs can be made blocks the laboratories for all other
-   technologies until those packs exist.
+4. **Research cannot be switched** in the default MDP.  RESEARCH is only valid while nothing is
+   being researched, so a technology started before its science packs can be made blocks the
+   laboratories for all other technologies until those packs exist.  The opt-in variant
+   `MacroSpec(research_switch=True)` lifts this (MACRO_SPEC section 9).
 5. **Hand-mined wood is the best early fuel**: one MINE(wood) yields 36 wood = 72 MJ, one
    MINE(coal) 5 coal = 20 MJ, both in 10 s (7.2 MW of fuel by hand).  But the trees are finite
    (97-250 MINE actions with the default range) and the same wood makes the poles and chests.
@@ -344,7 +352,13 @@ negative), hand mining and the ground total, `set_state(reach=...)`; MINE and BU
 LAUNCH through `MacroVecEnv`; two fuzz runs through `MacroVecEnv` (from the start with
 auto-resets, and from rich mid-game states in which all six action types occur);
 `reset(env_ids)` isolation; randomisation ranges and the deterministic preset; determinism;
-compacted = masked time advance; cpu = cuda; sub-step length.
+compacted = masked time advance; cpu = cuda; sub-step length.  **Research switching**: an
+A / B / A story keeps the exact progress, consumes the packs once and pays the reward once; five
+envs switching, staying, starting late and without a lab in one batch; the default refusing a
+second research with `tech_progress` still filled; a fuzz of valid actions (peaceful, and
+defence under attack) in which no progress is lost; without a switch the variant plays the
+default game (same state, `RawObs` and default part of the observation, same reward); cpu =
+cuda; a codec or backend of another spec is refused.
 
 `tests/test_scripted.py` (16 tests): section 10.
 
@@ -416,6 +430,10 @@ How a decision is made (first rule that yields an action):
    the highest `(100 x [unlocks a machine, a science pack or laboratory speed] + 1 + number of
    technologies depending on it) / (unit count x unit time)`.  Order on the median map:
    automation, electric mining drill, logistic science pack, steel, ...
+   The strategist does not know research switching: under that variant's mask it would replace
+   the running research at almost every decision (`test_the_strategist_does_not_know_research_switching`),
+   so `play.py` and `eval_real.py` refuse `--policy scripted` with `--research-switch`, and
+   `sim_scripted.py` and `warm_start.py` have no such option.
 3. **Fuel by hand** if the burners' and boilers' fuel covers less than 90 s and the drills do not
    keep up - as long as a pair of hands can cover the gap (the best `mine_yield x fuel_value`
    target: wood); in a large factory only as a last resort instead of waiting.

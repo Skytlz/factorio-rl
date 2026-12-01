@@ -86,11 +86,12 @@ The server stays tick-paused between decisions, so a step is exact and determini
 the same map and the same actions give bit-identical observations
 (`test_same_map_and_actions_give_identical_observations`).
 
-**Observation string**: twelve `|`-separated sections of comma-separated numbers in the order
+**Observation string**: thirteen `|`-separated sections of comma-separated numbers in the order
 of the spec's vocabularies - scalars (ticks since the start, research index and fraction,
 queue length and seconds, power capacity / demand / satisfaction, rocket parts, ready,
 launched, plus diagnostics) | stock | produced | consumed | machines | working | tech_done |
-ore | spots_free | mine_ok | site_ok | pole_need.  About 1.5 kB.  Numbers are written with
+ore | spots_free | mine_ok | site_ok | pole_need | tech_progress (last, so the other sections
+keep their index; `%.6f` like the research fraction).  About 1.5 kB.  Numbers are written with
 `string.format("%d")` or a table of small integers: `tostring` / `table.concat` on numbers
 cost 0.7 µs each in the game's Lua, which made the first version of the observation take
 0.6 ms; it now takes 0.08 ms.
@@ -105,6 +106,7 @@ cost 0.7 µs each in the game's Lua, which made the first version of the observa
 | `machines` | executor registry |
 | `working` | machines with `entity.status == working`, plus `power_sat` for each machine in `low_power` (fractional utilisation under a brown-out); offshore pumps count as working while water is below its cap |
 | `tech_done`, `research_cur`, `research_frac` | `LuaTechnology.researched`, `force.current_research`, `force.research_progress` |
+| `tech_progress` | current research: `force.research_progress`; other unresearched technologies: `LuaTechnology.saved_progress`; researched: 0 |
 | `queue_len`, `queue_time` | `character.crafting_queue`: entries that are not prerequisites; Σ count × recipe time − progress of the first |
 | `power_cap` | min(engines that touch a supplied tile × 0.9 MW, boilers that have water and fuel × 1.8 MW), the prototype values of the running game |
 | `power_demand`, `power_sat` | `flow_last_tick` of the factory's electric network: `maximum_consumption × 60`, `consumption_satisfaction` |
@@ -168,6 +170,33 @@ second or fourth run.
 
 Buffers inside machines are therefore small but not zero: a machine holds one or two crafts
 of ingredients and, when its product is at the cap, a few finished items.
+
+## 4a. RESEARCH and research switching
+
+`do_research` (`macro.lua`).  **Default**: a RESEARCH is refused ("another research is
+running") while a research runs; otherwise `force.add_research(tech)` starts it (refused if the
+game refuses; there is no lab check, the mask excludes that case), and the daemon brings each lab its packs on the lab's turn.
+
+**With `MacroSpec(research_switch=True)`** (the flag comes from the spec JSON at reset) the
+executor checks the variant's mask rule on the game's own state and refuses with "no
+laboratory", "it is the current research", "a prerequisite is not researched" (only while a
+research runs: behind it the game would queue such a technology) or "the game refuses"; a
+refused RESEARCH changes nothing.  A switch calls `force.add_research(tech)` (behind a running
+research this only queues it), then writes `force.research_queue = { tech }`, so the new
+research runs alone and nothing starts by itself when it is done; should the game not have
+switched, the old research is put back.  Then `logistics.feed_labs` hands every lab the packs of
+the new research at once (three units ahead, as the daemon does), instead of on its turn: with
+decisions that alternate between two technologies the daemon alone would show each lab the
+same technology on every one of its turns.  The executor never writes `saved_progress` or
+`research_progress`.
+
+Verified in the running game (2.1.25): when the research changes, the game keeps the
+interrupted technology's progress in `LuaTechnology.saved_progress` (0 while it is the current
+research) and resumes from it exactly when it is chosen again - by writing the queue, and by
+`cancel_current_research()` followed by `add_research`; the progress survives a save and
+reload.  Science packs inside labs stay there at a switch and are used when a research needs
+them again, so nothing is lost or returned; the stockpile therefore runs below the
+simulator's by what the labs hold (up to three units of each pack type per lab).
 
 ## 5. Placement planner
 
@@ -421,6 +450,14 @@ on the first command of a decision (RCON round trip 0.16 ms instead of 0.06 ms).
 | `test_damaged_buildings_are_repaired_with_packs_from_the_stockpile` | 60 health per daemon run and building, one pack per 600 health, nothing without packs |
 | `test_flamethrower_turrets_burn_fluid_from_the_stockpile` | 100 units of crude oil per turret from the fluid stock; a wave of 15 is burnt |
 | `test_a_long_random_run_with_enemies_survives_attacks` | 300 random valid actions with pollution and nests while four groups (91 units) attack: no refused action, no Lua error, consistent counters |
+| `test_without_research_switching_the_executor_refuses_a_second_research` | default MDP: a RESEARCH during a research is refused; `tech_progress` is reported all the same |
+| `test_research_switching_keeps_the_progress_of_the_interrupted_technology` | section 4a, against the game's `saved_progress`, `research_progress`, research queue and lab contents; every unit paid for once |
+| `test_with_research_switching_the_executor_refuses_what_the_mask_excludes` | every refusal of section 4a changes nothing; over all research actions the executor accepts exactly what the mask offers |
+| `test_the_simulator_and_the_game_agree_on_a_switching_sequence` | same current research, mask and per-technology progress as the simulator, but for the labs' wait for their first packs |
+| `test_the_laboratories_keep_up_when_the_research_goes_back_and_forth` | alternating RESEARCH (with and without a craft in between): `feed_labs` keeps the game at the simulator's speed |
+| `test_random_research_switches_are_never_refused` | random RESEARCH and waits under the variant's mask: none refused, `RawObs` agrees with the game, the progress measure never falls |
+| `test_an_interrupted_research_survives_saving_and_reloading` | saved progress and the setting survive save + restart |
+| `test_a_research_about_to_finish_reads_as_complete_and_is_not` | a research within 5e-7 of completion reads 1.0, is not done, and is finished when chosen again |
 
 ## 10. Limits
 

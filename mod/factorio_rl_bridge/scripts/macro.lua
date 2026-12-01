@@ -125,6 +125,7 @@ local function reset(req)
     fuel_priority = spec.fuel_priority, pole_priority = spec.pole_priority, chest_priority = spec.chest_priority,
     cap_seconds = spec.cap_seconds, craft_queue_max = spec.craft_queue_max,
     rocket_parts_required = spec.rocket_parts_required,
+    research_switch = spec.research_switch and true or false, -- MacroSpec(research_switch=True): RESEARCH may replace a running research
     -- defence (MacroSpec(defence=True)): what turrets are loaded with, what repairs cost
     ammo_priority = spec.ammo_priority or {}, turret_fluids = spec.turret_fluid_priority or {},
     repair_item = spec.repair_item or false, repair_hp = 0, repair_credit = 0, repairs_used = 0,
@@ -978,10 +979,52 @@ local function do_craft(S, recipe)
   return true
 end
 
+--- Laboratories that stand.
+local function lab_count(S)
+  local n = 0
+  for _, K in ipairs(S.kinds) do
+    if K.role == "lab" then n = n + K.n end
+  end
+  return n
+end
+
+--- RESEARCH.  Without research switching it is refused while another research runs.  With it
+--- (spec.research_switch) a research that is running is replaced, as a player does in the research screen:
+--- the game keeps what the interrupted technology has reached (LuaTechnology.saved_progress) and continues
+--- from it when the technology is chosen again.  The labs keep the science packs they hold and are handed
+--- the packs of the new research at once (logistics.feed_labs): the daemon alone would bring them a lab at
+--- a time.  A research that starts while none runs is left to the daemon in both variants: a lab that does
+--- not hold its packs waits for its turn, at most four runs.
 local function do_research(S, tech)
   if not S.tech_index[tech] then return fail(S, "unknown technology " .. tostring(tech)) end
-  if S.force.current_research then return fail(S, "research " .. tech .. ": another research is running") end
-  if not S.force.add_research(tech) then return fail(S, "research " .. tech .. ": the game refuses") end
+  local force = S.force
+  local cur = force.current_research
+  if not S.research_switch then
+    if cur then return fail(S, "research " .. tech .. ": another research is running") end
+  else
+    -- The rule of MacroCodec.action_mask on the game's own state: a laboratory, an available technology,
+    -- not the current research.  (Without research switching the executor has never asked for a laboratory.)
+    if lab_count(S) == 0 then return fail(S, "research " .. tech .. ": no laboratory") end
+    if cur then
+      if cur.name == tech then return fail(S, "research " .. tech .. ": it is the current research") end
+      -- Behind a running research the game also queues a technology that waits for that very research
+      -- (add_research returns true), and the queue written below would come out empty: refuse it here.
+      for _, p in pairs(S.tech_obj[S.tech_index[tech]].prerequisites) do
+        if not p.researched then return fail(S, "research " .. tech .. ": a prerequisite is not researched") end
+      end
+    end
+  end
+  -- (the game checks that the technology can be researched; behind a running research it only queues it)
+  if not force.add_research(tech) then return fail(S, "research " .. tech .. ": the game refuses") end
+  if cur then
+    force.research_queue = { tech } -- the queue is the new research alone: nothing starts by itself when it is done
+    local now = force.current_research
+    if not (now and now.name == tech) then
+      force.research_queue = { cur.name } -- a refused action changes nothing: the old research goes on from what the game kept
+      return fail(S, "research " .. tech .. ": the game did not switch")
+    end
+    logistics.feed_labs(S)
+  end
   return true
 end
 
@@ -1117,11 +1160,19 @@ local function observe(S)
   end
 
   -- research
-  local tech_done = {}
-  for i, t in ipairs(S.tech_obj) do tech_done[i] = t.researched and "1" or "0" end
   local cur = force.current_research
   local cur_idx = cur and (S.tech_index[cur.name] or 0) - 1 or -1
   local frac = cur and force.research_progress or 0
+  -- per technology: is it researched, and how much of it is (the current research: its progress; one that
+  -- was left for another research: what the game has kept of it; a finished one: 0)
+  local tech_done, tech_progress = {}, {}
+  for i, t in ipairs(S.tech_obj) do
+    local done = t.researched
+    tech_done[i] = done and "1" or "0"
+    local p = 0
+    if i - 1 == cur_idx then p = frac elseif not done then p = t.saved_progress end
+    tech_progress[i] = p > 0 and fmt("%.6f", p) or "0"
+  end
 
   -- hand-crafting queue
   local q = S.char.crafting_queue
@@ -1170,6 +1221,7 @@ local function observe(S)
     concat(scalars, ","), concat(stock, ","), concat(produced, ","), concat(consumed, ","),
     concat(machines, ","), concat(working, ","), concat(tech_done, ","), concat(ore, ","),
     concat(spots, ","), concat(mine_ok, ","), concat(site_ok, ","), concat(pole_need, ","),
+    concat(tech_progress, ","),
   }, "|")
 end
 

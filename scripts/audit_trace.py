@@ -34,15 +34,16 @@ def main() -> int:
     if len(sys.argv) < 2:
         print(__doc__)
         return 2
-    specs = {}
+    specs, gd = {}, None
     for defence in (False, True):
-        sp = MacroSpec(defence=defence)
-        specs[sp.fingerprint] = sp
+        for research_switch in (False, True):
+            sp = MacroSpec(gd, defence=defence, research_switch=research_switch)
+            specs[sp.fingerprint], gd = sp, sp.gd  # (the game data is read once)
     worst = 0
     for arg in sys.argv[1:]:
         path = Path(arg)
         tr = Trace.load(path)
-        spec = specs.get(tr.spec_fingerprint) or next(iter(specs.values()))  # peaceful or defence MDP
+        spec = specs.get(tr.spec_fingerprint) or next(iter(specs.values()))  # the variant the trace was recorded with
         # the last snapshot of a finished episode is reconstructed; the one before it is complete
         end = tr.steps[-2]["after"] if len(tr.steps) > 1 else tr.steps[-1]["after"]
         final = tr.steps[-1]["after"]
