@@ -37,7 +37,7 @@ import torch
 
 from ..spec import (CRAFT_QUEUE_MAX, IDLE_CAUSES, MINE_TARGETS, RESOURCES, SKILL_RECORD, TICKS_PER_SECOND, MacroCodec, MacroSpec,
                     RawObs)
-from .durations import HOUSEKEEPING, JOB_CLASSES, BoundDurations, DurationTable
+from .durations import BoundDurations, DurationTable, quantile_at
 from .threat import ThreatModel
 
 _F32 = torch.float32
@@ -149,8 +149,11 @@ def job_action_layout(spec) -> dict:
     ``spec.remove_slice`` is the slice of the REMOVE actions, the argument of action ``remove_slice.start + i`` being the kind
     ``spec.remove_kinds[i]`` (kind indices; absent: kind ``i``, as ``build_slice``); ``spec.connect_slice`` the slice of the CONNECT
     actions (one per item; the simulator draws the same ``connect`` rows for all).  A spec with neither plays no such action.  If N
-    names them otherwise only this function changes."""
+    names them otherwise only this function changes.  (Slice N's spec, 40d8ce8, always has both attributes, empty when its settings are
+    off, and no ``remove_kinds``: action ``remove_slice.start + i`` removes kind ``i``.  An empty slice counts as absent here.)"""
     rm, cn = getattr(spec, "remove_slice", None), getattr(spec, "connect_slice", None)
+    rm = rm if rm is not None and rm.stop > rm.start else None
+    cn = cn if cn is not None and cn.stop > cn.start else None
     kinds = getattr(spec, "remove_kinds", None)
     if rm is not None and kinds is None:
         kinds = list(range(rm.stop - rm.start))
@@ -471,6 +474,7 @@ class FactorySim:
             self.pend_items = z(self.I)  # build, connect: the bill (back to the stock on a failure); remove: what comes back on success
             self.skill_rec = z(self.K, len(SKILL_RECORD))
             self.occ_ticks, self.hk_ticks = z(dtype=torch.long), z(dtype=torch.long)  # builder time committed to jobs / of it housekeeping
+            self.hk_backlog_ticks = z(dtype=torch.long)  # housekeeping that has arrived and not yet been done (docs/SIM.md section 14.3)
             self.connected = z(dtype=torch.long)  # successful CONNECT jobs
             self.borrowed_draws = z(dtype=torch.long)  # draws that used a borrowed bucket (too few jobs behind their own)
             self.job_time_scale, self.job_p_scale = torch.ones(B, device=dev), torch.ones(B, device=dev)
@@ -580,6 +584,7 @@ class FactorySim:
             self.skill_rec[ids] = 0.0
             self.occ_ticks[ids] = 0
             self.hk_ticks[ids] = 0
+            self.hk_backlog_ticks[ids] = 0
             self.connected[ids] = 0
             self.borrowed_draws[ids] = 0
             uu = torch.rand(n, 2, generator=self._jgen).to(dev) if self.cfg.randomize else torch.full((n, 2), 0.5, device=dev)
@@ -878,11 +883,11 @@ class FactorySim:
         S, m = self.S, self.machines
         X, CYC = S[:, self.sX], S[:, self.sCYC]
         if self._jobs:
-            hk = self._housekeeping_draw(a)  # (the window of the step is the old tick up to the new one)
+            self._housekeeping_draw(a)  # arrivals of this step's window go to the backlog, whatever the builder is doing
         self.tick = self.tick + self.act_ticks[a]
         if self._jobs:
             self._complete_jobs()
-            self._housekeeping_take(hk)
+            self._housekeeping_take()
         # statistics of the real items
         F = CYC @ self.A_io
         self.consumed += F[:, :I]
@@ -935,8 +940,8 @@ class FactorySim:
         cn_ok = (typ == 7) & free & (X[:, :I] >= cn_bill - _WHOLE).all(1)
         start = build | rm_ok | cn_ok
         row = torch.where(build, k, torch.where(rm_ok, torch.full_like(k, dur.row_remove), torch.full_like(k, dur.row_connect)))
-        ticks = torch.round(dur.ticks(row, bucket, u[:, 0]) * self.job_time_scale).long().clamp_(min=1)
         ok = u[:, 1] < (dur.pok[row, bucket] * self.job_p_scale).clamp_(max=1.0)
+        ticks = torch.round(dur.ticks(row, bucket, u[:, 0], ok) * self.job_time_scale).long().clamp_(min=1)
         st = start.to(_F32).unsqueeze(1)
         # what the job holds: a build's machine item, chest and poles; a connect's table bill; a remove's refund (paid on success)
         bill = -self.act_xdelta[a][:, :I] * build.to(_F32).unsqueeze(1)
@@ -944,7 +949,7 @@ class FactorySim:
         bill.index_add_(1, self.pole_cols, pole_taken)
         cn = cn_bill * cn_ok.to(_F32).unsqueeze(1)
         X[:, :I] -= cn
-        refund = -self.act_xdelta[self.build_a0 + k][:, :I] * (dur.ret[dur.row_remove] * rm_ok.to(_F32)).unsqueeze(1)
+        refund = -self.act_xdelta[self.build_a0 + k][:, :I] * torch.floor(dur.ret[dur.row_remove] * rm_ok.to(_F32)).unsqueeze(1)  # whole items
         cls = torch.where(build, 0, torch.where(cn_ok, 1, 2))
         self.pend_active |= start
         self.pend_cls = torch.where(start, cls, self.pend_cls)
@@ -967,7 +972,8 @@ class FactorySim:
         dur, K = self.dur, self.K
         done = self.pend_active & (self.pend_due <= self.tick)
         ok = done & self.pend_ok
-        b_ok, c_ok, r_ok = ok & (self.pend_cls == 0), ok & (self.pend_cls == 1), ok & (self.pend_cls == 2)
+        standing = self.machines.gather(1, self.pend_k.unsqueeze(1))[:, 0] >= 1.0 - _WHOLE  # (a machine destroyed meanwhile cannot be removed)
+        b_ok, c_ok, r_ok = ok & (self.pend_cls == 0), ok & (self.pend_cls == 1), ok & (self.pend_cls == 2) & standing
         ab = self.build_a0 + self.pend_k
         X, stock = self.S[:, self.sX], self.S[:, self.sXI]
         # the bill of a job that did not succeed returns; a remove's refund (held in pend_items) is paid on success
@@ -995,34 +1001,44 @@ class FactorySim:
         rec[:, :, 4] += oh
         self.pend_active &= ~done
 
-    def _housekeeping_draw(self, a: torch.Tensor):
-        """Arrival of a housekeeping job (haul, refuel, rebuild) in the window of this step, for the envs whose builder is not taken
-        by a job the strategist started in it.  One draw per env: an arrival probability from the table's rates and the machine
-        count, which job, when in the window, how long.  The job starts when the builder is free (never preempting)."""
-        dur, u = self.dur, self._u
-        t0, n_t = self.tick, self.act_ticks[a]
-        m_tot = self.machines.sum(1)
-        lam = dur.rate[dur.hk_rows].unsqueeze(0) * (m_tot * n_t.to(_F32) / (TICKS_PER_SECOND * 3600.0)).unsqueeze(1)  # [B, 3] expected arrivals
-        tot = lam.sum(1)
-        which = (u[:, 3].unsqueeze(1) >= lam.cumsum(1) / tot.clamp(min=_TINY).unsqueeze(1)).sum(1).clamp_(max=lam.shape[1] - 1)
-        row = dur.hk_rows[which]
-        free_at = torch.where(self.pend_active, self.pend_due, t0)
-        start = torch.maximum(t0 + torch.floor(u[:, 4] * n_t).long(), free_at)
-        d = torch.round(dur.ticks(row, dur.bucket(m_tot), u[:, 5]) * self.job_time_scale).long().clamp_(min=1)
-        arrive = (u[:, 2] < -torch.expm1(-tot)) & ~self._job_started & (start < t0 + n_t)
-        return arrive, row, start, d
+    HK_SLOTS = 8  # arrivals of one step whose durations are drawn one by one; any beyond them add the table's mean each
 
-    def _housekeeping_take(self, draw) -> None:
-        arrive, row, start, d = draw
-        self.occ_ticks += d * arrive
-        self.hk_ticks += d * arrive
-        take = arrive & ~self.pend_active & (start + d > self.tick)  # one that is over by the end of the step needs no slot
+    def _housekeeping_draw(self, a: torch.Tensor) -> None:
+        """Housekeeping that arrives in the window of this step (haul, refuel, rebuild) goes to the backlog ``hk_backlog_ticks``, whether
+        or not the builder is busy and whatever the strategist did: the number of arrivals is ``Poisson(sum of the rows' rates x machines
+        x window)`` (``torch.poisson`` on the job generator), each is one of the three classes (the rates' shares) with a duration drawn
+        from its row and the machine count's bucket; the first ``HK_SLOTS`` are drawn one by one, the others (rare unless the window is
+        long and the base large) add the shares' mean duration.  No arrival is lost and none is dropped for a busy builder."""
+        dur, B, J = self.dur, self.num_envs, self.HK_SLOTS
+        m_tot = self.machines.sum(1)
+        lam = dur.rate[dur.hk_rows].unsqueeze(0) * (m_tot * self.act_ticks[a].to(_F32) / (TICKS_PER_SECOND * 3600.0)).unsqueeze(1)  # [B, 3]
+        tot = lam.sum(1)
+        n = torch.poisson(tot.cpu(), generator=self._jgen).to(self.device)  # [B] arrivals
+        w = torch.rand(B, 2 * J, generator=self._jgen).to(self.device)  # per slot: which class, how long
+        share = lam / tot.clamp(min=_TINY).unsqueeze(1)
+        cls = (w[:, :J].unsqueeze(2) >= share.cumsum(1).unsqueeze(1)).sum(2).clamp_(max=lam.shape[1] - 1)  # [B, J]
+        bucket = dur.bucket(m_tot)
+        q = dur.tq[dur.hk_rows[cls], bucket.unsqueeze(1)]  # [B, J, NQ]
+        d = quantile_at(q.reshape(B * J, -1), w[:, J:].reshape(-1)).reshape(B, J)
+        used = torch.arange(J, device=self.device).unsqueeze(0) < n.unsqueeze(1)
+        mean = (share * dur.mean_ticks[dur.hk_rows][:, bucket].t()).sum(1)  # [B] mean duration of an arrival
+        total = (d * used).sum(1) + (n - J).clamp(min=0) * mean
+        self.hk_backlog_ticks += torch.round(total * self.job_time_scale).long()
+
+    def _housekeeping_take(self) -> None:
+        """When the builder is idle and the strategist started no job in this step, the whole backlog becomes one housekeeping job
+        (class 3) from the end of the step; a job never preempts, so a builder kept busy by the strategist leaves the backlog standing."""
+        take = ~self.pend_active & ~self._job_started & (self.hk_backlog_ticks > 0)
+        d = self.hk_backlog_ticks * take
+        self.occ_ticks += d
+        self.hk_ticks += d
         self.pend_active |= take
-        for name, val in (("pend_cls", torch.full_like(row, 3)), ("pend_row", row), ("pend_k", torch.zeros_like(row)),
-                          ("pend_start", start), ("pend_due", start + d)):
+        for name, val in (("pend_cls", torch.full_like(d, 3)), ("pend_row", torch.zeros_like(d)), ("pend_k", torch.zeros_like(d)),
+                          ("pend_start", self.tick), ("pend_due", self.tick + d)):
             setattr(self, name, torch.where(take, val, getattr(self, name)))
         self.pend_ok = torch.where(take, torch.ones_like(self.pend_ok), self.pend_ok)
         self.pend_items = torch.where(take.unsqueeze(1), torch.zeros_like(self.pend_items), self.pend_items)
+        self.hk_backlog_ticks = self.hk_backlog_ticks - d
 
     # ================================================================== test / calibration hooks
     def drill_reach(self) -> torch.Tensor:

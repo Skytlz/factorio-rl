@@ -818,7 +818,7 @@ simulator's job model, not measurements of the executor.
 Pending-job tensors (all `[B]` unless noted, allocated only with a table): `pend_active`, `pend_cls` (0 build, 1 connect, 2 remove,
 3 housekeeping), `pend_row` (row of the bound table), `pend_k` (kind), `pend_start`, `pend_due` (absolute ticks), `pend_ok` (the success
 draw, made at the start), `pend_plc`, `pend_items [B, I]` (build and connect: the bill held; remove: the refund paid on success).
-Counters: `occ_ticks` (builder time committed to jobs), `hk_ticks` (of it housekeeping), `connected`, `borrowed_draws`.
+Counters: `hk_backlog_ticks` (14.3), `occ_ticks` (builder time committed to jobs), `hk_ticks` (of it housekeeping), `connected`, `borrowed_draws`.
 `builder_busy_share()` = `occ_ticks / tick`, clipped to 1 (a job's ticks count when it starts).
 
 **Draws.**  A separate CPU generator, `Generator().manual_seed(seed ^ 0x6A6F62)`, so the maps' stream (`_gen`) is not shifted.  Every
@@ -846,6 +846,12 @@ executor parameters, piece table, job count); `label` is `prior` or `measured` a
 `n_jobs`, an optional `eta_q` (carried for the evaluation, not drawn); per row `rate_per_machine_hour` (housekeeping only; `null`
 until the exposure is known) and `return_share` (`remove` only).  `bucket_edges` are quantiles of the pooled `machines_at_start`.
 
+**Statuses in the fit.**  A job that `timeout`s is left out of every number of its row (its ticks are the cap, not a duration) and only
+counted in `n_timeout`.  Jobs that ended `connected` give `ticks_q`; the others (`partial`, `failed`, `entity_destroyed`,
+`character_died`) give `ticks_q_fail`, because a failed job is not a short successful one; a job draws from the failed quantiles
+when its success draw fails.  `p_success` = connected / all but timeouts.  `partial` is kept as `p_partial` and the simulator counts it
+as not connected (its bill returns); a partial machine is not modelled.
+
 **Fitting** (`scripts/fit_durations.py`, `durations.fit_table`): `logi-job/2` files (`trace.load_jobs`; a record may carry `job_type`,
 absent = build) go in, a table comes out; `--machine-hours` is the exposure that turns housekeeping job counts into rates (without it
 those rates stay unknown and no housekeeping is drawn).  `--check FILE` verifies a file.  A test fits 12 000 synthetic jobs drawn from
@@ -861,7 +867,7 @@ buckets (edges 16, 64, 256 machines).  Every parameter and its source (`PRIOR_PA
 | parameter | value | source |
 |---|---|---|
 | running speed | 0.15 tiles/tick | **[measured]** the dump, `GameData.character` (read when the file is generated; recorded in its header) |
-| `place_ticks` | 120 per placement | `spec.DUR_BUILD`, the default MDP's flat guess; `docs/SCRIPTED_EXECUTOR.md` open question 2 |
+| `place_ticks` | 120 per placement | read from `spec.DUR_BUILD` (not typed), the default MDP's flat guess; `docs/SCRIPTED_EXECUTOR.md` open question 2 |
 | `tiles_per_machine` | 16 | **[designed]** guess (the planner fills blocks around the spawn) |
 | `trips` | 1 | **[designed]** guess (one carry and back per job) |
 | `spread_sigma` | 0.35 | **[designed]** guess, no measurement |
@@ -878,17 +884,27 @@ not what a game does.  Slice K's `duration()` will replace the formula (same inp
 ### 14.3 Housekeeping occupies the builder
 
 Hauling, refuelling and rebuilding are jobs the executor creates (`docs/SCRIPTED_EXECUTOR.md` section 5), so the strategist sees them
-only as a busy builder.  The simulator draws them once per step (`_housekeeping_draw`, `_housekeeping_take`), not per sub-step: an
-arrival in the step's window with probability `1 - exp(-sum_c rate_c x machines x window / 3600 s)` (the rates of the three rows,
-machines of all kinds), then which class (the rates' shares), when in the window (uniform), and how long (a draw from that row and
-the machine count's bucket).  Rules: no arrival in a step in which the strategist started a job (the design's "the strategist started
-no job in its last step"); a job never preempts: it starts when the builder is free, and an arrival that would start after the window
-is dropped.  A job over by the end of the step takes no slot but its ticks are counted (`occ_ticks`, `hk_ticks`).  So `builder_busy`
-includes housekeeping, and the long-run busy share is `P(arrival per step) x mean ticks / step ticks` (a test checks the value to
-0.0005 at 4096 envs: 0.0081 against 0.0083 if arrivals were Poisson inside the step).  The real backend's `builder_busy` agrees *in
-distribution* only if the executor reports housekeeping the same way (slice E3); the rates come from the job log
-(`jobs per machine-hour`), and a prior until then.  Approximation: at most one arrival per step.  At the prior's rates and 100 machines the expected number of arrivals in a 60 s step is
-0.183 (`1 - exp(-0.183)` = 0.168 of them are drawn: 8 % lost), in a 10 s step 0.031 (1.5 % lost).
+only as a busy builder.  The simulator keeps them as work that arrives and waits, a per-env backlog `hk_backlog_ticks`:
+
+* **Arrivals** (`_housekeeping_draw`, every step, whatever the builder or the strategist is doing): the number of arrivals in the
+  step's window is `Poisson(lambda)`, `lambda` = (sum of the three rows' rates per machine and hour) x (machines of all kinds) x
+  (window / 3600 s), drawn with `torch.poisson` on the job generator.  Each arrival is one of the three classes in proportion to the
+  rates, with a duration drawn from that row and the machine count's bucket; the first 8 arrivals of a step are drawn one by one, any
+  beyond them enter at the shares' mean duration, so the total stays right.  Their ticks are added to the backlog.  No arrival is
+  lost, however many come in one step, and none is dropped because the builder is busy.
+* **Service** (`_housekeeping_take`, end of every step): when the pending slot is free and the strategist started no job in this
+  step, the whole backlog becomes one job of class 3 from the end of the step (so `builder_busy` rises by the backlog) and the
+  backlog is zero.  A job never preempts: while the strategist keeps the builder busy the backlog stands and grows.  That is the
+  design's rule ("when the builder is idle and the strategist started no job in its last step"); it means a policy that builds back to
+  back gets no housekeeping and builds up a debt, which is real work the executor would also owe.  The backlog has no `RawObs` field
+  (slice N's `pending_job` carries -2 only while a housekeeping job runs); `hk_backlog_ticks` is the hook to read it.
+* **Busy share**: `occ_ticks` and `hk_ticks` count a housekeeping job when it starts.  With the strategist idle the long-run share is
+  `lambda x mean ticks / window ticks`; a test checks 1/6 at lambda = 2 arrivals of 300 ticks per one-minute step against the Poisson
+  closed form (the earlier one-arrival-per-step draw gave 0.144).  A test with a strategist building every step checks the backlog
+  against the sum of the per-step arrivals and that none of it ran, and a long job (3000 ticks) holds the arrivals without dropping them.
+* The real backend's `builder_busy` agrees in distribution only if the executor reports housekeeping the same way (slice E3).  The
+  rates come from the job log (jobs per machine-hour), a prior until then.  Arrivals of a step are served after it, a lag of at most
+  one step.
 
 ### 14.4 REMOVE and CONNECT
 
@@ -896,8 +912,9 @@ Both are accepted only while the builder is idle and take the pending slot like 
 (`job_action_layout`, 14.7); the default spec and the wave 1 variant have none, so these effects exist and are tested but no policy can
 play them until slice N lands.
 
-* **REMOVE(kind)**: valid when a machine of the kind stands.  Draws from the row `remove`.  On success, at completion: the machine
-  count of the kind drops by one (never below zero), the stock gets `return_share x 1` of the kind's item back (the machine only: chests
+* **REMOVE(kind)**: valid when a machine of the kind stands.  Draws from the row `remove`.  On success, at completion and only if a
+  machine of the kind still stands (the enemy model can destroy it meanwhile; without that gate the refund would create an item): the machine
+  count of the kind drops by one, the stock gets `floor(return_share x 1)` of the kind's item back (whole items) (the machine only: chests
   and poles stay in the world), and a drill's reach loses one slot's worth of ore (at most what is left).  On a failed draw nothing
   changes.
 * **CONNECT**: valid when the stock holds the row's bill, `round(items_mean)` of every item of the `connect` row at the machine count's
@@ -935,23 +952,22 @@ the same kind.  The test also shows that the digest changes with the seed.
 
 ### 14.7 The seam to slice N, and what waits for it
 
-Slice N owns `spec.py` and the mask.  The simulator assumes, and the tests mark `needs slice N`:
+Slice N owns `spec.py` and the mask.  Its branch (`wave2-slice-N`, 40d8ce8, in review, not final; read, not run) has `MacroSpec(remove=True,
+bill=True, builder_jobs=True, caps_off=True)`, `spec.remove_slice` and `spec.connect_slice` that always exist (empty when the setting is
+off), no `remove_kinds` (action `remove_slice.start + i` removes kind `i`; ids via `encode_action` / `decode_action`), `logistics="belts"`
+for CONNECT, `kind_bill [K, I]` and `kind_removable [K]`, codec entry points `bill_feasible`, `build_execute`, `connect_feasible`,
+`caps`, and new `RawObs` fields `pending_job`, `connect_ok`, `connect_need`.  The simulator reads only this much:
 
-1. **The layout** (`job_action_layout(spec)`): `spec.remove_slice` is the slice of the REMOVE actions, action `remove_slice.start + i`
-   removing kind `spec.remove_kinds[i]` (a list of kind indices; absent: kind `i`, like `build_slice`); `spec.connect_slice` the slice of
-   the CONNECT actions (one row, `connect`, serves all). `getattr` with a default, so a spec without them plays none.  If N names them
-   otherwise, only this function changes.  Meanwhile the tests use `JobSpec`, a stand-in with this layout and the real spec's fingerprint.
-2. **BUILD's issue time**: the simulator takes the step's time from `spec.action_durations`.  When N makes it the 30-tick issue time
-   of `DUR_CRAFT`, the job's drawn duration runs beside it with no change here.  Until then the 120 ticks of the flat guess are the
-   issue time and a job drawn under 120 ticks is invisible.
-3. **The mask**: the codec must clear BUILD, REMOVE and CONNECT while `raw.builder_busy > 0` (and MINE, by the design).  The simulator
-   rechecks only its side, "the builder is idle", for BUILD, REMOVE and CONNECT; MINE is not restricted here.  `test_fuzz_with_the_prior_table...`
-   emulates the clause on the mask for BUILD; the two tests `..._needs_slice_N` check the real clause and the real REMOVE action once
-   `spec.remove_slice` exists (skipped now).
-4. **The fingerprint**: the variant's semantics must be in N's fingerprint.  Today `cf2b31eaa26b` (and its three siblings) is the wave 1
-   variant, and a table-driven run under it has semantics the fingerprint does not say; that is why its header must carry `job_meta()`.
-5. **A flag** ("job semantics on") in the spec would let `FactorySim` refuse a table under a spec that lacks it; today the guard is
-   `spec.logistics`.
+1. **The layout** (`job_action_layout(spec)`): `remove_slice` and `connect_slice` by `getattr`; an empty slice counts as absent;
+   `remove_kinds` if the spec has it, else kind `i` for action `i`.  Until N lands the tests use `JobSpec`, a stand-in with this layout
+   and the real spec's fingerprint.
+2. **BUILD's issue time**: the step's time is `spec.action_durations`; with N's `builder_jobs` it is the short issue time and the drawn job
+   runs beside it with no change here.  Without it the 120 ticks of the flat guess are the issue time and a job under 120 ticks is invisible.
+3. **The mask**: N's codec clears MINE, BUILD, REMOVE and CONNECT while `raw.builder_busy > 0`.  The simulator rechecks only "the builder
+   is idle" for BUILD, REMOVE and CONNECT.  The two `..._needs_slice_N` tests build `MacroSpec(logistics="inserters", remove=True,
+   builder_jobs=True)` and skip when the keywords or `spec.remove` are absent.
+4. **The fingerprint**: the variant's semantics must be in N's fingerprint.  Wave 1's `cf2b31eaa26b` does not encode them, so a
+   table-driven run under it has semantics the fingerprint does not say; its header must carry `job_meta()`.
 
 ### 14.8 Cost
 
@@ -986,29 +1002,41 @@ a Python bool per step (well under a microsecond against 20 ms).
 
 ### 14.9 Approximations and known differences
 
-* A machine appears at the end of the step in which its job came due (14.1), so up to one action duration late; the real executor
-  places it at the due tick.
+* A machine appears at the end of the step in which its job came due (14.1), up to one action duration late, and works from the next
+  step on; the real executor places it at the due tick.  The output lost to that lag is not measured (14.11).
 * Until N shortens BUILD's step, a build holds the strategist for 120 ticks and the job's own time runs alongside it.
-* One housekeeping arrival per step at most (14.3); housekeeping rates and durations are the prior's guesses until a job log with job
-  types exists (`logi-job/3`, slice P).
-* The job time depends on the machine count only (the buckets), not on a geometry: the log measures how distances grow with the base.
-  A table fitted from a few games has few jobs per bucket; the floor `min_jobs` and `borrowed_draws` show how often it is borrowed.
-* CONNECT changes nothing but the stock and a counter (14.4); a REMOVE returns the machine item only.
-* No comparison with the real executor exists yet (the calibration loop of `docs/LEARNED_LOGISTICS.md` section 5.3 needs the real logs
-  of slices E3 and E4).
+* Housekeeping arrives as a Poisson count per step and is served as one job after the step (14.3); 8 arrivals per step are drawn
+  individually, the rest at the mean.  Rates and durations are the prior's guesses until a job log with job types exists.  An earlier
+  version drew at most one arrival per step and dropped it when the builder was busy or the strategist had started a job, which lost
+  a large share of the arrivals at high rates (23 % at 3 arrivals per step) and let a policy that kept the builder busy avoid
+  housekeeping entirely; the backlog replaces it.
+* The job time depends on the machine count only (the buckets), not on geometry.  A table fitted from a few games has few jobs per
+  bucket; `min_jobs` and `borrowed_draws` show how often it is borrowed.
+* CONNECT changes nothing but the stock and a counter (14.4); a REMOVE returns whole items of the machine only.
+* A partial job is a failed one; timeouts are left out of the table (14.2).
+* No comparison with the real executor exists yet (the calibration loop of `docs/LEARNED_LOGISTICS.md` section 5.3 needs real logs).
 
 ### 14.10 Tests
 
-`tests/test_sim_durations.py` (30 tests, 2 of them skipped until slice N): bit-identity of the default simulator to the origin (three
-specs) and sensitivity of the digest; the table file (hash, tampered and decreasing quantiles refused, the prior regenerates from its
-parameters and every parameter has a source, interpolation exact at the knots); borrowing (nearest bucket, pooled row, no populated
-bucket refused, exact edge, counted draws); a table needs a logistics spec and a variant without one is flat; sampled durations
-equal the quantile function at fixed seeds (and a flat function gives its value); the machine appears at the due time, builder busy
-equals `pend_due - t`, a second build is refused; a failed draw returns the whole bill of a drill (chest and poles), a success adds
-the machine, its ore and the electrified patch; the skill record's exponential average; `SimConfig` scales (time, success, ranges
-refused); REMOVE (refund share, empty kind refused, failed draw, a drill's reach); CONNECT (bill, short stock refused, bill back on a
-failure); housekeeping (arrival frequency, busy share, no preemption, none in a step with the strategist's own job, none without
-rates, busy share against the closed form); the fit script recovers a known distribution and writes a table the loader accepts;
-`job_meta` and the mismatch warnings; a fuzz of 300 steps with the prior table; no loop over envs in the job functions; a cost bound
-(< 4 x of a step without a table at 512 envs on cpu).  Mutations that each make one of them fail were run by hand (busy gate, bill
-return, issue-time due, housekeeping joining the strategist's job, machine at the start, remove refund, bucket edge side).
+`tests/test_sim_durations.py` (32 tests, 2 skipped until slice N): bit-identity of the default simulator to the origin (three specs),
+the eight fingerprints; the table file (hash, tampered and decreasing quantiles refused, the prior regenerates, `place_ticks` is
+`spec.DUR_BUILD`, interpolation exact at the knots); borrowing (nearest bucket, pooled row, exact edge, counted draws); sampled
+durations equal the quantile function; the machine appears at the due time, `builder_busy` equals `pend_due - t`, a second build is
+refused; failed draws return the bill; REMOVE (whole-item refund, empty kind refused, a machine destroyed meanwhile); CONNECT;
+housekeeping (Poisson arrivals against the closed form, class mix, more arrivals than slots, backlog under a back-to-back strategist and
+under a long job, none without rates); the fit (recovers a known distribution, leaves timeouts out, keeps failed jobs apart); `job_meta`
+and mismatch warnings; a fuzz of 300 steps; no loop over envs in the job functions and in every `if self._jobs` branch of step,
+`_apply_actions`, `_finish`, `raw` and `reset` (parsed); a cost bound.  Mutations that make each fail were run by hand (busy gate, bill
+return, issue-time due, remove refund, its floor and standing gate, bucket edge side, one arrival per step, dropping the backlog while busy).
+
+### 14.11 Open (written down, not built)
+
+* **Mid-step completion.**  Complete jobs at sub-step boundaries before any strategist training uses the table; until then report the
+  output lost to the lag of 14.9.
+* **After slice N merges**: fill `RawObs.pending_job` (action id; -2 for housekeeping); take the CONNECT bill from `connect_need` x the
+  connect mover and supply `connect_ok` / `connect_need`; use N's `kind_bill` for BUILD and REMOVE under `bill`; gate the job semantics on
+  `spec.builder_jobs` instead of `spec.logistics`; replace the `getattr` seam by direct attributes and assert that `spec.remove` /
+  connect imply non-empty slices.
+* **Checkpoint metadata and header wiring** (`job_meta()` into the checkpoint, `warn_on_mismatch` on load, the hash in every header): a
+  small follow-up slice after the owner's fix-training-collapse merge lands (`agent/ppo.py` and `train_macro.py` are not this slice's files).
+* The backlog is not an observation; whether the strategist should see it is for the variant's observation (N).

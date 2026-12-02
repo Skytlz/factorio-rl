@@ -163,6 +163,8 @@ def test_the_shipped_prior_is_the_labelled_stub_and_regenerates_from_its_paramet
     assert all(r.source.startswith("prior:") and "[designed]" in r.source for r in shipped.rows.values())
     regen = build_prior(spec.gd.character["running_speed"])
     assert regen.to_dict() == json.loads(D.PRIOR_FILE.read_text(encoding="utf-8"))
+    from factorio_rl.spec import DUR_BUILD
+    assert D.PRIOR_PARAMS["place_ticks"][0] == float(DUR_BUILD) == shipped.header["params"]["place_ticks"]  # read from the spec, not typed
     assert shipped.header["running_speed_tiles_per_tick"] == spec.gd.character["running_speed"] == 0.15  # the dump's number
     for name, (val, source) in D.PRIOR_PARAMS.items():  # every parameter carries a stated source
         assert isinstance(source, str) and ("[designed]" in source or "[unverified]" in source or "spec.DUR_BUILD" in source), name
@@ -363,7 +365,7 @@ def test_remove_takes_the_machine_out_when_done_and_pays_its_share_of_the_item(l
     sp = JobSpec(lspec)
     k, item = lspec.kind_index[FURNACE], lspec.item_index["stone-furnace"]
     rm = sp.remove_slice.start + k
-    sim = lsim(sp, hand_table(ticks=(1000.0, 1000.0), ret=0.5), n=2, codec=lcodec)
+    sim = lsim(sp, hand_table(ticks=(1000.0, 1000.0), ret=1.0), n=2, codec=lcodec)
     sim.set_state(stock={"stone-furnace": 0.0})
     sim.set_state(0, machines={FURNACE: 3})  # env 1 has none
     step(sim, rm, check=False)
@@ -373,7 +375,20 @@ def test_remove_takes_the_machine_out_when_done_and_pays_its_share_of_the_item(l
     step(sim, rm, check=False)  # the builder is busy
     assert sim.last_valid.tolist() == [False, False]
     step(sim, "wait", n=2)
-    assert float(sim.machines[0, k]) == 2.0 and float(sim.stock[0, item]) == 0.5 and not bool(sim.pend_active.any())  # half the item back
+    assert float(sim.machines[0, k]) == 2.0 and float(sim.stock[0, item]) == 1.0 and not bool(sim.pend_active.any())  # the item back
+    # a share below one gives back whole items only (floor): half an item is none, and the machine is gone all the same
+    sim = lsim(sp, hand_table(ticks=(500.0, 500.0), ret=0.5), n=1, codec=lcodec)
+    sim.set_state(machines={FURNACE: 2}, stock={"stone-furnace": 0.0})
+    step(sim, rm)
+    step(sim, "wait", n=2)
+    assert float(sim.machines[0, k]) == 1.0 and float(sim.stock[0, item]) == 0.0
+    # a machine destroyed while the job runs (the enemy model does that): no refund, no machine out of nothing
+    sim = lsim(sp, hand_table(ticks=(500.0, 500.0), ret=1.0), n=1, codec=lcodec)
+    sim.set_state(machines={FURNACE: 1}, stock={"stone-furnace": 0.0})
+    step(sim, rm)
+    sim.machines[0, k] = 0.0
+    step(sim, "wait", n=2)
+    assert float(sim.machines[0, k]) == 0.0 and float(sim.stock[0, item]) == 0.0 and not bool(sim.pend_active.any())
     # a failed remove changes nothing; a drill's ore leaves its reach with it
     sim = lsim(sp, hand_table(ticks=(500.0, 500.0), p=0.0, ret=1.0), n=1, codec=lcodec)
     sim.set_state(machines={FURNACE: 2}, stock={"stone-furnace": 0.0})
@@ -407,36 +422,64 @@ def test_connect_spends_the_tables_bill_and_returns_it_when_the_draw_fails(lspec
 
 
 # ============================================================================= housekeeping occupies the builder
-def test_housekeeping_arrivals_follow_the_tables_rate_and_never_preempt_or_join_a_strategist_job(lspec):
-    n, rate, M = 4096, 0.3, 100
-    t = hand_table(ticks=(2000.0, 2000.0), rates={"haul": rate})  # refuel and rebuild: no rate, none drawn
-    sim = lsim(lspec, t, n, seed=1)
+def test_housekeeping_arrivals_are_poisson_whatever_the_builder_does_and_wait_for_an_idle_one(lspec):
+    """lambda = 2 arrivals of 300 ticks per one-minute step (haul, 100 machines, 1.2 per machine and hour): none is lost to a
+    one-per-step cap, and the share of the builder they take is lambda x 300 / 3600 ticks = 1/6 exactly in expectation."""
+    n, steps, rate, M, d = 4096, 20, 1.2, 100, 300.0
+    lam = rate * M * 60 / 3600
+    assert lam == pytest.approx(2.0)
+    sim = lsim(lspec, hand_table(ticks=(d, d), rates={"haul": rate}), n, seed=1)
     sim.set_state(machines={FURNACE: M})
-    step(sim, "wait_long")  # one minute
-    p = 1 - math.exp(-rate * M * 60 / 3600)  # P(at least one arrival in the window) = 0.393
-    arrived = sim.hk_ticks > 0
-    assert float(arrived.float().mean()) == pytest.approx(p, abs=0.03) and bool((sim.hk_ticks[arrived] == 2000).all())
+    step(sim, "wait_long", n=steps)
+    assert float(sim.builder_busy_share().mean()) == pytest.approx(lam * d / 3600, abs=0.004)  # 0.1667; a one-per-step draw gives 0.1441
+    assert bool((sim.hk_ticks == sim.occ_ticks).all()) and bool((sim.hk_ticks % 300 == 0).all())  # whole arrivals
+    total = (sim.hk_ticks + sim.hk_backlog_ticks).float() / d  # arrivals so far (the last step's still wait in the pending job or the backlog)
+    assert float(total.mean()) == pytest.approx(lam * steps, rel=0.01) and float(total.var()) == pytest.approx(lam * steps, rel=0.1)  # Poisson
     assert bool((sim.pend_cls[sim.pend_active] == 3).all())
-    # a job that outlasts the window leaves the builder busy: the arrival is uniform in the window, so 2000 of 3600 ticks of it do
-    assert float((sim.raw().builder_busy > 0).float().mean()) == pytest.approx(p * 2000 / 3600, abs=0.03)
-    busy = sim.pend_active.clone()
-    due = sim.pend_due.clone()
-    step(sim, "wait")  # a busy builder takes no second job; the first one runs on
-    still = busy & (due > sim.tick)  # its job runs past this step: nothing else may take the builder meanwhile
-    assert int(still.sum()) > 100 and bool((sim.pend_due[still] == due[still]).all()) and bool((sim.pend_cls[still] == 3).all())
-    # the strategist's own job in the window excludes housekeeping, whatever the rate
-    loud = hand_table(ticks=(2000.0, 2000.0), rates={"haul": 100.0})
-    ctl, own = lsim(lspec, loud, 256, seed=2), lsim(lspec, loud, 256, seed=2)
-    for s in (ctl, own):
-        s.set_state(machines={FURNACE: 100}, stock={"stone-furnace": 1})
-    step(ctl, "wait")
-    step(own, "build", FURNACE)
-    assert float((ctl.hk_ticks > 0).float().mean()) > 0.95 and int(own.hk_ticks.sum()) == 0 and bool((own.pend_cls == 0).all())
-    quick = hand_table(ticks=(50.0, 50.0), rates={"haul": 100.0})  # a build that is over inside the step: the builder is free again for
-    q = lsim(lspec, quick, 256, seed=2)  # the rest of it, and still the strategist's own job in the step excludes housekeeping
-    q.set_state(machines={FURNACE: 100}, stock={"stone-furnace": 1})
-    step(q, "build", FURNACE)
-    assert int(q.hk_ticks.sum()) == 0 and not bool(q.pend_active.any()) and int(q.occ_ticks.sum()) == 256 * 50
+    # arrivals are sorted into classes by the rates' shares, each with its own row
+    t = hand_table(ticks=(100.0, 100.0), rates={"haul": 1.0, "refuel": 1.0})
+    t.rows["refuel"].ticks_q[:] = 500.0
+    t.hash = t.to_dict()["hash"]
+    mix = lsim(lspec, t, n, seed=2)
+    mix.set_state(machines={FURNACE: 60})
+    step(mix, "wait_long")
+    want = 2 * 60 * 60 / 3600 * (100 + 500) / 2  # ticks per env: arrivals (2 per machine-hour x 1 minute x 60) x the mean of the two rows
+    assert float((mix.hk_ticks + mix.hk_backlog_ticks).float().mean()) == pytest.approx(want, rel=0.03)
+    # more arrivals in a step than the slots drawn one by one: the rest enter at the row's mean, so the total stays right
+    big = lsim(lspec, hand_table(ticks=(1000.0, 5000.0), rates={"haul": 600.0}), 512, seed=3)  # 100 machines: 1000 arrivals a minute
+    big.set_state(machines={FURNACE: M})
+    step(big, "wait_long")
+    assert float((big.hk_ticks + big.hk_backlog_ticks).float().mean()) == pytest.approx(1000 * 3000, rel=0.02)
+
+
+def test_a_strategist_that_builds_back_to_back_leaves_the_backlog_standing_not_dropped(lspec):
+    """The design's rule: housekeeping runs when the builder is idle and the strategist started no job in its step.  A policy that
+    builds every step therefore never gets it, but the work is not forgotten: it accumulates, and is done when the builder is let go."""
+    n, steps = 2048, 10
+    rate, M = 100.0, 100  # 5.6 arrivals of 2000 ticks per 120-tick step
+    t = hand_table(ticks=(30.0, 30.0), rates={"haul": rate})  # builds are over inside the step; a haul takes 2000 ticks
+    t.rows["haul"].ticks_q[:] = 2000.0
+    t.hash = t.to_dict()["hash"]
+    busy = lsim(lspec, t, n, seed=4)
+    busy.set_state(machines={FURNACE: M}, stock={"stone-furnace": 1000.0})
+    lam_step = rate * M * 120 / 216000
+    step(busy, "build", FURNACE, n=steps)
+    assert int(busy.hk_ticks.sum()) == 0 and int(busy.occ_ticks.sum()) == n * steps * 30  # not one tick of housekeeping ran
+    assert float(busy.hk_backlog_ticks.float().mean()) == pytest.approx(
+        sum(rate * (M + k) * 120 / 216000 * 2000 for k in range(steps)), rel=0.03) and lam_step > 5  # (each build adds a machine, so a higher rate)
+    t.rows["*"].ticks_q[:] = 3000.0  # a long job holds the builder: arrivals during it are kept, not dropped
+    t.hash = t.to_dict()["hash"]
+    slow = lsim(lspec, t, 1024, seed=5)
+    slow.set_state(machines={FURNACE: M}, stock={"stone-furnace": 5.0})
+    step(slow, "build", FURNACE)
+    step(slow, "wait", n=4)  # 2520 ticks in all, the job runs to 3000
+    assert bool(slow.pend_active.all()) and int(slow.hk_ticks.sum()) == 0
+    assert float(slow.hk_backlog_ticks.float().mean()) == pytest.approx(rate * M * 2520 / 216000 * 2000, rel=0.02)
+    step(busy, "wait")  # the strategist stops: the whole backlog becomes one job of the builder
+    assert bool((busy.pend_cls == 3).all()) and bool((busy.hk_backlog_ticks == 0).all())
+    assert float(busy.raw().builder_busy.mean()) > 100.0
+    step(busy, "build", FURNACE, check=False)  # and a busy builder refuses the next build
+    assert not bool(busy.last_valid.any())
 
 
 def test_the_builders_busy_share_comes_out_of_the_arrival_rate_and_the_job_length(lspec):
@@ -445,14 +488,14 @@ def test_the_builders_busy_share_comes_out_of_the_arrival_rate_and_the_job_lengt
     sim = lsim(lspec, t, n, seed=4)
     sim.set_state(machines={FURNACE: 100})
     step(sim, "wait_long", n=steps)
-    want = (1 - math.exp(-3 / 60)) * 600 / 3600  # an arrival per one-minute step with probability 1 - exp(-3/60), 10 s of 60
-    assert float(sim.builder_busy_share().mean()) == pytest.approx(want, abs=0.0005)
-    assert bool((sim.hk_ticks == sim.occ_ticks).all())  # only housekeeping here
+    lam = 3 / 60  # arrivals per one-minute step: Poisson, so the share is exactly lam x 600 / 3600 (the old one-per-step draw lost 2.4 %)
+    assert float(sim.builder_busy_share().mean()) == pytest.approx(lam * 600 / 3600, abs=0.0004)
+    assert bool((sim.hk_ticks == sim.occ_ticks).all())
     t = hand_table(ticks=(600.0, 600.0))  # no rates in the table: no housekeeping at all
     quiet = lsim(lspec, t, 64)
     quiet.set_state(machines={FURNACE: 100})
     step(quiet, "wait_long", n=5)
-    assert int(quiet.occ_ticks.sum()) == 0 and not bool(quiet.pend_active.any())
+    assert int(quiet.occ_ticks.sum()) == 0 and not bool(quiet.pend_active.any()) and int(quiet.hk_backlog_ticks.sum()) == 0
 
 
 def test_a_thin_bucket_borrows_and_every_draw_that_did_is_counted(lspec):
@@ -512,6 +555,35 @@ def test_fit_durations_recovers_the_distribution_that_generated_the_log(lspec, t
     assert b.report["kind_rows"] == 2 and b.report["pooled_rows"] == lspec.n_kinds - 2 and "refuel" in b.report["housekeeping_rate_missing"]
     with pytest.raises(DurationError):
         fit_table([r for r in recs if r.get("job_type") == "haul"])  # no build job: no pooled row
+
+
+def test_the_fit_leaves_timeouts_out_keeps_failed_jobs_apart_and_the_simulator_draws_them_so(lspec):
+    recs = synth_records(6000, seed=3)
+    for r in recs:
+        if r["status"] == "failed":
+            r["ticks"] *= 3  # a failed job is a slow one in this log
+    for r in recs[::50]:
+        if r["status"] == "connected":
+            r.update(status="partial", fail_reason="half done")
+    recs += [{**recs[0], "status": "timeout", "fail_reason": "cap", "ticks": 10 ** 6, "job": 9000 + i} for i in range(300)]
+    t = fit_table(recs, n_buckets=3)
+    row = t.rows["*"]
+    assert int(row.n_timeout.sum()) == 300 and int(row.n_jobs.sum()) == 6000  # counted, and in no other number
+    assert float(row.ticks_q.max()) < 1e5 and float(row.ticks_q_fail.max()) < 1e5
+    assert bool((row.ticks_q_fail[:, 16] > 1.8 * row.ticks_q[:, 16]).all())  # the failed ones are slower than the connected ones
+    assert 0.005 < float(row.p_partial[0]) < 0.03 and float(row.p_success.max()) < 0.95
+    assert all(not r.p_partial is None for r in t.rows.values())
+    again = DurationTable.from_dict(json.loads(json.dumps(t.to_dict())))  # survives the file
+    assert np.array_equal(again.rows["*"].ticks_q_fail, row.ticks_q_fail) and np.array_equal(again.rows["*"].n_timeout, row.n_timeout)
+    # the simulator: a job that does not connect draws from the failed-job quantiles
+    tab = hand_table(ticks=(100.0, 100.0), p=0.5)
+    tab.rows["*"].ticks_q_fail = np.full((1, NQ), 5000.0)
+    tab.hash = tab.to_dict()["hash"]
+    sim = lsim(lspec, tab, n=512, seed=6)
+    sim.set_state(stock={"stone-furnace": 1})
+    step(sim, "build", FURNACE)
+    assert bool((sim.pend_due[sim.pend_ok] == 100).all()) and bool((sim.pend_due[~sim.pend_ok] == 5000).all())
+    assert 100 < int(sim.pend_ok.sum()) < 412
 
 
 def test_the_fit_script_writes_a_table_the_loader_and_the_checker_accept(tmp_path, lspec):
@@ -582,17 +654,36 @@ def test_fuzz_with_the_prior_table_housekeeping_and_a_builder_busy_mask(lspec, l
 
 
 def test_no_job_code_loops_over_environments_or_syncs_with_the_host():
+    """The job functions, and every ``if self._jobs`` branch and ``... if self._jobs else ...`` expression added to step, _apply_actions,
+    _finish, raw and reset, contain no Python loop over the batch and no host synchronisation (``.item()``, ``nonzero``, ``tolist``,
+    ``float(`` / ``int(`` of a tensor).  The one exception is ``_housekeeping_draw``: ``torch.poisson`` needs the CPU generator, so it
+    copies the [B] rates to the host and the counts back, as every step's ``torch.rand`` draw already does."""
     import ast
     import re
     import textwrap
+    bad = r"\brange\(|\.tolist\(\)|\.item\(\)|nonzero|\.any\(\)|float\(|\bint\("
+
+    def clean(src, name, cpu_ok=False):
+        pat = bad if cpu_ok else bad + r"|\.cpu\(\)"
+        assert not re.search(pat, src), (name, re.search(pat, src).group())
+        for node in ast.walk(ast.parse(textwrap.dedent(src))):
+            if isinstance(node, ast.For):  # only over a literal tuple (the names of five tensors), never over the batch
+                assert isinstance(node.iter, ast.Tuple), (name, ast.dump(node.iter)[:80])
+            assert not isinstance(node, (ast.While, ast.comprehension)), name
+
     for fn in (FactorySim._start_jobs, FactorySim._complete_jobs, FactorySim._housekeeping_draw, FactorySim._housekeeping_take,
                D.BoundDurations.bucket, D.BoundDurations.ticks, quantile_at):
+        clean(inspect.getsource(fn), fn.__name__, cpu_ok=fn is FactorySim._housekeeping_draw)
+    seen = 0
+    for fn in (FactorySim.step, FactorySim._apply_actions, FactorySim._finish, FactorySim.raw, FactorySim.reset):
         src = textwrap.dedent(inspect.getsource(fn))
-        assert not re.search(r"range\(|\.tolist\(\)|\.item\(\)|nonzero|\.any\(\)|\.cpu\(\)|float\(|\bint\(", src), fn.__name__
         for node in ast.walk(ast.parse(src)):
-            if isinstance(node, ast.For):  # only over a literal tuple (the names of five tensors), never over the batch
-                assert isinstance(node.iter, ast.Tuple), (fn.__name__, ast.dump(node.iter)[:80])
-            assert not isinstance(node, (ast.While, ast.comprehension)), fn.__name__
+            if isinstance(node, (ast.If, ast.IfExp)) and ast.unparse(node.test) == "self._jobs":
+                parts = node.body if isinstance(node, ast.If) else [node.body]
+                for p in parts:
+                    clean(ast.unparse(p), fn.__name__ + ": the self._jobs branch")
+                    seen += 1
+    assert seen >= 8  # step, _apply_actions (two), _finish (two), raw (two), reset: the branches were really found
 
 
 def best_step_time(sim, a, reps=4, steps=12):
@@ -621,33 +712,47 @@ def test_a_step_with_the_table_costs_a_small_factor_of_a_step_without(lspec):
 
 
 # ============================================================================= waits for slice N (skipped until spec.py has landed)
-NEEDS_N = "needs slice N (spec.remove_slice, the REMOVE action and the builder-busy mask clause; docs/SIM.md section 14.7): complete after N merges"
+NEEDS_N = "needs slice N (MacroSpec(remove=True, builder_jobs=True), its remove_slice and builder-busy mask clause; docs/SIM.md section 14.7): complete after N merges"
 
 
-def test_the_codec_masks_build_and_remove_while_the_builder_is_busy_needs_slice_N(lspec, lcodec):
-    if not hasattr(lspec, "remove_slice"):
+@pytest.fixture(scope="module")
+def nspec(spec):
+    """The variant spec of slice N (REMOVE and the builder-busy clause), or None while its keywords do not exist."""
+    try:
+        return MacroSpec(spec.gd, logistics="inserters", remove=True, builder_jobs=True)
+    except TypeError:
+        return None
+
+
+def test_the_codec_masks_build_and_remove_while_the_builder_is_busy_needs_slice_N(nspec):
+    if nspec is None or not getattr(nspec, "remove", False):
         pytest.skip(NEEDS_N)
-    sim = lsim(lspec, hand_table(ticks=(3000.0, 3000.0)), codec=lcodec)
+    codec = MacroCodec(nspec)
+    sim = lsim(nspec, hand_table(ticks=(3000.0, 3000.0)), codec=codec)
     sim.set_state(machines={FURNACE: 2}, stock={"stone-furnace": 3})
-    k = lspec.kind_index[FURNACE]
-    free = lcodec.action_mask(sim.raw())[0]
-    assert bool(free[lspec.build_slice.start + k]) and bool(free[lspec.remove_slice.start + lspec.remove_kinds.index(k)])
+    free = codec.action_mask(sim.raw())[0]
+    build, remove = nspec.encode_action("build", FURNACE), nspec.encode_action("remove", FURNACE)
+    assert bool(free[build]) and bool(free[remove])
     step(sim, "build", FURNACE)
-    busy = lcodec.action_mask(sim.raw())[0]
-    assert float(sim.raw().builder_busy[0]) > 0 and not bool(busy[lspec.build_slice].any()) and not bool(busy[lspec.remove_slice].any())
-    assert bool(busy[lspec.A_WAIT])
+    busy = codec.action_mask(sim.raw())[0]
+    assert float(sim.raw().builder_busy[0]) > 0 and not bool(busy[nspec.build_slice].any()) and not bool(busy[nspec.remove_slice].any())
+    assert bool(busy[nspec.A_WAIT]) and float(sim.raw().t[0]) == nspec.action_durations[build] / TICKS_PER_SECOND  # (the issue time of N)
 
 
-def test_the_simulator_plays_the_real_remove_action_of_the_spec_needs_slice_N(lspec, lcodec):
-    if not hasattr(lspec, "remove_slice"):
+def test_the_simulator_plays_the_real_remove_action_of_the_spec_needs_slice_N(nspec):
+    if nspec is None or not getattr(nspec, "remove", False):
         pytest.skip(NEEDS_N)
-    sim = lsim(lspec, hand_table(ticks=(500.0, 500.0)), codec=lcodec)
-    assert job_action_layout(lspec)["remove"] == lspec.remove_slice
-    k = lspec.kind_index[FURNACE]
+    codec = MacroCodec(nspec)
+    sim = lsim(nspec, hand_table(ticks=(500.0, 500.0)), codec=codec)
+    lay = job_action_layout(nspec)
+    assert lay["remove"] == nspec.remove_slice and lay["remove_kinds"] == list(range(nspec.remove_slice.stop - nspec.remove_slice.start))
+    k = nspec.kind_index[FURNACE]
     sim.set_state(machines={FURNACE: 2})
-    step(sim, lspec.remove_slice.start + lspec.remove_kinds.index(k))
+    step(sim, "remove", FURNACE)
     step(sim, "wait", n=3)
     assert float(sim.machines[0, k]) == 1.0
+    assert nspec.decode_action(nspec.encode_action("remove", FURNACE)) == ("remove", FURNACE)
+
 
 # ============================================================================= throughput (python tests/test_sim_durations.py --envs 4096 --device cuda)
 def bench(n: int, device: str, steps: int = 60, warmup: int = 15) -> dict:
