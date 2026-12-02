@@ -779,3 +779,93 @@ machines:
   wave, but not part of the measurements of 11.4.
 * `kills` counts everything the player force kills - with turrets only units; nests and worms
   never come into range.
+
+## 14. Counters, `virtual_scope` and the job protocol (wave 1, slice E)
+
+Code: `macro_logistics.lua` (the counters), `macro.lua` (`derive_virtual`, the ops `macro_counters`, `macro_logi`), `macro_skill.lua` (the
+job protocol, the ops `macro_job_obs`, `macro_jobs`), `macro_plan.lua` (`plan.cell_class`, clearing counts), `factorio_rl/envs/real_backend.py`
+(`counters_report`, `write_sidecars`, `_poll_jobs`, `_measured_features`), `factorio_rl/skills/jobs.py` (the job record).  Tests:
+`tests/test_real_macro.py` (the counters on a known layout, the derived `virtual_scope`), `tests/test_skill_job.py` (jobs).  The record
+formats are those of `docs/LOGI_EVAL.md` section 5 (`logi-counters/2`, `logi-job/2`).
+
+### 14.1 The counters (every game, default MDP included)
+
+Every move of an item or fluid between the stockpile and an entity that a script makes is counted in the flow scope it belongs to, per
+item and cumulatively (`S.mv[scope].inserted | removed`; `logistics.count`).  `inserted` is what went INTO an entity, `removed` what
+came OUT of one:
+
+| scope | counted where | inserted | removed |
+|---|---|---|---|
+| `ingredients` | `feed`, crafters | ingredients put into a machine | - |
+| `products` | `collect`, crafters | - | products taken out of a machine |
+| `drill_output` | miner chests, pumpjacks, and the chest and fuel of a drill that is moved or picked up | - | ore, crude oil |
+| `fuel` | `refuel`, and the fuel slot of a drill that is moved or picked up | fuel into burners | fuel taken back out |
+| `boiler_water` | boilers, offshore pumps | water into a boiler | the offshore pump's credit to the stockpile |
+| `steam` | boilers to engines | steam into an engine | steam out of a boiler |
+| `lab_packs` | `feed` on a lab | packs into labs | - |
+| `silo_parts` | `feed` on the silo | rocket-part ingredients into the silo | - |
+| `ammunition` | turrets | magazines and flamethrower fluid into a turret | magazines taken out when better ones arrive |
+| `repairs` | the repair step | repair packs used | - |
+| `depot_hauling` | `serve_cell` (variant) | ingredients into a cell's depot chest | products out of its output chest |
+
+Moves that belong to no scope are kept apart in `other_moves` (an optional key of the counters line): `mine` (hand mining yield),
+`pickup` (the machine and chest items an exhausted drill returns when it is picked up), `cheat` (the test-only `macro_cheat` op).
+Counts of what was placed and cleared (`placed`, `cleared`) are optional keys too.  **Steam is not an item of the spec**
+(`MacroSpec.item_index` has water, crude oil and the like, not steam) and `logi-counters/2` rejects unknown item names, so the steam the
+daemon hands from boilers to engines cannot be written in `moved`; `real_backend.py` puts everything the spec has no item for under the
+optional key `moved_unlisted` (steam is the only one today), and `path` carries no steam.  A format that could name steam is a follow-up
+(slice G).
+
+Per item, `path` takes `consumed` and `produced` from the game's own production statistics at the time of the report (the same numbers as the
+observation's `consumed` and `produced`) and `daemon_inserted` and `daemon_removed` as the sums over the scopes, so the format's own check
+(sum over scopes = path) holds by construction.  `entities`: `lost` counts machines (`machines`, `turrets`) when a registered machine is
+destroyed and `poles` from the planner's pole losses; `rebuilt` counts a BUILD of a kind that has lost machines (the loss is then paid
+back), and `poles` the poles the planner put back.  `belts` and `inserters` read zero until a job's inserters are counted as entities of
+their own (section 14.5).
+
+`RealBackend` asks the mod for a report (`macro_counters`) at the start of every game, whenever `RealConfig.counters_every` (300) game
+seconds have passed since the last one (the format asks for at most 600), and when a game ends (`_close_game_records`, before the server is
+stopped) or when `scripts/play.py` asks for the end of a game it has not reset; `scripts/play.py` writes `X.counters.jsonl` (and
+`X.jobs.jsonl` when jobs ran) beside the trace.  Emitting counters changes nothing in the game: the counters are additions in Lua tables,
+the reports are read-only calls between steps.
+
+
+### 14.2 `virtual_scope`: derived from the game, constant through a game
+
+`derive_virtual` (macro.lua) is computed once at reset, after the kinds, the planner and the skills exist, stored in `S.virtual`, and
+reported unchanged on every report (the backend raises when it changes).  Nothing is a hand-written list: each entry follows from a flag
+or a code path of the running game.
+
+| class | declared when | read from |
+|---|---|---|
+| `ingredients`, `products` | the spec has a crafting machine (the daemon feeds and empties them) | `S.kinds` roles |
+| `drill_output` | the spec has a drill or a pumpjack | roles |
+| `fuel` | there is a fuel priority list | `S.fuel_priority` |
+| `boiler_water` | there is a boiler or an offshore pump | roles |
+| `steam` | there is a boiler and an engine | roles |
+| `lab_packs`, `silo_parts` | there is a lab, a silo | roles |
+| `ammunition` | there is a turret kind and the spec has ammunition or turret fluids | roles, `S.ammo_priority`, `S.turret_fluids` |
+| `repairs` | there is a turret kind and a repair item | `S.repair_item` |
+| `depot_hauling` | the daemon hauls between the stockpile and every buffer (in the variant: the depot chests of cells; in the default game nothing is hauled, the count is zero) | `S.stock_is_character` |
+| `flat_build_time` | some kind is still built instantly (no job skill) | `S.job_kinds` |
+| `free_clearing` | the planner's clearing costs nothing | `P.clear_cost` (false until clearing is charged) |
+| `free_drill_moves` | the daemon relocates an exhausted drill at no cost | `logistics.relocate`, `cfg.drill_moves_cost` |
+| `character_indestructible` | the character cannot be damaged | `S.char.destructible == false` |
+| `inventory_bonus` | the force's inventory bonus is positive | `force.character_inventory_slots_bonus > 0` (here 20 000 stacks, `cfg.inventory_bonus`) |
+| `hand_mining_bookkeeping` | MINE is book-keeping on real resource entities | `#S.mine_targets` |
+| `hand_craft_from_stockpile` | the character crafts from the stockpile, which is its own inventory | `S.stock_is_character` |
+| `stock_caps` | stock caps are enforced by the daemon | `S.cap_base` |
+| `battery_planner` | the planner places turrets | a turret kind exists |
+| `pole_healing` | the executor puts destroyed poles back | `heal_poles` exists |
+| `pole_lattice_wiring` | the lattice is the only wiring | `P.lattice` |
+| `planner_site_choice` | the planner chooses sites | `find_site` exists |
+| `port_selection` | the logistics variant: the planner picks the cell's depot and ports | `S.depot_service` (variant) |
+| `oracle_skill_stub` | a kind has a job skill, and the skill is the oracle stub | `S.job_kinds` |
+| `stockpile_hub` | every item passes through the stockpile, no other store | `S.stock_is_character`, `S.depot_hub` |
+| `character_only_courier` | one courier | `S.couriers == 1` |
+
+`test_the_declared_virtual_scope_is_derived_from_the_games_state_and_never_changes` plays a game whose executor setting
+`inventory_bonus` is 0 and finds exactly that class missing; the default game's list satisfies `trace.min_virtual_scope`.  What remains
+declared by default is what the code of today implements: all of the above except `port_selection`, `oracle_skill_stub`, and the flow
+scopes of kinds the spec lacks.  What the format cannot show: an abstraction without a counter can only be declared, so a declaration that
+is wrong in the other direction (declared real, but virtual) is not caught by the audit; the derivation is the defence.

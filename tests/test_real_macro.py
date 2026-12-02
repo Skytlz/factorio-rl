@@ -1591,3 +1591,115 @@ def test_the_logistics_variant_plays_in_the_real_game_with_unmeasured_features()
         assert be.spec.fingerprint == lspec.fingerprint and be._spec_json["logistics"] == "inserters"
     finally:
         be.close()
+
+
+# ----------------------------------------------------------------------------- counters (docs/LOGI_EVAL.md section 5, slice E)
+GROUND_LUA = (
+    "local s = game.surfaces.nauvis local out = {fuel = {}, furnace_in = {}, furnace_out = {}, chest = {}, lab = {}, boiler_water = 0, "
+    "engine_steam = 0, boiler_steam = 0, burners = 0} "
+    "local function add(t, inv) for _, st in ipairs(inv.get_contents()) do t[st.name] = (t[st.name] or 0) + st.count end end "
+    "for _, e in pairs(s.find_entities_filtered{force = 'player', type = {'furnace', 'mining-drill', 'boiler', 'lab', 'container', 'generator'}}) do "
+    "if e.type == 'furnace' then add(out.furnace_in, e.get_inventory(defines.inventory.crafter_input)) "
+    "add(out.furnace_out, e.get_inventory(defines.inventory.crafter_output)) end "
+    "if e.type == 'lab' then add(out.lab, e.get_inventory(defines.inventory.lab_input)) end "
+    "if e.type == 'container' then add(out.chest, e.get_inventory(defines.inventory.chest)) end "
+    "if e.type == 'boiler' then out.boiler_water = out.boiler_water + e.get_fluid_count('water') "
+    "out.boiler_steam = out.boiler_steam + e.get_fluid_count('steam') end "
+    "if e.type == 'generator' then out.engine_steam = out.engine_steam + e.get_fluid_count('steam') end "
+    "local f = e.get_fuel_inventory() if f then out.burners = out.burners + 1 add(out.fuel, f) end end "
+    "rcon.print(helpers.table_to_json(out))"
+)
+
+
+def test_counters_agree_with_what_the_game_itself_holds_on_a_known_layout(game, spec):
+    """The only defence against a move counted in the wrong scope (the audit cannot see mislabelling): a small fixed factory built
+    with BUILD actions (a burner drill and a stone furnace on real fuel, an offshore pump, a boiler, a steam engine and a lab
+    researching), run for a while, then every scope's count is compared with what the game's own inventories and production
+    statistics say moved.  Counts are cumulative, so a scope is checked against the statistic plus what is still inside the entity."""
+    from factorio_rl.trace import FLOW_SCOPES, _check_counters, audit_scopes
+
+    be = game.be
+    be.cheat(0, techs=POWER_TECHS, items={"offshore-pump": 1, "boiler": 1, "steam-engine": 1, "lab": 1, "small-electric-pole": 30,
+                                          "coal": 300, "automation-science-pack": 20, "burner-mining-drill": 1, "stone-furnace": 1,
+                                          "wooden-chest": 1})
+    for kind in ("offshore-pump", "boiler", "steam-engine", "lab", "burner-mining-drill:iron-ore", "stone-furnace:iron-plate"):
+        game.build(kind)
+    game.do("research", "automation")
+    game.do("wait_long", n=6)
+    be.counters_report(0, force=True)
+    rec = be.counters_report(0, force=True)
+    _check_counters(rec, "known layout", spec.item_index)
+    assert audit_scopes([rec]) == []  # nothing moved in a scope the game declares real
+    truth = json.loads(be.instances[0].lua(GROUND_LUA))
+    mv, path = rec["moved"], rec["path"]
+    side = lambda scope, key, item: mv[scope][key].get(item, 0.0)
+    near = lambda a, b, tol: abs(a - b) <= tol
+    produced, consumed = game.produced, game.consumed
+    # drill_output: what came out of the drill's chest is what the drill mined, less what still lies in the chest
+    assert near(side("drill_output", "removed", "iron-ore") + truth["chest"].get("iron-ore", 0), produced("iron-ore"), 1.5)
+    assert side("drill_output", "inserted", "iron-ore") == 0
+    # ingredients / products: the furnace was fed iron ore and its plates were taken out; nothing else was moved in these scopes
+    assert near(side("ingredients", "inserted", "iron-ore"), consumed("iron-ore") + truth["furnace_in"].get("iron-ore", 0), 1.5)
+    assert near(side("products", "removed", "iron-plate"), produced("iron-plate") - truth["furnace_out"].get("iron-plate", 0), 1.5)
+    assert side("ingredients", "removed", "iron-ore") == 0 and side("products", "inserted", "iron-plate") == 0
+    assert side("ingredients", "inserted", "iron-plate") == 0 and side("ingredients", "inserted", "automation-science-pack") == 0
+    # fuel: coal and wood into the drill, the furnace and the boiler: put in = burnt + what still lies in the fuel slots
+    assert truth["burners"] == 3  # drill, furnace, boiler
+    for f in ("coal", "wood"):
+        assert near(side("fuel", "inserted", f), consumed(f) + truth["fuel"].get(f, 0), float(truth["burners"])), f
+    # lab_packs: the packs put into the lab are the packs the research used plus the packs still in the lab (a pack in use is counted
+    # as consumed when it starts)
+    assert near(side("lab_packs", "inserted", "automation-science-pack"),
+                consumed("automation-science-pack") + truth["lab"].get("automation-science-pack", 0), 1.5)
+    assert side("silo_parts", "inserted", "rocket-part") == 0
+    # boiler_water: the pump's credit is the water the game's statistics count as made; the boiler's intake is what it burnt to steam
+    # plus what is still in it
+    fs = be.instances[0].lua("local f = game.forces.player.get_fluid_production_statistics(game.surfaces.nauvis) "
+                             "rcon.print(helpers.table_to_json({made = f.get_input_count('water'), used = f.get_output_count('water')}))")
+    fs = json.loads(fs)
+    assert near(side("boiler_water", "removed", "water"), fs["made"], 1e-6 * fs["made"] + 1.0)
+    assert near(side("boiler_water", "inserted", "water"), fs["used"] + truth["boiler_water"], 5.0 + 0.02 * fs["used"])
+    # what the path block says, item by item, is the sum over the scopes (the format checks it) and the game's statistics
+    assert near(path["iron-ore"]["produced"], produced("iron-ore"), 1e-9) and near(path["iron-plate"]["consumed"], consumed("iron-plate"), 1e-9)
+    assert path["iron-plate"]["daemon_removed"] == side("products", "removed", "iron-plate")
+    assert path["iron-ore"]["daemon_inserted"] == side("ingredients", "inserted", "iron-ore")
+    # the steam moved is outside the item vocabulary: it is kept apart, and it is the boiler's steam handed to the engine
+    steam = rec["moved_unlisted"]["steam"]
+    assert steam["removed"]["steam"] > 0 and steam["inserted"]["steam"] > 0
+    assert steam["inserted"]["steam"] <= steam["removed"]["steam"] + 1e-6
+    # nothing in the ordinary game moves in a scope the daemon does not serve here
+    for scope in ("depot_hauling", "ammunition", "repairs"):
+        assert not any(mv[scope]["inserted"].values()) and not any(mv[scope]["removed"].values())
+    assert set(mv) == set(FLOW_SCOPES)
+    assert rec["entities"]["lost"]["machines"] == 0 and rec["entities"]["rebuilt"]["machines"] == 0
+
+
+def test_the_declared_virtual_scope_is_derived_from_the_games_state_and_never_changes(game, spec):
+    """Each class of the default game's virtual_scope follows from the flag or code path of the running game; the list is the same on
+    every report; it satisfies the audit's minimum for the variant; and the abstractions follow the game's real state (here the
+    inventory bonus, read from the force)."""
+    from factorio_rl.trace import audit_virtual_scope, min_virtual_scope
+
+    be = game.be
+    first = be.counters_report(0, force=True)["virtual_scope"]
+    assert audit_virtual_scope(spec, first) == []
+    assert set(min_virtual_scope(spec)) <= set(first)
+    bonus = int(be.instances[0].lua("rcon.print(game.forces.player.character_inventory_slots_bonus)"))
+    assert bonus > 0 and "inventory_bonus" in first
+    assert be.instances[0].lua("rcon.print(tostring(game.surfaces.nauvis.find_entities_filtered{name = 'character'}[1].destructible))").strip() == "false"
+    assert "character_indestructible" in first
+    assert "depot_hauling" in first  # the daemon is the only hauler between the stockpile and every machine
+    assert "port_selection" not in first and "oracle_skill_stub" not in first  # the variant's, not the default's
+    assert "ammunition" not in first and "repairs" not in first and "battery_planner" not in first  # no turret in the default spec
+    game.do("mine", "wood")
+    game.do("wait_long", n=3)
+    again = be.counters_report(0, force=True)["virtual_scope"]
+    assert again == first
+    # a game that has no inventory bonus does not declare it: the flag is read from the game, not written down
+    lean = RealBackend(spec, 1, instance_ids=[91], seed=SEED, cfg=RealConfig(reseed=False, executor={"inventory_bonus": 0}))
+    try:
+        lean.reset()
+        scope = lean.counters_report(0, force=True)["virtual_scope"]
+        assert "inventory_bonus" not in scope and set(scope) == set(first) - {"inventory_bonus"}
+    finally:
+        lean.close()

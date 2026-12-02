@@ -26,6 +26,12 @@ local defence = require("scripts.macro_defence")
 
 local macro = {}
 
+-- docs/LOGI_EVAL.md section 5.1, in the order of factorio_rl/trace.py ABSTRACTIONS
+macro.ABSTRACTIONS = { "flat_build_time", "free_clearing", "free_drill_moves", "character_indestructible", "inventory_bonus",
+                       "hand_mining_bookkeeping", "hand_craft_from_stockpile", "stock_caps", "battery_planner", "pole_healing",
+                       "pole_lattice_wiring", "planner_site_choice", "port_selection", "oracle_skill_stub", "stockpile_hub",
+                       "character_only_courier" }
+
 local floor, ceil, max, min = math.floor, math.ceil, math.max, math.min
 local concat = table.concat
 local ST = defines.entity_status
@@ -68,7 +74,7 @@ local function state()
 end
 
 -- ------------------------------------------------------------------ daemon scheduling
-local hook_up_pending, heal_poles -- defined below (they need the planner helpers)
+local hook_up_pending, heal_poles, find_site -- defined below (they need the planner helpers)
 local function on_period()
   local S = storage.macro
   if S and S.active then
@@ -103,6 +109,51 @@ local function destroy_previous(S)
   if S.char and S.char.valid then S.char.destroy() end
 end
 
+--- The game's own state decides what a game declares virtual (docs/LOGI_EVAL.md section 5.3, item 3): every entry follows from a
+--- flag or a code path of THIS game, computed once at reset and reported unchanged on every counters report.  A flow scope is
+--- virtual when the daemon has something to serve in it (its code path is armed for a kind of the spec); an abstraction when the
+--- state or the code that implements it is in force.  The order is FLOW_SCOPES then ABSTRACTIONS of factorio_rl/trace.py.
+local function derive_virtual(S, spec)
+  local role = {}
+  for _, K in ipairs(S.kinds) do role[K.role] = true end
+  local flow = {
+    ingredients = role.crafter, products = role.crafter, drill_output = role.miner or role.pumpjack,
+    fuel = #S.fuel_priority > 0, boiler_water = role.boiler or role.offshore, steam = role.generator and role.boiler,
+    lab_packs = role.lab, silo_parts = role.silo,
+    ammunition = role.turret and (#S.ammo_priority > 0 or #S.turret_fluids > 0),
+    repairs = role.turret and S.repair_item and true,
+    depot_hauling = S.stock_is_character, -- the daemon hauls between the stockpile and every buffer (a depot chest, in the variant)
+  }
+  local flat = false -- is there a kind whose BUILD takes the flat time and places the machine at once?
+  for _, K in ipairs(S.kinds) do flat = flat or not S.job_kinds[K.name] end
+  local abst = {
+    flat_build_time = flat,
+    free_clearing = not S.P.clear_cost,
+    free_drill_moves = logistics.relocate ~= nil and not S.cfg.drill_moves_cost,
+    character_indestructible = S.char.destructible == false,
+    inventory_bonus = S.force.character_inventory_slots_bonus > 0,
+    hand_mining_bookkeeping = #S.mine_targets > 0,
+    hand_craft_from_stockpile = S.stock_is_character,
+    stock_caps = next(S.cap_base) ~= nil,
+    battery_planner = role.turret and true,
+    pole_healing = heal_poles ~= nil,
+    pole_lattice_wiring = S.P.lattice,
+    planner_site_choice = find_site ~= nil,
+    port_selection = S.depot_service,
+    oracle_skill_stub = next(S.job_kinds) ~= nil,
+    stockpile_hub = S.stock_is_character and not S.depot_hub,
+    character_only_courier = S.couriers == 1,
+  }
+  local out = {}
+  for _, name in ipairs(logistics.SCOPES) do
+    if flow[name] then out[#out + 1] = name end
+  end
+  for _, name in ipairs(macro.ABSTRACTIONS) do
+    if abst[name] then out[#out + 1] = name end
+  end
+  return out
+end
+
 local function reset(req)
   local spec = req.spec
   if type(spec) ~= "table" or not spec.kinds then error("macro_reset: 'spec' (MacroSpec.to_json()) is required") end
@@ -123,6 +174,7 @@ local function reset(req)
     kinds = {}, kind_index = {}, techs = {}, tech_index = {}, tech_obj = {},
     hand = {}, mine_targets = spec.mine_targets, mine_yield = spec.mine_yield, resources = spec.resources,
     fuel_priority = spec.fuel_priority, pole_priority = spec.pole_priority, chest_priority = spec.chest_priority,
+    science_packs = spec.science_packs,
     cap_seconds = spec.cap_seconds, craft_queue_max = spec.craft_queue_max,
     rocket_parts_required = spec.rocket_parts_required,
     research_switch = spec.research_switch and true or false, -- MacroSpec(research_switch=True): RESEARCH may replace a running research
@@ -139,6 +191,13 @@ local function reset(req)
     blocked = 0, last_blocked = "", -- builds that enemy units standing on the site prevented
     held = 0, -- sites put on hold because enemies stood on them
     threat = { groups = {}, lost = {}, hits = {}, hit_count = {}, killers = {} }, -- details for "macro_threat"
+    -- counters (docs/LOGI_EVAL.md section 5): what the daemon moved per flow scope, entities lost and rebuilt by class, and the
+    -- script moves that belong to no flow scope
+    mv = logistics.new_counters(), ent = { lost = {}, rebuilt = {} }, lost_pending = {},
+    other = { pickup = {}, mine = {}, cheat = {} }, placed = 0,
+    -- what is armed (read by derive_virtual): kinds built through the job protocol, the depot rule, who carries and stores
+    job_kinds = {}, depot_service = spec.logistics ~= nil and spec.logistics ~= false, depot_hub = false, couriers = 1,
+    stock_is_character = true,
   }
   for i, it in ipairs(spec.items) do
     S.items[i] = it.name
@@ -193,6 +252,7 @@ local function reset(req)
   -- abstraction: it cannot be damaged and enemies do not attack it.
   S.char.destructible = false
   S.inv = S.char.get_main_inventory()
+  S.stock_is_character = S.inv ~= nil
   for name, count in pairs(spec.start_items) do
     if S.inv.insert{ name = name, count = count } ~= count then error("macro_reset: could not insert start item " .. name) end
   end
@@ -256,6 +316,7 @@ local function reset(req)
   defence.refresh_nests(S, true)
   info.nests = #S.nests
   S.survey = info
+  S.virtual = derive_virtual(S, spec)
   storage.macro = S
   S.active = true
   schedule(S.period)
@@ -265,7 +326,7 @@ local function reset(req)
 end
 
 -- ------------------------------------------------------------------ sites and pole plans
-local function find_site(S, K)
+find_site = function(S, K)
   local P = S.P
   if K.role == "miner" then
     if K.site_key == "unsupported" then return nil end
@@ -487,7 +548,7 @@ hook_up_pending = function(S)
   local pole_item = first_in_stock(S.inv, S.pole_priority, #poles)
   if not pole_item then return 0 end
   local placed = plan.place_poles(P, poles, pole_item, S.char)
-  if placed > 0 then S.inv.remove{ name = pole_item, count = placed } end
+  if placed > 0 then S.inv.remove{ name = pole_item, count = placed }; S.placed = S.placed + placed end
   for _, ex in ipairs(P.extra) do
     if ex.e and not ex.listed then
       ex.listed = true
@@ -565,6 +626,7 @@ local function do_build(S, name)
     if cx ~= site.chest.x or cy ~= site.chest.y then
       -- the drill drops somewhere else than planned: follow the game
       for _, t in ipairs(S.surface.find_entities_filtered{ area = { { cx + 0.05, cy + 0.05 }, { cx + 0.95, cy + 0.95 } }, type = { "tree", "simple-entity" } }) do
+        plan.count_cleared(P, t)
         t.destroy()
       end
     end
@@ -581,7 +643,7 @@ local function do_build(S, name)
   plan.commit_site(P, site)
   if #poles > 0 then
     local placed = plan.place_poles(P, poles, pole_item, S.char)
-    if placed > 0 then inv.remove{ name = pole_item, count = placed } end
+    if placed > 0 then inv.remove{ name = pole_item, count = placed }; S.placed = S.placed + placed end
     for _, ex in ipairs(P.extra) do
       if ex.e and not ex.listed then
         ex.listed = true
@@ -590,6 +652,12 @@ local function do_build(S, name)
     end
   end
   local m = register_machine(S, K, k, e, chest)
+  S.placed = S.placed + 1 + (chest and 1 or 0)
+  if (S.lost_pending[K.name] or 0) > 0 then
+    S.lost_pending[K.name] = S.lost_pending[K.name] - 1
+    local cls = K.role == "turret" and "turrets" or "machines"
+    S.ent.rebuilt[cls] = (S.ent.rebuilt[cls] or 0) + 1
+  end
   m.site = site
   if site.kind == "ore" then m.slot = site.rec end
   if K.needs_supply and not plan.is_covered(P, site.fp, nil) then
@@ -678,9 +746,12 @@ local function gather_slot_ore(S, m, K)
 end
 
 --- Put all items of an inventory into the stockpile.
-local function empty_into_stockpile(S, source)
+local function empty_into_stockpile(S, source, scope)
   if source and source.valid then
-    for _, st in ipairs(source.get_contents()) do S.inv.insert{ name = st.name, count = st.count } end
+    for _, st in ipairs(source.get_contents()) do
+      local n = S.inv.insert{ name = st.name, count = st.count }
+      logistics.count(S, scope, "removed", st.name, n)
+    end
   end
 end
 
@@ -708,8 +779,8 @@ local function move_drill(S, m, K)
     return false
   end
   chest.get_inventory(defines.inventory.chest).set_bar(S.cfg.chest_bar)
-  empty_into_stockpile(S, m.chest)
-  empty_into_stockpile(S, m.fuel)
+  empty_into_stockpile(S, m.chest, "drill_output")
+  empty_into_stockpile(S, m.fuel, "fuel")
   S.units[m.e.unit_number], S.units[m.chest_entity.unit_number] = nil, nil
   m.e.destroy()
   m.chest_entity.destroy()
@@ -737,10 +808,13 @@ local function relocate_drill(S, m)
   if K.role ~= "miner" or K.site_key == "unsupported" then return end
   if K.w == 2 and gather_slot_ore(S, m, K) then return end
   if move_drill(S, m, K) then return end
-  empty_into_stockpile(S, m.chest)
-  empty_into_stockpile(S, m.fuel)
+  empty_into_stockpile(S, m.chest, "drill_output")
+  empty_into_stockpile(S, m.fuel, "fuel")
   S.inv.insert{ name = K.machine, count = 1 }
   S.inv.insert{ name = m.chest_entity.name, count = 1 }
+  local pk = S.other.pickup
+  pk[K.machine] = (pk[K.machine] or 0) + 1
+  pk[m.chest_entity.name] = (pk[m.chest_entity.name] or 0) + 1
   unregister(S, m, false)
   m.e.destroy()
   m.chest_entity.destroy()
@@ -767,6 +841,9 @@ local function lose_machine(S, m, gone, cause)
   end
   S.losses = S.losses + 1
   S.lost[K.name] = (S.lost[K.name] or 0) + 1
+  local cls = K.role == "turret" and "turrets" or "machines"
+  S.ent.lost[cls] = (S.ent.lost[cls] or 0) + 1
+  S.lost_pending[K.name] = (S.lost_pending[K.name] or 0) + 1
 end
 logistics.lost = lose_machine
 
@@ -863,6 +940,7 @@ heal_poles = function(S)
     if plan.place_poles(P, { b }, pole_item, S.char) > 0 then
       S.inv.remove{ name = pole_item, count = 1 }
       placed = placed + 1
+      S.placed = S.placed + 1
     end
   end
   if placed > 0 then
@@ -960,6 +1038,7 @@ local function do_mine(S, target)
   got = floor(got)
   S.inv.insert{ name = target, count = got }
   S.istats.on_flow(target, got) -- the game does not count script-made items itself
+  S.other.mine[target] = (S.other.mine[target] or 0) + got
   return true
 end
 
@@ -1349,6 +1428,116 @@ bridge.register("macro_info", function(req)
   return out
 end)
 
+--- The counters of docs/LOGI_EVAL.md section 5.1 as the game has them now (cumulative since the reset): what the daemon moved per
+--- flow scope, the game's own production statistics per item (`consumed`, `produced`), the entities lost and rebuilt by class, the
+--- declared virtual scope (constant through a game).  Python (RealBackend.counters_report) turns it into one logi-counters/2 line.
+bridge.register("macro_counters", function(req)
+  local S = state()
+  local ip, ic = S.istats.input_counts, S.istats.output_counts
+  local fp, fc = S.fstats.input_counts, S.fstats.output_counts
+  local produced, consumed = {}, {}
+  for _, name in ipairs(S.items) do
+    local p, c
+    if S.is_fluid[name] then p, c = fp[name] or 0, fc[name] or 0 else p, c = ip[name] or 0, ic[name] or 0 end
+    if p > 0 then produced[name] = p end
+    if c > 0 then consumed[name] = c end
+  end
+  local lost, rebuilt = {}, {}
+  for k, v in pairs(S.ent.lost) do lost[k] = v end
+  for k, v in pairs(S.ent.rebuilt) do rebuilt[k] = v end
+  lost.poles, rebuilt.poles = S.poles_lost, S.poles_healed
+  return { t = (game.tick - S.tick0) / 60, virtual_scope = S.virtual, moved = S.mv, produced = produced, consumed = consumed,
+           lost = lost, rebuilt = rebuilt, other = S.other, placed = S.placed, cleared = S.P.cleared }
+end)
+
+--- Measured features of the logistics variant that the planner and the entities know (RawObs.idle_cause, site_dist, ore_dist,
+--- water_dist, base_extent, entities_per_pack; docs/MACRO_SPEC.md section 10).  0 means "none" for a distance.
+local IDLE_OF = {}
+do
+  local E = defines.entity_status
+  for _, s in ipairs({ "item_ingredient_shortage", "fluid_ingredient_shortage", "no_ingredients", "missing_science_packs",
+                       "no_input_fluid", "missing_required_fluid" }) do IDLE_OF[E[s]] = 1 end -- no ingredients
+  for _, s in ipairs({ "full_output", "waiting_for_space_in_destination", "full_burnt_result_output" }) do IDLE_OF[E[s]] = 2 end -- output full
+  for _, s in ipairs({ "no_power", "low_power" }) do IDLE_OF[E[s]] = 3 end -- no power
+  IDLE_OF[E.no_fuel] = 4 -- no fuel
+end
+
+bridge.register("macro_logi", function(req)
+  local S = state()
+  refresh_plans(S)
+  local P = S.P
+  -- the factory: bounding box of its machines and its centre
+  local x0, y0, x1, y1
+  for _, K in ipairs(S.kinds) do
+    for _, m in ipairs(K.recs) do
+      if m.e.valid then
+        local p = m.e.position
+        x0, x1 = x0 and min(x0, p.x) or p.x, x1 and max(x1, p.x) or p.x
+        y0, y1 = y0 and min(y0, p.y) or p.y, y1 and max(y1, p.y) or p.y
+      end
+    end
+  end
+  local cx, cy = S.origin.x + 0.5, S.origin.y + 0.5
+  local extent = { 0, 0 }
+  if x0 then
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    extent = { x1 - x0 + 1, y1 - y0 + 1 }
+  end
+  local function dist(x, y) return math.sqrt((x - cx) ^ 2 + (y - cy) ^ 2) end
+  -- idle machines by cause: share of the kind's machines
+  local idle, site_dist = {}, {}
+  for k, K in ipairs(S.kinds) do
+    local c = { 0, 0, 0, 0 }
+    local n = 0
+    if K.role ~= "offshore" and K.role ~= "generator" then
+      for _, m in ipairs(K.recs) do
+        if m.e.valid then
+          n = n + 1
+          local cause = IDLE_OF[m.e.status]
+          if cause then c[cause] = c[cause] + 1 end
+        end
+      end
+    end
+    for j = 1, 4 do idle[#idle + 1] = n > 0 and c[j] / n or 0 end
+    local cache = S.site_cache and S.site_cache[K.site_key]
+    local site = cache and cache.site
+    site_dist[k] = site and dist(site.pos[1], site.pos[2]) or 0
+  end
+  -- nearest free ore slot of each resource, nearest free well, nearest free shore tile
+  local ore_dist = {}
+  for r, res in ipairs(S.resources) do
+    local best = 0
+    if res == "crude-oil" then
+      for _, w in ipairs(P.wells) do
+        if not w.used and not w.bad then
+          local d = dist(w.x, w.y)
+          if best == 0 or d < best then best = d end
+        end
+      end
+    else
+      for _, rec in ipairs(P.ore[res] or {}) do
+        if not rec.used and not (rec.dead2 and rec.dead3) then
+          local bx, by = plan.block_origin(P, rec.i, rec.j)
+          local d = dist(bx + 3.5, by + 3.5)
+          if best == 0 or d < best then best = d end
+        end
+      end
+    end
+    ore_dist[r] = best
+  end
+  local water = 0
+  for _, o in ipairs(P.offshore) do
+    if not o.used and not o.bad then
+      local d = dist(o.x + 0.5, o.y + 0.5)
+      if water == 0 or d < water then water = d end
+    end
+  end
+  local packs = 0
+  for _, name in ipairs(S.science_packs or {}) do packs = packs + (S.istats.get_input_count(name) or 0) end
+  return { idle_cause = idle, site_dist = site_dist, ore_dist = ore_dist, water_dist = { water }, base_extent = extent,
+           entities_per_pack = { packs > 0 and S.placed / packs or 0 } }
+end)
+
 --- The enemy side of the game (not part of the MDP's observation beyond evolution / kills /
 --- losses): pollution, nests, attack groups, what was hit and lost.  With cfg.threat_log the
 --- lists `groups` (attack waves when they set off) and `lost` are filled; `since_group` /
@@ -1394,6 +1583,7 @@ bridge.register("macro_cheat", function(req)
       S.fluid[name] = S.fluid[name] + count
     elseif count > 0 then
       S.inv.insert{ name = name, count = count }
+      S.other.cheat[name] = (S.other.cheat[name] or 0) + count
     elseif count < 0 then
       S.inv.remove{ name = name, count = -count }
     end

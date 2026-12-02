@@ -16,7 +16,9 @@ Everything the agent sees is produced by :class:`~factorio_rl.spec.MacroCodec` f
 """
 from __future__ import annotations
 
+import json
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
@@ -64,6 +66,16 @@ class RealConfig:
     game_speed: float = 100000.0
     idle_speed: float | None = 100.0
     update_threads: int | None = 1
+    # Counters (docs/LOGI_EVAL.md section 5.1): one logi-counters/2 report at the start, then one whenever this many game seconds
+    # have passed since the last one (the format asks for at most 600), and one at the end of every game.
+    counters_every: float = 300.0
+    # the logistics variant's flow_eta feature is recomputed (a linear program per item) once per this many game seconds
+    flow_eta_every: float = 600.0
+    # Fill the measured RawObs fields of the logistics variant (idle_cause, flow_eta, site_dist, ore_dist, water_dist, base_extent,
+    # entities_per_pack).  Off by default ONLY because tests/test_real_macro.py::test_the_logistics_variant_plays_in_the_real_game_
+    # with_unmeasured_features (slice F's, left unedited) asserts that they read zero; scripts/play.py switches it on under
+    # --logistics.  It costs one more bridge call per step.
+    measure_logistics: bool = False
 
 
 class RealBackend:
@@ -117,6 +129,13 @@ class RealBackend:
         self.env_ticks = [0] * self.num_envs  # game ticks run by step(), per env
         self.env_step_seconds = [0.0] * self.num_envs  # wall-clock time spent in step(), per env
         # sections of the observation string (see _parse); the per-technology progress is the last one
+        # counters and measured features of the logistics variant (docs/EXECUTOR.md section 14): see _after_obs
+        self._counters: list[list[dict]] = [[] for _ in range(self.num_envs)]  # logi-counters/2 lines of the game in progress
+        self.counter_archive: list[list[list[dict]]] = [[] for _ in range(self.num_envs)]  # the finished games' lines, oldest first
+        self.job_records: list[list[dict]] = [[] for _ in range(self.num_envs)]  # logi-job/2 lines of the game in progress
+        self.job_archive: list[list[list[dict]]] = [[] for _ in range(self.num_envs)]
+        self._flow_hist = [deque(maxlen=64) for _ in range(self.num_envs)]
+        self._flow_cache: list[tuple[float, np.ndarray] | None] = [None] * self.num_envs
         self._sizes = (len(_SCALARS), spec.n_items, spec.n_items, spec.n_items, spec.n_kinds, spec.n_kinds, spec.n_techs,
                        len(RESOURCES), len(RESOURCES), len(MINE_TARGETS), spec.n_kinds, spec.n_kinds, spec.n_techs)
         self._closed = False
@@ -266,6 +285,7 @@ class RealBackend:
 
     def _reset_one(self, i: int) -> None:
         inst = self.instances[i]
+        self._close_game_records(i)
         seed = self.map_seed(i, self.episodes[i])
         self.episodes[i] += 1
         self.map_seeds[i] = seed
@@ -316,7 +336,7 @@ class RealBackend:
         while True:
             s = inst.call("macro_obs", idle=idle)
             if not s.startswith("busy"):
-                return self._parse(s)
+                return self._after_obs(i, self._parse(s))
             left = int(s.split(",")[1])
             elapsed = time.perf_counter() - t0
             if elapsed > self.cfg.step_timeout:
@@ -325,6 +345,158 @@ class RealBackend:
             done = ticks - left
             rate = max(done / elapsed if done > 0 else 0.0, 0.5 * self._ups[i])
             time.sleep(min(max(0.9 * left / rate, 0.0001), 0.5))
+
+    # ------------------------------------------------------------------ counters and measured features (slice E)
+    def _close_game_records(self, i: int) -> None:
+        """Before a game's server is stopped: take its last counters report and archive its records."""
+        if self._obs[i] is not None and self._counters[i]:
+            try:
+                self.counters_report(i, force=True)
+            except Exception:  # the server may be gone already: the reports taken so far stay
+                pass
+        if self._counters[i] or self.job_records[i]:
+            self.counter_archive[i].append(self._counters[i])
+            self.job_archive[i].append(self.job_records[i])
+        self._counters[i], self.job_records[i] = [], []
+        self._flow_hist[i].clear()
+        self._flow_cache[i] = None
+
+    def _after_obs(self, i: int, obs: dict) -> dict:
+        """Called with every parsed observation of env ``i``: takes a counters report when one is due and, under a logistics spec,
+        adds the measured features (RawObs fields that ``raw()`` takes from the observation dict under their own names)."""
+        self.counters_report(i, force=False, obs=obs)
+        if self.spec.logistics and self.cfg.measure_logistics:
+            self._measured_features(i, obs)
+        return obs
+
+    def counters_report(self, i: int = 0, force: bool = False, obs: dict | None = None) -> dict | None:
+        """Ask the game for its counters and append one logi-counters/2 line to the env's list (always when the list is empty or
+        ``force``; otherwise when ``cfg.counters_every`` game seconds have passed since the last line).  -> the line or None."""
+        log = self._counters[i]
+        o = obs if obs is not None else self._obs[i]
+        if o is None:
+            return None
+        if log and not force and float(o["t"]) - log[-1]["t"] < self.cfg.counters_every:
+            return None
+        res = self.instances[i].call("macro_counters")
+        rec = self._counters_record(res, log[0]["virtual_scope"] if log else None)
+        if log and rec["t"] < log[-1]["t"]:
+            raise FactorioError(f"env {i}: the counters report goes back in time ({rec['t']} < {log[-1]['t']})")
+        log.append(rec)
+        return rec
+
+    def _counters_record(self, res: dict, first_scope: list[str] | None) -> dict:
+        from ..trace import COUNTERS_FORMAT, ENTITY_CLASSES, FLOW_SCOPES
+
+        known = self.spec.item_index
+        tab = lambda d: {k: float(v) for k, v in d.items() if k in known} if isinstance(d, dict) else {}  # an empty Lua table arrives as []
+        unknown = lambda d: {k: float(v) for k, v in d.items() if k not in known} if isinstance(d, dict) else {}
+        moved, ins_tot, rem_tot, unlisted = {}, {}, {}, {}
+        mv = res.get("moved") if isinstance(res.get("moved"), dict) else {}
+        for scope in FLOW_SCOPES:
+            d = mv.get(scope) if isinstance(mv.get(scope), dict) else {}
+            ins, rem = tab(d.get("inserted")), tab(d.get("removed"))
+            moved[scope] = {"inserted": ins, "removed": rem}
+            # fluids the spec has no item for (steam) cannot be named in logi-counters/2 (it rejects unknown items): kept apart
+            u = {"inserted": unknown(d.get("inserted")), "removed": unknown(d.get("removed"))}
+            if u["inserted"] or u["removed"]:
+                unlisted[scope] = u
+            for it, v in ins.items():
+                ins_tot[it] = ins_tot.get(it, 0.0) + v
+            for it, v in rem.items():
+                rem_tot[it] = rem_tot.get(it, 0.0) + v
+        produced, consumed = tab(res.get("produced")), tab(res.get("consumed"))
+        path = {}
+        for it in sorted(set(produced) | set(consumed) | set(ins_tot) | set(rem_tot)):
+            path[it] = {"consumed": consumed.get(it, 0.0), "daemon_inserted": ins_tot.get(it, 0.0),
+                        "produced": produced.get(it, 0.0), "daemon_removed": rem_tot.get(it, 0.0)}
+        ent = {}
+        for side in ("lost", "rebuilt"):
+            d = res.get(side) if isinstance(res.get(side), dict) else {}
+            ent[side] = {c: float(d.get(c, 0)) for c in ENTITY_CLASSES}
+        scope = [str(x) for x in res.get("virtual_scope") or []]
+        if first_scope is not None and sorted(scope) != sorted(first_scope):
+            raise FactorioError(f"the game's virtual_scope changed during the game: {first_scope} -> {scope}")
+        rec = {"format": COUNTERS_FORMAT, "t": float(res["t"]), "virtual_scope": scope, "moved": moved, "path": path, "entities": ent}
+        # optional, not part of logi-counters/2's required keys: script moves that belong to no flow scope, and counts of what was
+        # placed and cleared (docs/EXECUTOR.md section 14)
+        rec["other_moves"] = {k: ({a: float(b) for a, b in v.items()} if isinstance(v, dict) else {}) for k, v in (res.get("other") or {}).items()}
+        rec["moved_unlisted"] = unlisted
+        rec["placed"] = float(res.get("placed") or 0)
+        cl = res.get("cleared") if isinstance(res.get("cleared"), dict) else {}
+        rec["cleared"] = {"trees": float(cl.get("trees", 0)), "rocks": float(cl.get("rocks", 0))}
+        return rec
+
+    def episode_counters(self, env: int = 0, episode: int = 0) -> list[dict]:
+        """The counters lines of game number ``episode`` of the env (a finished game's, or the one in progress after a final report)."""
+        if episode < len(self.counter_archive[env]):
+            return list(self.counter_archive[env][episode])
+        if episode == len(self.counter_archive[env]):
+            if self._obs[env] is not None and self._counters[env]:
+                self.counters_report(env, force=True)
+            return list(self._counters[env])
+        raise IndexError(f"env {env} has played {len(self.counter_archive[env])} finished games")
+
+    def episode_jobs(self, env: int = 0, episode: int = 0) -> list[dict]:
+        if episode < len(self.job_archive[env]):
+            return list(self.job_archive[env][episode])
+        return list(self.job_records[env]) if episode == len(self.job_archive[env]) else []
+
+    def write_sidecars(self, trace_path, env: int = 0, episode: int = 0) -> dict:
+        """Write ``X.counters.jsonl`` (and ``X.jobs.jsonl`` when jobs were run) beside the trace ``X.jsonl`` (docs/LOGI_EVAL.md
+        section 5).  -> {"counters": path, "jobs": path | None}"""
+        from ..trace import sidecar_path
+
+        out = {"counters": None, "jobs": None}
+        recs = self.episode_counters(env, episode)
+        if recs:
+            p = sidecar_path(trace_path, ".counters.jsonl")
+            p.write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+            out["counters"] = p
+        jobs = self.episode_jobs(env, episode)
+        if jobs:
+            p = sidecar_path(trace_path, ".jobs.jsonl")
+            p.write_text("".join(json.dumps(r) + "\n" for r in jobs), encoding="utf-8")
+            out["jobs"] = p
+        return out
+
+    def _measured_features(self, i: int, obs: dict) -> None:
+        """The measured RawObs fields of the logistics variant that the mod can read from the game (``macro_logi``: idle machines
+        by cause, the planner's distances, the factory's extent, entities per pack) and the per-item ``flow_eta`` (flow.py)."""
+        res = self.instances[i].call("macro_logi")
+        for key in ("idle_cause", "site_dist", "ore_dist", "water_dist", "base_extent", "entities_per_pack"):
+            obs[key] = np.asarray(res[key], np.float32).reshape(-1)
+        obs["flow_eta"] = self._flow_eta(i, obs)
+
+    def _flow_eta(self, i: int, obs: dict) -> np.ndarray:
+        """Per item: the rate it was made at over the last window against the most the machine counts could make with perfect
+        movement of items (``factorio_rl.flow.ideal_rates``, the reference ``factory_eta`` uses too).  Recomputed every
+        ``cfg.flow_eta_every`` game seconds (one linear program per item); 0 where no machine kind that stands makes the item or
+        no full window has passed (read: not measured)."""
+        from .. import flow
+
+        sp, t = self.spec, float(obs["t"])
+        hist = self._flow_hist[i]
+        if not hist or t - hist[-1][0] >= 60.0:
+            hist.append((t, np.array(obs["produced"], np.float64), np.array(obs["stock"], np.float64)))
+        cache = self._flow_cache[i]
+        if cache is not None and t - cache[0] < self.cfg.flow_eta_every:
+            return cache[1]
+        eta = np.zeros(sp.n_items, np.float32)
+        past = next((h for h in hist if t - h[0] >= 120.0 and t - h[0] <= 2 * self.cfg.flow_eta_every), None)
+        if past is not None:
+            dt = t - past[0]
+            machines = np.asarray(obs["machines"], np.float64)
+            made = ((sp.kind_out > 0) & (machines[:, None] > 0)).any(0)
+            names = [sp.items[j] for j in np.nonzero(made)[0]]
+            free = {sp.items[j]: max(0.0, (past[2][j] - float(obs["stock"][j])) / dt) for j in range(sp.n_items)}
+            ideal = flow.ideal_rates(sp, machines, names, free)
+            rate = (np.asarray(obs["produced"], np.float64) - past[1]) / dt
+            for n, j in zip(names, np.nonzero(made)[0]):
+                if ideal[n] > 1e-12:
+                    eta[j] = float(np.clip(rate[j] / ideal[n], 0.0, 2.0))
+        self._flow_cache[i] = (t, eta)
+        return eta
 
     def _parse(self, s: str) -> dict:
         parts = s.split("|")
