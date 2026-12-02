@@ -109,6 +109,9 @@ function plan.new(surface, force, origin)
     hold_slot = {}, -- [class key][block key * 16 + slot] = tick until which the slot is left alone
     hold_spot = {}, -- [x * 65536 + y] = the same for turret spots
     version = 0, -- bumped on every change that can alter a site or a pole plan
+    cleared = { trees = 0, rocks = 0 }, -- trees and rocks removed for sites so far (counted per job; still free: docs/EXECUTOR.md)
+    clear_cost = false, -- true once clearing is charged (game time or items); read by the executor's virtual_scope
+    lattice = true, -- the pole lattice is the only wiring (pole_lattice_wiring)
     stats = { searches = 0, expanded = 0, failed = 0 },
   }
   return P
@@ -609,10 +612,16 @@ function plan.spot_ok(P, name, fp, pos, dir)
   return ghost_ok(P, name, pos, dir) and no_water(P, fp[1], fp[2], fp[3], fp[4]) and no_resource(P, fp[1], fp[2], fp[3], fp[4])
 end
 
+--- Count one tree or rock that is about to be removed for a site.
+function plan.count_cleared(P, e)
+  if e.type == "tree" then P.cleared.trees = P.cleared.trees + 1 else P.cleared.rocks = P.cleared.rocks + 1 end
+end
+
 --- Remove what a player would clear by hand before building: trees and rocks.
 local function clear_area(P, x0, y0, x1, y1)
   for _, e in ipairs(P.surface.find_entities_filtered{
     area = { { x0 + 0.05, y0 + 0.05 }, { x1 + 0.95, y1 + 0.95 } }, type = { "tree", "simple-entity" } }) do
+    plan.count_cleared(P, e)
     e.destroy()
   end
 end

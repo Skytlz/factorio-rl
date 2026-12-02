@@ -38,7 +38,7 @@ def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Name
         if a.ore_radius:
             executor["ore_radius"] = a.ore_radius
         return RealBackend(spec, 1, instance_ids=[a.instance], seed=a.seed,
-                           cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor))
+                           cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics)))
     raise ValueError(kind)
 
 
@@ -169,6 +169,10 @@ def main() -> int:
         if ground:
             tr.meta["ground_ore"] = ground
         tr.save(out)
+        if a.backend == "real":  # the counters (and jobs) of the game, beside the trace: docs/LOGI_EVAL.md section 5, scripts/audit_trace.py
+            for kind, p in backend.write_sidecars(out).items():
+                if p:
+                    print(f"{kind}: {p}")
     finally:
         env.close()
 
