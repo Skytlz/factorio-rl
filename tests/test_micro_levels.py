@@ -278,6 +278,7 @@ def test_level_8_bands_runs_and_ideal(no_game, name, lo, hi):
         sol = level.solutions[i]
         shortest = bfs_belts(S, wall - {P, T}, P, T)  # independent search
         assert d + 1 <= shortest == len(sol) <= t.placement_steps  # the solution is a shortest run; scenery may force a detour
+        assert lo <= shortest - 1 <= hi  # the band names the demanded run (shortest belts - 1), detours included
         assert (sol[0].x, sol[0].y) == P and (sol[-1].x, sol[-1].y) == T
         detours += shortest > d + 1
         assert_route_connects(sol)
@@ -897,4 +898,39 @@ def test_a_k1_prefix_with_a_do_nothing_policy_scores_zero_at_every_level():
         with make_env(name, 39, 16, k=1, full_fraction=0.0) as env:
             eps = do_nothing(env)
             assert env.level.assisted and values(eps) == [0.0] * 16, (name, values(eps))
+
+
+def test_the_belt_bands_resample_arenas_whose_demanded_run_leaves_the_band(no_game):
+    for name, lo, hi in (("level-8a", 3, 6), ("level-8b", 7, 10)):
+        lv = make_level(name)
+        b = lv.generate(np.random.default_rng(12), 300)
+        run = lv.shortest_runs(b) - 1
+        assert run.min() >= lo and run.max() <= hi and set(run) == set(range(lo, hi + 1))
+        assert 0.01 < lv.band_rejected / lv.band_tried < 0.25  # a minority is resampled
+        assert max(len(s) for s in lv.solutions) <= hi + 1 and lv.task.placement_steps - max(len(s) for s in lv.solutions) >= 5  # slack
+        free = make_level(name)
+        free.enforce_band = False
+        run2 = free.shortest_runs(free.generate(np.random.default_rng(12), 300)) - 1
+        assert run2.max() > hi  # without the rule the scenery pushes some arenas beyond the band
+
+
+def test_the_evaluation_guard_covers_batches_generated_under_an_old_k(no_game):
+    lv = make_level("level-8a", k=1, full_fraction=0.0)
+    b = lv.generate(np.random.default_rng(0), 16)
+    assert lv.assisted and b.prefix_len.all()
+    lv.set_k(None)  # k is None again, but the batch above (and the one an automatic reset would queue) was made under k=1
+    with pytest.raises(RuntimeError, match="prefix-assisted"):
+        lv.success_rate([51.0] * 16)
+    with pytest.raises(RuntimeError, match="prefix-assisted"):
+        lv.success([51.0] * 16)
+    with pytest.raises(RuntimeError, match="prefix_len"):
+        lv.success_rate([51.0] * 16, batch=b)  # the batch form checks the episodes actually scored
+    b2 = lv.generate(np.random.default_rng(1), 16)  # one fresh k=None batch: history[-2] is still the assisted one
+    assert not b2.prefix_len.any()
+    with pytest.raises(RuntimeError, match="prefix-assisted"):
+        lv.success_rate([51.0] * 16)
+    assert lv.success_rate([51.0] * 16, batch=b2) == 1.0  # ... but the batch form is exact
+    lv.generate(np.random.default_rng(2), 16)  # two fresh batches: the fallback guard clears
+    assert lv.success_rate([51.0] * 16) == 1.0
+    assert lv.success_rate([51.0] * 8 + [0.0] * 8, batch=b2) == 0.5
 

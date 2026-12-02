@@ -277,23 +277,38 @@ class _Ladder:
         is too fragile; one item of slack for the quantisation of the window."""
         return int(math.floor(self.ideal)) - 1
 
-    def evaluating(self) -> None:
-        """Guard for every success measure and gate: refuses while a reverse-curriculum prefix is set."""
+    def evaluating(self, batch=None) -> None:
+        """Guard for every success measure and gate: refuses prefix-assisted episodes.
+        * ``k`` set: refuses.
+        * ``batch`` given (the ``EpisodeBatch`` whose episodes are scored): refuses if any of its arenas has ``prefix_len > 0``.  This is the
+          preferred form: it checks the episodes actually scored, however old the batch is.
+        * no ``batch``: the fallback looks at the last two generated batches (the one just played and the one queued by the automatic reset)
+          and refuses if either was prefix-assisted.  After training with ``k`` the caller must ``set_k(None)`` and then generate two fresh
+          batches (two resets, or ``generate`` twice) before evaluating without a ``batch``."""
         if self.k is not None:
             raise RuntimeError(f"{self.task.name}: k={self.k} is set, so episodes may be prefix-assisted; success measures and gates "
                                "are computed only with k=None (set_k(None) and a fresh reset)")
+        if batch is not None:
+            if np.asarray(getattr(batch, "prefix_len", np.zeros(0))).any():
+                raise RuntimeError(f"{self.task.name}: the batch has prefix-assisted arenas (prefix_len > 0)")
+            return
+        if any(r.assisted for r in list(self.history)[-2:]):
+            raise RuntimeError(f"{self.task.name}: the batch just played or the one queued by the automatic reset is prefix-assisted; "
+                               "reset after set_k(None)")
 
-    def success(self, value):
-        """``value`` (an episode's ``value``: items counted by the reward source in the window, scalar or array) is a success."""
-        self.evaluating()
+    def success(self, value, batch=None):
+        """``value`` (an episode's ``value``: items counted by the reward source in the window, scalar or array) is a success.
+        Pass the ``batch`` the values come from where you have it (see ``evaluating``)."""
+        self.evaluating(batch)
         return np.asarray(value, np.float64) >= self.success_floor
 
-    def success_rate(self, values) -> float:
-        """The gate quantity: the share of episodes that succeed (wave 1 gates: 90 % for 3u, 4, 5; 80 % for 8 band A)."""
-        self.evaluating()
+    def success_rate(self, values, batch=None) -> float:
+        """The gate quantity: the share of episodes that succeed (wave 1 gates: 90 % for 3u, 4, 5; 80 % for 8 band A).  Pass ``batch=``
+        (the EpisodeBatch the values come from) wherever possible: it is checked arena by arena."""
+        self.evaluating(batch)
         if not self.gate_ready:
             raise RuntimeError(f"{self.task.name} is not gate-ready: its measure does not cover its new skill (see docs/MICRO_LEVELS.md)")
-        return float(np.mean(self.success(values)))
+        return float(np.mean(self.success(values, batch)))
 
     hop_max = 0  # belt levels: the longest underground hop a route may use
 
@@ -766,7 +781,8 @@ class Level8(_Ladder):
     """The belt run.  A chest of iron plates and a source inserter put plates on the tile ``P`` (goal plane 0); the sink is an
     inserter that picks from the tile ``T`` (goal plane 1) and a sink chest behind it; the agent lays transport belts from ``P`` to
     ``T``.  ``T`` lies at Manhattan distance 3 - 6 (band A) or 7 - 10 (band B) from ``P`` in a random direction and orientation, so a run
-    is straight or has bends; the shortest belt needs distance + 1 belts.  Both inserters are electric, each with a pole and a free
+    is straight or has bends.  The band names the DEMANDED run: the fewest belts of any route from ``P`` to ``T`` around everything that
+    stands, minus 1 (``shortest_runs(batch) - 1``); an arena whose scenery forces a longer run than the band is resampled.  Both inserters are electric, each with a pole and a free
     source beside it (scenery on tiles off the reserved route); obstacles: off.  Measure: plates per minute arriving in the sink
     chest in the window, against the ideal of one inserter (``ideal_flow``: 0.857 items/s from MICRO.md 13.1, 51.4 per minute).  The
     sink inserter is the bottleneck, so the measure saturates at 1 once plates arrive continuously."""
@@ -775,6 +791,7 @@ class Level8(_Ladder):
                  mid_ticks: int = 300, warm_ticks: int = 600, k: int | None = None, full_fraction: float = 0.5,
                  shared_source: bool = False):
         super().__init__(k, full_fraction)
+        self.band_tried = self.band_rejected = 0  # arenas whose demanded run was checked / resampled for lying outside the band
         self.shared_source = shared_source  # speed experiment: one free source for both inserters (a second pole joins the first's network)
         if band not in ("a", "b"):
             raise ValueError("band must be 'a' (run 3 - 6) or 'b' (run 7 - 10)")
@@ -805,6 +822,7 @@ class Level8(_Ladder):
         occ |= set(path)
         return path, dirs
 
+    enforce_band = True  # False only for the bias measurement in docs/MICRO_LEVELS.md
     OFF = 24  # canonical-frame offset of the box in which a detour is searched
 
     def _detour(self, occ: set, P, T, limit: int):
@@ -847,6 +865,11 @@ class Level8(_Ladder):
             if detour is None:
                 return None
             path, dirs = [t for t, _ in detour], [d for _, d in detour]
+        if self.enforce_band:  # the band names the demanded run: shortest belts from P to T, minus 1 (= the route's steps)
+            self.band_tried += 1
+            if not self.lo <= len(path) - 1 <= self.hi:
+                self.band_rejected += 1
+                return None
         fixed = [Placement(SCENERY_CHEST, 0, 0, items=(("iron-plate", 400),)), Placement("inserter", 1, 0, ins_dir(1)),
                  Placement("inserter", q[0], q[1], ins_dir(f)), Placement(SCENERY_CHEST, c[0], c[1], role="sink")] + rigs
         belts = [Placement("transport-belt", x, y, d) for (x, y), d in zip(path, dirs)]

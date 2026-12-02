@@ -81,8 +81,12 @@ depends on (at level 6 the furnace's coal inserter comes last, so a `k = 1` pref
   `level.prefix_len` and `level.assisted` always describe the latest generated batch**, and the automatic reset inside `step` generates the
   next batch as soon as every arena is done: after an episode ends they describe the NEXT batch.  The batch just played is
   `level.history[-2]` (or the attributes of the batch object you held).
-* **Success and gates.**  Success measures and gates are computed only with `k=None`: `level.evaluating()` raises `RuntimeError` while a
-  prefix is set, and `success` and `success_rate` call it.  The prefix is a scaffold: off by default, removed when the schedule reaches the
+* **Success and gates.**  Success measures and gates are computed only on unassisted episodes.  `level.evaluating(batch=None)` raises
+  `RuntimeError` (1) while `k` is set, (2) when handed a `batch` with any arena `prefix_len > 0`, and (3) without a batch, when either of the
+  last two generated batches was prefix-assisted (the one just played and the one the automatic reset has already queued).  `success(value,
+  batch=None)` and `success_rate(values, batch=None)` call it.  **Prefer `success_rate(values, batch=batch)`**: it checks the episodes actually
+  scored, however old the batch.  The history check is the fallback and does not know which batch the values came from.  **Recipe for slice D after training with `k`:** `level.set_k(None)`, then generate TWO fresh batches (two resets, or `generate` twice) before
+  scoring without a `batch`; with the batch form one fresh `k=None` batch is enough.  The prefix is a scaffold: off by default, removed when the schedule reaches the
   full task.  It is never the policy and never an evaluation input.  Episodes of a run that had `k` set (any `assisted` batch) are labelled
   prefix-assisted and are not mixed into an evaluation.
 * **Source.**  The generator's own solution (owned by this slice) is the reverse-curriculum source, by the project manager's ruling, instead of
@@ -191,7 +195,18 @@ from the belt tile `T` (goal plane 1) into a sink chest (`role="sink"`).  The ag
 Manhattan distance 3 - 6 (band A) or 7 - 10 (band B) from `P`, found by a random monotone staircase (so the run has between 0 and `distance - 1`
 bends); the sink inserter stands on any free side of `T`; rotation, mirror and offset are random.  The two inserters are electric, each with a pole
 beside it and a free source in the pole's supply area (scenery, placed without looking at the route; the shortest route needs `distance + 1` belts, or more when the scenery stands in the way).
-**Obstacles: off** (the only scenery is the power rig).  The rigs are placed first, ignoring the sampled staircase; if one stands on it the solution is the shortest route round the rig (`level.shortest_runs` equals `len(level.solutions[i])` in every arena).  Measured over 1000 arenas: 13.2 % (band A) and 10.4 % (band B) of the arenas need a detour of 2, 4 or 6 extra belts (A: 7.1, 4.9, 1.2 %; B: 7.4, 3.0, 0 %); in the rest the shortest run is the Manhattan distance + 1 (the Opus review found equality in every arena of its sample; that was before the rigs stopped avoiding the route).  Inventory (12 or 20 belts) covers the longest detour.  Band A: 16 x 16, 12 steps, runs 300 after step 8 and 600 after step 12; band B: 24 x 24,
+**Obstacles: off** (the only scenery is the power rig), in the sense that the shortest run is the Manhattan distance + 1 in most arenas; runs with real
+obstacles belong to level 9.  **The band names the demanded run.**  Definition (code: `Level8._arena`, `shortest_runs`): the *demanded run* of an
+arena is the fewest belts of any route from `P` to `T` around everything that stands, minus 1 (so the Manhattan distance when nothing is in
+the way).  The rigs are placed first, ignoring the sampled staircase; if one stands on it the solution is the shortest route round it; **an arena
+whose demanded run lies outside the band (3 to 6, or 7 to 10) is resampled** (`enforce_band`, on by default).  Measured over 2000 arenas (seed 7):
+band A demanded runs 3: 515, 4: 514, 5: 470, 6: 501; band B 7: 474, 8: 454, 9: 526, 10: 546 (all inside the band).  The share resampled is 10.4 %
+(A) and 5.8 % (B).  Without the rule the demanded run spanned 3 to 11 (A, 8.6 % beyond 6; the longest arenas had zero step slack) and 7 to 14 (B).
+With it: at most 7 belts of 12 steps at band A (step slack at least 5) and at most 11 belts of 20 at band B (slack at least 9).  A remaining
+detour (the demanded run above the Manhattan distance) is 2.9 % (A) and 4.2 % (B) of the arenas, always inside the band.  **Bias of the
+resampling:** it removes the arenas in which the scenery forced a long detour, so scenery near the straight line between the ends is slightly
+rarer: the mean number of rig tiles within 1.5 tiles of the segment `P`-`T` is 3.35 with the rule and 3.68 without it at band A (-9 %), 3.79
+against 3.86 at band B (-2 %).  Inventory (12 or 20 belts) covers the longest run.  Band A: 16 x 16, 12 steps, runs 300 after step 8 and 600 after step 12; band B: 24 x 24,
 20 steps, runs 300 after step 13 and 600 after step 20 (the ladder's "8 - 24 placements, window 16 - 24"); inventory: belts equal to the steps;
 undergrounds and splitters are in the vocabulary with inventory 0 (one action layout with level 9); window 3600.  *Measure.*  Plates per
 minute in the sink chest (`flow`), ideal = one inserter: `60 * min(source inserter, sink inserter)` = 60 * 0.857 = **51.42** per minute (MICRO.md
@@ -281,6 +296,10 @@ Each is the most conservative reading; change them here and in the constructor a
 10. **The cost term is off** (`cost_weight=0`): no raw-material weights are defined here; the ladder's "minus a cost term" can be switched on by
     passing `RewardSpec` weights from `GameData` in a later change.
 11. **The reverse curriculum** puts the solution entities in production order (source side first); `k` counts entities, poles included.
+16. **Remaining mild hints, documented limits.**  (a) The sink inserter and its chest are still chosen off the sampled route (they sit beside the
+    target tile; a weak hint next to `T`).  (b) Levels 4 to 7 still place their obstacles around the placed chain (item 13).
+17. **Requested follow-up for slice A's file:** an episode-level `assisted` flag in `info["episodes"]` (set from the arena's prefix), which would make the
+    history guard of section 2 unnecessary; the generator already knows `prefix_len` per arena.
 
 ## 7. Measurements and tests
 
@@ -340,5 +359,5 @@ unchanged 133.7, 131.5, 134.3 (mean 133.2 episodes/s); shared source 150.8, 149.
 pole fewer per arena (2 sources and 2 poles became 1 and 2): the electric network is a cost, but not the main one.  The option is not used by default
 because it would change the pictures the networks see (a task detail), and it is left for slice A's investigation to decide.
 
-Test counts: pure (`-m "not factorio"`) 186 before, 211 after (25 new); game (`-m factorio`) 86 before, 95 after (9 new tests, all passed in
+Test counts: pure (`-m "not factorio"`) 186 before, 213 after (27 new); game (`-m factorio`) 86 before, 95 after (9 new tests, all passed in
 one run of the full suite).  Nothing under `-m "not factorio"` constructs a `FactorioInstance`.
