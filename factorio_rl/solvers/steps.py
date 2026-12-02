@@ -1,0 +1,330 @@
+"""Steps of the scripted builder and what each costs in game ticks (slice K of the scripted executor; docs/SOLVER_TRIPS.md).
+
+A job (``trips.JobSpec``) is played out as ``Step``s on one timeline of the one builder: ``walk``, ``take``, ``give``, ``mine``, ``place``,
+``pick`` (pick up an entity), ``throw`` (a cliff capsule), ``wait`` (for a hand craft), and on a second track the character's hand-craft
+queue (``craft``), which runs beside walking (**[measured]**, E0).  Every time comes from a data file read at run time
+(``data/walk_mine.json``: measured walking and mining facts with their source, designed step times labelled) or from ``GameData``
+(mining times, mining speed, stack sizes, inventory size, reach, capsule cooldown); nothing is typed here.
+
+Pure Python and numpy; nothing here needs the game.  The grid walk (``GridMetric``) searches its own window and caches its results: it never calls
+the belt router (whose per-call cost is proportional to the whole grid).
+"""
+from __future__ import annotations
+
+import heapq
+import json
+import math
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
+from pathlib import Path
+from typing import Mapping, Optional
+
+import numpy as np
+
+from .grid import Own, Terrain, WorldGrid
+
+DATA_FILE = Path(__file__).with_name("data") / "walk_mine.json"
+STEP_KINDS = ("walk", "take", "give", "mine", "place", "pick", "throw", "craft", "wait")
+TICKS_PER_SECOND = 60
+Tile = tuple
+
+
+class Unreachable(Exception):
+    """The walk search found no path between two points (water, cliffs, rocks or foreign entities all round)."""
+
+
+class Infeasible(Exception):
+    """A job cannot be planned from what the stores hold.  ``code`` is ``stock`` (``needs``: item -> count short), ``handcraft`` (an item with no
+    hand recipe or a missing one) or ``capacity`` (one unit does not fit the inventory)."""
+
+    def __init__(self, code: str, message: str, needs: Optional[dict] = None):
+        super().__init__(f"{code}: {message}")
+        self.code, self.reason, self.needs = code, message, dict(needs or {})
+
+
+@lru_cache(maxsize=8)
+def _facts(path: str) -> dict:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load_facts(path=None) -> dict:
+    """The data file as a dict (``measured``, ``dump``, ``designed``); read-only by convention."""
+    return _facts(str(path or DATA_FILE))
+
+
+@dataclass(frozen=True)
+class Params:
+    """Every number a step time needs.  ``Params.load(gd)`` reads them: measured ones from the data file, the character's from ``GameData``,
+    designed ones from the data file's ``designed`` group; ``**override`` replaces any field (the tests and the sensitivity runs use it)."""
+    walk_speed: float            # tiles per tick, straight, **[measured]**
+    follow_factor: float         # ticks over path / speed, **[designed]** upper end of the measured 0.96 to 1.00
+    place_ticks: int             # **[designed]**
+    transfer_ticks: int          # **[designed]**, once per chest visit
+    throw_settle_ticks: int      # **[designed]**
+    craft_queue_ticks: int       # **[measured]** constant extra ticks per hand-craft queue entry
+    path_ratio: float            # **[designed]** path / straight line without a grid
+    tree_tile_cost: float        # **[designed]** weight of a tree tile in the grid walk
+    build_reach: float           # GameData character build_distance
+    chest_reach: float           # GameData character reach_distance (**[measured]** 10 for chests)
+    mining_speed: float          # GameData
+    slots: int                   # GameData inventory_size minus the designed reserve
+    throw_range: float           # GameData cliff capsule range
+    throw_cooldown_ticks: int    # GameData cliff capsule cooldown
+    reach_entity: Mapping = field(default_factory=dict)   # **[measured]** reach by class: tree, big-rock, huge-rock, ore, chest
+    return_home: bool = True
+    source: str = ""
+
+    @classmethod
+    def load(cls, gd, path=None, **override) -> "Params":
+        f = load_facts(path)
+        m, d = f["measured"], f["designed"]
+        ch = gd.character
+        cliff = getattr(gd, "cliff", None) or {}
+        p = cls(walk_speed=float(m["walk_tiles_per_tick_straight"]), follow_factor=float(d["follow_factor"]), place_ticks=int(d["place_ticks"]),
+                transfer_ticks=int(d["transfer_ticks"]), throw_settle_ticks=int(d["throw_settle_ticks"]),
+                craft_queue_ticks=int(m["handcraft_extra_ticks_per_queue"]), path_ratio=float(d["path_ratio_open"]),
+                tree_tile_cost=float(d["tree_tile_cost"]), build_reach=float(ch["build_distance"]), chest_reach=float(ch["reach_distance"]),
+                mining_speed=float(ch["mining_speed"]), slots=int(ch["inventory_size"]) - int(d["reserve_slots"]),
+                throw_range=float(cliff.get("range", 0.0)), throw_cooldown_ticks=int(math.ceil(float(cliff.get("cooldown_ticks", 0.0)))),
+                reach_entity=dict(m["reach_to_entity_centre"]), return_home=bool(d["return_home"]),
+                source=f"{Path(path or DATA_FILE).name}: {m['source']}")
+        return replace(p, **override) if override else p
+
+    def reach_of(self, proto: str, kind: str) -> float:
+        """Reach to the centre of a tree or rock: the measured figure of its own prototype, else of its class (a rock whose name says
+        ``huge`` takes the huge-rock figure, any other rock the big-rock figure: **[designed]** mapping of unmeasured prototypes)."""
+        r = self.reach_entity
+        if proto in r:
+            return float(r[proto])
+        if kind == "tree":
+            return float(r["tree"])
+        return float(r["huge-rock"] if "huge" in proto else r["big-rock"])
+
+
+@dataclass(frozen=True)
+class Step:
+    """One step on the timeline.  ``t0`` is the job-relative tick it starts at, ``ticks`` its length, ``track`` ``builder`` or ``hand`` (the craft
+    queue).  ``at`` is where the character stands when it starts, ``to`` where a walk ends or the tile of the entity worked on.  ``consume`` and
+    ``gain`` (craft: ingredients leave at ``queued``, products arrive at ``t0 + ticks``) are tuples of (item, count)."""
+    kind: str
+    ticks: int
+    t0: int = 0
+    track: str = "builder"
+    at: Tile = (0.0, 0.0)
+    to: Optional[Tile] = None
+    tiles: float = 0.0
+    item: Optional[str] = None
+    count: float = 0.0
+    entity: Optional[str] = None
+    consume: tuple = ()
+    gain: tuple = ()
+    queued: int = -1
+    trip: int = 0
+    note: str = ""
+
+    @property
+    def end(self) -> int:
+        return self.t0 + self.ticks
+
+
+def _ceil(x: float) -> int:
+    return int(math.ceil(x - 1e-9))
+
+
+def walk_ticks(tiles: float, params: Params) -> int:
+    """Ticks to walk ``tiles`` of path: ``tiles / walk_speed`` (measured 38/256 tiles per tick, from the first tick) times ``follow_factor``."""
+    return _ceil(tiles / params.walk_speed * params.follow_factor) if tiles > 0 else 0
+
+
+def mine_ticks(gd, proto: str, params: Params) -> int:
+    """Ticks charged to mine one tree or rock: its mining time over the character's mining speed (GameData).  Measured by E0 (tree 66, big rock 241):
+    the derived figure is within 1 tick."""
+    info = gd.clearables[proto]
+    return _ceil(float(info["mining_time"]) / params.mining_speed * TICKS_PER_SECOND)
+
+
+def ore_ticks(gd, resource: str, units: int, params: Params) -> int:
+    """Ticks to hand-mine ``units`` of ore: mining time over mining speed, per unit (measured 121 per unit for a 1 s ore; derived 120)."""
+    return int(units) * _ceil(float(gd.resources[resource].mining_time) / params.mining_speed * TICKS_PER_SECOND)
+
+
+def craft_ticks(seconds: float, params: Params) -> int:
+    """Ticks of one hand-craft queue entry: crafting seconds at hand speed 1 plus the measured constant extra ticks per queue."""
+    return _ceil(seconds * TICKS_PER_SECOND) + params.craft_queue_ticks
+
+
+def step_ticks(kind: str, params: Params, *, gd=None, tiles: float = 0.0, count: int = 1, proto: Optional[str] = None, seconds: float = 0.0) -> int:
+    """The duration of one step from its kind and size: ``walk`` of ``tiles``, ``mine`` of the tree or rock ``proto`` (``count`` of them),
+    ``place`` or ``pick`` of ``count`` entities, ``take`` or ``give`` (one chest visit), ``throw`` (one capsule), ``craft`` of ``seconds``."""
+    if kind == "walk":
+        return walk_ticks(tiles, params)
+    if kind == "mine":
+        return count * mine_ticks(gd, proto, params)
+    if kind in ("place", "pick"):
+        return count * params.place_ticks
+    if kind in ("take", "give"):
+        return params.transfer_ticks
+    if kind == "throw":
+        return params.throw_cooldown_ticks + params.throw_settle_ticks
+    if kind == "craft":
+        return craft_ticks(seconds, params)
+    raise ValueError(f"no duration for step kind {kind!r}")
+
+# ---------------------------------------------------------------------------------------------------------------- distances
+class StraightMetric:
+    """Path length without a grid: ``ratio`` times the straight line (``Params.path_ratio``, **[designed]**, inside the measured 0.92 to 1.48)."""
+
+    def __init__(self, ratio: float):
+        self.ratio = float(ratio)
+
+    def walk(self, a: Tile, b: Tile) -> float:
+        return self.ratio * math.hypot(b[0] - a[0], b[1] - a[1])
+
+
+_SQ2 = math.sqrt(2.0)
+_MOVES = ((1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, _SQ2), (1, -1, _SQ2), (-1, 1, _SQ2), (-1, -1, _SQ2))
+
+
+class GridMetric:
+    """Walking path length on a ``WorldGrid``: 8-connected A* over a window around the two points (grown on failure), with its own cache.
+
+    Passable: free ground, ore and own belts (the character walks on belts).  Trees cost ``tree_tile_cost`` per tile (the character slides
+    around trees, **[measured]** forest paths 1.08 to 1.48 times straight, so the weight is a **[designed]** stand-in).  Blocked: water, cliffs,
+    rocks (they stop the character, **[measured]**), foreign and enemy structures, unexplored ground, own pipes, poles and machines.  No corner
+    cutting.  The start and goal tiles are always allowed (the goal is often a chest or a machine).  The returned length is the geometric
+    length of the cheapest path.  Cost: the per-call arrays are those of the window, not of the whole grid (the router's per-call cost is
+    proportional to the grid); ``__init__`` builds one cost array for the grid (numpy, once).
+    """
+
+    def __init__(self, grid: WorldGrid, params: Params, *, margin: int = 16):
+        self.grid, self.margin = grid, int(margin)
+        t, own = grid.terrain, grid.own
+        blocked = np.isin(t, [int(Terrain.WATER), int(Terrain.CLIFF), int(Terrain.ROCK), int(Terrain.FOREIGN), int(Terrain.ENEMY),
+                              int(Terrain.UNEXPLORED)])
+        blocked |= np.isin(own, [int(Own.PIPE), int(Own.PIPE_UG), int(Own.POLE), int(Own.OTHER)])
+        cost = np.where(blocked, np.inf, 1.0)
+        cost[(t == int(Terrain.TREE)) & ~blocked] = float(params.tree_tile_cost)
+        self.cost = cost
+        self._cache: dict = {}
+        self.searches = 0
+
+    def _tile(self, p: Tile) -> tuple:
+        return (min(max(int(math.floor(p[0] + 1e-9)), 0), self.grid.W - 1), min(max(int(math.floor(p[1] + 1e-9)), 0), self.grid.H - 1))
+
+    def walk(self, a: Tile, b: Tile) -> float:
+        ta, tb = self._tile(a), self._tile(b)
+        if ta == tb:
+            return 0.0
+        key = (ta, tb) if ta <= tb else (tb, ta)
+        got = self._cache.get(key)
+        if got is None:
+            got = self._search(key[0], key[1])
+            self._cache[key] = got
+        if math.isinf(got):
+            raise Unreachable(f"no walking path from {ta} to {tb}")
+        return got
+
+    def _search(self, a: tuple, b: tuple) -> float:
+        g = self.grid
+        margin = self.margin
+        while True:
+            x0, x1 = max(0, min(a[0], b[0]) - margin), min(g.W - 1, max(a[0], b[0]) + margin)
+            y0, y1 = max(0, min(a[1], b[1]) - margin), min(g.H - 1, max(a[1], b[1]) + margin)
+            full = x0 == 0 and y0 == 0 and x1 == g.W - 1 and y1 == g.H - 1
+            res = self._astar(a, b, x0, y0, x1, y1)
+            if res < math.inf or full:
+                return res
+            margin *= 2
+
+    def _astar(self, a, b, x0, y0, x1, y1) -> float:
+        self.searches += 1
+        w, h = x1 - x0 + 1, y1 - y0 + 1
+        sub = self.cost[y0:y1 + 1, x0:x1 + 1].tolist()
+        inf = math.inf
+        start, goal = (a[0] - x0, a[1] - y0), (b[0] - x0, b[1] - y0)
+        best = [inf] * (w * h)       # penalised cost
+        geo = [0.0] * (w * h)        # geometric length along the best path
+        si = start[1] * w + start[0]
+        best[si] = 0.0
+
+        def hfun(x, y):
+            dx, dy = abs(x - goal[0]), abs(y - goal[1])
+            return (dx + dy) + (_SQ2 - 2.0) * min(dx, dy)
+        heap = [(hfun(*start), 0.0, start[0], start[1])]
+        while heap:
+            f, gc, x, y = heapq.heappop(heap)
+            if (x, y) == goal:
+                return geo[y * w + x]
+            if gc > best[y * w + x] + 1e-12:
+                continue
+            for dx, dy, ln in _MOVES:
+                nx, ny = x + dx, y + dy
+                if nx < 0 or ny < 0 or nx >= w or ny >= h:
+                    continue
+                c = sub[ny][nx]
+                if c == inf and (nx, ny) != goal:
+                    continue
+                if dx and dy and (sub[y][nx] == inf or sub[ny][x] == inf):
+                    continue
+                g2 = gc + ln * (1.0 if c == inf else c)
+                ni = ny * w + nx
+                if g2 < best[ni] - 1e-12:
+                    best[ni] = g2
+                    geo[ni] = geo[y * w + x] + ln
+                    heapq.heappush(heap, (g2 + hfun(nx, ny), g2, nx, ny))
+        return inf
+
+
+# ---------------------------------------------------------------------------------------------------------------- the timeline
+class Timeline:
+    """The builder's one timeline plus the hand-craft queue.  ``walk_to`` stops at ``reach`` from the target (straight line: a target within reach
+    needs no walk), moving the character along the straight line by the fraction walked (an approximation when the path detours).  ``craft`` queues
+    a hand craft at the builder's present tick; the queue is serial, runs beside everything else, and ``wait_until`` makes the builder wait for it."""
+
+    def __init__(self, params: Params, metric, pos: Tile, *, trip: int = 0):
+        self.params, self.metric = params, metric
+        self.pos = (float(pos[0]), float(pos[1]))
+        self.t = 0
+        self.craft_free = 0
+        self.steps: list = []
+        self.trip = trip
+
+    def add(self, kind: str, ticks: int, **kw) -> Step:
+        s = Step(kind=kind, ticks=int(ticks), t0=self.t, at=self.pos, trip=self.trip, **kw)
+        self.steps.append(s)
+        self.t += int(ticks)
+        return s
+
+    def walk_to(self, target: Tile, reach: float = 0.0, note: str = "") -> int:
+        tx, ty = float(target[0]), float(target[1])
+        d = math.hypot(tx - self.pos[0], ty - self.pos[1])
+        if d <= reach + 1e-9:
+            return 0
+        length = self.metric.walk(self.pos, (tx, ty))
+        walk = max(0.0, length - reach)
+        if walk <= 1e-9:
+            return 0
+        frac = min(1.0, walk / length) if length > 0 else 1.0
+        new = (self.pos[0] + frac * (tx - self.pos[0]), self.pos[1] + frac * (ty - self.pos[1]))
+        ticks = walk_ticks(walk, self.params)
+        self.add("walk", ticks, to=new, tiles=walk, note=note)
+        self.pos = new
+        return ticks
+
+    def wait_until(self, tick: int) -> int:
+        if tick > self.t:
+            n = tick - self.t
+            self.add("wait", n, note="hand craft")
+            return n
+        return 0
+
+    def craft(self, item: str, seconds: float, consume: tuple, gain: tuple) -> int:
+        """Queue one hand-craft entry now.  Returns the tick its products are ready."""
+        ticks = craft_ticks(seconds, self.params)
+        start = max(self.t, self.craft_free)
+        s = Step(kind="craft", ticks=ticks, t0=start, track="hand", at=self.pos, item=item, consume=tuple(consume), gain=tuple(gain),
+                 queued=self.t, trip=self.trip)
+        self.steps.append(s)
+        self.craft_free = start + ticks
+        return self.craft_free
