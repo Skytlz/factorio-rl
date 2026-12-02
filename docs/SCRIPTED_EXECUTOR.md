@@ -25,7 +25,7 @@ about the game that was not checked here).  What the owners decided is written a
 * **The order** (sections 7 and 8).  Five steps after the merge of wave 1's executor slice, R2 to R6, and seventeen slices, two of them (U, V) named and deferred.  The probes slice E0 and the arena-engine slice T can start now.  The first game
   the strategist can run in with real costs is R3: every solid-item kind is a scripted inserter cell, the character walks and carries 80
   slots, and clearing is real.  The first step with no virtual physics class is R5 (belts, pipes, routed poles, real hand mining, the
-  character can die), in a game without enemies.  With enemies on, `repairs` stays virtual until construction robots (R6), because the
+  character can die), in a game without enemies, provided slice N's caps-off setting exists (otherwise `stock_caps` stays declared).  With enemies on, `repairs` stays virtual until construction robots (R6), or only until R5 if the executor does not repair (open question 3, option B), because the
   repo found that a player-less character cannot be driven to repair (`docs/EXECUTOR.md` section 11.6).
 * **The small environments** (section 9).  Furnace and powered-cell insertion, short belts and the belt hop are built (levels 3u to 9).
   Missing for the owner's examples: an assembler level (no recipe interface in the arena), a pole run to an outpost (arena larger than the
@@ -337,7 +337,7 @@ R1 is wave 1's slice E once merged; R2 to R6 are new.  "Declared" means named in
 
 **The first realistic game the strategist can run in is R3**, with real costs (walking, hauling, 80 slots, real clearing, jobs that take tens
 of game seconds) and a courier economy that is the early game of a human player.  It cannot launch honestly: crude oil, water and steam are
-still the daemon's, which the header says.  **The first step with no virtual physics class is R5, in a game without enemies.**  With enemies
+still the daemon's, which the header says.  **The first step with no virtual physics class is R5, in a game without enemies, provided slice N's caps-off setting exists.**  With enemies
 on, which every full game has by the owners' decision, it is R6 by the strict reading, because `repairs` cannot be driven for a character
 without a player (section 3.2).  R2 and R3 stay under `defence` and enemies as the owners decided; the deciders never leave the header until a
 learned piece replaces them by the rule of `docs/LEARNED_LOGISTICS.md` section 3.7.1.
@@ -431,7 +431,10 @@ a bootstrap over games, the guard figures, and "no verdict: not enough jobs" und
 job logs for equal, better, worse and too-few cases; the bootstrap is seeded and repeatable; every existing trace gives byte-identical output
 (the four stage 0 figures unchanged); the audit still refuses an undeclared daemon move.  *Out of scope.*  Running games.
 
-**E0, probes.**  *Goal.*  One new game-test file, no shared files, that settles the unverified facts: `walking_state` steering for a player-less character, also under `ticks_to_run` stepping; `LuaSurface.request_path` under paused stepping; hand crafting while walking; the corpse and its contents after the death of a player-less character; `mine_entity` and `mining_state`; `can_reach_entity`.  *Done means.*  Each probe is a game test that prints what it found and passes either way, and a short result table is written to `docs/EXECUTOR.md` by E3 (E0 does not edit it).  *Out of scope.*  Fixing anything the probes find.
+**E0, probes.**  *Goal.*  One new game-test file, no shared files, that settles the unverified facts: `walking_state` steering for a player-less character,
+=====END=====REPL
+mine_entity and mining_state; can_reach_entity.
+mine_entity and mining_state; can_reach_entity; whether a character with a player can be created in the headless server (the probe of open question 3). also under `ticks_to_run` stepping; `LuaSurface.request_path` under paused stepping; hand crafting while walking; the corpse and its contents after the death of a player-less character; `mine_entity` and `mining_state`; `can_reach_entity`.  *Done means.*  Each probe is a game test that prints what it found and passes either way, and a short result table is written to `docs/EXECUTOR.md` by E3 (E0 does not edit it).  *Out of scope.*  Fixing anything the probes find.
 
 **E3, executor core.**  *Goal.*  `macro_world`, a real walk, the real inventory and stores, real clearing by `mine_entity`, death and
 respawn (they go together with the inventory: `docs/LEARNED_LOGISTICS.md` section 2.5), the builder timeline and exact `builder_busy`

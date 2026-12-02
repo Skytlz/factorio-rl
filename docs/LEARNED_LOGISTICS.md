@@ -1150,7 +1150,7 @@ on at each step are in `docs/SCRIPTED_EXECUTOR.md` sections 7 and 8; this is the
 * The simulator learns measured job durations as data (a quantile table fitted from the job logs, one
   pending slot per env, a vectorised draw; section 6 of that document); the default path is unchanged.
 * The first step with no virtual class is R5 without enemies and R6 with enemies (the virtual class
-  `repairs` needs construction robots); under option B of open question 3 (the executor does not repair) it is R5 with enemies too.  Until then each result prints its classes, as in section 2.2.
+  `repairs` needs construction robots); under option B of open question 3 (the executor does not repair) it is R5 with enemies too; both readings hold only if slice N's caps-off setting exists, otherwise `stock_caps` stays declared.  Until then each result prints its classes, as in section 2.2.
 * Learned skills of levels 6 to 15 and F1 and F2 are no longer the first realistic game's gate.  They are
   replacement candidates for the pieces above: the replacement rule is section 3.7.1, skill training is deferred behind the scripted executor (ledger, 2026-12-02; it needs the long unshaped control of 4.2), except
   the arena-engine gaps of section 4.1 (for example the recipe interface that level 12a needs), which may go ahead now as a slice of their own
