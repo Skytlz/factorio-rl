@@ -397,8 +397,8 @@ equal the dump (underground 5, pipe-to-ground 10, pole reaches); the cliff switc
 dearer than a capsule: the route crosses and lists its capsules; detour cheaper: it detours; ties break deterministically); water is crossed
 only by an underground pair within reach, poles span it; an own belt is crossed by an underground; a route never stands on one tile twice
 and never faces a belt into itself (the level 9 loop of the ledger's R2 row); a pole line equals the lattice A* in length or is shorter.
-Game test (`factorio`): on the observations of 2 048 arenas each of levels 8a, 8b and 9 the router's piece count equals
-`BeltOracle`'s at `hop_cost=1` and is never longer, and on level 5 the pole count is at most `PoleNet`'s.  The time per 100-tile route
+Game test (`factorio`): on the observations of 2 048 arenas each of levels 8a, 8b and 9 the router's piece count is never
+longer than `BeltOracle`'s at `hop_cost=1` (the router may start with an underground at the source, the oracle cannot, so it can be shorter by up to one hop; equality is not required), and on level 5 the pole count is at most `PoleNet`'s.  The time per 100-tile route
 on 256 x 256 and 512 x 512 grids is reported.  *Status (wave 2):* built on branch `wave2-slice-H`; interface, results and gaps in `docs/SOLVER_ROUTER.md`; the game tests are not written yet.  *Out of scope.*  Executing anything; rails (a later wave); splitter lane logic (slice R).
 
 **J, cell solvers.**  *Goal.*  `plan_cell(kind, site, ports, grid, stock)` for every kind whose recipe has solid ingredients and

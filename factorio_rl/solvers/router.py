@@ -30,11 +30,12 @@ from .grid import DIRV, GAP_BIT, Own, Terrain, Tile, WorldGrid
 
 
 class NoRoute(Exception):
-    """No route.  ``code``: ``blocked_endpoint``, ``no_path``, ``stock`` (a route exists only with more items than held), ``conflict``."""
+    """No route.  ``code``: ``blocked_endpoint``, ``no_path``, ``stock`` (a route exists only with more items than held; ``needs`` says how many), ``conflict``."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, needs: dict | None = None):
         super().__init__(f"{code}: {message}")
         self.code, self.reason = code, message
+        self.needs = dict(needs or {})  # for ``stock``: item -> count that the run would consume, so that the executor knows what to craft
 
 
 @dataclass(frozen=True)
@@ -139,14 +140,32 @@ def _end_heading(grid, T, arrival, tiles, belt: bool, forced):
 
 
 # ---------------------------------------------------------------------------------------------------------------- belt / pipe search
-def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, max_u, max_k, simple):
+def _pair_clash(a, b, c, d, W) -> bool:
+    """Do the underground pairs (a, b) and (c, d) (tile indices, ends in a line) break the rule that no underground of the same axis stands
+    between the ends of another?  Pairs on different axes or lines never clash."""
+    ax, ay, bx, by, cx, cy, dx, dy = a % W, a // W, b % W, b // W, c % W, c // W, d % W, d // W
+    vert1, vert2 = ax == bx, cx == dx
+    if vert1 != vert2:
+        return False
+    if vert1:
+        if not ax == cx:
+            return False
+        lo1, hi1, lo2, hi2 = min(ay, by), max(ay, by), min(cy, dy), max(cy, dy)
+    else:
+        if not ay == cy:
+            return False
+        lo1, hi1, lo2, hi2 = min(ax, bx), max(ax, bx), min(cx, dx), max(cx, dx)
+    return any(lo1 < v < hi1 for v in (lo2, hi2)) or any(lo2 < v < hi2 for v in (lo1, hi1))
+
+
+def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, max_u, max_k, simple, start_heads=(0, 1, 2, 3)):
     """Cheapest run, or None.  Node = (tile index, heading, inside a hop, hops used, capsules used, blast cover left); the last three are
     carried only where they matter: ``max_u`` / ``max_k`` None means the count is not tracked (it is checked afterwards)."""
     DX, DY = (0, 1, 0, -1), (-1, 0, 1, 0)
     pidx, tidx, tx, ty = P[1] * W + P[0], T[1] * W + T[0], T[0], T[1]
     hop = reach >= 2 and pug is not None and (max_u is None or max_u >= 1)
-    pmin = min(pb, pug) if hop else pb
-    hs = pmin / (reach if hop else 1)
+    # a step costs at least pb for one tile, a hop at least 2 * pug - pb for at most ``reach`` tiles: both bounds per tile of Manhattan distance
+    hs = max(0.0, min(pb, (2 * pug - pb) / reach)) if hop else pb
     cost0, k0, c0 = pb + surch[pidx], 0, 0
     if cliff is not None and cliff[pidx]:
         if max_k is not None and max_k < 1:
@@ -154,7 +173,7 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
         cost0, k0, c0 = cost0 + cap_price, (1 if max_k is not None else 0), tpc - 1
     best, prev, heap, cnt = {}, {}, [], 0
     h0 = hs * (abs(P[0] - tx) + abs(P[1] - ty))
-    for h in range(4):
+    for h in start_heads:
         n = (pidx, h, False, 0, k0, c0)
         best[n], prev[n] = cost0, None
         heap.append((cost0 + h0, h0, cnt, cost0, n))
@@ -167,6 +186,16 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
                 return True
             pr = prev[node]
             node = pr[0] if pr else None
+        return False
+    def pair_clash(node, a, b):
+        nd = node
+        while nd is not None:
+            pr = prev[nd]
+            if pr is None:
+                break
+            if pr[1] == "hop" and _pair_clash(a, b, pr[0][0], nd[0], W):
+                return True
+            nd = pr[0]
         return False
     goal = None
     while heap:
@@ -215,7 +244,7 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
                 e = ey * W + ex
                 if kk >= 2:
                     s = surch[e]
-                    if s < INF and e != tidx and e != pidx and not bd[e] and not (simple and on_path(node, e)):  # the sink is entered by a belt, never left behind
+                    if s < INF and e != tidx and e != pidx and not bd[e] and not (simple and (on_path(node, e) or pair_clash(node, idx, e))):  # the sink is entered by a belt, never left behind
                         add, nk, nc, ok = 2 * pug - pb + s, k, 0, True
                         if cliff is not None and cliff[e]:
                             if max_k is not None and k >= max_k:
@@ -263,7 +292,8 @@ def _capsule_idx(chain, kinds, cliff_l) -> list:
 
 
 def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: CostModel, stock=None, end_heading: int | None = None,
-               banned: Iterable = (), max_hops: int | None = None, fluid: int = 1) -> Route:
+               banned: Iterable = (), max_hops: int | None = None, fluid: int = 1, src_feed: int | None = None,
+               allow_fed_dst: bool = False) -> Route:
     """Cheapest belt or pipe run from ``src`` to ``dst`` (grid tiles; both get a piece; ``src == dst`` gives one piece).
 
     ``stock``: a mapping item -> count, or None.  Items not listed are unlimited, except the cliff explosive, which is 0 unless listed (the
@@ -271,7 +301,13 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
     Undergrounds are used only if the stock holds two per pair (``max_hops`` caps the pairs further).  ``end_heading`` fixes the heading of the
     last belt (e.g. into the machine or the belt it joins); without it the last belt faces the way it arrived unless that points into the run
     itself or into an own belt.  ``banned``: extra tiles that stay empty (reserved areas, routes planned but not built).  ``fluid`` is the id of
-    the network a pipe belongs to: a pipe is never put beside a different one.
+    the network a pipe belongs to: a pipe is never put beside a different one, ends included.
+
+    Joining existing belts (additive keywords): ``src_feed`` is the heading of an own belt that already feeds the source tile (the run
+    continues that belt: the source is then exempt from the "an own belt feeds in" rule, and an underground entry at the source may only
+    face that heading, otherwise it would be side-loaded); ``allow_fed_dst`` exempts the sink tile in the same way (an own belt feeds it: the
+    run merges into it).  To end by joining a belt, put the sink on the tile before that belt and give ``end_heading`` towards it.
+    Raises ``NoRoute``; for ``stock`` its ``needs`` says what the run would consume.
     """
     if mover.kind not in ("belt", "pipe"):
         raise ValueError("find_route routes belts and pipes; poles go through find_pole_line")
@@ -282,8 +318,16 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
             raise NoRoute("blocked_endpoint", f"the {name} tile {t} is outside the grid")
     stock = Stock.of(stock, costs.explosive)
     base, secs, cliff = costs.tile_arrays(grid)
+    terrain_blocked = ~np.isfinite(base)
+    fedm = np.zeros(base.shape, bool)
+    adj = np.zeros(base.shape, bool)
     if mover.kind == "belt":
-        base[grid.fed_mask()] = INF
+        fedm = grid.fed_mask()
+        if src_feed is not None:
+            fedm[src[1], src[0]] = False
+        if allow_fed_dst:
+            fedm[dst[1], dst[0]] = False
+        base[fedm] = INF
     else:
         foreign = (grid.own_fluid != 0) & (grid.own_fluid != fluid)
         adj = np.zeros(foreign.shape, bool)
@@ -291,12 +335,12 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
         adj[:-1, :] |= foreign[1:, :]
         adj[:, 1:] |= foreign[:, :-1]
         adj[:, :-1] |= foreign[:, 1:]
-        keep = (base[src[1], src[0]], base[dst[1], dst[0]])
-        base[adj] = INF
-        base[src[1], src[0]], base[dst[1], dst[0]] = keep
+        base[adj] = INF  # the ends too: a pipe end beside a foreign fluid joins it
+    banned_set = set()
     for x, y in banned:
         if grid.in_bounds(int(x), int(y)):
             base[int(y), int(x)] = INF
+            banned_set.add((int(x), int(y)))
     ncaps = stock[costs.explosive] if (costs.explosive and cliff.any()) else 0
     cap_ok = ncaps >= 1
     off = base.copy()
@@ -305,8 +349,21 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
     surch_l, cliff_l = (sl_on, cl_all) if cap_ok else (sl_off, None)
     for name, t in (("source", src), ("sink", dst)):
         if surch_l[t[1] * W + t[0]] == INF:
-            why = "a cliff and no cliff explosives in stock" if cliff[t[1], t[0]] else _terrain_name(grid, *t)
+            if cliff[t[1], t[0]] and not cap_ok:
+                why = "a cliff and no cliff explosives in stock"
+            elif terrain_blocked[t[1], t[0]]:
+                why = _terrain_name(grid, *t)
+            elif fedm[t[1], t[0]]:
+                why = "an own belt feeds into it (src_feed=<heading> continues that belt, allow_fed_dst=True merges into it)"
+            elif adj[t[1], t[0]]:
+                why = "beside a foreign fluid"
+            elif t in banned_set:
+                why = "banned"
+            else:
+                why = "not placeable"
             raise NoRoute("blocked_endpoint", f"the {name} tile {t} cannot take a piece ({why})")
+    if src_feed is not None and not (0 <= int(src_feed) <= 3):
+        raise ValueError("src_feed is a heading 0..3")
     pb = costs.piece_price(mover.entity)
     hop_name = mover.hop_entity if mover.hop_reach >= 2 else None
     cap_u = INF
@@ -317,6 +374,9 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
         if cap_u < 1:
             hop_name = None
     pug = costs.piece_price(hop_name) if hop_name else None
+    if pug is not None and 2 * pug - pb < 0:
+        raise ValueError(f"an underground pair ({2 * pug}) costs less than one belt ({pb}): the prices are not usable by the router")
+    starts = (int(src_feed),) if src_feed is not None else (0, 1, 2, 3)
     bad, pc, nogap = _axis_masks(grid, mover.kind)
     tpc = costs.tiles_per_capsule
     cap_price = costs.capsule_price() if cap_ok else 0.0
@@ -327,7 +387,7 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
     res = None
     for _ in range(4):
         res = _search(W, H, surch_l, cliff_l, bad, pc, nogap, src, dst, pb, pug, reach, tpc, cap_price,
-                      cap_ug if track_u else None, cap_k if track_k else None, simple)
+                      cap_ug if track_u else None, cap_k if track_k else None, simple, starts)
         if res is None:
             break
         chain, kinds, cost = res
@@ -337,7 +397,9 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
             track_u, again = True, True
         if cap_k is not None and len(_capsule_idx(chain, kinds, cliff_l)) > cap_k and not track_k:
             track_k, again = True, True
-        if len(set(tiles)) != len(tiles) and not simple:
+        pairs = [(chain[i - 1][0], chain[i][0]) for i in range(1, len(chain)) if kinds[i] == "hop"]
+        clash = any(_pair_clash(*pairs[i], *pairs[j], W) for i in range(len(pairs)) for j in range(i))
+        if (len(set(tiles)) != len(tiles) or clash) and not simple:
             simple, again = True, True
         if not again:
             break
@@ -352,8 +414,13 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
             if r2 is not None:
                 h2 = sum(1 for k in r2[1] if k == "hop")
                 c2 = len(_capsule_idx(r2[0], r2[1], cl_all))
+                need2 = {}
+                if h2:
+                    need2[mover.hop_entity] = 2 * h2
+                if c2:
+                    need2[costs.explosive] = c2
                 raise NoRoute("stock", f"a run exists only with {2 * h2} {mover.hop_entity or 'underground'} and {c2} cliff explosives; "
-                                       f"the stock holds {'no' if hop_name is None else 2 * cap_u} undergrounds and {ncaps} explosives")
+                                       f"the stock holds {'no' if hop_name is None else 2 * cap_u} undergrounds and {ncaps} explosives", need2)
         raise NoRoute("no_path", f"no {mover.kind} run from {src} to {dst} over this terrain")
     chain, kinds, cost = res
     tiles_xy = [(n[0] % W, n[0] // W) for n in chain]
@@ -378,7 +445,7 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
         needs[p.entity] = needs.get(p.entity, 0) + 1
     for e in list(needs):
         if needs[e] > stock[e]:
-            raise NoRoute("stock", f"the run needs {needs[e]} {e} and the stock holds {stock[e]}")
+            raise NoRoute("stock", f"the run needs {needs[e]} {e} and the stock holds {stock[e]}", dict(needs))
     cap_tiles = tuple((i % W, i // W) for i in _capsule_idx(chain, kinds, cliff_l))
     if cap_tiles:
         needs[costs.explosive] = len(cap_tiles)
@@ -579,7 +646,7 @@ def find_pole_line(grid: WorldGrid, mover: Mover, sources: Iterable, targets: It
     path, first, cost = found
     tiles = [(q % W2 - pad, q // W2 - pad) for q in path]
     if len(tiles) > stock[mover.entity]:
-        raise NoRoute("stock", f"the line needs {len(tiles)} {mover.entity} and the stock holds {stock[mover.entity]}")
+        raise NoRoute("stock", f"the line needs {len(tiles)} {mover.entity} and the stock holds {stock[mover.entity]}", {mover.entity: len(tiles)})
     clr = _clearings(grid, costs, tiles)
     pieces = tuple(Piece(mover.entity, x, y, -1, None) for x, y in tiles)
     return Route("pole", pieces, float(cost), {mover.entity: len(tiles)}, clr, (), sum(c.seconds for c in clr),
@@ -587,8 +654,9 @@ def find_pole_line(grid: WorldGrid, mover: Mover, sources: Iterable, targets: It
 
 # ---------------------------------------------------------------------------------------------------------------- independent check
 def validate_route(grid: WorldGrid, route: Route, mover: Mover, *, costs: CostModel | None = None, fluid: int = 1,
-                   end_heading: int | None = None, sources: Iterable = (), targets: Iterable = ()) -> list:
-    """Every rule of the module docstring, re-checked from the pieces alone (not from the search).  Returns the violations, [] if valid."""
+                   end_heading: int | None = None, sources: Iterable = (), targets: Iterable = (), endpoints_fed_ok: bool = False) -> list:
+    """Every rule of the module docstring, re-checked from the pieces alone (not from the search).  Returns the violations, [] if valid.
+    ``endpoints_fed_ok`` mirrors ``src_feed`` / ``allow_fed_dst`` of ``find_route``: the first and last tile may be fed by an own belt."""
     errs, pcs = [], list(route.pieces)
     if not pcs:
         return errs
@@ -617,10 +685,16 @@ def validate_route(grid: WorldGrid, route: Route, mover: Mover, *, costs: CostMo
                 errs.append(f"piece {i} {p.tile} stands on an uncleared {t.name.lower()}")
         if kind == "pole" and t == Terrain.CLIFF:
             errs.append(f"pole {i} {p.tile} stands on a cliff")
-        if fed is not None and fed[p.y, p.x]:
+        if fed is not None and fed[p.y, p.x] and not (endpoints_fed_ok and i in (0, len(pcs) - 1)):
             errs.append(f"piece {i} {p.tile} stands where an own belt feeds in")
-        if kind == "pipe" and 0 < i < len(pcs) - 1:
-            for dx, dy in DIRV:
+        if kind == "belt" and p.role == "input":  # an underground entry takes items from behind only
+            for d, (dx, dy) in enumerate(DIRV):
+                nx, ny = p.x - dx, p.y - dy
+                if grid.in_bounds(nx, ny) and int(grid.own[ny, nx]) in (int(Own.BELT), int(Own.UNDERGROUND)) and int(grid.own_dir[ny, nx]) == d \
+                        and d != p.direction:
+                    errs.append(f"underground entry {i} {p.tile} would be side-loaded by the own belt at {(nx, ny)}")
+        if kind == "pipe":  # every pipe joins every neighbour; a pipe-to-ground only the one on its open side
+            for dx, dy in ([DIRV[p.direction]] if p.role else DIRV):
                 nx, ny = p.x + dx, p.y + dy
                 if grid.in_bounds(nx, ny) and foreign[ny, nx]:
                     errs.append(f"pipe {i} {p.tile} stands beside a foreign fluid")
@@ -689,9 +763,13 @@ def validate_route(grid: WorldGrid, route: Route, mover: Mover, *, costs: CostMo
         prevs = ([s for s in src] if src else []) + []
         first = pcs[0]
         if src:
-            dmin = min(math.hypot(first.x - s[0], first.y - s[1]) for s in src)
-            if dmin > mover.wire + 1e-9:
-                errs.append("the first pole is out of wire reach of every source")
+            known = costs.gd.poles if costs is not None and costs.gd is not None else {}
+
+            def reach_of(s):
+                nm = grid.proto_name(*s) if grid.in_bounds(*s) else None
+                return min(mover.wire, float(known[nm]["wire"])) if nm in known else mover.wire
+            if not any(math.hypot(first.x - s[0], first.y - s[1]) <= reach_of(s) + 1e-9 for s in src):
+                errs.append("the first pole is out of wire reach of every source (the smaller of the two poles' reach counts)")
         for a, b in zip(pcs, pcs[1:]):
             if math.hypot(a.x - b.x, a.y - b.y) > mover.wire + 1e-9:
                 errs.append(f"poles {a.tile} and {b.tile} are out of wire reach")

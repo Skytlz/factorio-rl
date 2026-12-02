@@ -58,9 +58,8 @@ class Mover:
     """What the router moves.  ``kind`` is ``belt``, ``pipe`` or ``pole``.
 
     * belt, pipe: ``entity`` is the piece, ``hop_entity`` its underground partner (None: no hops), ``hop_reach`` the largest displacement in
-      tiles between the two ends of a pair (belt: ``max_distance`` of the prototype, 5, so a gap of 4 tiles, **[measured]**).  For the pipe
-      the dump's ``max_underground_distance`` (10) is read the same way, which may be one tile short of the game's own rule (**[unverified]**,
-      the safe side).
+      tiles between the two ends of a pair (belt: ``max_distance`` of the prototype, 5, so a gap of 4 tiles; pipe-to-ground:
+      ``max_underground_distance``, 10, a gap of 9; both **[measured]**, docs/MICRO.md section 13.1).
     * pole: ``wire`` is the largest centre-to-centre distance to the next pole, ``supply`` the half side of the supply area in tiles.
     """
     kind: str
@@ -123,21 +122,24 @@ class Stock:
 
 @dataclass
 class CostModel:
-    """See the module docstring.  Build with :meth:`from_gamedata` (prices from the recipes) or :meth:`unit` (every piece costs 1, trees,
-    rocks and ore are walls: the model of the arena's ``BeltOracle`` at ``hop_cost=1``, for equivalence tests)."""
+    """See the module docstring.  Build with :meth:`from_gamedata` (prices from the recipes) or :meth:`unit` (every piece costs 1, trees and
+    rocks are walls, ore is ordinary ground: the model of the arena's ``BeltOracle`` at ``hop_cost=1``, for equivalence tests)."""
     gd: GameData | None
     values: dict = field(default_factory=dict)
     lam: float = 1.0
-    credit_yield: float = 1.0
+    credit_yield: float = 0.0
     ore_penalty: float = 3.0
     tie_eps: float = 1e-3        # per builder second of clearing: between equal routes prefer the one that clears less
     unit_prices: bool = False
     allow_clearing: bool = True
 
     @classmethod
-    def from_gamedata(cls, gd: GameData, *, lam: float = 1.0, credit_yield: float = 1.0, ore_penalty: float = 3.0,
+    def from_gamedata(cls, gd: GameData, *, lam: float = 1.0, credit_yield: float = 0.0, ore_penalty: float = 3.0,
                       time_cost: float = 0.05, value_overrides: Mapping | None = None) -> "CostModel":
         values = raw_values(gd, time_cost)
+        for k, v in (value_overrides or {}).items():
+            if not v > 0:
+                raise ValueError(f"value override {k!r} = {v}: prices must be positive")
         values.update(value_overrides or {})
         return cls(gd, values, lam, credit_yield, ore_penalty)
 
@@ -151,7 +153,10 @@ class CostModel:
             return 1.0
         if entity not in self.values:
             raise KeyError(f"no raw-material value for {entity!r}: the recipe chain of it does not reach raw materials in GameData")
-        return float(self.values[entity])
+        v = float(self.values[entity])
+        if not v > 0:
+            raise ValueError(f"the raw-material value of {entity!r} is {v}: prices must be positive")
+        return v
 
     @property
     def explosive(self) -> str | None:

@@ -421,14 +421,17 @@ def test_validator_rejects_broken_pairs(belt):
 
 def test_two_routes_never_cross_when_the_grid_is_stamped_in_between(unit, belt):
     g = WorldGrid.empty(15, 15)
-    first = find_route(g, belt, (0, 7), (14, 7), costs=unit)
+    first = find_route(g, belt, (0, 7), (14, 7), costs=unit, stock={UG: 0})  # a belt across the whole width
     g2 = g.with_route(first)
     second = check(g2, find_route(g2, belt, (7, 0), (7, 14), costs=unit), belt)
     assert not set(first.tiles) & set(second.tiles)
     assert second.hops >= 1  # it has to pass under the first run (or its pair): a belt never stands on a belt
-    # without the stamp the second route would have stood on the first
-    plain = find_route(g, belt, (7, 0), (7, 14), costs=unit)
-    assert set(first.tiles) & set(plain.tiles) or plain.hops
+    # without the stamp, and with no undergrounds to pass under, the plain second route provably stands on the first one's tiles
+    plain = find_route(g, belt, (7, 0), (7, 14), costs=unit, stock={UG: 0})
+    assert set(first.tiles) & set(plain.tiles)
+    # with the stamp and no undergrounds there is no route at all (a full-width belt)
+    with pytest.raises(NoRoute):
+        find_route(g2, belt, (7, 0), (7, 14), costs=unit, stock={UG: 0})
 
 
 def test_a_second_underground_may_not_stand_between_the_ends_of_a_pair_of_the_same_axis(unit, belt):
@@ -450,11 +453,13 @@ def test_a_second_underground_may_not_stand_between_the_ends_of_a_pair_of_the_sa
 
 def test_routes_stamped_one_after_the_other_on_random_maps_never_overlap_each_other_or_the_scenery(unit, belt):
     rng = random.Random(11)
+    total_overlaps = 0
     for trial in range(25):
-        rows = ["".join(rng.choice("....~~#TX^") for _ in range(24)) for _ in range(24)]
+        rows = ["".join(rng.choice("." * 14 + "~#TX^") for _ in range(24)) for _ in range(24)]
         g = grid(*rows)
+        g0 = g
         pts = [(rng.randrange(24), rng.randrange(24)) for _ in range(8)]
-        used, built = set(), []
+        used, built, overlaps = set(), [], 0
         for a, b in zip(pts[::2], pts[1::2]):
             try:
                 r = find_route(g, belt, a, b, costs=unit)
@@ -462,12 +467,20 @@ def test_routes_stamped_one_after_the_other_on_random_maps_never_overlap_each_ot
                 continue
             check(g, r, belt)
             assert not used & set(r.tiles), "two routes share a tile"
+            # the stamp is what keeps them apart: the same call on the grid without the earlier routes would often overlap them
+            try:
+                bare = find_route(g0, belt, a, b, costs=unit, stock={UG: 0})
+                overlaps += bool(used & set(bare.tiles))
+            except NoRoute:
+                pass
             used |= set(r.tiles)
             g = g.with_route(r)
             built.append(r)
+        total_overlaps += overlaps
         for r in built:
             for p in r.pieces:
                 assert rows[p.y][p.x] not in "~#TX^", "a piece stands on water, cliff, a tree, a foreign structure or an own belt"
+    assert total_overlaps >= 3, "with_route was never what separated two routes: the test would pass without it"
 
 
 # ============================================================================================ pipes
@@ -798,3 +811,113 @@ def test_bidirectional_pole_search_returns_the_cost_of_a_star(gd):
     finally:
         R.POLE_SEARCH = R._pole_astar
     assert compared >= 30
+
+
+# ============================================================================================ review fixes (wave 2, slice H)
+def test_a_pipe_end_may_not_touch_a_different_fluid(gd):
+    pm, cm = Mover.pipe(gd), CostModel.unit(gd)
+    g = WorldGrid.empty(10, 6)
+    first = find_route(g, pm, (0, 2), (9, 2), costs=cm, fluid=1, stock={PTG: 0})
+    g2 = g.with_route(first, fluid=1)
+    with pytest.raises(NoRoute) as e:
+        find_route(g2, pm, (0, 3), (9, 5), costs=cm, fluid=2)  # starts beside the fluid-1 pipe
+    assert e.value.code == "blocked_endpoint" and "foreign fluid" in e.value.reason
+    with pytest.raises(NoRoute) as e:
+        find_route(g2, pm, (0, 5), (9, 3), costs=cm, fluid=2)  # ends beside it
+    assert e.value.code == "blocked_endpoint"
+    ok = find_route(g2, pm, (0, 4), (9, 4), costs=cm, fluid=2)  # a free row between: fine
+    assert validate_route(g2, ok, pm, fluid=2) == [] and not any(p.y == 3 for p in ok.pieces)
+    from factorio_rl.solvers import Piece, Route
+    touching = Route("pipe", (Piece(PIPE, 0, 3), Piece(PIPE, 0, 4)), 2.0)  # the first piece joins the fluid-1 pipe at (0, 2)
+    assert any("foreign" in x for x in validate_route(g2, touching, pm, fluid=2))
+    pg = Route("pipe", (Piece(PTG, 3, 3, 3, "input"), Piece(PTG, 3, 5, 1, "output")), 2.0)  # entry's open side faces west, away from (3, 2)
+    assert not any("foreign" in x for x in validate_route(g2, pg, pm, fluid=2))
+    pg_bad = Route("pipe", (Piece(PTG, 3, 3, 0, "input"), Piece(PTG, 3, 5, 2, "output")), 2.0)  # open side faces north: touches (3, 2)
+    assert any("foreign" in x for x in validate_route(g2, pg_bad, pm, fluid=2))
+
+
+def test_continuing_joining_and_side_loading_existing_belts(unit, belt):
+    g = grid(">.......", "........", "........")  # an own belt at (0, 0) feeds east into (1, 0)
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, (1, 0), (7, 0), costs=unit)
+    assert e.value.code == "blocked_endpoint" and "feeds into" in e.value.reason and "free" not in e.value.reason
+    r = find_route(g, belt, (1, 0), (7, 0), costs=unit, src_feed=1)  # continue that belt
+    assert r.pieces[0].tile == (1, 0) and validate_route(g, r, belt, endpoints_fed_ok=True) == []
+    assert validate_route(g, r, belt) != []  # without the exemption the feed is a violation
+    # the sink fed by an own belt: merge
+    g2 = grid("......v.", "........", "........")  # (6, 0) faces south into (6, 1)
+    with pytest.raises(NoRoute):
+        find_route(g2, belt, (0, 1), (6, 1), costs=unit)
+    j = find_route(g2, belt, (0, 1), (6, 1), costs=unit, allow_fed_dst=True)
+    assert j.pieces[-1].tile == (6, 1) and validate_route(g2, j, belt, endpoints_fed_ok=True) == []
+
+
+def test_an_underground_entry_at_a_fed_source_must_face_the_feed(unit, belt):
+    # a belt feeds the source from the west; the only way on is across water to the north: an entry facing north would be side-loaded
+    g = grid("~~~~~~~~", "~~~~~~~~", ">.~~~...", "XXXXXXXX")
+    r = find_route(g, belt, (1, 2), (6, 2), costs=unit, src_feed=1)  # entry east, along the feed: ok
+    assert r.pieces[0].role == "input" and r.pieces[0].direction == 1
+    # source (1, 1) is fed from the south by (1, 2) facing north; the run must cross water east, and an entry facing east would be side-loaded
+    h = grid("........", ".~~~~~..", ".^..~...", "........")
+    h.terrain[:] = int(Terrain.WATER)
+    h.terrain[1, 1] = 0
+    h.terrain[1, 6] = 0
+    h.terrain[2, 1] = 0
+    with pytest.raises(NoRoute):
+        find_route(h, belt, (1, 1), (6, 1), costs=unit, src_feed=0)  # only a sideways entry could cross
+    from factorio_rl.solvers import Piece, Route
+    side = Route("belt", (Piece(UG, 1, 1, 1, "input"), Piece(UG, 4, 1, 1, "output")), 2.0)
+    assert any("side-loaded" in x for x in validate_route(h, side, belt, endpoints_fed_ok=True))
+
+
+def test_pole_validator_uses_the_smaller_wire_reach_of_the_source(gd):
+    from factorio_rl.solvers import Piece, Route
+    cm = CostModel.from_gamedata(gd)
+    medium = Mover.pole(gd, "medium-electric-pole")
+    g = WorldGrid.empty(30, 5)
+    g.own[2, 0], g.proto[2, 0], g.names = int(Own.POLE), 0, (POLE,)  # a SMALL pole at the source: reach 7.5
+    far = Route("pole", (Piece("medium-electric-pole", 8, 2),), 1.0)  # 8 tiles away: within the medium pole's 9 but not the small one's 7.5
+    assert validate_route(g, far, medium, costs=cm, sources=[(0, 2)])
+    near = Route("pole", (Piece("medium-electric-pole", 7, 2),), 1.0)
+    assert validate_route(g, near, medium, costs=cm, sources=[(0, 2)]) == []
+    r = find_pole_line(g, medium, [(0, 2)], [(20, 2)], costs=cm)
+    assert math.hypot(r.pieces[0].x, r.pieces[0].y - 2) <= 7.5 + 1e-9
+
+
+def test_stock_errors_carry_what_to_craft(unit, belt):
+    g = wall(2)
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, (0, 3), (g.W - 1, 3), costs=unit, stock={UG: 0})
+    assert e.value.code == "stock" and e.value.needs == {UG: 2}
+    with pytest.raises(NoRoute) as e:
+        find_route(WorldGrid.empty(10, 3), belt, (0, 1), (9, 1), costs=unit, stock={BELT: 9, UG: 0})
+    assert e.value.needs == {BELT: 10}
+
+
+def test_prices_must_be_positive_and_a_pair_may_not_cost_less_than_a_belt(gd, belt):
+    with pytest.raises(ValueError):
+        CostModel.from_gamedata(gd, value_overrides={UG: -1.0})
+    cm = CostModel.from_gamedata(gd, value_overrides={UG: 0.5})  # a pair (1.0) is cheaper than one belt (1.77): refused
+    with pytest.raises(ValueError):
+        find_route(WorldGrid.empty(5, 3), belt, (0, 1), (4, 1), costs=cm)
+    with pytest.raises(ValueError):
+        CostModel.from_gamedata(gd, value_overrides={UG: 0.5}).piece_price("nope") if False else CostModel.from_gamedata(gd, value_overrides={BELT: 0.0})
+
+
+def test_clearing_costs_time_by_default(gd):
+    cm = CostModel.from_gamedata(gd)
+    assert cm.credit_yield == 0.0
+    t = cm.tile_arrays(WorldGrid.from_text(["T"]))[0][0, 0]
+    assert t == pytest.approx(1.0 * 1.1 + cm.tie_eps * 1.1)
+
+
+def test_pair_clash_rule():
+    from factorio_rl.solvers.router import _pair_clash
+    W = 20
+    ix = lambda x, y: y * W + x
+    assert _pair_clash(ix(2, 1), ix(8, 1), ix(4, 1), ix(10, 1), W)       # same row, interleaved
+    assert _pair_clash(ix(2, 1), ix(8, 1), ix(4, 1), ix(6, 1), W)        # one inside the other
+    assert not _pair_clash(ix(2, 1), ix(5, 1), ix(6, 1), ix(9, 1), W)    # one after the other
+    assert not _pair_clash(ix(2, 1), ix(8, 1), ix(4, 2), ix(10, 2), W)   # next rows
+    assert not _pair_clash(ix(2, 1), ix(8, 1), ix(5, 0), ix(5, 3), W)    # crossing axes
+
