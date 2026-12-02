@@ -37,6 +37,7 @@ import torch
 
 from ..spec import (CRAFT_QUEUE_MAX, IDLE_CAUSES, MINE_TARGETS, RESOURCES, SKILL_RECORD, TICKS_PER_SECOND, MacroCodec, MacroSpec,
                     RawObs)
+from .durations import BoundDurations, DurationTable, quantile_at
 from .threat import ThreatModel
 
 _F32 = torch.float32
@@ -88,6 +89,13 @@ class SimConfig:
     # cost of a sub-step grows with the batch; 0.25 on cuda, where it is mostly launch overhead).
     compact_fraction: float | None = None
 
+    # ---- builder jobs (only with FactorySim(duration_table=...), docs/SIM.md section 14).  A number or a (lo, hi) range, sampled per
+    # episode; 1.0 is the neutral element (the table as it is).  Their limits are to come from the spread between maps and
+    # executors in the job logs, not from a typed number (docs/SCRIPTED_EXECUTOR.md section 6).
+    job_time_scale: float | tuple = 1.0  # multiplies every drawn job duration
+    job_success_scale: float | tuple = 1.0  # multiplies the success probability of a job (clipped to 1)
+    skill_alpha: float = 0.25  # [designed] weight of the newest job in the per-kind skill record (exponential average)
+
     # ---- enemies (only with MacroSpec(defence=True); factorio_rl/sim/threat.py, docs/SIM.md section 12).
     # Every parameter below is a number or a (lo, hi) range sampled per episode.  Where the defaults
     # come from (game data, the measured games of docs/EXECUTOR.md section 11.3, or a guess) and how
@@ -128,6 +136,30 @@ class SimConfig:
         return replace(cls(randomize=False), **overrides)
 
 
+def _pair(v, name: str) -> tuple[float, float]:
+    lo, hi = (float(v), float(v)) if not isinstance(v, (tuple, list)) else (float(v[0]), float(v[1]))
+    if not 0.0 < lo <= hi:
+        raise ValueError(f"SimConfig.{name} must be a positive number or a (lo, hi) range with lo <= hi, not {v!r}")
+    return lo, hi
+
+
+def job_action_layout(spec) -> dict:
+    """THE SEAM TO SLICE N.  The actions of the jobs the simulator plays beyond BUILD, read from the spec (the codec's layout), not
+    typed here.  ASSUMED (slice N's spec.py has not landed; nothing below exists on the default or the wave 1 variant spec):
+    ``spec.remove_slice`` is the slice of the REMOVE actions, the argument of action ``remove_slice.start + i`` being the kind
+    ``spec.remove_kinds[i]`` (kind indices; absent: kind ``i``, as ``build_slice``); ``spec.connect_slice`` the slice of the CONNECT
+    actions (one per item; the simulator draws the same ``connect`` rows for all).  A spec with neither plays no such action.  If N
+    names them otherwise only this function changes.  (Slice N's spec, 40d8ce8, always has both attributes, empty when its settings are
+    off, and no ``remove_kinds``: action ``remove_slice.start + i`` removes kind ``i``.  An empty slice counts as absent here.)"""
+    rm, cn = getattr(spec, "remove_slice", None), getattr(spec, "connect_slice", None)
+    rm = rm if rm is not None and rm.stop > rm.start else None
+    cn = cn if cn is not None and cn.stop > cn.start else None
+    kinds = getattr(spec, "remove_kinds", None)
+    if rm is not None and kinds is None:
+        kinds = list(range(rm.stop - rm.start))
+    return {"remove": rm, "connect": cn, "remove_kinds": None if kinds is None else [int(k) for k in kinds]}
+
+
 def _range(table: dict, key: str) -> tuple[float, float]:
     if key in table:
         lo, hi = table[key]
@@ -145,7 +177,8 @@ class FactorySim:
     """Surrogate dynamics implementing :class:`factorio_rl.envs.macro_vec.MacroBackend`."""
 
     def __init__(self, spec: MacroSpec, num_envs: int, device: torch.device | str = "cpu",
-                 cfg: SimConfig | None = None, seed: int = 0, codec: MacroCodec | None = None):
+                 cfg: SimConfig | None = None, seed: int = 0, codec: MacroCodec | None = None,
+                 duration_table: DurationTable | None = None):
         self.spec, self.num_envs, self.device = spec, int(num_envs), torch.device(device)
         self.cfg = cfg or SimConfig()
         if not self.cfg.substep_seconds > 0:
@@ -159,7 +192,16 @@ class FactorySim:
         self._gen.manual_seed(self.seed)
         cf = self.cfg.compact_fraction
         self._compact = float(cf) if cf is not None else (0.25 if self.device.type == "cuda" else 0.5)
+        # builder jobs: only with a duration table (and only under a logistics variant); without one nothing below exists and
+        # the simulator is the one of the default spec bit for bit
+        self.duration_table = duration_table
+        self._jobs = duration_table is not None
+        if self._jobs and not spec.logistics:
+            raise ValueError("a duration table needs MacroSpec(logistics=...): the default MDP's BUILD is the flat guess (docs/SIM.md section 14)")
+        self._jgen = torch.Generator(device="cpu")  # its own stream: the draws of the maps (self._gen) are not shifted by the jobs
+        self._jgen.manual_seed(self.seed ^ 0x6A6F62)
         self._build_tables()
+        self._build_jobs()
         self._alloc()
         # the enemy side: pollution, evolution, attacks (None: a peaceful map)
         self.threat: ThreatModel | None = ThreatModel(self) if (spec.defence and self.cfg.enemies) else None
@@ -305,6 +347,13 @@ class FactorySim:
         self.act_end = t(ends, torch.long)
         typ = np.zeros(A, np.int64)
         typ[s.mine_slice], typ[s.craft_slice], typ[s.build_slice], typ[s.research_slice], typ[s.A_LAUNCH] = 1, 2, 3, 4, 5
+        layout = job_action_layout(s)  # REMOVE (6) and CONNECT (7): only a spec that has them (slice N); none today
+        rm_sl, cn_sl = layout["remove"], layout["connect"]
+        if rm_sl is not None:
+            typ[rm_sl] = 6
+        if cn_sl is not None:
+            typ[cn_sl] = 7
+        self.build_a0 = s.build_slice.start
         xdelta, pdelta, mdelta = np.zeros((A, J)), np.zeros((A, I)), np.zeros((A, K))
         need_col, need_amt = np.full(A, self.PAD, np.int64), np.zeros(A)
         a_kind, a_hand, a_tech = np.zeros(A, np.int64), np.zeros(A, np.int64), np.zeros(A, np.int64)
@@ -337,6 +386,8 @@ class FactorySim:
                     a_pool[a], a_miner[a], a_full[a] = self.kind_pool_col[s.kinds[k].name], True, self.full_slot[k]
             elif typ[a] == 4:
                 a_tech[a] = s.research_techs[a - s.research_slice.start]
+            elif typ[a] == 6:
+                a_kind[a] = layout["remove_kinds"][a - rm_sl.start]
         self.act_type = t(typ, torch.long)
         self.act_xdelta, self.act_pdelta, self.act_mdelta = t(xdelta), t(pdelta), t(mdelta)
         self.act_need_col, self.act_need_amt = t(need_col, torch.long), t(need_amt)
@@ -412,6 +463,48 @@ class FactorySim:
         self.p_demand, self.p_sat = z(), torch.ones(B, device=dev)
         self.last_valid = torch.ones(B, device=dev, dtype=torch.bool)  # did the last action pass the sim's own checks
         self.invalid_count = z(dtype=torch.long)  # actions ignored since the episode started
+        if self._jobs:  # the one pending job of the one builder (docs/SIM.md section 14); no tensor of it exists without a table
+            self.pend_active = z(dtype=torch.bool)
+            self.pend_cls = z(dtype=torch.long)  # 0 build | 1 connect | 2 remove | 3 housekeeping
+            self.pend_row = z(dtype=torch.long)  # row of the bound table the job was drawn from
+            self.pend_k = z(dtype=torch.long)  # kind of a build or a remove
+            self.pend_start, self.pend_due = z(dtype=torch.long), z(dtype=torch.long)  # absolute ticks
+            self.pend_ok = z(dtype=torch.bool)  # the success draw, made at the start
+            self.pend_plc = z()  # mean placements of the bucket drawn from (for the skill record)
+            self.pend_items = z(self.I)  # build, connect: the bill (back to the stock on a failure); remove: what comes back on success
+            self.skill_rec = z(self.K, len(SKILL_RECORD))
+            self.occ_ticks, self.hk_ticks = z(dtype=torch.long), z(dtype=torch.long)  # builder time committed to jobs / of it housekeeping
+            self.hk_backlog_ticks = z(dtype=torch.long)  # housekeeping that has arrived and not yet been done (docs/SIM.md section 14.3)
+            self.connected = z(dtype=torch.long)  # successful CONNECT jobs
+            self.borrowed_draws = z(dtype=torch.long)  # draws that used a borrowed bucket (too few jobs behind their own)
+            self.job_time_scale, self.job_p_scale = torch.ones(B, device=dev), torch.ones(B, device=dev)
+            self._job_started = z(dtype=torch.bool)
+            self._u = z(6)  # this step's uniform draws: duration, success, housekeeping arrival, kind, offset, duration
+
+    def _build_jobs(self) -> None:
+        self.dur = None
+        if not self._jobs:
+            return
+        self.dur = BoundDurations(self.duration_table, self.spec, self.device)
+        self._tscale = _pair(self.cfg.job_time_scale, "job_time_scale")
+        self._pscale = _pair(self.cfg.job_success_scale, "job_success_scale")
+        if not 0.0 < self.cfg.skill_alpha <= 1.0:
+            raise ValueError("SimConfig.skill_alpha must lie in (0, 1]")
+
+    def job_meta(self) -> dict:
+        """What a checkpoint or a result header records of the job model (docs/SIM.md section 14): the table's hash and label, the
+        SimConfig ranges, and whether a variant spec plays the flat build time.  The table is not part of the spec fingerprint;
+        ``durations.warn_on_mismatch`` compares two of these."""
+        return {"duration_table": self.duration_table.meta() if self._jobs else None,
+                "flat_build_time": bool(self.spec.logistics) and not self._jobs,
+                "ranges": {"job_time_scale": list(self._tscale), "job_success_scale": list(self._pscale),
+                           "skill_alpha": self.cfg.skill_alpha} if self._jobs else None}
+
+    def builder_busy_share(self) -> torch.Tensor:
+        """[B] share of the elapsed game time the builder was committed to jobs (the courier's busy share of the job log); the part of
+        it that was housekeeping is ``hk_ticks / tick``.  A job's ticks are counted when it starts, so near the end of an episode
+        the share can run ahead of the clock; it is clipped to 1."""
+        return (self.occ_ticks.float() / self.tick.clamp(min=1).float()).clamp_(max=1.0)
 
     # ================================================================== views
     @property
@@ -485,6 +578,18 @@ class FactorySim:
         self.p_sat[ids] = 1.0
         self.last_valid[ids] = True
         self.invalid_count[ids] = 0
+        if self._jobs:
+            self.pend_active[ids] = False
+            self.pend_items[ids] = 0.0
+            self.skill_rec[ids] = 0.0
+            self.occ_ticks[ids] = 0
+            self.hk_ticks[ids] = 0
+            self.hk_backlog_ticks[ids] = 0
+            self.connected[ids] = 0
+            self.borrowed_draws[ids] = 0
+            uu = torch.rand(n, 2, generator=self._jgen).to(dev) if self.cfg.randomize else torch.full((n, 2), 0.5, device=dev)
+            self.job_time_scale[ids] = self._tscale[0] + uu[:, 0] * (self._tscale[1] - self._tscale[0])
+            self.job_p_scale[ids] = self._pscale[0] + uu[:, 1] * (self._pscale[1] - self._pscale[0])
         if self.threat is not None:
             self.threat.reset(ids, n)
 
@@ -550,13 +655,19 @@ class FactorySim:
             # plumbing; the skill-outcome overlay is fitted from job logs in wave 2, docs/LEARNED_LOGISTICS.md section 5), so
             # they read "not measured" (zero) in every spec, the variants included.
             idle_cause=zeros(spec.n_kinds, len(IDLE_CAUSES)), flow_eta=zeros(spec.n_items), site_dist=zeros(spec.n_kinds),
-            ore_dist=zeros(len(RESOURCES)), water_dist=zeros(), base_extent=zeros(2), skill_record=zeros(spec.n_kinds, len(SKILL_RECORD)),
-            builder_busy=zeros(), link_tiles=zeros(), entities_per_pack=zeros(),
+            ore_dist=zeros(len(RESOURCES)), water_dist=zeros(), base_extent=zeros(2),
+            # with a duration table (slice M) these two are the simulator's own: the skill record of the jobs it drew, and the
+            # seconds until the builder is free; without one "not measured" (zero), as in wave 1
+            skill_record=self.skill_rec.clone() if self._jobs else zeros(spec.n_kinds, len(SKILL_RECORD)),
+            builder_busy=(self._seconds((self.pend_due - self.tick).clamp(min=0)) * self.pend_active) if self._jobs else zeros(),
+            link_tiles=zeros(), entities_per_pack=zeros(),
         )
 
     # ================================================================== step
     def step(self, actions: torch.Tensor) -> None:
         a = torch.as_tensor(actions, device=self.device).long()
+        if self._jobs:  # every env draws every step, so a draw depends on the step and the env only, not on who builds
+            self._u = torch.rand(self.num_envs, 6, generator=self._jgen).to(self.device)
         self._apply_actions(a)
         self._prepare(a)
         self._advance(a)
@@ -592,17 +703,24 @@ class FactorySim:
         build = (is_build & have & (~needs_chest | chest_have.any(1)) & ((npole <= 0) | pole_have.any(1))
                  & (~isres | site) & (~self.act_silo[a] | (st[:, 7] < 1))
                  & codec.kinds_unlocked(self.tech_done).gather(1, k.unsqueeze(1))[:, 0])
+        if self._jobs:  # one builder: a job in flight refuses another (slice N's mask clause makes this unreachable from the codec)
+            build = build & ~self.pend_active
         okf = (mine | build).to(_F32).unsqueeze(1)
         bf = build.to(_F32).unsqueeze(1)
         X += self.act_xdelta[a] * okf
         self.produced += self.act_pdelta[a] * okf
-        self.machines += self.act_mdelta[a] * bf
+        if not self._jobs:
+            self.machines += self.act_mdelta[a] * bf
         X.index_add_(1, self.chest_cols, -(chest_first & (needs_chest & build).unsqueeze(1)).to(_F32))
         X.index_add_(1, self.pole_cols, -(pole_first.to(_F32) * (npole * bf[:, 0]).unsqueeze(1)))
-        self.electrified |= self.act_electrify[a] & build.unsqueeze(1)
-        # a new drill adds the ore under its slot to what the drills of its kind can reach
-        reach = self.slot_ore.gather(1, res)[:, 0] * torch.where(self.act_full[a], one, self.burner_share) * (build & self.act_miner[a])
-        X.scatter_add_(1, self.act_pool[a].unsqueeze(1), reach.unsqueeze(1))
+        if self._jobs:  # the bill is spent now; the machine appears when the job is done (_complete_jobs)
+            job_valid = self._start_jobs(a, typ, build, chest_first & (needs_chest & build).unsqueeze(1),
+                                         pole_first.to(_F32) * (npole * bf[:, 0]).unsqueeze(1), X)
+        else:
+            self.electrified |= self.act_electrify[a] & build.unsqueeze(1)
+            # a new drill adds the ore under its slot to what the drills of its kind can reach
+            reach = self.slot_ore.gather(1, res)[:, 0] * torch.where(self.act_full[a], one, self.burner_share) * (build & self.act_miner[a])
+            X.scatter_add_(1, self.act_pool[a].unsqueeze(1), reach.unsqueeze(1))
         # ---- RESEARCH
         tech = self.act_tech[a]
         cur = self.research_cur
@@ -624,6 +742,8 @@ class FactorySim:
         # ---- LAUNCH (takes effect after the action's duration)
         self.launching = is_launch & self._rocket_ready(X[:, self.RKT])
         valid = ~(is_mine | is_build | is_res | is_launch | is_craft) | mine | build | start | self.launching
+        if self._jobs:  # REMOVE and CONNECT are valid only when they started a job
+            valid = (valid & ~((typ == 6) | (typ == 7))) | job_valid
         # ---- CRAFT: only the envs that craft go through the hand-crafting planner
         ids = torch.nonzero(is_craft).flatten()
         if ids.numel():
@@ -762,7 +882,12 @@ class FactorySim:
         I, K, KX = self.I, self.K, self.KX
         S, m = self.S, self.machines
         X, CYC = S[:, self.sX], S[:, self.sCYC]
+        if self._jobs:
+            self._housekeeping_draw(a)  # arrivals of this step's window go to the backlog, whatever the builder is doing
         self.tick = self.tick + self.act_ticks[a]
+        if self._jobs:
+            self._complete_jobs()
+            self._housekeeping_take()
         # statistics of the real items
         F = CYC @ self.A_io
         self.consumed += F[:, :I]
@@ -798,6 +923,122 @@ class FactorySim:
         # enemies: pollution of this step, evolution, attacks, turret fire, losses
         if self.threat is not None:
             self.threat.step(self.act_ticks[a])
+
+    # ------------------------------------------------------------------ builder jobs (docs/SIM.md section 14); only with a table
+    def _start_jobs(self, a: torch.Tensor, typ: torch.Tensor, build: torch.Tensor, chest_taken: torch.Tensor,
+                    pole_taken: torch.Tensor, X: torch.Tensor) -> torch.Tensor:
+        """Draw the job of every env that starts a BUILD, a REMOVE or a CONNECT this step and put it in the pending slot.  The bill of
+        a build is already out of the stock (``chest_taken``, ``pole_taken``: what was taken besides the machine's item).  Returns
+        [B] valid for the REMOVE and CONNECT actions.  One ``torch.rand`` draw per env and step (``self._u``), gathers and
+        interpolation over the bound table, no loop over envs."""
+        I, dur, u = self.I, self.dur, self._u
+        k = self.act_kind[a]
+        free = ~self.pend_active
+        bucket = dur.bucket(self.machines.sum(1))
+        rm_ok = (typ == 6) & free & (self.machines.gather(1, k.unsqueeze(1))[:, 0] >= 1.0 - _WHOLE)
+        cn_bill = torch.round(dur.items[dur.row_connect][bucket])  # [B, I] whole items
+        cn_ok = (typ == 7) & free & (X[:, :I] >= cn_bill - _WHOLE).all(1)
+        start = build | rm_ok | cn_ok
+        row = torch.where(build, k, torch.where(rm_ok, torch.full_like(k, dur.row_remove), torch.full_like(k, dur.row_connect)))
+        ok = u[:, 1] < (dur.pok[row, bucket] * self.job_p_scale).clamp_(max=1.0)
+        ticks = torch.round(dur.ticks(row, bucket, u[:, 0], ok) * self.job_time_scale).long().clamp_(min=1)
+        st = start.to(_F32).unsqueeze(1)
+        # what the job holds: a build's machine item, chest and poles; a connect's table bill; a remove's refund (paid on success)
+        bill = -self.act_xdelta[a][:, :I] * build.to(_F32).unsqueeze(1)
+        bill.index_add_(1, self.chest_cols, chest_taken.to(_F32))
+        bill.index_add_(1, self.pole_cols, pole_taken)
+        cn = cn_bill * cn_ok.to(_F32).unsqueeze(1)
+        X[:, :I] -= cn
+        refund = -self.act_xdelta[self.build_a0 + k][:, :I] * torch.floor(dur.ret[dur.row_remove] * rm_ok.to(_F32)).unsqueeze(1)  # whole items
+        cls = torch.where(build, 0, torch.where(cn_ok, 1, 2))
+        self.pend_active |= start
+        self.pend_cls = torch.where(start, cls, self.pend_cls)
+        self.pend_row = torch.where(start, row, self.pend_row)
+        self.pend_k = torch.where(start, k, self.pend_k)
+        self.pend_start = torch.where(start, self.tick, self.pend_start)
+        self.pend_due = torch.where(start, self.tick + ticks, self.pend_due)
+        self.pend_ok = torch.where(start, ok, self.pend_ok)
+        self.pend_plc = torch.where(start, dur.plc[row, bucket], self.pend_plc)
+        self.pend_items = torch.where(start.unsqueeze(1), bill + cn + refund, self.pend_items)
+        self.occ_ticks += ticks * start
+        self.borrowed_draws += (dur.borrowed[row, bucket] & start).long()
+        self._job_started = start
+        return rm_ok | cn_ok
+
+    def _complete_jobs(self) -> None:
+        """Finish the pending jobs that are due at the (new) tick: a successful build puts its machine in, a failed build or connect
+        gives the bill back, a successful remove takes the machine out and pays the refund.  The machine appears at the end of the
+        step in which its job came due and works from the next step on (the step's constants cannot change inside it)."""
+        dur, K = self.dur, self.K
+        done = self.pend_active & (self.pend_due <= self.tick)
+        ok = done & self.pend_ok
+        standing = self.machines.gather(1, self.pend_k.unsqueeze(1))[:, 0] >= 1.0 - _WHOLE  # (a machine destroyed meanwhile cannot be removed)
+        b_ok, c_ok, r_ok = ok & (self.pend_cls == 0), ok & (self.pend_cls == 1), ok & (self.pend_cls == 2) & standing
+        ab = self.build_a0 + self.pend_k
+        X, stock = self.S[:, self.sX], self.S[:, self.sXI]
+        # the bill of a job that did not succeed returns; a remove's refund (held in pend_items) is paid on success
+        back = (done & ~self.pend_ok & (self.pend_cls <= 1)) | r_ok
+        stock += self.pend_items * back.to(_F32).unsqueeze(1)
+        res = self.act_res[ab].unsqueeze(1)
+        one = torch.ones_like(self.oil_yield)
+        miner = self.act_miner[ab] & (b_ok | r_ok)
+        per = self.slot_ore.gather(1, res)[:, 0] * torch.where(self.act_full[ab], one, self.burner_share) * miner
+        sign = torch.where(r_ok, -one, one)
+        pool = self.act_pool[ab].unsqueeze(1)
+        X.scatter_add_(1, pool, (sign * torch.where(r_ok, torch.minimum(per, X.gather(1, pool)[:, 0]), per)).unsqueeze(1))
+        self.machines += self.act_mdelta[ab] * (b_ok.to(_F32) - r_ok.to(_F32)).unsqueeze(1)
+        self.machines.clamp_(min=0.0)
+        self.electrified |= self.act_electrify[ab] & b_ok.unsqueeze(1)
+        self.connected += c_ok.long()
+        # skill record of the kind: exponential average of what the finished builds did (the first job sets it)
+        b_done = (done & (self.pend_cls == 0)).to(_F32)
+        oh = torch.nn.functional.one_hot(self.pend_k, K).to(_F32) * b_done.unsqueeze(1)  # [B, K]
+        new = torch.stack([self.pend_ok.to(_F32), self.pend_plc, self.pend_items.sum(1),
+                           (self.pend_due - self.pend_start).to(_F32)], 1)  # [B, 4]
+        rec = self.skill_rec
+        w = torch.where(rec[:, :, 4] > 0, torch.full_like(oh, self.cfg.skill_alpha), torch.ones_like(oh)) * oh
+        rec[:, :, :4] += w.unsqueeze(2) * (new.unsqueeze(1) - rec[:, :, :4])
+        rec[:, :, 4] += oh
+        self.pend_active &= ~done
+
+    HK_SLOTS = 8  # arrivals of one step whose durations are drawn one by one; any beyond them add the table's mean each
+
+    def _housekeeping_draw(self, a: torch.Tensor) -> None:
+        """Housekeeping that arrives in the window of this step (haul, refuel, rebuild) goes to the backlog ``hk_backlog_ticks``, whether
+        or not the builder is busy and whatever the strategist did: the number of arrivals is ``Poisson(sum of the rows' rates x machines
+        x window)`` (``torch.poisson`` on the job generator), each is one of the three classes (the rates' shares) with a duration drawn
+        from its row and the machine count's bucket; the first ``HK_SLOTS`` are drawn one by one, the others (rare unless the window is
+        long and the base large) add the shares' mean duration.  No arrival is lost and none is dropped for a busy builder."""
+        dur, B, J = self.dur, self.num_envs, self.HK_SLOTS
+        m_tot = self.machines.sum(1)
+        lam = dur.rate[dur.hk_rows].unsqueeze(0) * (m_tot * self.act_ticks[a].to(_F32) / (TICKS_PER_SECOND * 3600.0)).unsqueeze(1)  # [B, 3]
+        tot = lam.sum(1)
+        n = torch.poisson(tot.cpu(), generator=self._jgen).to(self.device)  # [B] arrivals
+        w = torch.rand(B, 2 * J, generator=self._jgen).to(self.device)  # per slot: which class, how long
+        share = lam / tot.clamp(min=_TINY).unsqueeze(1)
+        cls = (w[:, :J].unsqueeze(2) >= share.cumsum(1).unsqueeze(1)).sum(2).clamp_(max=lam.shape[1] - 1)  # [B, J]
+        bucket = dur.bucket(m_tot)
+        q = dur.tq[dur.hk_rows[cls], bucket.unsqueeze(1)]  # [B, J, NQ]
+        d = quantile_at(q.reshape(B * J, -1), w[:, J:].reshape(-1)).reshape(B, J)
+        used = torch.arange(J, device=self.device).unsqueeze(0) < n.unsqueeze(1)
+        mean = (share * dur.mean_ticks[dur.hk_rows][:, bucket].t()).sum(1)  # [B] mean duration of an arrival
+        total = (d * used).sum(1) + (n - J).clamp(min=0) * mean
+        self.hk_backlog_ticks += torch.round(total * self.job_time_scale).long()
+
+    def _housekeeping_take(self) -> None:
+        """When the builder is idle and the strategist started no job in this step, the whole backlog becomes one housekeeping job
+        (class 3) from the end of the step; a job never preempts, so a builder kept busy by the strategist leaves the backlog standing."""
+        take = ~self.pend_active & ~self._job_started & (self.hk_backlog_ticks > 0)
+        d = self.hk_backlog_ticks * take
+        self.occ_ticks += d
+        self.hk_ticks += d
+        self.pend_active |= take
+        for name, val in (("pend_cls", torch.full_like(d, 3)), ("pend_row", torch.zeros_like(d)), ("pend_k", torch.zeros_like(d)),
+                          ("pend_start", self.tick), ("pend_due", self.tick + d)):
+            setattr(self, name, torch.where(take, val, getattr(self, name)))
+        self.pend_ok = torch.where(take, torch.ones_like(self.pend_ok), self.pend_ok)
+        self.pend_items = torch.where(take.unsqueeze(1), torch.zeros_like(self.pend_items), self.pend_items)
+        self.hk_backlog_ticks = self.hk_backlog_ticks - d
 
     # ================================================================== test / calibration hooks
     def drill_reach(self) -> torch.Tensor:

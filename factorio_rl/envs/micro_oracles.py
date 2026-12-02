@@ -203,6 +203,17 @@ def furnace_options(v: View, furnace: str, drop: tuple, taken):
     return out
 
 
+def machine_options(v: View, machine: str, drop: tuple, taken):
+    """Machines of any footprint (a 3 x 3 assembling machine, a 2 x 2 furnace) that cover the tile ``drop``: -> ``[(x, y, tiles)]``."""
+    w, h = v.spec.footprint(machine, 0)
+    out = []
+    for fx in range(drop[0] - w + 1, drop[0] + 1):
+        for fy in range(drop[1] - h + 1, drop[1] + 1):
+            if v.can(machine, fx, fy, 0, taken=taken):
+                out.append((fx, fy, set(v.spec.tiles(machine, fx, fy, 0))))
+    return out
+
+
 def ore_needed(spec: ArenaSpec, drill: str) -> float:
     """Ore a drill must be able to mine under it over the whole episode (scheduled runs plus the window), from the prototype's mining time."""
     ticks = sum(t for _, t in spec.task.runs) + spec.task.final_ticks
@@ -255,10 +266,33 @@ class Level4Oracle(Oracle):
         raise NoPlan("no inserter-furnace-inserter-chest chain fits around the ore chest")
 
 
+class Level12aOracle(Oracle):
+    """Level 12a, insert into an assembler: from the plate chest (goal plane 0) an inserter that takes from it, an assembling machine on
+    that inserter's drop tile, an inserter that takes from the machine, a chest on its drop tile; powered tiles only when the observation
+    shows power.  The recipe is the task's (the machine is placed with it), so the oracle reads no recipe: planes and mask only.  Four
+    placements, always the fewest.  ORACLE ONLY."""
+
+    levels = ("level-12a",)
+    optimal = True
+
+    def plan(self, v):
+        I, M, C = self.kind("inserter"), self.kind("assembling-machine"), self.kind("container")
+        src = set(v.goal(0))
+        if not src:
+            raise NoPlan("no goal plane 0 tile")
+        ok = v.power_ok()
+        for ix, iy, d, dt in ins_options(v, I, src, frozenset(), ok):
+            for mx, my, mt in machine_options(v, M, dt, {(ix, iy)}):
+                for jx, jy, jd, c in out_options(v, I, C, mt, mt | {(ix, iy)}, ok):
+                    return [(I, ix, iy, d, None), (M, mx, my, 0, None), (I, jx, jy, jd, None), (C, c[0], c[1], 0, None)]
+        raise NoPlan("no inserter-machine-inserter-chest chain fits around the plate chest")
+
+
 class Level6Oracle(Oracle):
     """The coal chest (goal 0) feeds the furnace (goal 1) and the boiler (goal 2) through one inserter each: the furnace first.  The
-    whole task: the level's measure sees only the furnace feed (docs/MICRO_LEVELS.md 3.4, not gate-ready); ``oracle.notes[i]`` says
-    when the boiler could not be fed.  Two placements, the fewest that feed both.  ORACLE ONLY."""
+    whole task: with the default plates-smelted measure the level sees only the furnace feed (docs/MICRO_LEVELS.md 3.4, not gate-ready); with
+    ``measure="share"`` both feeds count; ``oracle.notes[i]`` says when the boiler could not be fed.  Two placements, the fewest that feed
+    both.  ORACLE ONLY."""
 
     levels = ("level-6",)
     optimal = True
@@ -614,7 +648,7 @@ class BeltOracle(Oracle):
 
 
 ORACLES = {"level-3u": Level3uOracle, "level-4": Level4Oracle, "level-5": Level5Oracle, "level-6": Level6Oracle,
-           "level-7": Level7Oracle, "level-8a": BeltOracle, "level-8b": BeltOracle, "level-9": BeltOracle}
+           "level-7": Level7Oracle, "level-8a": BeltOracle, "level-8b": BeltOracle, "level-9": BeltOracle, "level-12a": Level12aOracle}
 
 
 def make_oracle(spec_or_env, **kw) -> Oracle:

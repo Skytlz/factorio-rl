@@ -1,5 +1,7 @@
 # Strategist training stability: exploratory notes
 
+**Note, 2026-12-02 (merge of `fix-training-collapse`).**  `docs/PPO.md` section 12 describes the collapse of the training and a recipe against it (`--force-research --force-launch --max-steps 20000 --gamma 0.9995 --reward-cfg action_cost=0.002`).  The two accounts were measured independently: different recipes, seeds and machines.  This file says that no recipe tried here is stable, with a decision cost of 0.01; section 12 says its recipe holds.  Neither account is rewritten, they are not reconciled, and the owner's recipe has not yet been run on the seeds of this study.
+
 **EXPLORATORY.** Phase 1 of model track 1: reproduce, diagnose, try remedies that need no code change, propose code
 changes.  Nothing in the repository was changed except this file.  Every result is under the logistics abstraction
 (virtual logistics, default MDP, `--backend sim`, sampled actions) and is a launch in the simulator, not an unassisted

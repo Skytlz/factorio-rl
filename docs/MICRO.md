@@ -420,10 +420,11 @@ class Placement:                 # one entity of an episode's starting layout
                                  # refuses it otherwise: the game records every agent entity, Python names only vocabulary
                                  # types).  False: fixed scenery
     params: tuple[tuple[str, float], ...] = ()
+    recipe: str | None = None    # a crafting machine starts with this recipe (12.11); an agent-placed one gets TaskSpec.recipes'
 
 @dataclass(frozen=True)
 class RewardSpec:
-    source: str = "stored"       # "stored" | "smelted" | "produced" | "flow"
+    source: str = "stored"       # "stored" | "smelted" | "produced" | "flow" | "share" | "flow_min" (the last two: 12.11)
     item: str | None = None      # item counted by "stored" / "flow" (None: all items)
     scale: float = 0.1           # reward = scale * value / ideal - cost_weight * spent
     cost: tuple[tuple[str, float], ...] = ()  # weight per entity name (raw-material cost, from GameData)
@@ -452,6 +453,12 @@ class TaskSpec:
     layout_entities: tuple[str, ...] = ()   # scenery and rig entities the layout places outside the vocabulary; with the
                                             # vocabulary and fuel_entities they set the arena gap (12.2)
     build_check: str = "manual"             # "manual" (the player's build rules) or "ghost_revive" (collisions only, 12.3b)
+    # opt-in engine features of wave 2 (12.11); the defaults reproduce the engine without them
+    recipes: tuple[tuple[str, str], ...] = ()   # (entity, recipe): an agent-placed entity of that name starts with that recipe
+    recipe_planes: tuple[str, ...] = ()     # recipes that get a plane `recipe:<name>` (at most 16)
+    margin: int = 0                         # the arena is larger than the window by this many tiles on every side
+    n_sinks: int = 0                        # per-sink counters: exactly this many `role="sink"` chests per arena
+    share_every: int = 10                   # reward source "share": sampling interval in ticks
 
 @dataclass
 class EpisodeBatch:              # what a level's generator returns for n arenas; build it with KEYWORDS
@@ -610,6 +617,7 @@ Planes in this order; `spec.plane(name) -> index` (for example `spec.plane("occ:
 | `st:working`, `st:no_power`, `st:waiting`, `st:blocked` | the game's `entity.status` of the entity on the tile, grouped | after every run |
 | `fill` | share of a belt tile's lane capacity or of a pipe's volume in use | after every run |
 | `item:<name>` per `task.items`, `fluid:<name>` per `task.fluids` | amount of that item (belts: per lane capacity; chests and machines: per stack) or fluid on or in the entity | after every run |
+| `recipe:<name>` per `task.recipe_planes` (opt-in, 12.11) | tile covered by an assembling machine whose recipe is that one; sits after the fluid planes and before the goal planes | placement (and reset), cleared by remove |
 | `goal:0..G-1` | the level's goal planes | reset |
 | `inv:<entity>` | constant: remaining / initial count | every step |
 | `time`, `run` | constants: steps left / placement steps; scheduled runs left / runs | every step |
@@ -631,10 +639,13 @@ at the default `cost_weight=0` the term is 0 either way)
 
 with `value` = items of `item` that arrived in all chests during the window (`stored`), products
 finished by furnaces (`smelted`) or by assemblers (`produced`), or items per minute that arrived in the
-chests flagged `sink` (`flow`).  `info` holds `terminated`, `truncated`, `final_obs` (absent when
+chests flagged `sink` (`flow`), or, opt-in (12.11), the share of the window in which every tracked entity met its condition (`share`) or the
+lowest per-sink flow (`flow_min`).  `info` holds `terminated`, `truncated`, `final_obs` (absent when
 `ArenaConfig.final_obs` is False), `terms`
 (`value`, `cost`) and `episodes` (per arena: `env return length value stored smelted produced drained
-flow placed removed invalid steps spent`).  Arenas reset in place when the episode ends.
+sink flow placed removed invalid steps spent assisted prefix`, plus `sinks` with `n_sinks` and `share`, `share_samples` with the source `share`).
+`assisted` is true when the arena's layout held entities placed `agent=True` (the reverse-curriculum prefix) and `prefix` counts them: the
+episode-level flag that makes the history guard of docs/MICRO_LEVELS.md section 2 unnecessary for anyone who reads the episode dicts.  Arenas reset in place when the episode ends.
 
 ### 12.6 How an oracle places entities
 
@@ -731,9 +742,8 @@ After the first review (all of them measured, section 13):
 
 The document was not specific on the following points, and the most conservative reading was taken.
 
-- **Arena size equals window size.**  An arena larger than the window (level 11) is not built.  It needs a separate arena size and a
-  per-arena window origin in `arena_reset`, `arena_dump`, the plane encoder (`ctx.ox, ctx.oy` already exist) and the mask, and is left for a
-  follow-up (see "Left for later" below).  `ArenaSpec` refuses `size > 32`.
+- **Arena size equals window size** (by default; `TaskSpec.margin` makes the arena larger, 12.11).  The window is at most 32 x 32 (the 32-bit
+  mask rows); a window that MOVES (level 11's re-centring) is not built.
 - **`supports_direction` cannot cross-check the direction count.**  The game reports true even for furnaces.  Setup raises only when the data
   dump says an entity has several directions and the game says it has none.  *Hand-written heuristic:* the dump gives no field for
   "rotatable"; `entity_info` calls an entity directional when it has a drop or insert vector, is a belt kind, has a non-square
@@ -772,15 +782,74 @@ The document was not specific on the following points, and the most conservative
   If the vocabulary and the game had no belt at all the code falls back to 4.
 - **Status groups** are the four plane groups of the `ST` code (12.8).
 
-### Left for later (wave 2 follow-up of this slice's files)
+### 12.11 Opt-in engine features (wave 2, slice T)
 
-Slices B and C must not assume that these exist.
+The four gaps of this section's old "Left for later" list.  Every one is a field of `TaskSpec` / `Placement` / `RewardSpec` whose default is the
+engine as it was: a task that switches none of them on has the same fingerprint (`ArenaSpec._extras()` is empty and adds nothing to it), the same
+`arena_setup` request apart from one more element in each layout record (the recipe, empty), the same planes and the same rewards.  Checked for
+levels 3u, 4, 5, 6, 7, 8a, 8b, 9: sha256 of ore, layout, blocked, goal, ideal and solutions at seeds 0 and 7 (300 arenas, also at k = 1 and 2),
+the task description, the spec fingerprint, the plane names and `n_actions` are equal on origin/Yunushans_Branch 6026e5f and on this branch;
+and the game values of the oracle and of the random policy (docs/MICRO_LEVELS.md section 7).
 
-- **Assembler recipes.**  `Placement` has no recipe, no action carries one and there is no recipe plane.  Levels 12 to 15 and F2 need a
-  way to set and observe an assembler's recipe.
-- **A "share of the window an entity was working or fuelled" reward source.**  Level 6's measure and F2's "no backup" measure need it;
-  `RewardSpec.source` knows `stored`, `smelted`, `produced`, `flow` only.
-- **Arenas larger than the window** (level 11), see above.
+**Recipes** (the interface of an assembling machine).  `Placement.recipe` sets the recipe of a layout entity (`LuaEntity.set_recipe`) before
+it is registered; `TaskSpec.recipes = ((entity, recipe), ...)` gives every AGENT-placed entity of that name (a step, or a reverse-curriculum
+prefix entity without its own recipe) that recipe.  The recipe is therefore chosen by the task, not by the agent: "insert into an assembler"
+needs only that the machine makes something.  Observed: `TaskSpec.recipe_planes = (recipe, ...)` adds a static plane `recipe:<name>` per
+recipe (code `RECIPE + k`, 112 to 127 in `planes.lua`, written by `Enc:static` for an `assembling-machine` whose `get_recipe()` is that
+recipe, cleared by remove like the other entity planes); `arena_dump` reports `recipe` per machine.  Recipe names are checked against the
+data dump at construction and again against `prototypes.recipe` in the game.  A recipe the machine cannot use is refused, not left silent:
+`TaskSpec` rejects (from the dump) a recipe whose categories the machine cannot craft (`iron-plate` is smelting: the game would leave the
+machine without a recipe and without a plane) and one that is not enabled at the start (`engine-unit` is set and shown but the machine reports
+`recipe_not_researched` and makes nothing); the mod checks `LuaForce.recipes[r].enabled` in `arena_setup` and that `get_recipe()` names the recipe
+after `set_recipe` in `a_create` (an error otherwise).  `set_recipe`'s return value (the items it removed) is ignored: recipes are set on fresh,
+empty entities.  Tests: `test_a_recipe_is_set_by_the_task_and_shown_in_its_plane`, `test_a_recipe_the_machine_cannot_use_fails_loudly_in_the_game`,
+and the two cases in `test_the_new_task_fields_are_off_by_default_and_validated`.
+
+**Share of the window** (`RewardSpec("share", share=((entity, "working" | "fuelled"), ...))`).  While a reward window is open the mod samples
+every `TaskSpec.share_every` ticks (default 10; `game.tick % every == 0`, from the tick after the mark to the collect) and counts, per arena,
+one sample and, when the arena holds at least one tracked entity and EVERY tracked entity (scenery or built) meets its condition, one hit.
+`working`: `LuaEntity.status == defines.entity_status.working`.  `fuelled`: a non-empty fuel inventory or `LuaBurner.remaining_burning_fuel > 0`.
+`value = hits / samples` in 0..1 (so the ideal of a level using it is 1.0), `info["episodes"][i]["share"]` and `share_samples` repeat it.
+It samples; it does not integrate (a state shorter than `share_every` ticks can be missed).  Test:
+`test_the_share_source_counts_the_part_of_the_window_a_machine_was_working` (a furnace with one coal reads the share of the window one coal lasts,
+fuel value over power from the dump, to 0.02).
+
+**Per-sink counters** (`TaskSpec.n_sinks = n`).  The layout holds exactly `n` chests with `role="sink"` per arena (checked); `arena_collect`
+appends, after its five counters, one counter per sink chest in layout order, and `info["episodes"][i]["sinks"]` lists them (the old `sink` is
+their sum).  `RewardSpec("flow_min", item)` pays the LOWEST per-sink flow (items per minute), so a layout that serves one of two sinks scores 0
+where `flow` pays for it.  Test: `test_per_sink_counters_report_every_sink_and_flow_min_is_the_lowest`.  Not built: per-SOURCE attribution (which
+of two sources fed a sink).
+
+**Arena larger than the window** (`TaskSpec.margin = m`).  The arena is `size + 2m` tiles on a side and the window (the planes, the mask, every action)
+is its centre `size x size`.  Layout entities may stand anywhere in the arena: `Placement.x, y` stay window coordinates and may be negative or
+beyond `size - 1` down to `-m` and up to `size + m - 1` (checked per tile in `_validate`); agent-placed entities must stand in the window.  What
+stands in the margin is in no plane and the agent cannot build there, but the game simulates it: an inserter on the window edge can take from a
+chest in the margin, a pole's wire reaches into it.  Ore, water and goal planes are window-sized.  **A multi-tile entity never sticks out of the window**: over the margin's ground the game would accept
+an anchor whose footprint leaves the window (the first version allowed all 28 such anchors of a 3 x 3 machine in an 8 x 8 window, and a step on one
+crashed in Python), so the base rows in `arena_setup` and the loop in `arena_mask_check` allow an anchor only when `x + w <= W` and `y + h <= H`, as
+`a_refresh` already did (with margin 0 those tiles were out of the map, so nothing changes by default).  Test:
+`test_a_multi_tile_entity_under_a_margin_is_never_allowed_to_stick_out_of_the_window`.  In the mod `ar.ox, ar.oy` remain the WINDOW
+origin (so the plane encoder, which already clips writes to `ctx.W x ctx.H`, the mask and every record are unchanged), the arena pitch is
+`size + 2m + gap`, and the base mask rows are asked at the window of arena 0.  Test:
+`test_an_arena_larger_than_the_window_holds_scenery_outside_it_and_the_mask_stays_exact` (including the brute-force mask).
+
+**Assisted flag.**  See 12.5: `assisted` and `prefix` in every episode dict, always present.
+
+**Wire format.**  `arena_setup` takes, only when set: `margin`, `recipes` {entity -> recipe}, `recipe_names` (the plane order), `n_sinks`, `share`
+(list of [entity, condition]), `share_every`, and answers `margin`; a layout record has an 11th element, the recipe ("" for none); `arena_collect`
+answers per arena `smelted produced stored sink drained` (6 hex digits each), then `n_sinks` counters, then, with the source `share`, `hits` and
+`samples`; Python reads `5 + n_sinks + 2` fields in that order (`ArenaVecEnv.n_counters`).  `planes.lua` gained the code `RECIPE = 112` and
+the encoder option `recipes` (name -> index); the bridge copy is regenerated by `scripts/sync_planes.py`.
+
+### Left for later (what the opt-in features above do not cover)
+
+- **The agent choosing a recipe.**  The recipe is the task's.  A task in which the agent picks one needs a recipe dimension in the action layout
+  (a variant of the assembling machine per recipe, as `underground-belt` has `input` / `output`) and its mask rows.
+- **Several ingredients, fluid recipes.**  Level 12a is one ingredient, one product; `Level12a` refuses other recipes.
+- **A window that moves** (level 11's re-centring 32 x 32 window over an arena of up to 64 x 64): `margin` gives scenery around a FIXED window;
+  there is no action that moves the window and no mask for the rest of the arena.
+- **Per-source attribution** (level 10's merge) and a reward that counts delivered energy (level F1).
+- **A time-integrated share** (the share samples every `share_every` ticks).
 
 ## 13. Measurements of the arena engine (slice A)
 

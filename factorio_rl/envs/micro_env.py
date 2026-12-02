@@ -1076,7 +1076,7 @@ from typing import Callable, NamedTuple, Protocol  # noqa: E402
 # plane codes of the wire format; the master is mod/factorio_rl_micro/scripts/planes.lua (CODE) and the
 # mod echoes its table in arena_setup, which MicroSpec-v2 compares with this one
 PLANE_CODE = {"OCC": 0, "DIR": 64, "DROP": 68, "PICK": 69, "OPEN_BELT": 70, "OPEN_PIPE": 71, "POWERED": 72, "ST": 73,
-              "FIXED": 77, "BLOCKED": 78, "FILL": 79, "ITEM": 80, "FLUID": 96, "CLEAR": 255}
+              "FIXED": 77, "BLOCKED": 78, "FILL": 79, "ITEM": 80, "FLUID": 96, "RECIPE": 112, "CLEAR": 255}
 ARENA_OPS = ("arena_setup", "arena_reset", "arena_step", "arena_sense", "arena_mark", "arena_collect", "arena_dump",
              "arena_mask_check", "arena_status")
 TICKS_PER_MINUTE = 3600
@@ -1224,15 +1224,17 @@ class Placement:
     role: str | None = None  # "sink" | "feeder" | "drain" | "source"
     agent: bool = False
     params: tuple[tuple[str, float], ...] = ()
+    recipe: str | None = None  # a crafting machine starts with this recipe (docs/MICRO.md 12.11); an agent-placed one gets TaskSpec.recipes'
 
 
 @dataclass(frozen=True)
 class RewardSpec:
-    source: str = "stored"  # "stored" | "smelted" | "produced" | "flow"
+    source: str = "stored"  # "stored" | "smelted" | "produced" | "flow" | "share" | "flow_min" (docs/MICRO.md 12.11)
     item: str | None = None
     scale: float = 0.1
     cost: tuple[tuple[str, float], ...] = ()
     cost_weight: float = 0.0
+    share: tuple[tuple[str, str], ...] = ()  # source "share": (entity name, condition), condition "working" | "fuelled"
 
 
 @dataclass(frozen=True)
@@ -1256,6 +1258,12 @@ class TaskSpec:
     fuel_count: int = 0  # at least this much fuel in every burner entity (raise it for long windows with burner inserters)
     layout_entities: tuple[str, ...] = ()  # scenery and rig entities the layout places outside the vocabulary (they set the arena gap)
     build_check: str = "manual"  # "manual": the player's build rules; "ghost_revive": collisions only, the check of the old levels 1 to 3
+    # opt-in engine features (docs/MICRO.md 12.11); the defaults reproduce the behaviour without them
+    recipes: tuple[tuple[str, str], ...] = ()  # (entity, recipe): every agent-placed entity of that name starts with that recipe
+    recipe_planes: tuple[str, ...] = ()  # recipes that get an observation plane ``recipe:<name>`` (at most 16)
+    margin: int = 0  # the arena is larger than the window by this many tiles on every side (scenery ground the agent cannot build on)
+    n_sinks: int = 0  # per-sink counters: the layout holds exactly this many ``role="sink"`` chests; episodes report ``sinks``
+    share_every: int = 10  # reward source "share": sampling interval in ticks
 
     def __post_init__(self):
         if not 4 <= self.size <= 32:
@@ -1268,8 +1276,41 @@ class TaskSpec:
             raise ValueError("build_check='ghost_revive' cannot have scheduled runs: items that drills and inserters drop on the ground "
                              "block placement under that check and nothing re-asks the anchors, so the mask would go stale; "
                              "use build_check='manual' (only the old level 3 needs ghost_revive and it has no mid-runs)")
-        if self.reward.source not in ("stored", "smelted", "produced", "flow"):
+        if self.reward.source not in ("stored", "smelted", "produced", "flow", "share", "flow_min"):
             raise ValueError(f"unknown reward source {self.reward.source!r}")
+        if (self.reward.source == "share") != bool(self.reward.share):
+            raise ValueError("RewardSpec.share is given exactly when the source is 'share'")
+        for _, cond in self.reward.share:
+            if cond not in ("working", "fuelled"):
+                raise ValueError(f"unknown share condition {cond!r}")
+        if self.share_every < 1:
+            raise ValueError("share_every must be positive")
+        if not 0 <= self.margin <= 32:
+            raise ValueError("margin must be in 0..32")
+        if not 0 <= self.n_sinks <= 64 or (self.reward.source == "flow_min" and self.n_sinks < 1):
+            raise ValueError("n_sinks must be in 0..64 and positive for the source 'flow_min'")
+        if len(self.recipe_planes) > 16:
+            raise ValueError("at most 16 recipe planes")
+        if self.recipes or self.recipe_planes:
+            known = _raw_dump()["recipe"]
+            for r in tuple(r for _, r in self.recipes) + tuple(self.recipe_planes):
+                if r not in known:
+                    raise ValueError(f"unknown recipe {r!r}")
+        for ent, rcp in self.recipes:
+            if ent not in self.vocab:
+                raise ValueError(f"recipe entity {ent!r} is not in the vocabulary")
+            # what the data dump can tell before the game does: the machine must be able to craft the category, and the recipe must be
+            # enabled at the start (the game refuses the first silently, and leaves the second unresearched)
+            raw = _raw_dump()
+            machine = raw.get("assembling-machine", {}).get(ent)
+            if machine is None:
+                raise ValueError(f"recipe entity {ent!r} is not an assembling machine in the data dump")
+            r = raw["recipe"][rcp]
+            cats = r.get("categories") or [r.get("category", "crafting")]
+            if not set(cats) & set(machine.get("crafting_categories", ())):
+                raise ValueError(f"{ent} cannot craft {rcp!r} (category {cats}, the machine makes {machine.get('crafting_categories')})")
+            if r.get("enabled", True) is False:
+                raise ValueError(f"recipe {rcp!r} is not enabled at the start of the game (it needs research)")
         vocab = self.vocab
         if len(set(vocab)) != len(vocab) or not vocab:
             raise ValueError("the vocabulary must be non-empty and without repeats")
@@ -1360,6 +1401,7 @@ class ArenaSpec:
         names += ["drop", "pick", "fixed", "blocked", "open_belt", "open_pipe", "powered", "st:working", "st:no_power",
                   "st:waiting", "st:blocked", "fill"]
         names += [f"item:{n}" for n in task.items] + [f"fluid:{n}" for n in task.fluids]
+        names += [f"recipe:{n}" for n in task.recipe_planes]
         names += [f"goal:{i}" for i in range(task.goal_planes)] + [f"inv:{n}" for n in self.types] + ["time", "run"]
         if len(task.items) > 16 or len(task.fluids) > 8 or self.n_types > 64:
             raise ValueError("at most 64 entities, 16 items and 8 fluids per task")
@@ -1383,6 +1425,8 @@ class ArenaSpec:
             c2p[PLANE_CODE["ITEM"] + i] = self._plane[f"item:{n}"]
         for i, n in enumerate(task.fluids):
             c2p[PLANE_CODE["FLUID"] + i] = self._plane[f"fluid:{n}"]
+        for i, n in enumerate(task.recipe_planes):
+            c2p[PLANE_CODE["RECIPE"] + i] = self._plane[f"recipe:{n}"]
         self.code_to_plane = c2p
         self.C_ORE = 0
         self.C_OCC = self._plane[f"occ:{self.types[0]}"]
@@ -1391,7 +1435,7 @@ class ArenaSpec:
         self.C_TIME, self.C_RUN = self._plane["time"], self._plane["run"]
         # entity-derived planes cleared when an entity is removed
         self.entity_planes = np.array([self._plane[n] for n in names if n.split(":")[0] in
-                                       ("occ", "dir", "open_belt", "open_pipe", "st", "fill", "item", "fluid")], np.int64)
+                                       ("occ", "dir", "open_belt", "open_pipe", "st", "fill", "item", "fluid", "recipe")], np.int64)
         self.dynamic_codes = ([PLANE_CODE["ST"] + i for i in range(4)] + [PLANE_CODE["FILL"], PLANE_CODE["OPEN_BELT"],
                               PLANE_CODE["OPEN_PIPE"], PLANE_CODE["POWERED"]] + [PLANE_CODE["ITEM"] + i for i in range(len(task.items))]
                               + [PLANE_CODE["FLUID"] + i for i in range(len(task.fluids))])
@@ -1505,11 +1549,26 @@ class ArenaSpec:
 
     @property
     def fingerprint(self) -> str:
-        blob = json.dumps({"task": self.task.name, "build_check": self.task.build_check, "types": self.types, "size": self.task.size, "steps": self.placement_steps,
-                           "channels": [list(c) for c in self.channels], "remove": self.remove_channel,
-                           "planes": self.plane_names, "geometry": {n: [i.w, i.h, i.dirs] for n, i in self.info.items()}},
-                          sort_keys=True)
+        d = {"task": self.task.name, "build_check": self.task.build_check, "types": self.types, "size": self.task.size, "steps": self.placement_steps,
+             "channels": [list(c) for c in self.channels], "remove": self.remove_channel,
+             "planes": self.plane_names, "geometry": {n: [i.w, i.h, i.dirs] for n, i in self.info.items()}}
+        if self._extras():  # only a task that switches an opt-in feature on: every other task keeps its fingerprint
+            d["extras"] = self._extras()
+        blob = json.dumps(d, sort_keys=True)
         return "arena-" + hashlib.sha1(blob.encode()).hexdigest()[:12]
+
+    def _extras(self) -> dict:
+        """The opt-in engine features a task switches on (empty for every task that uses none)."""
+        t, out = self.task, {}
+        if t.recipes:
+            out["recipes"] = [list(r) for r in t.recipes]
+        if t.margin:
+            out["margin"] = t.margin
+        if t.n_sinks:
+            out["n_sinks"] = t.n_sinks
+        if t.reward.source in ("share", "flow_min"):
+            out["reward"] = [t.reward.source, t.reward.item, [list(s) for s in t.reward.share], t.share_every]
+        return out
 
     def summary(self) -> str:
         return (f"ArenaSpec[{self.task.name}] arena {self.W}x{self.H}, {self.n_actions} actions ({self.n_channels} channels, "
@@ -1598,6 +1657,7 @@ class ArenaVecEnv:
         self._inv = np.zeros((N, nt), np.int64)
         self._inv0 = np.ones((N, nt), np.int64)
         self._own = np.zeros((N, H, W), bool)
+        self._prefix_n = np.zeros(N, np.int64)  # per arena: entities of the layout placed as the agent's (the reverse-curriculum prefix)
         self._prefix = np.zeros((N, H, W), bool)  # tiles of pre-placed (reverse-curriculum) entities still standing: never charged
         self._locked = np.zeros(N, bool)
         self._mask_np = np.zeros((N, spec.n_actions), bool)
@@ -1611,6 +1671,7 @@ class ArenaVecEnv:
         self._cost = np.array([dict(task.reward.cost).get(n, 0.0) for n in spec.types])
         self.last_records: np.ndarray | None = None
         self._instances: list[FactorioInstance] = []
+        self.n_counters = 5 + task.n_sinks + (2 if task.reward.source == "share" else 0)
         self._pool = ThreadPoolExecutor(max_workers=self.n_instances, thread_name_prefix="arena") if self.n_instances > 1 else None
         self._finalizer = weakref.finalize(self, _close_instances, self._instances, self._pool)
         try:
@@ -1645,6 +1706,17 @@ class ArenaVecEnv:
                    "ore_unit": task.ore_unit, "fuel_item": "coal", "fuel_count": self.fuel_count, "free_fuel": task.free_fuel,
                    "remove": task.remove, "build_check": task.build_check, "types": [], "items": list(task.items), "fluids": list(task.fluids),
                    "fluid_volume": volumes, "rig_every": cfg.rig_every}
+            if task.margin:
+                req["margin"] = task.margin
+            if task.recipes:
+                req["recipes"] = dict(task.recipes)
+            if task.recipe_planes:
+                req["recipe_names"] = list(task.recipe_planes)
+            if task.n_sinks:
+                req["n_sinks"] = task.n_sinks
+            if task.reward.source == "share":
+                req["share"] = [list(s) for s in task.reward.share]
+                req["share_every"] = task.share_every
             if cfg.lane_capacity is not None:
                 req["lane_capacity"] = cfg.lane_capacity
             req["types"] = self._types_request()
@@ -1664,6 +1736,8 @@ class ArenaVecEnv:
                     raise FactorioError(f"{t['name']}: the data dump gives {inf.dirs} directions but the game says supports_direction=false")
             if info["build_check"] != task.build_check:
                 raise FactorioError(f"the mod uses build check {info['build_check']!r}, the task asks for {task.build_check!r}")
+            if info.get("margin", 0) != task.margin:
+                raise FactorioError(f"the mod built a margin of {info.get('margin', 0)}, expected {task.margin}")
             if info["gap"] != self.gap:
                 raise FactorioError(f"the mod built a gap of {info['gap']}, expected {self.gap}")
             self.game_info.append(info)
@@ -1726,7 +1800,7 @@ class ArenaVecEnv:
         for p in placements:
             prm = dict(p.params)
             out.append([p.entity, int(p.x), int(p.y), int(p.direction), p.variant or "", p.role or "", 1 if p.agent else 0,
-                        [[n, int(c)] for n, c in p.items], float(prm.get("watts", 1e8)), int(prm.get("lanes", 2))])
+                        [[n, int(c)] for n, c in p.items], float(prm.get("watts", 1e8)), int(prm.get("lanes", 2)), p.recipe or ""])
         return out
 
     def _inst_reset(self, k: int, batch: EpisodeBatch, sl: slice) -> tuple[np.ndarray, np.ndarray]:
@@ -1798,7 +1872,8 @@ class ArenaVecEnv:
         col = inst.call("arena_collect", timeout=300.0, sense=bool(cfg.final_obs and cfg.fuse_calls))
         if cfg.final_obs and not cfg.fuse_calls:
             col["s"] = inst.call("arena_sense", timeout=300.0)["s"]
-        counters = np.array([[int(col["p"][i:i + 6], 16) for i in range(j, j + 30, 6)] for j in range(0, len(col["p"]), 30)], np.int64)
+        w = 6 * self.n_counters  # smelted, produced, stored, sink, drained, then one per sink chest, then share hits and samples
+        counters = np.array([[int(col["p"][i:i + 6], 16) for i in range(j, j + w, 6)] for j in range(0, len(col["p"]), w)], np.int64)
         if cfg.final_obs:
             self.wire_bytes["sense"] += len(col["s"])
             end = self._decode_sense(col["s"])
@@ -1824,6 +1899,16 @@ class ArenaVecEnv:
             for p in lay:
                 if p.agent and p.entity not in spec.types:
                     raise ValueError(f"a layout entity placed as the agent's ({p.entity!r}) is not in the vocabulary of {self.task.name!r}")
+        task = self.task
+        for lay in b.layout:
+            for p in lay:
+                m = 0 if p.agent else task.margin  # an agent-placed entity must stand in the window; scenery anywhere in the arena
+                if p.agent or task.margin:
+                    if any(not (-m <= tx < spec.W + m and -m <= ty < spec.H + m) for tx, ty in spec.tiles(p.entity, p.x, p.y, p.direction)):
+                        raise ValueError(f"layout entity {p.entity!r} at ({p.x}, {p.y}) lies outside "
+                                         f"{'the window' if p.agent else 'the arena (window plus margin)'} of {task.name!r}")
+            if task.n_sinks and sum(p.role == "sink" for p in lay) != task.n_sinks:
+                raise ValueError(f"{task.name!r} counts {task.n_sinks} sinks per arena, the layout has {sum(p.role == 'sink' for p in lay)}")
         if self.cfg.arena_gap_override is None:
             spec.check_layout([p for lay in b.layout for p in lay], self.gap)
         if b.blocked is not None and np.shape(b.blocked) != (N, H, W):
@@ -1861,6 +1946,7 @@ class ArenaVecEnv:
                         prefix[i, y, x] = True
         self._own[:] = own
         self._prefix[:] = prefix
+        self._prefix_n[:] = [sum(1 for p in lay if p.agent) for lay in batch.layout]
         # layout entities "placed by the agent" already left the inventory in the mod; mirror it here
         for i, lay in enumerate(batch.layout):
             for p in lay:
@@ -1973,8 +2059,14 @@ class ArenaVecEnv:
             self._apply_sense(r[2], k * self.arenas_per_instance)
         counters = np.concatenate([r[1] for r in res])  # [N, 5]: smelted, produced, stored, sink, drained
         rw = task.reward
-        value = {"stored": counters[:, 2], "smelted": counters[:, 0], "produced": counters[:, 1],
-                 "flow": counters[:, 3] * (TICKS_PER_MINUTE / task.final_ticks)}[rw.source].astype(np.float64)
+        ns = task.n_sinks
+        if rw.source == "share":  # the share of the sampled window in which every tracked entity met its condition
+            value = counters[:, 5 + ns] / np.maximum(counters[:, 6 + ns], 1)
+        elif rw.source == "flow_min":  # the lowest per-sink flow, items per minute
+            value = counters[:, 5:5 + ns].min(axis=1) * (TICKS_PER_MINUTE / task.final_ticks)
+        else:
+            value = {"stored": counters[:, 2], "smelted": counters[:, 0], "produced": counters[:, 1],
+                     "flow": counters[:, 3] * (TICKS_PER_MINUTE / task.final_ticks)}[rw.source].astype(np.float64)
         cost = rw.cost_weight * self._ep_spent
         reward = rw.scale * value / self._ideal - cost
         self._ep_return += reward
@@ -1989,8 +2081,15 @@ class ArenaVecEnv:
         info["episodes"] = [
             {"env": i, "return": ret[i], "length": self.placement_steps, "value": float(value[i]), "stored": c[i][2],
              "smelted": c[i][0], "produced": c[i][1], "drained": c[i][4], "sink": c[i][3], "flow": c[i][3] * (TICKS_PER_MINUTE / task.final_ticks),
-             "placed": placed[i], "removed": removed[i], "invalid": inv_n[i], "steps": steps[i], "spent": spent[i]}
+             "placed": placed[i], "removed": removed[i], "invalid": inv_n[i], "steps": steps[i], "spent": spent[i],
+             "assisted": bool(self._prefix_n[i] > 0), "prefix": int(self._prefix_n[i])}
             for i in range(N)]
+        if task.n_sinks:
+            for i, e in enumerate(info["episodes"]):
+                e["sinks"] = c[i][5:5 + task.n_sinks]
+        if rw.source == "share":
+            for i, e in enumerate(info["episodes"]):
+                e["share"], e["share_samples"] = float(value[i]), c[i][6 + task.n_sinks]
         self.episodes_done += N
         self._stats += (N, value.sum(), (value > 0).sum(), self._ep_placed.sum(), self._ep_removed.sum(), self._ep_invalid.sum(),
                         self._ep_steps.sum(), cost.sum())

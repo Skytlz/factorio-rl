@@ -10,7 +10,8 @@
 -- byte, the plane value is value / 255.  Codes below.  Nothing here depends on the arena code:
 --
 --   local enc = planes.new{ types = {name -> 0-based index}, items = {...}, fluids = {...},
---                           directional = {name -> true}, lane_capacity = 4, fluid_volume = {entity name -> volume} }
+--                           directional = {name -> true}, lane_capacity = 4, fluid_volume = {entity name -> volume},
+--                           recipes = {recipe name -> 0-based index} }
 --   enc:static(e, ctx, out)    occ, dir, drop, pick of one entity
 --   enc:dynamic(e, ctx, out)   status, fill, item and fluid contents, open_belt, open_pipe
 --   enc:open(e, ctx, out)      only the two open-end planes
@@ -40,6 +41,7 @@ planes.CODE = {
   FILL = 79,
   ITEM = 80,      -- + 0..15: amount of the task's item k
   FLUID = 96,     -- + 0..7: amount of the task's fluid k
+  RECIPE = 112,   -- + 0..15: tile covered by a crafting machine whose recipe is the task's recipe k (static: written at placement)
   CLEAR = 255,    -- not a plane: zero the plane whose code is in `value`, for this arena (x and y are 0)
 }
 local CODE = planes.CODE
@@ -89,6 +91,8 @@ function planes.new(cfg)
   self.directional = cfg.directional or {}   -- entities that get a direction plane (the caller knows which)
   self.lane_capacity = cfg.lane_capacity or 4
   self.fluid_volume = cfg.fluid_volume or {}
+  self.recipes = cfg.recipes or {}           -- recipe name -> index of its RECIPE plane (empty: no recipe planes)
+  self.has_recipes = next(self.recipes) ~= nil
   self.stack = {}   -- item name -> stack size, cached
   self.supply = {}  -- pole name -> supply area distance, cached
   self.geo = {}     -- entity name -> {w, h, directional}, cached
@@ -132,6 +136,15 @@ function Enc:static(e, ctx, out)
     end
   end
   local kind = e.type
+  if self.has_recipes and kind == "assembling-machine" then
+    local r = e.get_recipe()
+    local k = r and self.recipes[r.name]
+    if k then
+      for j = 0, h - 1 do
+        for i = 0, w - 1 do emit(out, ctx, CODE.RECIPE + k, x0 + i, y0 + j, 255) end
+      end
+    end
+  end
   if kind == "mining-drill" or kind == "inserter" then
     local dp = e.drop_position
     emit(out, ctx, CODE.DROP, floor(dp.x) - ctx.ox, floor(dp.y) - ctx.oy, 255)
