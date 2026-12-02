@@ -464,7 +464,7 @@ on, with `AUDITED`, no daemon move in a scope declared real, the courier busy sh
 **Q, fluid solvers.**  *Goal.*  Offshore pump, pipe run, boilers and engines sized from the demand; pumpjack to refinery and chemical plant
 clusters with the recipes' ports from `GameData`; the adjacency rule; uses H's pipe mover.  *Done means.*  Pure tests: valid plans on synthetic
 grids, no foreign fluid beside a pipe, every product port connected, pipe-to-ground reach from the prototype.  *Out of scope.*  Executing; oil
-balancing.
+balancing.  *Status (wave 2):* built on branch `wave2-slice-Q`; interface, results, the game rules that are verified from the dump and the ones that are [unverified], and the gaps (`GameData` has no fluid boxes: `FluidProtos` reads the raw dump as a temporary measure) are in `docs/SOLVER_FLUIDS.md`; the game tests are not written yet.
 
 **R, `CONNECT` solver.**  *Goal.*  From a source port (a belt end with measured flow, a chest, a machine output) and a target region of starved
 machines: the belt, pipe or pole run with splitters for branching, trunk size from the item's rate over the measured 15.0 items/s, a

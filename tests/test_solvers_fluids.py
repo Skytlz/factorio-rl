@@ -1,0 +1,637 @@
+"""Fluid solvers of the scripted executor (factorio_rl/solvers/fluids.py, docs/SOLVER_FLUIDS.md, slice Q).
+
+Pure tests on SYNTHETIC maps (grids built here from arrays, no game).  The prototypes (fluid boxes, ports, the pump rule, reaches) come from the
+real data dump in the project cache (the tests skip when it is missing); the checks of a plan use the validator ``validate_fluid_plan``, which rebuilds
+the pipe connection graph from the prototypes and shares nothing with the planners, and, where a test says so, plain geometry written in the test.
+"""
+import dataclasses
+import random
+
+import numpy as np
+import pytest
+
+from factorio_rl import paths
+from factorio_rl.gamedata.model import GameData
+from factorio_rl.solvers import Own, Terrain, WorldGrid
+from factorio_rl.solvers.fluids import (FluidEnd, FluidError, FluidParams, FluidPlan, FluidProtos, Placed, blocks_for_demand, boilers_per_pump_default,
+                                        find_machine_sites, plan_fluid_machine, plan_oil_field, plan_power, plan_pumpjacks, pump_sites, pumpjack_rate,
+                                        rot_cell, validate_fluid_plan, _port_end)
+
+pytestmark = pytest.mark.skipif(not (paths.GAMEDATA_CACHE / "data-raw-dump.json").exists(), reason="the data dump is not cached on this machine")
+
+W_, E_, N_, S_ = 3, 1, 0, 2
+
+
+@pytest.fixture(scope="module")
+def gd():
+    return GameData.load()
+
+
+@pytest.fixture(scope="module")
+def data():
+    return FluidProtos.load()
+
+
+def ok(grid, plan, data, gd, **kw):
+    errs = validate_fluid_plan(grid, plan, data, gd, **kw)
+    assert errs == [], errs
+
+
+def net(g, x, y, nid):
+    """An existing pipe of network ``nid`` on tile (x, y)."""
+    g.own[y, x] = int(Own.PIPE)
+    g.own_fluid[y, x] = nid
+
+
+def runs_of(plan):
+    return {f: [(x, y) for x, y, _ in tiles] for f, tiles in plan.info["runs"]}
+
+
+def never_touch(plan):
+    """No tile of a run of one fluid is the same as, or beside, a tile of a run of another fluid (the conservative form of the adjacency rule)."""
+    items = [(f, t) for f, tiles in runs_of(plan).items() for t in tiles]
+    for i, (f, a) in enumerate(items):
+        for g, b in items[i + 1:]:
+            if f != g:
+                assert abs(a[0] - b[0]) + abs(a[1] - b[1]) > 1, f"{f} at {a} touches {g} at {b}"
+
+
+def sea(w, h, side, depth=8):
+    g = WorldGrid.empty(w, h)
+    sl = {"W": (slice(None), slice(0, depth)), "E": (slice(None), slice(w - depth, w)), "N": (slice(0, depth), slice(None)), "S": (slice(h - depth, h), slice(None))}[side]
+    g.terrain[sl] = int(Terrain.WATER)
+    return g
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ prototypes
+def test_sizes_and_ports_come_from_the_dump(data):
+    assert [data.size(e) for e in ("boiler", "steam-engine", "oil-refinery", "chemical-plant", "pumpjack", "offshore-pump", "pipe", "pipe-to-ground")] == \
+        [(3, 2), (3, 5), (5, 5), (3, 3), (3, 3), (1, 1), (1, 1), (1, 1)]
+    adv = {p.box: p.fluid for p in data.ports("oil-refinery", 0, "advanced-oil-processing")}
+    assert adv == {0: "water", 1: "crude-oil", 2: "heavy-oil", 3: "light-oil", 4: "petroleum-gas"}
+    basic = {p.box: p.fluid for p in data.ports("oil-refinery", 0, "basic-oil-processing")}
+    assert basic == {0: None, 1: "crude-oil", 2: None, 3: None, 4: "petroleum-gas"}      # fluidbox_index 2 and 3 of the recipe
+    plastic = {p.box: p.fluid for p in data.ports("chemical-plant", 0, "plastic-bar")}
+    assert plastic[0] == "petroleum-gas" and plastic[1] is None and plastic[2] is None and plastic[3] is None
+    with pytest.raises(FluidError):
+        data.ports("chemical-plant", 0, "basic-oil-processing")     # the wrong machine for the recipe
+
+
+def test_ports_rotate_with_the_entity(data):
+    for ent, rec in (("oil-refinery", "advanced-oil-processing"), ("chemical-plant", "sulfur"), ("boiler", None), ("steam-engine", None)):
+        w, h = data.size(ent)
+        base = data.ports(ent, 0, rec)
+        for d in range(4):
+            rw, rh = (h, w) if d % 2 else (w, h)
+            for p0, p in zip(base, data.ports(ent, d, rec)):
+                assert p.side == (p0.side + d) % 4 and p.fluid == p0.fluid
+                assert p.cell == rot_cell(*p0.cell, w, h, d) and 0 <= p.cell[0] < rw and 0 <= p.cell[1] < rh
+    # the pumpjack lists its port cell per direction itself: it must agree with a rotation of the north one
+    for d in range(4):
+        assert data.ports("pumpjack", d)[0].cell == rot_cell(*data.ports("pumpjack", 0)[0].cell, 3, 3, d)
+
+
+def test_pump_rule_is_read_from_the_prototype(data):
+    r1, r2 = data.pump_rules("offshore-pump")
+    assert data.rule_offsets(r1, 0) == [(0, 0)]
+    assert sorted(data.rule_offsets(r2, 0)) == sorted([(-1, -2), (0, -2), (1, -2), (-1, -1), (0, -1), (1, -1)])   # water two deep and three wide ahead
+    assert sorted(data.rule_offsets(r2, 3)) == sorted([(-2, -1), (-2, 0), (-2, 1), (-1, -1), (-1, 0), (-1, 1)])   # facing west
+
+
+def test_boilers_per_pump_default_is_derived(gd, data):
+    assert boilers_per_pump_default(data, gd, "offshore-pump", "boiler") == 20      # 1200 / s over 60 steam / s
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ the pump
+def test_pump_sites_on_a_straight_shore_are_exactly_the_shore(data):
+    g = WorldGrid.empty(40, 30)
+    g.terrain[:, :12] = int(Terrain.WATER)
+    assert set(pump_sites(g, data, "offshore-pump")) == {(12, y, W_) for y in range(1, 29)}      # water at x 10 and 11, three rows wide
+
+
+def test_no_pump_site_for_a_one_tile_stream_or_no_water(gd, data):
+    g = WorldGrid.empty(40, 30)
+    g.terrain[:, 10] = int(Terrain.WATER)
+    assert pump_sites(g, data, "offshore-pump") == []
+    with pytest.raises(FluidError) as e:
+        plan_power(g, data, gd, engines=2)
+    assert e.value.code == "no_pump_site"
+    with pytest.raises(FluidError) as e:
+        plan_power(WorldGrid.empty(40, 30), data, gd, engines=2)
+    assert e.value.code == "no_pump_site"
+
+
+def test_pump_needs_land_under_it_and_a_free_tile(data):
+    g = WorldGrid.empty(30, 20)
+    g.terrain[:, :10] = int(Terrain.WATER)
+    g.terrain[5, 10] = int(Terrain.TREE)
+    g.own[8, 10] = int(Own.OTHER)
+    s = set(pump_sites(g, data, "offshore-pump"))
+    assert (10, 4, W_) in s and (10, 6, W_) in s and (10, 5, W_) not in s and (10, 8, W_) not in s      # a tree and an own entity take their tiles
+    assert all(g.terrain[y, x] == int(Terrain.FREE) and g.own[y, x] == 0 for x, y, _ in s)
+    # a pond of two columns: pumps on both of its long sides, facing in
+    p = WorldGrid.empty(30, 20)
+    p.terrain[3:17, 14:16] = int(Terrain.WATER)
+    ps = set(pump_sites(p, data, "offshore-pump"))
+    assert (13, 8, E_) in ps and (16, 8, W_) in ps and (13, 8, W_) not in ps
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ power block
+def test_power_sizes_the_block_from_the_dump(gd, data):
+    g = sea(70, 50, "W")
+    p = plan_power(g, data, gd, demand_w=4.0e6, near=(35, 25))
+    ent = [q.entity for q in p.placements]
+    assert ent.count("steam-engine") == 5 and ent.count("boiler") == 3 and ent.count("offshore-pump") == 1      # 4 MW / 0.9 MW; 2 engines a boiler
+    assert p.info["engines_per_boiler"] == int(gd.machines["boiler"].energy_w // gd.machines["steam-engine"].energy_w) == 2
+    assert p.info["power_w"] >= 4.0e6
+    assert p.bill["burner-inserter"] == 3 and p.bill["wooden-chest"] == 3 and p.bill["offshore-pump"] == 1
+    ok(g, p, data, gd)
+    one = plan_power(g, data, gd, demand_w=1.8e6, near=(35, 25))
+    assert one.info["boilers"] == 1 and one.info["engines"] == 2
+    tiny = plan_power(g, data, gd, demand_w=1.0, near=(35, 25))
+    assert tiny.info["boilers"] == 1 and tiny.info["engines"] == 1
+
+
+@pytest.mark.parametrize("side,facing", [("W", W_), ("E", E_), ("N", N_), ("S", S_)])
+def test_power_block_on_every_shore_is_valid_and_geometrically_connected(gd, data, side, facing):
+    g = sea(70, 50, side)
+    p = plan_power(g, data, gd, engines=6, near=(35, 25))
+    ok(g, p, data, gd)
+    pump = next(q for q in p.placements if q.entity == "offshore-pump")
+    assert pump.direction == facing                                 # water ahead
+    # plain geometry: the tile in front of every boiler's steam port is the end tile of an engine that faces it
+    engines = [q for q in p.placements if q.entity == "steam-engine"]
+    for b in (q for q in p.placements if q.entity == "boiler"):
+        steam = next(pt for pt in data.ports("boiler", b.direction) if pt.group == "output")
+        front = (b.x + steam.cell[0] + [(0, -1), (1, 0), (0, 1), (-1, 0)][steam.side][0], b.y + steam.cell[1] + [(0, -1), (1, 0), (0, 1), (-1, 0)][steam.side][1])
+        hit = [e for e in engines if front in data.tiles("steam-engine", e.direction, e.x, e.y)]
+        assert hit, f"no engine in front of the boiler at {(b.x, b.y)}"
+    never_touch(p)
+
+
+def test_power_block_clears_trees_and_avoids_everything_else(gd, data):
+    for seed in range(8):
+        rng = np.random.RandomState(seed)
+        g = sea(64, 48, "W", depth=int(rng.randint(5, 9)))
+        land = g.terrain == int(Terrain.FREE)
+        for kind, frac in ((Terrain.TREE, 0.10), (Terrain.ROCK, 0.02), (Terrain.ORE, 0.05), (Terrain.FOREIGN, 0.03)):
+            m = land & (rng.rand(*land.shape) < frac)
+            if kind in (Terrain.ORE, Terrain.FOREIGN):
+                m[:, :44] = False                      # ore and foreign structures only in the east part: the block can always find room in the west
+            g.terrain[m] = int(kind)
+        g.names = ("tree-01", "big-rock")
+        g.proto[g.terrain == int(Terrain.TREE)] = 0
+        g.proto[g.terrain == int(Terrain.ROCK)] = 1
+        g.entity_id[(g.terrain == int(Terrain.TREE)) | (g.terrain == int(Terrain.ROCK))] = np.arange(1, int(((g.terrain == int(Terrain.TREE)) | (g.terrain == int(Terrain.ROCK))).sum()) + 1)
+        p = plan_power(g, data, gd, engines=int(rng.randint(1, 9)), near=(40, 24))
+        ok(g, p, data, gd)
+        never_touch(p)
+        # the plan never stands on ore, foreign ground or water
+        for q in p.placements:
+            for (x, y) in data.tiles(q.entity, q.direction, q.x, q.y):
+                assert g.terrain[y, x] in (int(Terrain.FREE), int(Terrain.TREE), int(Terrain.ROCK))
+
+
+def test_a_block_longer_than_one_pump_can_be_assumed_to_feed_is_refused(gd, data):
+    g = sea(70, 50, "W")
+    with pytest.raises(FluidError) as e:
+        plan_power(g, data, gd, engines=2 * 21, near=(35, 25))                    # 21 boilers: more than the derived 20
+    assert e.value.code == "capacity"
+    prm = FluidParams(boilers_per_pump=3)
+    with pytest.raises(FluidError) as e:
+        plan_power(g, data, gd, engines=7, near=(35, 25), params=prm)            # 4 boilers
+    assert e.value.code == "capacity"
+    p = plan_power(g, data, gd, engines=6, near=(35, 25), params=prm)            # 3 boilers: allowed
+    ok(g, p, data, gd, boilers_per_pump=3)
+    assert validate_fluid_plan(g, p, data, gd, boilers_per_pump=2)               # the validator holds the plan to the limit it is given
+    assert blocks_for_demand(data, gd, 2 * 21 * 0.9e6) == [40, 2]
+    assert blocks_for_demand(data, gd, 3 * 1.8e6, prm) == [6]
+    assert blocks_for_demand(data, gd, 7 * 0.9e6, prm) == [6, 1]
+
+
+def test_a_boiler_needs_a_fuel_feed_that_one_inserter_can_keep_up_with(gd, data):
+    g = sea(70, 50, "W")
+    with pytest.raises(FluidError) as e:
+        plan_power(g, data, gd, engines=2, near=(35, 25), params=FluidParams(fuel="wood"))     # 0.9 wood/s against 0.79 items/s of a burner inserter
+    assert e.value.code == "capacity"
+    p = plan_power(g, data, gd, engines=2, near=(35, 25), params=FluidParams(fuel="solid-fuel"))
+    ok(g, p, data, gd)
+    bare = plan_power(g, data, gd, engines=2, near=(35, 25), params=FluidParams(fuel=None))
+    assert "burner-inserter" not in bare.bill and "wooden-chest" not in bare.bill
+    # the validator checks the fuel feed: take the inserter away
+    broken = dataclasses.replace(p, placements=tuple(q for q in p.placements if q.entity != "burner-inserter"),
+                                 bill={k: v for k, v in p.bill.items() if k != "burner-inserter"})
+    assert any("no inserter" in m for m in validate_fluid_plan(g, broken, data, gd))
+
+
+def test_max_run_tiles_is_an_explicit_designed_parameter(gd, data):
+    g = sea(70, 50, "W")
+    far = plan_power(g, data, gd, engines=2, near=(60, 25), params=FluidParams(pump_candidates=1, block_candidates=1))
+    # no limit by default: the run may be as long as it likes
+    assert far.info["run_tiles"] >= 1
+    # the block is wanted far from the shore and one pump candidate only: a limit below the run refuses, a limit at it accepts
+    n = far.info["run_tiles"]
+    if n > 1:
+        with pytest.raises(FluidError) as e:
+            plan_power(g, data, gd, engines=2, near=(60, 25), params=FluidParams(pump_candidates=1, block_candidates=1, max_run_tiles=n - 1))
+        assert e.value.code in ("capacity", "no_site", "no_path")
+    plan_power(g, data, gd, engines=2, near=(60, 25), params=FluidParams(pump_candidates=1, block_candidates=1, max_run_tiles=n))
+
+
+def test_power_stock_limits_are_honoured(gd, data):
+    g = sea(70, 50, "W")
+    with pytest.raises(FluidError) as e:
+        plan_power(g, data, gd, engines=4, near=(35, 25), stock={"boiler": 1})
+    assert e.value.code == "stock" and e.value.needs.get("boiler") == 2
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ machines and ports
+def advanced_world():
+    g = WorldGrid.empty(50, 40)
+    ends = {"water": ((2, 28), W_, 5), "crude-oil": ((2, 32), W_, 6), "heavy-oil": ((20, 2), N_, 7), "light-oil": ((27, 2), N_, 8), "petroleum-gas": ((35, 2), N_, 9)}
+    ids, fe = {}, {}
+    for f, ((x, y), toward, nid) in ends.items():
+        net(g, x, y, nid)
+        ids[f] = nid
+        dx, dy = [(0, -1), (1, 0), (0, 1), (-1, 0)][toward]
+        fe[f] = FluidEnd((x - dx, y - dy), toward)
+    return g, fe, ids
+
+
+def test_refinery_routes_all_five_ports_and_no_two_fluids_touch(gd, data):
+    g, fe, ids = advanced_world()
+    plan = plan_fluid_machine(g, data, gd, "oil-refinery", "advanced-oil-processing", (25, 20, 0), feeds={k: fe[k] for k in ("water", "crude-oil")},
+                              sinks={k: fe[k] for k in ("heavy-oil", "light-oil", "petroleum-gas")}, fluid_ids=ids)
+    ok(g, plan, data, gd, fluid_ids=ids)
+    never_touch(plan)
+    assert set(runs_of(plan)) == set(ids)
+    assert plan.bill["oil-refinery"] == 1 and plan.bill["pipe"] >= 5
+    # every port's stub is the first tile of the run of its fluid
+    for fluid, group, stub in plan.info["fluid_ports"]:
+        assert runs_of(plan)[fluid][0] == stub
+    assert plan.info["unused_ports"] == []
+
+
+def test_basic_processing_bans_the_unused_ports_and_the_check_catches_a_pipe_there(gd, data):
+    g = WorldGrid.empty(50, 40)
+    net(g, 2, 30, 6)
+    net(g, 40, 2, 9)
+    ids = {"crude-oil": 6, "petroleum-gas": 9}
+    plan = plan_fluid_machine(g, data, gd, "oil-refinery", "basic-oil-processing", (25, 20, 0), feeds={"crude-oil": FluidEnd((3, 30), W_)},
+                              sinks={"petroleum-gas": FluidEnd((40, 3), N_)}, fluid_ids=ids)
+    ok(g, plan, data, gd, fluid_ids=ids)
+    pipes = {(q.x, q.y) for q in plan.placements if q.entity != "oil-refinery"}
+    assert len(plan.info["unused_ports"]) == 3 and not (pipes & set(plan.info["unused_ports"]))
+    bad = dataclasses.replace(plan, placements=plan.placements + (Placed("pipe", *plan.info["unused_ports"][0]),), bill={**plan.bill, "pipe": plan.bill["pipe"] + 1})
+    assert any("does not use" in m for m in validate_fluid_plan(g, bad, data, gd, fluid_ids=ids))
+
+
+def test_missing_ends_are_refused_because_the_machine_would_block(gd, data):
+    g, fe, ids = advanced_world()
+    base = dict(feeds={k: fe[k] for k in ("water", "crude-oil")}, sinks={k: fe[k] for k in ("heavy-oil", "light-oil", "petroleum-gas")}, fluid_ids=ids)
+    plan_fluid_machine(g, data, gd, "oil-refinery", "advanced-oil-processing", (25, 20, 0), **base)
+    for kind, fl in (("feeds", "water"), ("sinks", "light-oil")):
+        b = {k: dict(v) if isinstance(v, dict) and k in ("feeds", "sinks") else v for k, v in base.items()}
+        b[kind].pop(fl)
+        with pytest.raises(FluidError) as e:
+            plan_fluid_machine(g, data, gd, "oil-refinery", "advanced-oil-processing", (25, 20, 0), **b)
+        assert e.value.code == "missing_endpoint" and fl in e.value.reason
+
+
+def test_a_sink_with_nothing_behind_it_is_caught_by_the_validator(gd, data):
+    g, fe, ids = advanced_world()
+    g.own[2, 35] = 0
+    g.own_fluid[2, 35] = 0       # the petroleum-gas network is gone: the run ends beside nothing
+    with pytest.raises(FluidError) as e:
+        plan_fluid_machine(g, data, gd, "oil-refinery", "advanced-oil-processing", (25, 20, 0), feeds={k: fe[k] for k in ("water", "crude-oil")},
+                           sinks={k: fe[k] for k in ("heavy-oil", "light-oil", "petroleum-gas")}, fluid_ids=ids)
+    assert e.value.code == "invalid" and "no consumer" in e.value.reason
+
+
+def test_an_existing_foreign_pipe_beside_a_port_stub_is_refused_and_one_further_away_is_avoided(gd, data):
+    g, fe, ids = advanced_world()
+    args = dict(feeds={k: fe[k] for k in ("water", "crude-oil")}, sinks={k: fe[k] for k in ("heavy-oil", "light-oil", "petroleum-gas")}, fluid_ids=ids)
+    heavy_stub = _port_end(Placed("oil-refinery", 25, 20, 0, "advanced-oil-processing"), data.ports("oil-refinery", 0, "advanced-oil-processing")[2]).tile
+    g1 = g.copy()
+    net(g1, heavy_stub[0] - 1, heavy_stub[1], 99)
+    with pytest.raises(FluidError) as e:
+        plan_fluid_machine(g1, data, gd, "oil-refinery", "advanced-oil-processing", (25, 20, 0), **args)
+    assert e.value.code == "blocked_endpoint"
+    g2 = g.copy()
+    net(g2, 22, 12, 99)               # a foreign network two tiles from the stub row
+    net(g2, 22, 13, 99)
+    plan = plan_fluid_machine(g2, data, gd, "oil-refinery", "advanced-oil-processing", (25, 20, 0), **args)
+    ok(g2, plan, data, gd, fluid_ids=ids)
+    for q in plan.placements:
+        assert abs(q.x - 22) + abs(q.y - 12) > 1 and abs(q.x - 22) + abs(q.y - 13) > 1 or q.entity == "oil-refinery"
+
+
+def test_two_ports_whose_stubs_are_adjacent_but_carry_different_fluids_are_refused(gd, data, monkeypatch):
+    g, fe, ids = advanced_world()
+    # a refinery rotated so that two ports open onto neighbouring tiles cannot exist in the dump; build the case by moving the end tiles instead:
+    # the same fluid may share the neighbourhood, two fluids may not.  Put the water end beside the crude end.
+    fe2 = dict(fe)
+    fe2["crude-oil"] = FluidEnd((fe["water"].tile[0], fe["water"].tile[1] + 1), W_)
+    g2 = g.copy()
+    g2.own[fe["crude-oil"].tile[1], 2] = 0
+    net(g2, 2, 29, 6)
+    g2.own_fluid[28, 2] = 5
+    with pytest.raises(FluidError) as e:
+        plan_fluid_machine(g2, data, gd, "oil-refinery", "advanced-oil-processing", (25, 20, 0), feeds={"water": fe2["water"], "crude-oil": fe2["crude-oil"]},
+                           sinks={k: fe[k] for k in ("heavy-oil", "light-oil", "petroleum-gas")}, fluid_ids=ids)
+    assert e.value.code in ("blocked_endpoint", "invalid", "no_path", "conflict")
+
+
+def river_world(width, gap_row=None):
+    g = WorldGrid.empty(60, 30)
+    g.terrain[:, 20:20 + width] = int(Terrain.WATER)
+    if gap_row is not None:
+        g.terrain[gap_row, 20:20 + width] = int(Terrain.FREE)
+    net(g, 4, 15, 6)
+    net(g, 55, 2, 9)
+    return g, {"crude-oil": FluidEnd((5, 15), W_)}, {"petroleum-gas": FluidEnd((55, 3), N_)}, {"crude-oil": 6, "petroleum-gas": 9}
+
+
+def test_a_river_on_the_straight_line_is_crossed_by_an_underground_pair_within_the_prototype_reach(gd, data):
+    reach = data.reach("pipe-to-ground")
+    assert reach == 10                                           # displacement between the two ends, a gap of 9 tiles
+    for width in (3, reach - 1):                                  # 9 tiles of water: the ends stand 10 apart
+        g, feeds, sinks, ids = river_world(width)
+        plan = plan_fluid_machine(g, data, gd, "oil-refinery", "basic-oil-processing", (40, 10, 0), feeds=feeds, sinks=sinks, fluid_ids=ids)
+        ok(g, plan, data, gd, fluid_ids=ids)
+        crude = runs_of(plan)["crude-oil"]
+        hops = [(x, y, r) for x, y, r in dict(plan.info["runs"])["crude-oil"] if r]
+        assert len(hops) == 2 and plan.bill["pipe-to-ground"] == 2
+        (x0, _, r0), (x1, _, r1) = hops
+        assert (r0, r1) == ("input", "output") and abs(x1 - x0) <= reach
+        assert not any(g.terrain[y, x] == int(Terrain.WATER) for x, y in crude)
+    # ten tiles of water: the ends would stand 11 apart, no route; also none without pipe-to-ground in stock
+    g, feeds, sinks, ids = river_world(reach)
+    with pytest.raises(FluidError) as e:
+        plan_fluid_machine(g, data, gd, "oil-refinery", "basic-oil-processing", (40, 10, 0), feeds=feeds, sinks=sinks, fluid_ids=ids)
+    assert e.value.code == "no_path"
+    g, feeds, sinks, ids = river_world(5)
+    with pytest.raises(FluidError) as e:
+        plan_fluid_machine(g, data, gd, "oil-refinery", "basic-oil-processing", (40, 10, 0), feeds=feeds, sinks=sinks, fluid_ids=ids, stock={"pipe-to-ground": 0})
+    assert e.value.code in ("stock", "no_path")
+
+
+def test_a_river_too_wide_to_hop_is_detoured_through_a_gap(gd, data):
+    reach = data.reach("pipe-to-ground")
+    g, feeds, sinks, ids = river_world(reach, gap_row=13)
+    plan = plan_fluid_machine(g, data, gd, "oil-refinery", "basic-oil-processing", (40, 10, 0), feeds=feeds, sinks=sinks, fluid_ids=ids)
+    ok(g, plan, data, gd, fluid_ids=ids)
+    crude = runs_of(plan)["crude-oil"]
+    assert all(r is None for _, _, r in dict(plan.info["runs"])["crude-oil"]) and plan.bill.get("pipe-to-ground", 0) == 0
+    assert any(x == 25 and y == 13 for x, y in crude)             # through the gap, the only way
+
+
+def test_stock_of_pipe_limits_a_long_run(gd, data):
+    g, feeds, sinks, ids = river_world(3)
+    with pytest.raises(FluidError) as e:
+        plan_fluid_machine(g, data, gd, "oil-refinery", "basic-oil-processing", (40, 10, 0), feeds=feeds, sinks=sinks, fluid_ids=ids, stock={"pipe": 3})
+    assert e.value.code in ("stock", "no_path")
+
+
+@pytest.mark.parametrize("d", [0, 1, 2, 3])
+def test_chemical_plant_in_every_direction(gd, data, d):
+    g = WorldGrid.empty(50, 40)
+    net(g, 3, 20, 5)
+    net(g, 3, 24, 9)
+    ids = {"water": 5, "petroleum-gas": 9}
+    sites = find_machine_sites(g, data, gd, "chemical-plant", "sulfur", (25, 20))
+    assert sites and all(len(set(s)) for s in sites)
+    plan = plan_fluid_machine(g, data, gd, "chemical-plant", "sulfur", (25, 18, d), feeds={"water": FluidEnd((4, 20), W_), "petroleum-gas": FluidEnd((4, 24), W_)}, fluid_ids=ids)
+    ok(g, plan, data, gd, fluid_ids=ids)
+    never_touch(plan)
+    assert plan.info["solid_products"] == ["sulfur"] and plan.info["solid_ingredients"] == []
+    assert len(plan.info["unused_ports"]) == 2
+
+
+def test_runs_of_two_fluids_that_would_run_side_by_side_keep_a_tile_apart(gd, data):
+    """Both inputs of a chemical plant open on the same side, two tiles apart, and both networks lie to the west: the straight runs would be
+    neighbours.  The plan must keep the fluids apart (by going round or under), and the check must see no touching."""
+    g = WorldGrid.empty(50, 40)
+    net(g, 2, 17, 5)
+    net(g, 2, 19, 9)
+    ids = {"water": 5, "petroleum-gas": 9}
+    plan = plan_fluid_machine(g, data, gd, "chemical-plant", "sulfur", (25, 18, 0), feeds={"water": FluidEnd((3, 17), W_), "petroleum-gas": FluidEnd((3, 19), W_)}, fluid_ids=ids)
+    ok(g, plan, data, gd, fluid_ids=ids)
+    never_touch(plan)
+    r = runs_of(plan)
+    assert min(abs(a[0] - b[0]) + abs(a[1] - b[1]) for a in r["water"] for b in r["petroleum-gas"]) >= 2
+    assert (3, 17) in r["water"] and (3, 19) in r["petroleum-gas"]
+
+
+def test_chemical_plant_lists_its_solid_ingredient_for_the_cell_solver(gd, data):
+    g = WorldGrid.empty(40, 30)
+    net(g, 3, 20, 9)
+    plan = plan_fluid_machine(g, data, gd, "chemical-plant", "plastic-bar", (20, 10, 0), feeds={"petroleum-gas": FluidEnd((4, 20), W_)}, fluid_ids={"petroleum-gas": 9})
+    ok(g, plan, data, gd, fluid_ids={"petroleum-gas": 9})
+    assert plan.info["solid_ingredients"] == ["coal"] and plan.info["solid_products"] == ["plastic-bar"]
+
+
+def test_find_machine_sites_need_the_port_tiles_free(gd, data):
+    g = WorldGrid.empty(30, 30)
+    s = find_machine_sites(g, data, gd, "oil-refinery", "basic-oil-processing", (15, 15))
+    assert s
+    x, y, d = s[0]
+    for pt in (q for q in data.ports("oil-refinery", d, "basic-oil-processing") if q.fluid):
+        tx, ty = x + pt.cell[0] + [(0, -1), (1, 0), (0, 1), (-1, 0)][pt.side][0], y + pt.cell[1] + [(0, -1), (1, 0), (0, 1), (-1, 0)][pt.side][1]
+        assert 0 <= tx < 30 and 0 <= ty < 30
+    f = WorldGrid.empty(30, 30)
+    f.terrain[:] = int(Terrain.FOREIGN)
+    assert find_machine_sites(f, data, gd, "oil-refinery", "basic-oil-processing", (15, 15)) == []
+
+
+def test_a_machine_on_water_or_ore_or_an_uncleared_obstacle_does_not_fit(gd, data):
+    g = WorldGrid.empty(50, 40)
+    net(g, 2, 30, 6)
+    net(g, 40, 2, 9)
+    kw = dict(feeds={"crude-oil": FluidEnd((3, 30), W_)}, sinks={"petroleum-gas": FluidEnd((40, 3), N_)}, fluid_ids={"crude-oil": 6, "petroleum-gas": 9})
+    for terr in (Terrain.WATER, Terrain.ORE, Terrain.FOREIGN, Terrain.CLIFF):
+        g2 = g.copy()
+        g2.terrain[22, 27] = int(terr)
+        with pytest.raises(FluidError) as e:
+            plan_fluid_machine(g2, data, gd, "oil-refinery", "basic-oil-processing", (25, 20, 0), **kw)
+        assert e.value.code == "blocked"
+    g3 = g.copy()
+    g3.terrain[22, 27] = int(Terrain.TREE)
+    g3.names, g3.proto[22, 27], g3.entity_id[22, 27] = ("tree-01",), 0, 1
+    plan = plan_fluid_machine(g3, data, gd, "oil-refinery", "basic-oil-processing", (25, 20, 0), **kw)       # a tree is cleared, and says so
+    assert len(plan.clearings) >= 1 and plan.builder_seconds > 0
+    ok(g3, plan, data, gd, fluid_ids=kw["fluid_ids"])
+    with pytest.raises(FluidError):
+        plan_fluid_machine(g3, data, gd, "oil-refinery", "basic-oil-processing", (25, 20, 0), params=FluidParams(allow_clearing=False), **kw)
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ pumpjacks and the oil field
+def oil_world():
+    g = WorldGrid.empty(60, 40)
+    wells = [(50, 8), (52, 20), (47, 33)]
+    for x, y in wells:
+        g.terrain[y, x] = int(Terrain.ORE)
+    net(g, 10, 30, 6)
+    return g, wells
+
+
+def test_pumpjacks_stand_on_wells_and_run_to_the_network(gd, data):
+    g, wells = oil_world()
+    assert pumpjack_rate(gd, "pumpjack") == 10.0 and pumpjack_rate(gd, "pumpjack", 0.5) == 5.0
+    plan = plan_pumpjacks(g, data, gd, wells, FluidEnd((11, 30), W_), count=3, fluid_ids={"crude-oil": 6})
+    ok(g, plan, data, gd, wells=wells, fluid_ids={"crude-oil": 6})
+    pj = [q for q in plan.placements if q.entity == "pumpjack"]
+    assert len(pj) == 3 and {(q.x + 1, q.y + 1) for q in pj} == set(wells)      # each centred on its well
+    assert plan.info["rate_per_s"] == 30.0 and plan.bill["pumpjack"] == 3
+    # moving a pumpjack off its well is caught
+    shifted = dataclasses.replace(plan, placements=tuple(dataclasses.replace(q, x=q.x + 1) if q is pj[0] else q for q in plan.placements))
+    assert any("not centred on a well" in m or "overlaps" in m or "stands on" in m for m in validate_fluid_plan(g, shifted, data, gd, wells=wells, fluid_ids={"crude-oil": 6}))
+    # sized by rate: 25 crude/s needs three of the 10/s pumpjacks
+    p25 = plan_pumpjacks(g, data, gd, wells, FluidEnd((11, 30), W_), crude_per_s=25.0, fluid_ids={"crude-oil": 6})
+    assert p25.info["pumpjacks"] == 3
+    p5 = plan_pumpjacks(g, data, gd, wells, FluidEnd((11, 30), W_), crude_per_s=5.0, fluid_ids={"crude-oil": 6})
+    assert p5.info["pumpjacks"] == 1
+    short = plan_pumpjacks(g, data, gd, wells[:1], FluidEnd((11, 30), W_), crude_per_s=25.0, fluid_ids={"crude-oil": 6})
+    assert any("less than" in w for w in short.warnings)
+
+
+def test_a_well_with_no_room_for_a_pumpjack_is_refused(gd, data):
+    g, wells = oil_world()
+    g.terrain[6:11, 48:53] = int(Terrain.WATER)
+    g.terrain[8, 50] = int(Terrain.ORE)
+    with pytest.raises(FluidError) as e:
+        plan_pumpjacks(g, data, gd, wells[:1], FluidEnd((11, 30), W_), count=1, fluid_ids={"crude-oil": 6})
+    assert e.value.code == "no_site"
+
+
+def test_oil_field_refinery_with_pumpjacks_is_valid_in_a_cluttered_map(gd, data):
+    for seed in range(6):
+        rng = np.random.RandomState(seed)
+        g, wells = oil_world()
+        free = g.terrain == int(Terrain.FREE)
+        g.terrain[free & (rng.rand(*free.shape) < 0.08)] = int(Terrain.TREE)
+        g.names = ("tree-01",)
+        tr = g.terrain == int(Terrain.TREE)
+        g.proto[tr] = 0
+        g.entity_id[tr] = np.arange(1, int(tr.sum()) + 1)
+        g.terrain[20, 30:34] = int(Terrain.WATER)
+        for x, y in wells:
+            g.terrain[y - 1:y + 2, x - 1:x + 2] = int(Terrain.FREE)
+            g.terrain[y, x] = int(Terrain.ORE)
+            g.proto[y - 1:y + 2, x - 1:x + 2] = -1
+            g.entity_id[y - 1:y + 2, x - 1:x + 2] = 0
+        net(g, 5, 5, 9)
+        ids = {"crude-oil": 6, "petroleum-gas": 9}
+        plan = plan_oil_field(g, data, gd, wells, "oil-refinery", "basic-oil-processing", None, sinks={"petroleum-gas": FluidEnd((6, 5), W_)},
+                              near=(30, 20), count=2, fluid_ids=ids)
+        ok(g, plan, data, gd, wells=plan.info["wells"], fluid_ids=ids)
+        never_touch(plan)
+        assert plan.info["pumpjacks"] == 2 and plan.info["crude_supply_per_s"] == 20.0 == plan.info["crude_need_per_s"]
+        assert plan.bill["oil-refinery"] == 1 and plan.kind == "oil-field"
+
+
+def test_oil_field_advanced_processing_needs_its_water(gd, data):
+    g, wells = oil_world()
+    ids = {"crude-oil": 6, "petroleum-gas": 9, "heavy-oil": 10, "light-oil": 11, "water": 12}
+    for (x, y), n in zip(((5, 5), (8, 5), (11, 5), (5, 38)), (9, 10, 11, 12)):
+        net(g, x, y, n)
+    sinks = {"petroleum-gas": FluidEnd((5, 6), N_), "heavy-oil": FluidEnd((8, 6), N_), "light-oil": FluidEnd((11, 6), N_)}
+    with pytest.raises(FluidError) as e:
+        plan_oil_field(g, data, gd, wells, "oil-refinery", "advanced-oil-processing", None, sinks=sinks, near=(30, 20), count=2, fluid_ids=ids)
+    assert e.value.code == "missing_endpoint"
+    plan = plan_oil_field(g, data, gd, wells, "oil-refinery", "advanced-oil-processing", None, feeds={"water": FluidEnd((5, 37), N_)}, sinks=sinks, near=(30, 20), count=2,
+                          fluid_ids=ids)
+    ok(g, plan, data, gd, wells=plan.info["wells"], fluid_ids=ids)
+    never_touch(plan)
+    assert set(runs_of(plan)) == {"crude-oil", "petroleum-gas", "heavy-oil", "light-oil", "water"}
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ the validator itself
+def test_validator_rejects_hand_made_faults(gd, data):
+    g = sea(70, 50, "W")
+    p = plan_power(g, data, gd, engines=4, near=(35, 25))
+    ok(g, p, data, gd)
+    # an engine missing: a boiler's steam has no consumer
+    engines = [q for q in p.placements if q.entity == "steam-engine"]
+    one_less = dataclasses.replace(p, placements=tuple(q for q in p.placements if q is not engines[0]), bill={**p.bill, "steam-engine": p.bill["steam-engine"] - 1})
+    assert validate_fluid_plan(g, one_less, data, gd)
+    # an engine pushed one tile sideways: it is fed by nothing
+    moved = dataclasses.replace(p, placements=tuple(dataclasses.replace(q, x=q.x + 1, y=q.y + (1 if q.entity == "steam-engine" else 0)) if q is engines[0] else q for q in p.placements))
+    assert any("no source of steam" in m or "overlaps" in m or "stands on" in m for m in validate_fluid_plan(g, moved, data, gd))
+    # the pump turned round: the pump rule fails
+    pump = next(q for q in p.placements if q.entity == "offshore-pump")
+    turned = dataclasses.replace(p, placements=tuple(dataclasses.replace(q, direction=(q.direction + 2) % 4) if q is pump else q for q in p.placements))
+    assert any("the rule needs water" in m for m in validate_fluid_plan(g, turned, data, gd))
+    # the pump on a tree-less but land-less tile: put it in the sea
+    drowned = dataclasses.replace(p, placements=tuple(dataclasses.replace(q, x=2) if q is pump else q for q in p.placements))
+    assert any("stands on water" in m for m in validate_fluid_plan(g, drowned, data, gd))
+    # the bill must match
+    assert any("bill" in m for m in validate_fluid_plan(g, dataclasses.replace(p, bill={**p.bill, "pipe": 99}), data, gd))
+    # a boiler pushed out of the water chain loses its water
+    boilers = [q for q in p.placements if q.entity == "boiler"]
+    assert len(boilers) == 2
+    gap = dataclasses.replace(p, placements=tuple(dataclasses.replace(q, x=q.x + 1) if q is boilers[1] else q for q in p.placements))
+    assert validate_fluid_plan(g, gap, data, gd)
+
+
+def test_validator_sees_two_fluids_joined_by_a_stray_pipe(gd, data):
+    g = WorldGrid.empty(40, 30)
+    net(g, 3, 20, 5)
+    net(g, 3, 24, 9)
+    ids = {"water": 5, "petroleum-gas": 9}
+    p = plan_fluid_machine(g, data, gd, "chemical-plant", "sulfur", (20, 10, 0), feeds={"water": FluidEnd((4, 20), W_), "petroleum-gas": FluidEnd((4, 24), W_)}, fluid_ids=ids)
+    ok(g, p, data, gd, fluid_ids=ids)
+    stubs = sorted(t for _, _, t in p.info["fluid_ports"])
+    mid = ((stubs[0][0] + stubs[1][0]) // 2, stubs[0][1])
+    assert abs(stubs[0][0] - stubs[1][0]) == 2 and stubs[0][1] == stubs[1][1]
+    bridged = dataclasses.replace(p, placements=p.placements + (Placed("pipe", *mid),), bill={**p.bill, "pipe": p.bill["pipe"] + 1})
+    assert any("joined into one pipe system" in m for m in validate_fluid_plan(g, bridged, data, gd, fluid_ids=ids))
+    # and an existing foreign pipe that a new run would touch
+    g2 = g.copy()
+    net(g2, stubs[0][0] + 1, stubs[0][1] - 1, 77)
+    touch = dataclasses.replace(p, placements=p.placements + (Placed("pipe", stubs[0][0], stubs[0][1] - 1),), bill={**p.bill, "pipe": p.bill["pipe"] + 1})
+    assert validate_fluid_plan(g2, touch, data, gd, fluid_ids=ids)
+
+
+def test_validator_holds_pipe_to_ground_pairs_to_the_prototype_reach(data):
+    g = WorldGrid.empty(40, 10)
+    reach = data.reach("pipe-to-ground")
+
+    def pair(dist):
+        return FluidPlan("t", (Placed("pipe-to-ground", 5, 5, W_, role="input"), Placed("pipe-to-ground", 5 + dist, 5, E_, role="output")), {"pipe-to-ground": 2})
+    assert validate_fluid_plan(g, pair(reach), data) == []
+    errs = validate_fluid_plan(g, pair(reach + 1), data)
+    assert errs and all("no partner" in m for m in errs)
+    # facing the same way: no pair either
+    same = FluidPlan("t", (Placed("pipe-to-ground", 5, 5, W_), Placed("pipe-to-ground", 8, 5, W_)), {"pipe-to-ground": 2})
+    assert len(validate_fluid_plan(g, same, data)) == 2
+
+
+def test_validator_footprints(gd, data):
+    g = WorldGrid.empty(30, 30)
+    g.terrain[10, 10] = int(Terrain.WATER)
+    g.own[12, 12] = int(Own.OTHER)
+    p = FluidPlan("t", (Placed("chemical-plant", 9, 9, 0, "sulfur"), Placed("chemical-plant", 11, 11, 0, "sulfur"), Placed("pipe", 28, 29)), {})
+    errs = validate_fluid_plan(g, p, data)
+    assert any("overlaps" in m for m in errs) and any("stands on water" in m for m in errs) and any("own entity" in m for m in errs)
+    out = FluidPlan("t", (Placed("oil-refinery", 27, 27, 0, "basic-oil-processing"),), {})
+    assert any("outside the grid" in m for m in validate_fluid_plan(g, out, data))
+    tree = WorldGrid.empty(10, 10)
+    tree.terrain[3, 3] = int(Terrain.TREE)
+    assert any("uncleared tree" in m for m in validate_fluid_plan(tree, FluidPlan("t", (Placed("pipe", 3, 3),), {}), data))
+
+
+def test_random_power_and_oil_plans_always_validate(gd, data):
+    rnd = random.Random(11)
+    for k in range(12):
+        side = rnd.choice("WENS")
+        g = sea(64, 48, side, depth=rnd.randint(4, 9))
+        rng = np.random.RandomState(100 + k)
+        free = g.terrain == int(Terrain.FREE)
+        m = free & (rng.rand(*free.shape) < 0.05)
+        m[:, 30:34] = False
+        m[:, :4] = False
+        g.terrain[m & (np.arange(g.W)[None, :] >= 40 if side == "W" else np.arange(g.W)[None, :] < 24)] = int(Terrain.FOREIGN)   # the clutter stays off the shore side
+        p = plan_power(g, data, gd, engines=rnd.randint(1, 12), near=(rnd.randint(15, 49), rnd.randint(12, 36)))
+        ok(g, p, data, gd)
+        never_touch(p)
