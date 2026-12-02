@@ -142,7 +142,7 @@ stubs of unrouted ports is an ordering aid: with it off the order search finds t
 Speed, one run on a shared Windows PC with the full test suite running at the same time, CPython: `plan_power` 0.04 to 0.22 s on 64x64 and 0.13 to 0.25 s on 128x128 with 10 % trees (2, 12
 and 40 engines); `plan_oil_field` with three pumpjacks on 128x128 0.49 s.  For scale only.
 
-Fuzz (`C:\\Users\\yunus\\fuzz_q*.py`, scratch, not in the repo): 1200 cluttered maps (trees, rocks, ore, foreign ground, cliff, water, 0 to 3 foreign networks), 4 planners each: 0 refusals with code `invalid`; the other refusals are named (`blocked_endpoint` 9 % of machine plans, `no_site` 1 %, `stock` 1 %).  One earlier `invalid` was the validator treating a perpendicular underground inside a span as a blocker, now fixed.
+Fuzz (`C:\\Users\\yunus\\fuzz_q*.py`, scratch, not in the repo): 1200 cluttered maps (trees, rocks, ore, foreign ground, cliff, water, 0 to 3 foreign networks), 4 planners each: 0 refusals with code `invalid`; the other refusals are named (`blocked_endpoint` 9 % of machine plans, `no_site` 1 %, `stock` 3 %; 0 plans with a pipe-to-ground beside a foreign fluid, checked by a fuzz-side geometry test independent of the validator).  One earlier `invalid` was the validator treating a perpendicular underground inside a span as a blocker, now fixed.
 
 The game tests that would settle the **[unverified]** rows are not written: no game was run here.
 
