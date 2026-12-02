@@ -78,7 +78,7 @@ Each instance gets a private write dir `.instances/instNN` (flock-guarded, one P
 with its mods symlinked from `mod/`. RCON is bound to 127.0.0.1, and the user's `~/.factorio`
 is never touched. Stepping is synchronous: the mod keeps `game.tick_paused = true`, a step
 applies the action and then sets `game.ticks_to_run = n`, and Python polls until the ticks have
-run. Instance-id ranges: 10–29 macro backend, 30–49 micro env, 90+ tests (99 = data dump).
+run. Instance-id ranges: 10–29 macro backend, 30–49 micro env, 60-69 slice D control runs, 90+ tests (99 = data dump).
 
 **The bridge mod** (`mod/factorio_rl_bridge`): `control.lua` loads modules from `scripts/` as
 `event_handler` libs. Each RPC op is registered with `bridge.register("op", fn)` and called as

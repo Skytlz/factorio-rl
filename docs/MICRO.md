@@ -599,4 +599,66 @@ of 12.5 (`place`, `remove`, `done`; a scheduled run after step `s` becomes charg
 
 ### 12.9 Changes after this commit
 
-(none yet)
+Changes made after the interface commit, all additive. `TaskSpec` gained `fuel_entities` and `fuel_count` so a level can say which entities get free fuel and how much. `Placement.params` understands two keys: `watts` (the power source rig) and `lanes` (the feeder rig, 1 or 2 lanes). The dump gained `paired` for undergrounds, `fluid_neighbours` for pipes and `open_connections` for pipes to ground. Episode dicts carry a `sink` count next to `stored`. `ArenaSpec` accepts any entity name that the data dump knows, not only the ones in a level's vocabulary, for the measurement rigs.
+
+### 12.10 Design choices of this slice
+
+The document was not specific on the following points, and the most conservative reading was taken.
+
+- Arena size equals window size. An arena larger than the window (level 11) is not implemented, and `ArenaSpec` refuses it.
+- `supports_direction` from the game cannot be used as a cross-check of the direction count, because it is true even for furnaces. Setup raises only when the data dump says an entity has several directions and the game says it has none.
+- Channels of one entity whose rotated footprints are equal share mask rows (a class). The offshore pump is the exception, because its legal shore depends on the direction.
+- A pipe is open when it has fewer than two fluidbox neighbours. A pipe to ground is open when any of its connections has no target. A belt, splitter or underground exit is open when `belt_neighbours.outputs` is empty. An underground entrance is open only while it has no paired exit. When an underground piece or pipe to ground is placed or removed, its partner is refreshed in the plane as well.
+- `stored` counts chests that were placed by the agent or that carry the role sink. `flow` counts only sink chests, in items per minute.
+- Remove is valid on any tile of an agent-placed entity. Scenery cannot be removed.
+- If every arena is done before the last scheduled run, the remaining runs still execute in place (fast-forward), so that the clock of all arenas stays equal.
+- No power lattice helper was written. Poles are ordinary entities that the oracle places.
+- The rig roles feeder and drain exist only for measurements and for the benchmark levels. They are not part of any training level.
+- The encoder keeps `lane_capacity` 4 per lane, which the measured density of 8.0 items per tile confirms.
+- Status groups are the four plane groups of the `ST` code (see 12.8).
+
+## 13. Measurements of the arena engine (slice A)
+
+All numbers come from the real game (Factorio 2.1.25, headless, one fresh server per repetition) and from the commands below, run from the repository root with the instance ids 36 to 39. The game is deterministic, so repetitions of the throughput rigs agree to the last digit; the spread shown is min and max over three repetitions. The abstraction is the arena rig: a chest filled to the brim on the source side, a free electric source for the electric inserters, a sink or drain on the other side, a warm-up of 1200 ticks and a measured window of 18000 ticks (five minutes of game time).
+
+### 13.1 Throughput of the logistics pieces
+
+Command: `python scripts/micro_bench.py --measure --reps 3 --first-id 36 --json runs/arena_measure.json`, 3 repetitions.
+
+| Piece | Measured (chest to chest) | Chest to belt | Wiki value (LEARNED_LOGISTICS 2.6) |
+|---|---|---|---|
+| burner inserter | 0.790 items/s | 0.790 | 0.79 |
+| inserter | 0.857 items/s | 0.857 | 0.86 |
+| long-handed inserter | 1.250 items/s | 1.250 | 1.25 |
+| fast inserter | 2.500 items/s | 2.500 | 2.5 |
+| yellow belt, both lanes | 15.000 items/s | | 15 |
+| yellow belt, one lane | 7.500 items/s | | 7.5 |
+| items on a saturated belt tile | 8.0 | | 8 |
+
+The largest underground gap that connects is 4 tiles: gaps 0 to 4 carry 15.0 items/s into the drain and gaps 5 to 8 carry nothing, in all three repetitions. This equals the wiki value and the prototype field `max_distance` (5 tiles from entrance to exit, 4 between them).
+
+Disagreements with section 2.6: none. One caution for later readers: a first run with a 600-tick warm-up gave 14.94 items/s for the belt, because the first items need about 670 ticks to reach the drain and the window then contained a startup transient. The warm-up default is therefore 1200 ticks.
+
+### 13.2 Speed of the engine at 12, 24 and 32 tiles
+
+Command: `python scripts/micro_bench.py --arena-bench --reps 3 --first-id 36 --json runs/arena_bench.json`, 3 repetitions of 6 batches (default), one server, 64 arenas, 30 running entities per arena (three belt lines with a feeder and a drain, so the rig code runs every tick), 4 random placements per episode, 600-tick window. Host load could not be read on Windows (the script prints nan).
+
+| Arena | episodes/s (mean, min..max) | game ticks/s | ms per step | ms per run | ms per reset |
+|---|---|---|---|---|---|
+| 12x12 | 91.5 (90.7..92.2) | 1103 | 2.8 | 544 | 98 |
+| 24x24 | 95.5 (92.3..99.4) | 1132 | 2.3 | 531 | 84 |
+| 32x32 | 94.0 (92.7..96.6) | 1135 | 2.1 | 529 | 93 |
+
+The window size does not cost speed: 24x24 and 32x32 are within the spread of 12x12. The cost sits in the running entities and the per-tick rig code, not in the area. For reference, the old engine at level 3 on the same server (3 working entities per arena, 3600-tick window) gives 593 episodes/s and 41 566 game ticks/s. This is not a matched comparison: the new load has ten times more running entities, runs Lua every tick and uses a different window, so the old figure says nothing about a regression. A matched comparison with the same layout was not made.
+
+### 13.3 Reply size per step, with and without mask deltas
+
+Command: `python scripts/micro_bench.py --wire --reps 3 --first-id 36 --json runs/arena_wire.json`, 3 repetitions, 64 arenas, 16 random steps (placements and removals), a vocabulary of 12 entities.
+
+| Arena | actions | mask, deltas (hex chars per arena and step) | mask, full rows | ms per step (rcon) with / without deltas |
+|---|---|---|---|---|
+| 12x12 | 5473 | 300 | 2496 | 10.6 / 26.5 |
+| 24x24 | 21889 | 352 | 4992 | 13.5 / 50.6 |
+| 32x32 | 38913 | 356 | 6656 | 14.4 / 59.0 |
+
+Deltas cut the mask part of the reply by a factor of 8 at 12x12 and 19 at 32x32, and the delta size is nearly flat in the window size. Sense records are 55 to 61 characters per arena and step and write records 12.
