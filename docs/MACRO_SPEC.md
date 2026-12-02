@@ -360,7 +360,7 @@ what is simulated.
 Three opt-in flags of `MacroSpec`, combinable with each other, with `defence` and with
 `research_switch`.  Each changes nothing but the mask: vocabularies, actions and reward stay
 those of the MDP without it, and the observation keeps its size and layout (with
-`EnvConfig.mask_in_obs`, the default, its appended mask bits follow the new mask); without them the MDP of sections 1-9 is unchanged in
+`EnvConfig.mask_in_obs`, the default, its appended mask bits follow the new mask); without them the MDP of sections 1-10 is unchanged in
 fingerprint, mask, observation, reward and backend behaviour.  The masks are computed in
 `MacroCodec`, so both backends apply them; the bridge mod needs nothing new (`to_json()`
 carries the flags).
