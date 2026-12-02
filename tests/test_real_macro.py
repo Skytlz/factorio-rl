@@ -1628,7 +1628,7 @@ def test_counters_agree_with_what_the_game_itself_holds_on_a_known_layout(game, 
     game.do("wait_long", n=6)
     be.counters_report(0, force=True)
     rec = be.counters_report(0, force=True)
-    _check_counters(rec, "known layout", spec.item_index)
+    _check_counters(rec, "known layout", spec.gd.items)
     assert audit_scopes([rec]) == []  # nothing moved in a scope the game declares real
     truth = json.loads(be.instances[0].lua(GROUND_LUA))
     mv, path = rec["moved"], rec["path"]
@@ -1667,7 +1667,8 @@ def test_counters_agree_with_what_the_game_itself_holds_on_a_known_layout(game, 
     assert path["iron-plate"]["daemon_removed"] == side("products", "removed", "iron-plate")
     assert path["iron-ore"]["daemon_inserted"] == side("ingredients", "inserted", "iron-ore")
     # the steam moved is outside the item vocabulary: it is kept apart, and it is the boiler's steam handed to the engine
-    steam = rec["moved_unlisted"]["steam"]
+    steam = rec["moved"]["steam"]  # steam is a name of the format (logi-counters/3)
+    assert rec["path"]["steam"]["daemon_removed"] == steam["removed"]["steam"] and "moved_unlisted" not in rec
     assert steam["removed"]["steam"] > 0 and steam["inserted"]["steam"] > 0
     assert steam["inserted"]["steam"] <= steam["removed"]["steam"] + 1e-6
     # by amount: the steam the daemon took out of the boilers is what they made less what still lies in them, and what it handed to the
@@ -1689,10 +1690,9 @@ def test_the_declared_virtual_scope_is_derived_from_the_games_state_and_never_ch
 
     be = game.be
     first = be.counters_report(0, force=True)["virtual_scope"]
-    # depot_hauling is declared only where a cell with a depot chest can exist (not in the default game); the audit's minimum still asks
-    # for it until slice G drops it from the default variant: that is the one thing it reports here
-    assert set(min_virtual_scope(spec)) - set(first) == {"depot_hauling"}
-    assert all("depot_hauling" in p for p in audit_virtual_scope(spec, first))
+    # depot_hauling is declared only where a cell with a depot chest can exist (not in the default game); the audit's minimum for the
+    # default variant no longer lists it (logi-counters/3), so the declaration passes the audit as it is
+    assert audit_virtual_scope(spec, first) == []
     bonus = int(be.instances[0].lua("rcon.print(game.forces.player.character_inventory_slots_bonus)"))
     assert bonus > 0 and "inventory_bonus" in first
     assert be.instances[0].lua("rcon.print(tostring(game.surfaces.nauvis.find_entities_filtered{name = 'character'}[1].destructible))").strip() == "false"

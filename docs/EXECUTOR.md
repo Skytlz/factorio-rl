@@ -785,7 +785,8 @@ machines:
 Code: `macro_logistics.lua` (the counters), `macro.lua` (`derive_virtual`, the ops `macro_counters`, `macro_logi`), `macro_plan.lua` (clearing
 counts), `factorio_rl/envs/real_backend.py` (`counters_report`, `write_sidecars`, `_measured_features`).  Tests: `tests/test_real_macro.py`
 (the counters on a known layout, on a defended layout, the derived `virtual_scope`).  The record format is that of `docs/LOGI_EVAL.md`
-section 5 (`logi-counters/2`).
+section 5 (`logi-counters/3`: steam and every fluid by name, no `moved_unlisted`, `other_moves` with the keys `mine`, `pickup`, `ore_moved`,
+`drill_moved`, `cheat`; `real_moves` optional).
 
 ### 14.1 The counters (every game, default MDP included)
 
@@ -807,13 +808,13 @@ came OUT of one:
 | `repairs` | the repair step | repair packs used | - |
 | `depot_hauling` | a cell's depot chest (a later stage; zero and not declared in the default game) | - | - |
 
-Moves that belong to no scope are kept apart in `other_moves` (an optional key of the counters line): `mine` (hand mining yield),
-`pickup` (the machine and chest items an exhausted drill returns when it is picked up), `cheat` (the test-only `macro_cheat` op).
-Counts of what was placed and cleared (`placed`, `cleared`) are optional keys too.  **Steam is not an item of the spec**
-(`MacroSpec.item_index` has water, crude oil and the like, not steam) and `logi-counters/2` rejects unknown item names, so the steam the
-daemon hands from boilers to engines cannot be written in `moved`; `real_backend.py` puts everything the spec has no item for under the
-optional key `moved_unlisted` (steam is the only one today), and `path` carries no steam.  A format that could name steam is a follow-up
-(slice G).
+Moves that belong to no scope are kept apart in `other_moves` (required, five keys, each a cumulative non-negative gross count per item):
+`mine` (hand mining yield), `pickup` (the machine and chest items an exhausted drill returns when it is picked up), `ore_moved`, `drill_moved`
+(below), `cheat` (the test-only `macro_cheat` op).  Counts of what was placed and cleared (`placed`, `cleared`) are required too.  **Steam is
+a name of `moved` and `path` like any item**: the names are those of the game data (`spec.gd.items`, which has steam; the spec's own item list
+does not, and `spec.py` is unchanged), so the steam the daemon hands from boilers to engines is in the `steam` scope and in `path["steam"]`;
+`moved_unlisted` is gone.  `real_moves` (optional) is omitted by this stage: no real entity is counted (a job's inserters are counted in
+the job stage, section 14.3 of the job branch).
 
 Per item, `path` takes `consumed` and `produced` from the game's own production statistics at the time of the report (the same numbers as the
 observation's `consumed` and `produced`) and `daemon_inserted` and `daemon_removed` as the sums over the scopes, so the format's own check
@@ -823,8 +824,8 @@ back), and `poles` the poles the planner put back.  `belts` and `inserters` read
 their own (a later stage).
 
 **What `other_moves` holds, and what is not a move.**  `mine`: the yield of hand mining, put into the stockpile by the script.  `pickup`:
-the machine and chest items an exhausted drill returns.  `cheat`: the test-only `macro_cheat` op, signed (a negative item count counts what
-was really removed, fluids are counted too).  `ore_moved`: ore that a burner drill gathers under itself (`gather_slot_ore` destroys the ore
+the machine and chest items an exhausted drill returns.  `cheat`: the test-only `macro_cheat` op, gross (a negative item count adds what
+was really removed as a positive count of its own: the format refuses a falling count; fluids are counted too).  `ore_moved`: ore that a burner drill gathers under itself (`gather_slot_ore` destroys the ore
 tiles of its slot and creates them again under the drill, amounts conserved): ore does not enter or leave the world, it is counted here
 by resource and belongs to the abstraction `free_drill_moves`.  `drill_moved`: drills the daemon re-created on a fresh slot (`move_drill`;
 the drill and its chest are also counted in `placed`).  Rocks the planner clears for a site (`cleared.rocks`) give nothing: the game's
@@ -892,8 +893,7 @@ trees, buildings), followed by a teleport.  A player's walk is neither; slice G 
 
 `test_the_declared_virtual_scope_is_derived_from_the_games_state_and_never_changes` plays a game whose executor setting `inventory_bonus`
 is 0 and finds exactly that class missing, makes the character destructible in a running game and finds the next report raising, and
-finds `depot_hauling` absent from the default game.  **The audit's minimum (`trace.min_virtual_scope`) still lists `depot_hauling` for the
-default variant**: until slice G drops it from that minimum, `scripts/audit_trace.py` reports it missing for a default game, which is
-true (no depot exists and the count is zero).  What the format cannot show: an abstraction without a counter can only be declared, so a
+finds `depot_hauling` absent from the default game.  The audit's minimum (`trace.min_virtual_scope`) no longer lists `depot_hauling` for the default variant (slice G), so the default game's declaration
+passes `audit_virtual_scope` as it stands (the test asserts `audit_virtual_scope(spec, first) == []`).  What the format cannot show: an abstraction without a counter can only be declared, so a
 declaration that is wrong in the other direction (declared real, but virtual) is not caught by the audit; for the DECLARED entries the
 only defence is this table.

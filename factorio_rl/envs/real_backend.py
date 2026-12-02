@@ -66,7 +66,7 @@ class RealConfig:
     game_speed: float = 100000.0
     idle_speed: float | None = 100.0
     update_threads: int | None = 1
-    # Counters (docs/LOGI_EVAL.md section 5.1): one logi-counters/2 report at the start, then one whenever this many game seconds
+    # Counters (docs/LOGI_EVAL.md section 5.1): one logi-counters/3 report at the start, then one whenever this many game seconds
     # have passed since the last one (the format asks for at most 600), and one at the end of every game.
     counters_every: float = 300.0
     # the logistics variant's flow_eta feature is recomputed (a linear program per item) once per this many game seconds
@@ -130,7 +130,7 @@ class RealBackend:
         self.env_step_seconds = [0.0] * self.num_envs  # wall-clock time spent in step(), per env
         # sections of the observation string (see _parse); the per-technology progress is the last one
         # counters and measured features of the logistics variant (docs/EXECUTOR.md section 14): see _after_obs
-        self._counters: list[list[dict]] = [[] for _ in range(self.num_envs)]  # logi-counters/2 lines of the game in progress
+        self._counters: list[list[dict]] = [[] for _ in range(self.num_envs)]  # logi-counters/3 lines of the game in progress
         self.counter_archive: list[list[list[dict]]] = [[] for _ in range(self.num_envs)]  # the finished games' lines, oldest first
         self.job_records: list[list[dict]] = [[] for _ in range(self.num_envs)]  # logi-job/2 lines of the game in progress
         self.job_archive: list[list[list[dict]]] = [[] for _ in range(self.num_envs)]
@@ -370,7 +370,7 @@ class RealBackend:
         return obs
 
     def counters_report(self, i: int = 0, force: bool = False, obs: dict | None = None) -> dict | None:
-        """Ask the game for its counters and append one logi-counters/2 line to the env's list (always when the list is empty or
+        """Ask the game for its counters and append one logi-counters/3 line to the env's list (always when the list is empty or
         ``force``; otherwise when ``cfg.counters_every`` game seconds have passed since the last line).  -> the line or None."""
         log = self._counters[i]
         o = obs if obs is not None else self._obs[i]
@@ -386,21 +386,16 @@ class RealBackend:
         return rec
 
     def _counters_record(self, res: dict, first_scope: list[str] | None) -> dict:
-        from ..trace import COUNTERS_FORMAT, ENTITY_CLASSES, FLOW_SCOPES
+        from ..trace import COUNTERS_FORMAT, ENTITY_CLASSES, FLOW_SCOPES, OTHER_MOVES
 
-        known = self.spec.item_index
+        known = self.spec.gd.items  # every name of the game data: fluids such as steam are names of `moved` and `path` (logi-counters/3)
         tab = lambda d: {k: float(v) for k, v in d.items() if k in known} if isinstance(d, dict) else {}  # an empty Lua table arrives as []
-        unknown = lambda d: {k: float(v) for k, v in d.items() if k not in known} if isinstance(d, dict) else {}
-        moved, ins_tot, rem_tot, unlisted = {}, {}, {}, {}
+        moved, ins_tot, rem_tot = {}, {}, {}
         mv = res.get("moved") if isinstance(res.get("moved"), dict) else {}
         for scope in FLOW_SCOPES:
             d = mv.get(scope) if isinstance(mv.get(scope), dict) else {}
             ins, rem = tab(d.get("inserted")), tab(d.get("removed"))
             moved[scope] = {"inserted": ins, "removed": rem}
-            # fluids the spec has no item for (steam) cannot be named in logi-counters/2 (it rejects unknown items): kept apart
-            u = {"inserted": unknown(d.get("inserted")), "removed": unknown(d.get("removed"))}
-            if u["inserted"] or u["removed"]:
-                unlisted[scope] = u
             for it, v in ins.items():
                 ins_tot[it] = ins_tot.get(it, 0.0) + v
             for it, v in rem.items():
@@ -418,10 +413,10 @@ class RealBackend:
         if first_scope is not None and sorted(scope) != sorted(first_scope):
             raise FactorioError(f"the game's virtual_scope changed during the game: {first_scope} -> {scope}")
         rec = {"format": COUNTERS_FORMAT, "t": float(res["t"]), "virtual_scope": scope, "moved": moved, "path": path, "entities": ent}
-        # optional, not part of logi-counters/2's required keys: script moves that belong to no flow scope, and counts of what was
-        # placed and cleared (docs/EXECUTOR.md section 14)
-        rec["other_moves"] = {k: ({a: float(b) for a, b in v.items()} if isinstance(v, dict) else {}) for k, v in (res.get("other") or {}).items()}
-        rec["moved_unlisted"] = unlisted
+        # script moves that belong to no flow scope (the keys of trace.OTHER_MOVES, all cumulative gross counts), and what was placed and
+        # cleared (docs/EXECUTOR.md section 14).  `real_moves` (optional) is omitted: no real entity is counted yet.
+        om = res.get("other") if isinstance(res.get("other"), dict) else {}
+        rec["other_moves"] = {k: ({a: float(b) for a, b in om[k].items() if a in known} if isinstance(om.get(k), dict) else {}) for k in OTHER_MOVES}
         rec["placed"] = float(res.get("placed") or 0)
         cl = res.get("cleared") if isinstance(res.get("cleared"), dict) else {}
         rec["cleared"] = {"trees": float(cl.get("trees", 0)), "rocks": float(cl.get("rocks", 0))}

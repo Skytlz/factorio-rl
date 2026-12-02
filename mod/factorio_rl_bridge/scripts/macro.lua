@@ -1597,7 +1597,7 @@ bridge.register("macro_cheat", function(req)
       S.other.cheat[name] = (S.other.cheat[name] or 0) + count
     elseif count < 0 then
       local removed = S.inv.remove{ name = name, count = -count }
-      S.other.cheat[name] = (S.other.cheat[name] or 0) - removed
+      S.other.cheat[name] = (S.other.cheat[name] or 0) + removed -- gross: a removal is a count of its own, never subtracted
     end
   end
   for _, t in ipairs(req.techs or {}) do
