@@ -745,12 +745,12 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[s
                 bad.append(f"{it}: the daemon removed {float(d['daemon_removed']):g} from entities but the game produced {phi:g} and the daemon put in {float(d.get('daemon_inserted', 0.0)):g}")
             if it in need and pc < 0.9 * need[it] - COUNT_ABS:
                 bad.append(f"{it}: path.consumed {pc:g} is below the {need[it]:g} the finished research needed")
-        # real_moves (every move a real entity made) cannot exceed the item's through-flow
+        # real_moves (items a real entity took out of a producer or delivered into a consumer: endpoint moves only) cannot exceed the item's through-flow
         real_bad = []
         for it, rm in rec.get("real_moves", {}).items():
             d = rec["path"].get(it, {})
             thru = float(d.get("consumed", 0.0)) + float(d.get("produced", 0.0))
-            # a bound on the item's own through-flow only: under the path definition a depot-served cell's depot fill and its inserter swing are
+            # a bound on the item's own through-flow only: under the path definition a depot-served cell's depot fill and its endpoint inserter swing are
             # the same items, so real_moves may equal the through-flow although the daemon moved all of it (the evaluation, not the emitter,
             # decides how much counts as real: ``virtual_share`` clips it to what the daemon and the character left)
             if float(rm) > (1 + PRODUCED_UPPER) * thru + COUNT_ABS:

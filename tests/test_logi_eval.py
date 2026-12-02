@@ -311,9 +311,10 @@ def test_a_default_game_cannot_print_a_nonzero_real_share(game):
     assert "never called real" in text and "unattributed" in text
 
 
-def test_a_depot_served_item_reads_daemon_one_and_real_zero_even_with_inserter_swings_counted(game):
-    """The daemon fills the depot chest and empties the output chest; the inserters swing the same items: real_moves = the through-flow, and
-    the table still says daemon 1, real 0, so inserter swings from a daemon-filled chest are not read as real logistics."""
+def test_a_depot_served_item_reads_daemon_one_and_real_zero_even_with_endpoint_inserter_moves_counted(game):
+    """The daemon fills the depot chest and empties the output chest; the inserters make the endpoint moves of the same items: real_moves = the
+    through-flow (consumed 400 + produced 400 = 800; never more), and the table still says daemon 1, real 0, so inserter moves from a daemon-filled
+    chest are not read as real logistics."""
     it = "iron-plate"
     rec = {"format": COUNTERS_FORMAT, "t": 3600.0, "virtual_scope": ["depot_hauling"],
            "path": {it: {"consumed": 400.0, "daemon_inserted": 400.0, "produced": 400.0, "daemon_removed": 400.0}},
