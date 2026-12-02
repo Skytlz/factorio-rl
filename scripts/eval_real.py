@@ -39,6 +39,11 @@ def main() -> int:
     ap.add_argument("--defence", action="store_true", help="the defence MDP (policies trained with --defence)")
     ap.add_argument("--research-switch", action="store_true",
                     help="the MDP with research switching (policies trained with --research-switch; not for --policy scripted)")
+    ap.add_argument("--force-research", action="store_true",
+                    help="the MDP in which idle laboratories must start a research that can run (policies trained with "
+                         "--force-research)")
+    ap.add_argument("--craft-cap", action="store_true", help="MacroSpec(craft_cap=True) (policies trained with --craft-cap)")
+    ap.add_argument("--force-launch", action="store_true", help="MacroSpec(force_launch=True) (policies trained with --force-launch)")
     ap.add_argument("--no-render", action="store_true")
     a = ap.parse_args()
     if a.research_switch and a.policy == "scripted":  # play.py refuses it (see there); say so before a game is started
@@ -66,6 +71,12 @@ def main() -> int:
                 cmd.append("--defence")
             if a.research_switch:
                 cmd.append("--research-switch")
+            if a.force_research:
+                cmd.append("--force-research")
+            if a.craft_cap:
+                cmd.append("--craft-cap")
+            if a.force_launch:
+                cmd.append("--force-launch")
             log = open(ROOT / "runs" / "play" / f"{name}.log", "w")
             running[seed] = (subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT), inst, time.time())
         time.sleep(1.0)
@@ -97,7 +108,9 @@ def main() -> int:
             "magazines": last_full["produced"].get("firearm-magazine", 0.0) + last_full["produced"].get("piercing-rounds-magazine", 0.0),
         })
     out = ROOT / "runs" / f"eval_real_{a.tag}.json"
-    out.write_text(json.dumps({"policy": a.policy, "enemies": a.enemies, "max_hours": a.max_hours, "max_steps": a.max_steps, "episodes": rows}, indent=1))
+    out.write_text(json.dumps({"policy": a.policy, "enemies": a.enemies, "max_hours": a.max_hours, "max_steps": a.max_steps,
+                                **{k: getattr(a, k) for k in ("defence", "research_switch", "force_research", "craft_cap", "force_launch")},
+                                "episodes": rows}, indent=1))
 
     print(f"\n{a.policy} on {len(seeds)} real maps  ({time.time() - t0:.0f}s wall, {a.parallel} servers in parallel)")
     war = "  evol  kills  lost turrets" if a.enemies else ""

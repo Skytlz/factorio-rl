@@ -130,6 +130,11 @@ Full specification: `docs/MACRO_SPEC.md`.  Summary:
   RESEARCH may replace a running research, as the game allows; the interrupted technology keeps
   its progress, which the observation then shows per technology (`docs/MACRO_SPEC.md` section 9).
   It is a variant with its own fingerprint; section 7.5 has the first policies trained with it.
+* **Forced research** (opt-in, `MacroSpec(force_research=True)`, `--force-research`): while no
+  research runs and a technology has every science pack it needs in stock, RESEARCH actions are
+  the only valid ones; which technology stays the policy's choice.  Without it, policies of the
+  default MDP trained long enough stopped starting research at about 37 of 47 technologies
+  (`docs/PPO.md` section 12; `docs/MACRO_SPEC.md` section 10).
 * **Observation (~1000 floats)**: per item stock and production/consumption rate; per kind
   machine count, utilisation, pole cost, site availability; per technology done / current /
   available; power capacity, demand, satisfaction; fuel; resources left; crafting queue; rocket
@@ -155,9 +160,16 @@ Full specification: `docs/MACRO_SPEC.md`.  Summary:
 * **Algorithm**: PPO with invalid-action masking, GAE, truncation-aware bootstrapping,
   discounting by elapsed game time, reward scaling and an entropy schedule
   (`factorio_rl/agent`, `docs/PPO.md`).  Policy/value: MLP with LayerNorm over the flat
-  observation, which also contains the action mask.  Episodes in which nothing is achieved for
-  30 game-minutes are cut short during training ("stall truncation"), so experience
-  concentrates on the frontier of what the agent can do.
+  observation, which also contains the action mask.  The first recipe cut training episodes
+  after 5 000 decisions and after 45 game minutes without progress ("stall truncation"), so
+  that experience concentrated on the frontier of what the agent can do.  Both cut-offs can be
+  reached at will and are bootstrapped from the critic, and together with a critic that
+  penalises the start of late research and a discount that makes the launch matter little,
+  they let three of four runs lose their launches.  The present recipe bounds training
+  episodes by 12 game hours and 20 000 decisions without the stall rule, forces research when
+  it can run and a ready rocket to be launched, discounts with `gamma` 0.9995 per 10 game
+  seconds instead of 0.999 so that the launch is not too far out to matter, and charges a small
+  cost for every decision that is not a WAIT (section 7.6, `docs/PPO.md` section 12).
 * **Pipeline**: (1) pre-train in the simulator with domain-randomised maps; (2) validate the
   simulator against the real game with a scripted strategist (`docs/CALIBRATION.md`);
   (3) run and fine-tune the same policy in the real game through the executor.
@@ -196,7 +208,9 @@ decisions, 20 technologies by 15 M, all 47 by 40 M, the first rocket parts by 25
 launch at 76 M, 88 % of training games launching at 120 M.  The scripted strategist launches in
 50 of 50 simulated games (median 4.5 game hours), so the learned policy is slower than the
 heuristic *in the simulator*.  The 95 % is what seed 1 gives when its schedule ends: with
-seed 2 the same recipe learns to launch sooner and has lost it again at 120 M (section 7.5).
+seed 2 the same recipe learns to launch sooner and has lost it again at 120 M (section 7.5),
+and seed 1 itself loses it when trained on with a stretched schedule; section 7.6 has the
+recipe that holds.
 
 Two properties of the learned policy matter for deployment: it must be **sampled** (the
 arg-max of the same network launches in 2 of 256 games: it locks into repeating a cheap
@@ -317,7 +331,7 @@ most 5 000 decisions (`runs/sim_rswitch*`, `runs/sim_ctrl_default_s*`).
   The checkpoints the trainer kept as best (`ckpt_best.pt`, saved at 79 M and 85 M) launch in
   55.9 % and 51.6 % of 256 games.  So the 95 % of section 7.1 is seed 1 at the moment its
   schedule ends, not a property of the recipe, and the last checkpoint of a run has to be
-  evaluated before it is used.
+  evaluated before it is used.  Why, and the recipe that does not collapse: section 7.6.
 * **Whether research switching slows learning is open.**  With seed 1 the research-switching
   run learned the end-game about 50 M decisions later than the default run (1 % of the training
   games at 142 M against 91 M) - and only in the continuation, whose learning rate had been
@@ -338,6 +352,82 @@ most 5 000 decisions (`runs/sim_rswitch*`, `runs/sim_ctrl_default_s*`).
   this behaviour is the open question of the previous point.  In the real game this
   checkpoint had 69 of 100 rocket parts on map 300 when its game ended at the limit of 12
   game hours (8 391 machines; `runs/play/real_rswitch_s300.*`).
+
+### 7.6 The training collapse and the recipe that holds
+
+Three of the four runs of the recipe of section 7.1 lost their launches: seed 2 in both MDPs
+(section 7.5; the research-switching run within the 5 000-decision cap of its evaluation), and
+the 95 % policy of seed 1 when trained on from 118 M to 160 M with a stretched schedule (0 %).
+`docs/PPO.md` section 12 has the diagnosis: continuations of checkpoints from before a collapse
+or a decline, each with one or a few settings changed (`runs/scr_*`), and two scripts that
+measure what the trainer sees (`scripts/critic_check.py`, `scripts/advantage_check.py`).  Four
+effects, four changes:
+
+* **Late research stops being started.**  The critic rates "research running" below
+  "laboratories idle" (by 2.3 for research started after 4 game hours; the real return does not
+  change), so every start of a late research is penalised and its probability erodes until
+  research ends at about 37 of 47 technologies.  The same arithmetic keeps a finished rocket
+  waiting.  Change: `--force-research` and `--force-launch` (section 4).  Forced research does
+  most of the work: continued with it, the three checkpoints launch in 92 %, 74 % and 57 % of 256
+  games given 20 000 decisions, where their controls end at 0 %.
+* **The late game drops out of view.**  The 5 000-decision limit and the stall rule end an
+  episode at a point that faster play reaches sooner, bootstrapped from a value nothing ever
+  corrects.  Change: training episodes bounded by 12 game hours and a decision limit of 20 000,
+  no stall rule (2 - 12 points more in the continuations).
+* **The launch is too far out to matter.**  `gamma` 0.999 per 10 game seconds halves the value
+  every 1.9 game hours: a launch nine hours out with probability one half is worth about 1.8 of
+  a start value of about 60, and busy play that speeds up research but costs launches pays.
+  Change: `--gamma 0.9995` (half-life 3.9 hours; 77.7 % against 49.6 % for the control in a
+  continuation).
+* **Nothing pushes back against busy play.**  Policies drift into hand-crafting items the
+  stockpile holds by the hundred (stone furnaces at a median stock of 1 534 before each craft),
+  a half-second filler that drains the materials the rocket needs.  A cost that every decision
+  pays is the same for crafting and for waiting and is removed by the normalisation of the
+  advantages; a cost only for active decisions is not.  Change:
+  `--reward-cfg action_cost=0.002` (continuations: 75.8 % and 69.9 % against 25.8 % and 36.7 %).
+  Blocking the useless crafts instead (`--craft-cap`, tested together with `--force-launch`)
+  made the policy busier elsewhere (seed 3: 2.3 %; seed 1: 33.2 % against 36.7 %).  An
+  explicit price of game time helped less than the longer discount (68.0 % against 77.7 %); a
+  pessimistic critic, a smaller entropy bonus, a larger launch reward and costs on every
+  decision did not help.
+
+From scratch, 200 M decisions (`runs/sim_ac_*`, `runs/sim_rswitch_ac_s2`; 256 simulated games,
+at most 20 000 decisions and 12 game hours):
+
+| MDP | seed | training games launching: peak · at 200 M | evaluation | decisions per game | game hours |
+|---|---|---|---|---|---|
+| default | 1 | 93 % · 82 % | **91.4 %** | 6 240 | 9.5 |
+| default | 2 | 98 % · 98 % | **97.7 %** | 4 680 | 7.8 |
+| default | 3 | 94 % · 90 % | **92.6 %** | 7 380 | 8.2 |
+| research switching | 2 | 96 % · 94 % | **96.1 %** | 5 190 | 8.2 |
+
+All four learn to launch and keep it, where the first recipe ended at 0 % with the same seed 2
+in the default MDP; without the active-decision cost and forced launch the same seeds end at
+68 - 95 % after dips of their training curves (`runs/sim_g9995_*`).  No evaluation game ends
+on the 20 000-decision limit (16 % of seed 3's games did without the last two changes); the few
+that fail run out of the 12 game hours.  What remains: the number
+of decisions per game still creeps up late in training (seed 1: 3 900 at 150 M, 5 800 at
+200 M, with its training launches down from 93 % to 82 %, its evaluation at 91.4 %), the games
+take 7.8 - 9.5 game hours where `sim_slots_v1` took 7.3 under the same limits, and seeds 1 and 2
+learn the end-game later (50 % of the training games at 116 M and 110 M decisions against 102 M
+for `sim_slots_v1`; seed 3 at 101 M, research switching at 73 M).
+
+In the real game, the eight maps of section 7.2 with 14 game hours and 20 000 decisions (under
+the logistics abstraction; all games pass `scripts/audit_trace.py`): the seed-2 policy of this
+recipe launched on 5 of 8 maps, median 6.7 game hours (`runs/eval_real_ac_s2.json`); the
+seed-2 policy without the last two changes on 6 of 8, median 7.3 hours
+(`runs/eval_real_g9995_s2.json`); the policy of section 7.2 on 6 of 8 with 9 000 decisions
+(median 6.0 hours) and also on map 800 when given 20 000.  Map 100 fails for all three; the new
+policy launched on map 800 and failed on maps 200 and 500, where it used all 20 000 decisions
+in 11.5 and 13.3 game hours and placed about 10 500 machines (in four simulated games the
+same policy launched with 1 200 - 1 800).  Both stalled at the last technology, rocket-silo,
+for lack of utility science packs (none or three slow assemblers for them), after building
+5 400 - 5 600 iron furnaces of which a few dozen worked.  On map 200 the slots of the electric
+iron drills ran dry and the drills dropped out of the machine count (31 -> 3 by 8.8 game hours,
+ore stock 0), where the simulator keeps them as idle drills (`docs/SIM.md` section 4); the
+policy answered the plate shortage with furnaces rather than new miners.  Every action was
+valid.  This is a gap between simulator and game (not yet traced to its cause), not the
+training collapse.  One game per map: the three tables do not differ beyond noise.
 
 ## 8. Skill level: primitive placement learned in the real engine
 

@@ -35,15 +35,20 @@ def main() -> int:
         print(__doc__)
         return 2
     specs, gd = {}, None
-    for defence in (False, True):
-        for research_switch in (False, True):
-            sp = MacroSpec(gd, defence=defence, research_switch=research_switch)
-            specs[sp.fingerprint], gd = sp, sp.gd  # (the game data is read once)
+    import itertools
+    for defence, research_switch, force_research, craft_cap, force_launch in itertools.product((False, True), repeat=5):
+        sp = MacroSpec(gd, defence=defence, research_switch=research_switch, force_research=force_research,
+                       craft_cap=craft_cap, force_launch=force_launch)
+        specs[sp.fingerprint], gd = sp, sp.gd  # (the game data is read once)
     worst = 0
     for arg in sys.argv[1:]:
         path = Path(arg)
         tr = Trace.load(path)
-        spec = specs.get(tr.spec_fingerprint) or next(iter(specs.values()))  # the variant the trace was recorded with
+        spec = specs.get(tr.spec_fingerprint)  # the variant the trace was recorded with
+        if spec is None:
+            spec = next(iter(specs.values()))
+            print(f"warning: {path.name} was recorded with spec {tr.spec_fingerprint}, which none of the variants has; "
+                  f"auditing it with {spec.summary()}")
         # the last snapshot of a finished episode is reconstructed; the one before it is complete
         end = tr.steps[-2]["after"] if len(tr.steps) > 1 else tr.steps[-1]["after"]
         final = tr.steps[-1]["after"]

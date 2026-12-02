@@ -10,7 +10,9 @@ Conventions (time-major tensors, ``T`` steps of ``B`` environments):
 * in both cases the env was reset automatically, so ``obs[t + 1]`` already belongs to the
   next episode and must not be bootstrapped from;
 * ``discounts[t]`` is the discount applied to everything after step ``t``: ``gamma`` for a
-  plain MDP, ``gamma ** (seconds[t] / tau)`` for the duration-aware (semi-MDP) variant.
+  plain MDP, ``gamma ** (seconds[t] / tau)`` for the duration-aware (semi-MDP) variant;
+* the GAE ``lam`` is a float (per decision) or ``[T, B]`` (one per step, e.g.
+  ``lambda ** (seconds[t] / lambda_tau)``: per game time).
 """
 from __future__ import annotations
 
@@ -19,21 +21,22 @@ import torch
 
 def compute_gae(rewards: torch.Tensor, values: torch.Tensor, last_value: torch.Tensor, terminated: torch.Tensor,
                 truncated: torch.Tensor, final_values: torch.Tensor, discounts: torch.Tensor | float,
-                lam: float) -> tuple[torch.Tensor, torch.Tensor]:
+                lam: float | torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """GAE(lambda) with correct termination / truncation handling.
 
     rewards, values, terminated, truncated, final_values: ``[T, B]``; ``values[t] = V(obs[t])``;
     ``last_value [B] = V(obs[T])`` (the observation after the last step); ``discounts``:
-    ``[T, B]`` or a float.  Returns ``(advantages, returns)`` with ``returns = advantages + values``
-    (the lambda-return, used as the value target).
+    ``[T, B]`` or a float; ``lam``: a float or ``[T, B]``.  Returns ``(advantages, returns)`` with
+    ``returns = advantages + values`` (the lambda-return, used as the value target).
 
         delta[t] = r[t] + disc[t] * V_next[t] - V[t]
-        A[t]     = delta[t] + disc[t] * lam * (1 - done[t]) * A[t + 1]
+        A[t]     = delta[t] + disc[t] * lam[t] * (1 - done[t]) * A[t + 1]
         V_next[t] = 0 if terminated[t], final_values[t] if truncated[t], else V[t + 1]
     """
     T = rewards.shape[0]
     if not torch.is_tensor(discounts):
         discounts = torch.full_like(rewards, float(discounts))
+    lams = lam if torch.is_tensor(lam) else None
     adv = torch.zeros_like(rewards)
     gae = torch.zeros_like(last_value)
     next_value = last_value
@@ -43,7 +46,7 @@ def compute_gae(rewards: torch.Tensor, values: torch.Tensor, last_value: torch.T
         v_next = torch.where(terminated[t], zero, v_next)
         delta = rewards[t] + discounts[t] * v_next - values[t]
         cont = (~(terminated[t] | truncated[t])).to(rewards.dtype)
-        gae = delta + discounts[t] * lam * cont * gae
+        gae = delta + discounts[t] * (lams[t] if lams is not None else lam) * cont * gae
         adv[t] = gae
         next_value = values[t]
     return adv, adv + values
@@ -63,6 +66,7 @@ class RolloutBuffer:
         self.values = z()  # V(obs[t]) in the critic's (scaled) units
         self.rewards = z()  # raw environment rewards
         self.discounts = z()
+        self.lambdas = z()  # GAE lambda of each step (used when PPOConfig.lambda_tau > 0)
         self.terminated = z(dtype=torch.bool)
         self.truncated = z(dtype=torch.bool)
         self.final_values = z()  # V(final_obs) where truncated, else 0
@@ -77,11 +81,12 @@ class RolloutBuffer:
     def nbytes(self) -> int:
         return sum(v.numel() * v.element_size() for v in vars(self).values() if torch.is_tensor(v))
 
-    def finish(self, rewards: torch.Tensor, lam: float) -> None:
-        """Compute advantages and value targets; ``rewards`` are the stored rewards in the critic's units."""
+    def finish(self, rewards: torch.Tensor, lam: float | None = None) -> None:
+        """Compute advantages and value targets; ``rewards`` are the stored rewards in the critic's units.
+        ``lam`` None: the per-step lambdas stored in ``self.lambdas``."""
         self.advantages, self.returns = compute_gae(
             rewards, self.values, self.last_value, self.terminated, self.truncated,
-            self.final_values, self.discounts, lam)
+            self.final_values, self.discounts, self.lambdas if lam is None else lam)
 
     def flat(self) -> dict[str, torch.Tensor]:
         """Views of everything the update needs, flattened to ``[T * B, ...]``."""

@@ -35,9 +35,14 @@ class PPOConfig:
     stagger_resets: bool = True  # de-synchronise the time/step-limit resets of the envs (see EpisodeStagger)
     # ---- returns
     gamma: float = 0.999  # discount per decision, or per `tau` game seconds with duration_discount
-    gae_lambda: float = 0.95  # GAE lambda (per decision)
+    gae_lambda: float = 0.95  # GAE lambda (per decision, or per `lambda_tau` game seconds)
     duration_discount: bool = True  # semi-MDP: discount = gamma ** (action_seconds / tau)
     tau: float = 10.0  # game seconds that correspond to one factor of gamma
+    # 0: gae_lambda applies per decision.  > 0: it applies per this many game seconds, lambda ** (action_seconds /
+    # lambda_tau), like the discount.  Per decision, the advantage of an action looks about 1 / (1 - lambda) = 20
+    # decisions ahead - three game minutes at 8 s per decision, half a minute at 1.5 s - so a policy that decides
+    # faster sees less of what its decisions cost later, and can drift further that way (docs/PPO.md 3.3).
+    lambda_tau: float = 0.0
     bootstrap_truncation: bool = True  # bootstrap from V(final_obs) when an episode is truncated
     # An episode that the env cut off because nothing moved any more (info["stalled"]) is an end, not a
     # time limit: no bootstrap.  With a bootstrap the critic's opinion of the stalled state is never
@@ -61,6 +66,11 @@ class PPOConfig:
     vf_coef: float = 0.5
     clip_vloss: bool = False  # PPO-style clipped value loss
     vf_clip_coef: float = 0.2  # clip range of the value loss (in scaled-return units)
+    # Expectile of the return that the critic estimates: 0.5 is the mean (plain squared error); below 0.5 the
+    # critic errs pessimistic.  An experiment: with discounting by game time an optimistic critic charges long
+    # actions too much for their time, (1 - gamma ** (dt / tau)) * (V - G), so a pessimistic one might stop the
+    # drift towards ever shorter actions.  It did not: 0.45 and 0.40 made it worse (docs/PPO.md 12).  Keep 0.5.
+    value_expectile: float = 0.5
     ent_coef: float = 0.01  # entropy bonus at the start
     ent_coef_final: float = 0.002  # ... and at the end of training
     ent_schedule: str = "linear"  # constant | linear | cosine
@@ -285,6 +295,11 @@ class PPO:
         self.reward_scale = float(cfg.reward_scale)  # effective scale: reward_scale / std(return)
         self._has_seconds = hasattr(env, "action_seconds")
         self._log_gamma = math.log(cfg.gamma)
+        if cfg.lambda_tau > 0 and not self._has_seconds:
+            raise ValueError("lambda_tau > 0 needs an env with action_seconds()")
+        if cfg.clip_vloss and cfg.value_expectile != 0.5:
+            raise ValueError("value_expectile applies to the plain value loss, not to clip_vloss")
+        self._log_lambda = math.log(cfg.gae_lambda) if cfg.gae_lambda > 0 else -math.inf
 
         self.global_step, self.update_idx, self.episodes_total = 0, 0, 0
         self.best_return = -math.inf
@@ -340,6 +355,8 @@ class PPO:
                 action = action.clone()  # a normal tensor: the env never sees inference tensors
                 secs = env.action_seconds(action).to(torch.float32) if self._has_seconds else None
                 disc = self._step_discount(secs)
+                if cfg.lambda_tau > 0:
+                    buf.lambdas[t] = torch.exp(secs * (self._log_lambda / cfg.lambda_tau))
                 if self._stagger is not None:
                     self._stagger.before_step(secs)
                 obs, mask, reward, done, info = env.step(action)
@@ -397,7 +414,7 @@ class PPO:
         rewards = buf.rewards * new
         if cfg.reward_clip > 0:
             rewards = rewards.clamp(-cfg.reward_clip, cfg.reward_clip)
-        buf.finish(rewards, cfg.gae_lambda)
+        buf.finish(rewards, None if cfg.lambda_tau > 0 else cfg.gae_lambda)
 
         n = float(buf.size)
         stats = {"episodes": n_episodes, "reward_step": float(buf.rewards.mean())}
@@ -438,6 +455,9 @@ class PPO:
                     v_old = values_old[idx]
                     v_clipped = v_old + (value - v_old).clamp(-cfg.vf_clip_coef, cfg.vf_clip_coef)
                     v_loss = 0.5 * torch.max((value - ret) ** 2, (v_clipped - ret) ** 2).mean()
+                elif cfg.value_expectile != 0.5:
+                    w = torch.where(ret > value, cfg.value_expectile, 1.0 - cfg.value_expectile)
+                    v_loss = (w * (value - ret) ** 2).mean()
                 else:
                     v_loss = 0.5 * ((value - ret) ** 2).mean()
                 ent = entropy.mean()
@@ -479,6 +499,22 @@ class PPO:
             per_update = self.buffer.size / max(1, total_steps or cfg.total_steps)
             lr *= min(1.0, (frac + per_update) / cfg.lr_warmup_frac)
         return lr, schedule(cfg.ent_schedule, cfg.ent_coef, cfg.ent_coef_final, frac)
+
+    def warm_up(self, decisions_per_env: int) -> int:
+        """Play ``decisions_per_env`` decisions in every env with the current policy and learn nothing.
+
+        After a resume every environment starts a new game at once (the env state is not in the
+        checkpoint), so the next updates would see almost only early-game states and the late game
+        would hardly be trained for tens of millions of decisions.  Playing first lets the staggered
+        resets spread the envs over the phases of a game as in a running training; that takes about
+        as many decisions as the episode limit (an env's staggered first episode can last that long).
+        The step counter and the schedules do not move; the return statistics of the reward scaling
+        do (and with them the value head, which follows the reward scale).  Returns the number of
+        rollouts played."""
+        n = max(0, int(decisions_per_env)) // self.cfg.rollout_len
+        for _ in range(n):
+            self.collect()
+        return n
 
     def train_one_update(self, total_steps: int | None = None) -> dict:
         """One rollout + one PPO update; returns the row of statistics that is logged."""

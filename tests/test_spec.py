@@ -298,6 +298,109 @@ def test_research_switch_mask(spec, codec, sspec, scodec):
     assert mask[:, sl].any(1).sum() > plain[:, sl].any(1).sum() > 0
 
 
+def test_force_research_is_a_variant_with_its_own_fingerprint(spec, codec, sspec):
+    fspec = MacroSpec(spec.gd, force_research=True)
+    both = MacroSpec(spec.gd, research_switch=True, force_research=True)
+    assert spec.force_research is False and spec.to_json()["force_research"] is False and "force-research" not in spec.summary()
+    assert fspec.to_json()["force_research"] is True and "+force-research" in fspec.summary()
+    assert "+research-switch +force-research" in both.summary()
+    # the same vocabularies, actions and observation; only the mask differs, so the fingerprint does too
+    assert [fspec.describe_action(a) for a in range(fspec.n_actions)] == [spec.describe_action(a) for a in range(spec.n_actions)]
+    assert MacroCodec(fspec).obs_dim == codec.obs_dim and MacroCodec(both).obs_dim == MacroCodec(sspec).obs_dim
+    assert len({spec.fingerprint, sspec.fingerprint, fspec.fingerprint, both.fingerprint}) == 4
+
+
+def test_force_research_mask(spec, codec, sspec):
+    """While no research runs and an available technology has every pack it needs in stock, the only valid actions are
+    the RESEARCH actions of such technologies; in every other state the mask is the one without the flag."""
+    sl = spec.research_slice
+    for base in (spec, sspec):
+        bcodec = MacroCodec(base)
+        fcodec = MacroCodec(MacroSpec(spec.gd, research_switch=base.research_switch, force_research=True))
+        idle = researching(fcodec)  # automation, logistics, ... are available; no packs in stock yet
+        assert torch.equal(fcodec.action_mask(idle), bcodec.action_mask(idle))  # nothing could run: unchanged
+        idle.stock[0, spec.item_index["automation-science-pack"]] = 5
+        m = fcodec.action_mask(idle)[0]
+        on = {spec.describe_action(a) for a in torch.nonzero(m).flatten().tolist()}
+        assert on and all(x.startswith("research(") for x in on)  # research it must be ...
+        assert "research(automation)" in on and on == {x for x in valid(base, bcodec, idle) if x.startswith("research(")}
+        # later: everything available needs logistic packs as well; automation packs alone force nothing
+        later = researching(fcodec, done=("electronics", "steam-power", "automation-science-pack", "logistic-science-pack",
+                                          "automation", "logistics", "steel-processing", "electric-mining-drill", "radar"))
+        later.stock[0, spec.item_index["automation-science-pack"]] = 5
+        assert torch.equal(fcodec.action_mask(later), bcodec.action_mask(later))
+        later.stock[0, spec.item_index["logistic-science-pack"]] = 1
+        on = {spec.describe_action(a) for a in torch.nonzero(fcodec.action_mask(later)[0]).flatten().tolist()}
+        assert {"research(automation-2)", "research(engine)"} <= on and all(x.startswith("research(") for x in on)
+        busy = researching(fcodec, cur="automation", automation=0.4)
+        busy.stock[0, spec.item_index["automation-science-pack"]] = 5
+        assert torch.equal(fcodec.action_mask(busy), bcodec.action_mask(busy))  # a research runs: unchanged
+        # random states: forced rows hold research only; all other rows equal the mask without the flag
+        g = torch.Generator().manual_seed(1)
+        B = 512
+        raw = fcodec.blank_raw(B)
+        raw.tech_done = torch.rand(B, spec.n_techs, generator=g) < 0.5
+        raw.machines[:, spec.kind_index["lab"]] = (torch.rand(B, generator=g) < 0.8).float()
+        raw.research_cur = torch.where(torch.rand(B, generator=g) < 0.5, -1, torch.randint(0, spec.n_techs, (B,), generator=g))
+        raw.stock[:, torch.as_tensor(spec.science_idx)] = (torch.rand(B, len(spec.science_idx), generator=g) < 0.6).float() * 10
+        fm, bm = fcodec.action_mask(raw), bcodec.action_mask(raw)
+        ids = torch.as_tensor(spec.research_techs)
+        needs = torch.as_tensor(spec.tech_packs)[ids] > 0
+        supplied = ~(needs.unsqueeze(0) & (raw.stock < 1).unsqueeze(1)).any(-1)
+        runnable = bm[:, sl] & supplied & (raw.research_cur < 0).unsqueeze(1)
+        forced = runnable.any(1)
+        assert 0 < int(forced.sum()) < B
+        assert torch.equal(fm[~forced], bm[~forced])
+        assert torch.equal(fm[forced][:, sl], runnable[forced])
+        assert not fm[forced][:, :sl.start].any() and not fm[forced][:, sl.stop:].any()
+
+
+def test_craft_cap_and_force_launch_masks(spec, codec):
+    """craft_cap: a hand craft is valid only while its product is below MacroCodec.caps; force_launch: a ready rocket
+    leaves LAUNCH as the only valid action.  Both are mask-only variants with fingerprints of their own."""
+    cspec = MacroSpec(spec.gd, craft_cap=True, force_launch=True)
+    assert len({spec.fingerprint, cspec.fingerprint, MacroSpec(spec.gd, craft_cap=True).fingerprint,
+                MacroSpec(spec.gd, force_launch=True).fingerprint}) == 4
+    assert "+craft-cap +force-launch" in cspec.summary() and cspec.to_json()["craft_cap"] is True
+    ccodec = MacroCodec(cspec)
+    assert ccodec.obs_dim == codec.obs_dim
+    g = torch.Generator().manual_seed(2)
+    B = 512
+    raw = codec.blank_raw(B)
+    raw.tech_done = torch.rand(B, spec.n_techs, generator=g) < 0.6
+    raw.stock = (torch.rand(B, spec.n_items, generator=g) < 0.7).float() * torch.rand(B, spec.n_items, generator=g) * 600
+    raw.machines = (torch.rand(B, spec.n_kinds, generator=g) < 0.1).float() * 3
+    raw.rocket_ready = torch.rand(B, generator=g) < 0.2
+    base, capped = codec.action_mask(raw), ccodec.action_mask(raw)
+    sl = spec.craft_slice
+    below = raw.stock < codec.caps(raw.machines)
+    makes = torch.as_tensor(spec.hand_out) > 0
+    ok = ~(makes.unsqueeze(0) & ~below.unsqueeze(1)).any(-1)  # [B, H]
+    ready = base[:, spec.A_LAUNCH]
+    assert ready.any() and (~ready).any()
+    # not ready: crafts are the base crafts minus those at their cap, everything else unchanged
+    assert torch.equal(capped[~ready][:, sl], (base[:, sl] & ok)[~ready])
+    assert torch.equal(capped[~ready][:, :sl.start], base[~ready][:, :sl.start])
+    assert torch.equal(capped[~ready][:, sl.stop:], base[~ready][:, sl.stop:])
+    assert (base[:, sl] & ~ok).any()  # the cap does remove crafts in these states
+    # ready: LAUNCH only
+    assert capped[ready][:, spec.A_LAUNCH].all() and capped[ready].sum(-1).eq(1).all()
+
+
+def test_force_launch_takes_precedence_over_force_research(spec):
+    """The recipe's flags together: a ready rocket is launched even when a research could start (LAUNCH only); without
+    a ready rocket the mask is that of force_research alone."""
+    fcodec = MacroCodec(MacroSpec(spec.gd, force_research=True))
+    both = MacroCodec(MacroSpec(spec.gd, force_research=True, force_launch=True))
+    idle = researching(both)
+    idle.stock[0, spec.item_index["automation-science-pack"]] = 5  # a research could start ...
+    assert not fcodec.action_mask(idle)[0, spec.A_LAUNCH]
+    assert torch.equal(both.action_mask(idle), fcodec.action_mask(idle))  # ... and no rocket is ready: research
+    idle.rocket_ready[0] = True
+    m = both.action_mask(idle)[0]
+    assert m[spec.A_LAUNCH] and int(m.sum()) == 1  # ready rocket: LAUNCH only
+
+
 def test_research_switch_reward_pays_every_unit_of_progress_once(spec, codec, sspec, scodec):
     """Start A, progress, switch to B, progress, back to A, finish: the research terms add up to the progress measure
     of the end - the sum over all technologies of value x share done - and the switches themselves pay nothing."""

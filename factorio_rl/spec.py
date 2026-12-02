@@ -107,6 +107,12 @@ class RewardConfig:
     # and never meets the end of it inside a training episode.  A small cost makes "wait" the
     # filler.  Used for the defence policies (docs/PPO.md).
     decision: float = 0.0
+    # Cost per ACTIVE decision - every action but WAIT and WAIT_LONG (0: none).  A cost that every decision pays
+    # alike is the same for crafting and for waiting at the moment of choice, and the per-batch normalisation of
+    # the advantages removes it; a cost that only acting pays separates the two at every step, so that useless
+    # busy work (hand crafts of items the stockpile is full of, machines nobody needs) costs more than waiting,
+    # while useful work still pays far more than the cost (docs/PPO.md 12).
+    action_cost: float = 0.0
 
 
 @dataclass
@@ -182,7 +188,8 @@ class MacroSpec:
     """Vocabularies + numeric tables of the macro MDP, derived from :class:`GameData`."""
 
     def __init__(self, gd: GameData | None = None, *, goal_tech: str = "rocket-silo",
-                 optional_techs: tuple[str, ...] = OPTIONAL_TECHS, defence: bool = False, research_switch: bool = False):
+                 optional_techs: tuple[str, ...] = OPTIONAL_TECHS, defence: bool = False, research_switch: bool = False,
+                 force_research: bool = False, craft_cap: bool = False, force_launch: bool = False):
         self.gd = gd or GameData.load()
         gd = self.gd
         self.goal_tech = goal_tech
@@ -196,6 +203,23 @@ class MacroSpec:
         # observation (+ RawObs.tech_progress) differ, so the variant has a fingerprint of its own.
         # The default (False) is the MDP in which a research holds the laboratories until it is done.
         self.research_switch = bool(research_switch)
+        # force_research=True: while no research runs and an available technology has every science pack it
+        # needs in stock, RESEARCH actions are the only valid ones - the laboratories are never left idle when a
+        # research could run.  Which technology stays the policy's choice.  Without it a policy can learn to stop
+        # starting research: the critic rates "research running" below "laboratories idle" (late technologies are
+        # mostly seen running while they are stuck), so every start of a late research gets a negative advantage
+        # and its probability erodes - in the default MDP until research ends at about 37 of 47 technologies
+        # (docs/PPO.md 12).
+        self.force_research = bool(force_research)
+        # craft_cap=True: a hand craft is valid only while its product is below the stock cap at which machines stop
+        # producing it (MacroCodec.caps).  Without it a policy can drift into crafting items the stockpile already
+        # holds by the hundred or thousand - a half-second filler action that drains the stone, iron and copper the
+        # rocket needs (docs/PPO.md 12).
+        self.craft_cap = bool(craft_cap)
+        # force_launch=True: while a rocket is ready, LAUNCH is the only valid action.  A launch ends the game, its
+        # advantage is the reward minus the critic's value of the ready rocket, and a critic that is slightly too
+        # high there teaches the policy to wait (docs/PPO.md 12).
+        self.force_launch = bool(force_launch)
         if self.defence:
             optional_techs = tuple(optional_techs) + tuple(t for t in DEFENCE_TECHS if t in gd.techs)
 
@@ -649,6 +673,9 @@ class MacroSpec:
             "rocket_parts_required": self.rocket_parts_required,
             "defence": self.defence,
             "research_switch": self.research_switch,
+            "force_research": self.force_research,
+            "craft_cap": self.craft_cap,
+            "force_launch": self.force_launch,
             "ammo_priority": [a for a in AMMO_PRIORITY if a in self.item_index],
             "turret_fluid_priority": [f for f in TURRET_FLUID_PRIORITY if f in self.item_index],
             "repair_item": REPAIR_ITEM if REPAIR_ITEM in self.item_index else None,
@@ -660,11 +687,19 @@ class MacroSpec:
                  "techs": self.techs, "n_actions": self.n_actions, "version": self.gd.version}
         if self.research_switch:  # same vocabularies, another MDP (only then: the other fingerprints stay what they were)
             parts["research_switch"] = True
+        if self.force_research:  # likewise: another mask
+            parts["force_research"] = True
+        if self.craft_cap:
+            parts["craft_cap"] = True
+        if self.force_launch:
+            parts["force_launch"] = True
         blob = json.dumps(parts, sort_keys=True)
         return hashlib.sha1(blob.encode()).hexdigest()[:12]
 
     def summary(self) -> str:
-        variant = (" +defence" if self.defence else "") + (" +research-switch" if self.research_switch else "")
+        variant = ((" +defence" if self.defence else "") + (" +research-switch" if self.research_switch else "")
+                   + (" +force-research" if self.force_research else "") + (" +craft-cap" if self.craft_cap else "")
+                   + (" +force-launch" if self.force_launch else ""))
         return (f"MacroSpec[{self.gd.version}{variant}] items={self.n_items} kinds={self.n_kinds} hand={self.n_hand} "
                 f"techs={self.n_techs} (researchable {len(self.research_techs)}) actions={self.n_actions} "
                 f"fingerprint={self.fingerprint}")
@@ -689,6 +724,7 @@ class MacroCodec:
         self.item_hand = t(s.item_hand)
         self.hand_levels = [t(lv) for lv in s.hand_levels]
         self.tech_cost, self.tech_prereq = t(s.tech_cost), t(s.tech_prereq, torch.float32)
+        self.tech_packs = t(s.tech_packs)
         self.tech_value = t(s.tech_value)
         self.tech_in_closure = t(s.tech_in_closure)
         self.research_techs = t(np.array(s.research_techs, np.int64))
@@ -804,6 +840,10 @@ class MacroCodec:
         mask[:, s.A_WAIT_LONG] = True
         mask[:, s.mine_slice] = raw.mine_ok
         mask[:, s.craft_slice] = self.craft_feasible(raw.stock, raw.tech_done) & (raw.queue_len < CRAFT_QUEUE_MAX).unsqueeze(1)
+        if s.craft_cap:  # no hand craft of an item the stockpile already holds up to its cap
+            below = raw.stock < self.caps(raw.machines)  # [B, I]
+            makes = self.hand_out > 0  # [H, I]
+            mask[:, s.craft_slice] &= ~(makes.unsqueeze(0) & ~below.unsqueeze(1)).any(-1)
         have_item = raw.stock[:, self.kind_item] >= 1.0
         poles = raw.stock[:, self.pole_idx]  # [B, n_pole_types]
         pole_ok = (raw.pole_need <= 0) | (poles.unsqueeze(1) >= raw.pole_need.unsqueeze(2)).any(-1)
@@ -821,6 +861,21 @@ class MacroCodec:
             free = (raw.research_cur < 0).unsqueeze(1)
         mask[:, s.research_slice] = can_research & free & labs.unsqueeze(1)
         mask[:, s.A_LAUNCH] = raw.rocket_ready & ~raw.launched
+        ready = mask[:, s.A_LAUNCH].clone() if s.force_launch else None  # (before forced research may clear it)
+        if s.force_research:
+            # labs idle and a technology could run with every pack it needs in stock: research it (one of these)
+            needs = self.tech_packs[self.research_techs] > 0  # [R, I]
+            supplied = ~(needs.unsqueeze(0) & (raw.stock < 1.0).unsqueeze(1)).any(-1)  # [B, R]
+            runnable = can_research & labs.unsqueeze(1) & supplied & (raw.research_cur < 0).unsqueeze(1)
+            force = runnable.any(-1)
+            if ready is not None:
+                force &= ~ready  # a ready rocket is launched first (force_launch)
+            if force.any():
+                mask[force] = False
+                mask[force, s.research_slice.start:s.research_slice.stop] = runnable[force]
+        if ready is not None and ready.any():  # force_launch: a ready rocket is launched
+            mask[ready] = False
+            mask[ready, s.A_LAUNCH] = True
         return mask
 
     # ------------------------------------------------------------------ shaping state
@@ -863,6 +918,14 @@ class MacroCodec:
             kills=raw.kills.clone().float(), losses=raw.losses.clone().float(),
             rate_kills=torch.zeros_like(raw.t), rate_losses=torch.zeros_like(raw.t),
         )
+
+    def action_cost(self, actions: torch.Tensor) -> torch.Tensor | None:
+        """[B] reward term of RewardConfig.action_cost for the actions just taken (None when it is off)."""
+        if not self.rw.action_cost:
+            return None
+        s = self.spec
+        active = (actions != s.A_WAIT) & (actions != s.A_WAIT_LONG)
+        return active.float() * -self.rw.action_cost
 
     def step_state(self, st: ShapingState, raw: RawObs) -> tuple[torch.Tensor, ShapingState, dict]:
         """Reward for the transition ``st -> raw`` plus the updated shaping state."""

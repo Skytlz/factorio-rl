@@ -62,12 +62,17 @@ hand-crafting planner equals the game's crafting queue).
 ## Train, play, evaluate
 
 ```bash
-# strategist: train in the simulator, then play the real game with the result
-.venv/bin/python -m factorio_rl.train_macro --backend sim --num-envs 4096 --total-steps 1.2e8 \
-    --stall-minutes 45 --final-eval --eval-mode stochastic --run-name sim_slots_v1 --seed 1
-.venv/bin/python scripts/plot_training.py runs/sim_slots_v1
-.venv/bin/python scripts/play.py --backend sim  --policy ckpt:runs/sim_slots_v1/ckpt_latest.pt
-.venv/bin/python scripts/play.py --backend real --policy ckpt:runs/sim_slots_v1/ckpt_latest.pt --seed 300 --render
+# strategist: train in the simulator, then play the real game with the result.  The recipe that does not
+# collapse (DESIGN.md section 7.6): research and launch forced when they can happen, episodes bounded by game
+# time, gamma 0.9995, a small cost per active decision
+.venv/bin/python -m factorio_rl.train_macro --backend sim --num-envs 4096 --total-steps 2.0e8 \
+    --force-research --force-launch --max-steps 20000 --gamma 0.9995 --reward-cfg action_cost=0.002 \
+    --final-eval --eval-episodes 256 --eval-mode stochastic --run-name sim_main --seed 2
+.venv/bin/python scripts/plot_training.py runs/sim_main
+.venv/bin/python scripts/play.py --backend sim  --policy ckpt:runs/sim_main/ckpt_latest.pt --force-research --force-launch
+.venv/bin/python scripts/play.py --backend real --policy ckpt:runs/sim_main/ckpt_latest.pt --force-research --force-launch --seed 300 --render
+.venv/bin/python scripts/critic_check.py runs/sim_main        # is the critic right? (docs/PPO.md section 12)
+.venv/bin/python scripts/advantage_check.py runs/sim_main     # what does the trainer push the policy towards?
 .venv/bin/python scripts/eval_real.py --policy scripted --seeds 100 200 300 400 --parallel 4 --tag scripted
 .venv/bin/python scripts/audit_trace.py runs/play/real_scripted_s100.jsonl     # was everything it owned really produced?
 
@@ -77,14 +82,17 @@ hand-crafting planner equals the game's crafting queue).
 .venv/bin/python -m factorio_rl.train_macro --backend sim --defence --num-envs 4096 --total-steps 2.4e8 --max-steps 9000 --run-name sim_defence
 .venv/bin/python scripts/real_threat.py --seeds 200 202 204 --hours 5 --no-heal   # what biters do to an undefended factory
 
-# research switching (opt-in MDP variant: RESEARCH may replace a running research, which keeps its progress).
-# With seed 1 the policy does not launch yet after 1.2e8 steps; continued to 2.0e8 it does (DESIGN.md section 7.5)
-.venv/bin/python -m factorio_rl.train_macro --backend sim --research-switch --num-envs 4096 --total-steps 1.2e8 \
-    --stall-minutes 45 --final-eval --eval-episodes 256 --eval-mode stochastic --run-name sim_rswitch --seed 1
-mkdir runs/sim_rswitch_to200M && cp runs/sim_rswitch/ckpt_latest.pt runs/sim_rswitch/run.json runs/sim_rswitch_to200M/
-.venv/bin/python -m factorio_rl.train_macro --resume runs/sim_rswitch_to200M --total-steps 2.0e8 \
-    --final-eval --eval-episodes 256 --eval-mode stochastic
-.venv/bin/python scripts/play.py --backend real --policy ckpt:runs/sim_rswitch_to200M/ckpt_latest.pt --research-switch --seed 300 --render
+# research switching (opt-in MDP variant: RESEARCH may replace a running research, which keeps its progress),
+# with the same recipe (DESIGN.md sections 7.5 and 7.6)
+.venv/bin/python -m factorio_rl.train_macro --backend sim --research-switch --num-envs 4096 --total-steps 2.0e8 \
+    --force-research --force-launch --max-steps 20000 --gamma 0.9995 --reward-cfg action_cost=0.002 \
+    --final-eval --eval-episodes 256 --eval-mode stochastic --run-name sim_main_rswitch --seed 2
+.venv/bin/python scripts/play.py --backend real --policy ckpt:runs/sim_main_rswitch/ckpt_latest.pt --research-switch --force-research --force-launch --seed 300 --render
+
+# the first recipe (DESIGN.md section 7.1; it collapses when trained longer, section 7.6) - with a new run name:
+# runs/sim_slots_v1 is the evidence of section 7
+.venv/bin/python -m factorio_rl.train_macro --backend sim --num-envs 4096 --total-steps 1.2e8 \
+    --stall-minutes 45 --final-eval --eval-episodes 256 --eval-mode stochastic --run-name sim_first_recipe --seed 1
 
 # skill level (real engine, primitive placements)
 .venv/bin/python scripts/micro_baselines.py
@@ -94,18 +102,22 @@ mkdir runs/sim_rswitch_to200M && cp runs/sim_rswitch/ckpt_latest.pt runs/sim_rsw
 Trained policies are stochastic and must be sampled (the default of `play.py`); the arg-max
 of the same network gets stuck.
 
-A training run repeats exactly (checked with seed 1), and what comes out depends on the seed:
-`--seed 1` gives the 95 % policy above, while `--seed 2` learns to launch sooner and has lost
-it again when the 1.2e8 steps are over (0 of 256 simulated games within the 5 000 decisions of
-an evaluation game).  Evaluate the last checkpoint of a run before using it; the trainer also
-keeps `ckpt_best.pt` (DESIGN.md section 7.5).
+A training run repeats exactly (checked with seed 1), and what comes out depends on the seed.
+With the first recipe three of four runs lost their launches: seed 1 gives 95 % at 1.2e8 steps
+and lost it when trained on, seed 2 lost it before 1.2e8.  With the recipe above no run lost
+its launches; after 2.0e8 steps the four runs (three seeds, both MDPs) launch in 91 - 98 % of
+256 simulated games and decide every 4 - 6 game seconds (DESIGN.md section 7.6).  Evaluate the
+last checkpoint of a run before using it; the trainer also keeps `ckpt_best.pt`.  A policy must
+be played with the flags it was trained with (`--force-research --force-launch`, and
+`--research-switch` if used): the checkpoint's fingerprint refuses any other MDP.
 
 `--research-switch` (in `train_macro.py`, stored in `run.json` and inherited on resume;
 `play.py`; `eval_real.py`) selects `MacroSpec(research_switch=True)`, a variant with its own
-fingerprint that combines with `--defence` (docs/MACRO_SPEC.md section 9).  The policy that
-the commands above train (`runs/sim_rswitch_to200M`) launches in 94 % of simulated games and
-launched on 5 of 8 real maps, under the logistics abstraction (DESIGN.md section 7.5).  The
-scripted strategist does not know the variant: `play.py` and `eval_real.py`
+fingerprint that combines with `--defence` and `--force-research` (docs/MACRO_SPEC.md sections
+9 and 10).  With the first recipe continued to 2.0e8 steps (`runs/sim_rswitch_to200M`) it
+launched in 94 % of simulated games and on 5 of 8 real maps, under the logistics abstraction
+(DESIGN.md section 7.5).  The scripted strategist does not know the variant: `play.py` and
+`eval_real.py`
 refuse `--policy scripted --research-switch`, and `sim_scripted.py` and `warm_start.py` have no
 such option, so a policy of the variant can only be trained from scratch.
 
@@ -144,8 +156,10 @@ ls runs/play/real_defence_${NAME}_enemies_s*      # trace, log, picture and coun
 If most real games stop at the 20 000 decisions without a launch, the same real-game command
 with `--max-steps 45000` and another tag (`defence_${NAME}45k_enemies`, in `--tag` and in both
 log paths) shows whether the limit was what ended them.  For a checkpoint trained without
-`--defence`, leave out `--defence --enemies` and use `--max-steps 9000`, the limits of
-DESIGN.md section 7.2.
+`--defence`, leave out `--defence --enemies`; for a checkpoint of the current recipe add
+`--force-research --force-launch` (and `--research-switch` if it was trained with it - the
+checkpoint refuses another MDP) and keep `--max-steps 20000` (DESIGN.md section 7.6; 9 000 were
+the limits of the first recipe, section 7.2).
 
 ## Tools
 
