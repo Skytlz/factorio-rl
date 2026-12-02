@@ -1064,3 +1064,971 @@ def summarize(episodes: list[dict], full: float | None = None) -> dict:
     if full is not None:
         out["full_rate"] = float((plates >= full).mean())
     return out
+
+
+# ====================================================================================================
+# Arena engine v2 (docs/MICRO.md Part II): level-agnostic placement tasks on the real game.
+# The code above (MicroSpec, MicroVecEnv, ScriptedOracle, ...) is the old interface for levels 1 to 3 and
+# is not touched by anything below.
+# ====================================================================================================
+from typing import Callable, NamedTuple, Protocol  # noqa: E402
+
+# plane codes of the wire format; the master is mod/factorio_rl_micro/scripts/planes.lua (CODE) and the
+# mod echoes its table in arena_setup, which MicroSpec-v2 compares with this one
+PLANE_CODE = {"OCC": 0, "DIR": 64, "DROP": 68, "PICK": 69, "OPEN_BELT": 70, "OPEN_PIPE": 71, "POWERED": 72, "ST": 73,
+              "FIXED": 77, "BLOCKED": 78, "FILL": 79, "ITEM": 80, "FLUID": 96, "CLEAR": 255}
+ARENA_OPS = ("arena_setup", "arena_reset", "arena_step", "arena_sense", "arena_mark", "arena_collect", "arena_dump",
+             "arena_mask_check", "arena_status")
+TICKS_PER_MINUTE = 3600
+_INFO_KINDS = ("transport-belt", "underground-belt", "splitter", "loader", "inserter", "pipe", "pipe-to-ground", "storage-tank",
+               "electric-pole", "container", "logistic-container", "furnace", "assembling-machine", "mining-drill", "lab",
+               "boiler", "generator", "offshore-pump", "electric-energy-interface", "burner-generator")
+_BELT_KINDS = ("transport-belt", "underground-belt", "splitter", "loader", "loader-1x1", "linked-belt")
+_info_cache: dict[str, "EntityInfo"] = {}
+
+
+@dataclass(frozen=True)
+class EntityInfo:
+    """What the arena needs to know about a placeable prototype, read from the data dump."""
+
+    name: str
+    kind: str
+    w: int
+    h: int
+    dirs: int  # 1 or 4
+    variants: tuple[str, ...]  # ("input", "output") for an underground belt
+    drop: tuple | None  # north-orientation vector of a drill's / inserter's drop position
+    pickup: tuple | None
+    radius: float | None
+    burner_w: float  # power of a burner energy source in W (0: none)
+    fluid_volume: float | None
+    supply: float | None  # supply area distance of a pole
+
+    def footprint(self, direction: int = 0) -> tuple[int, int]:
+        if self.dirs > 1 and direction % 2 == 1 and self.w != self.h:
+            return self.h, self.w
+        return self.w, self.h
+
+
+def _fluid_dirs(p: dict) -> set[int]:
+    """Directions (0, 4, 8, 12) of the pipe connections of every fluid box of a prototype."""
+    out: set[int] = set()
+    boxes = []
+    for key in ("fluid_box", "input_fluid_box", "output_fluid_box"):
+        if isinstance(p.get(key), dict):
+            boxes.append(p[key])
+    for key in ("fluid_boxes", "fluid_boxes_off_when_no_fluid_recipe"):
+        if isinstance(p.get(key), list):
+            boxes.extend(b for b in p[key] if isinstance(b, dict))
+    for b in boxes:
+        for c in b.get("pipe_connections") or []:
+            if isinstance(c, dict) and "direction" in c:
+                out.add(int(c["direction"]))
+    return out
+
+
+def entity_info(names) -> dict[str, EntityInfo]:
+    """Registry of placeable entities from the installed game's data dump: footprint, number of
+    directions, variants, hand-over vectors, burner power, pipe volume, pole supply distance."""
+    missing = [n for n in names if n not in _info_cache]
+    if missing:
+        raw = _raw_dump()
+        for name in missing:
+            for kind in _INFO_KINDS:
+                p = raw.get(kind, {}).get(name)
+                if p is not None:
+                    break
+            else:
+                raise KeyError(f"no placeable prototype {name!r} among {_INFO_KINDS}")
+            (x0, y0), (x1, y1) = p["collision_box"]
+            w, h = max(1, math.ceil(x1 - x0 - 1e-6)), max(1, math.ceil(y1 - y0 - 1e-6))
+            drop = p.get("vector_to_place_result") if kind == "mining-drill" else p.get("insert_position") if kind == "inserter" else None
+            fluid = _fluid_dirs(p)
+            directional = (drop is not None or kind in _BELT_KINDS or w != h or (bool(fluid) and len(fluid) < 4))
+            es = p.get("energy_source") or {}
+            usage = p.get("energy_usage") or p.get("energy_consumption")
+            burner = parse_energy(usage) if (es.get("type") == "burner" and usage) else 0.0
+            if kind == "inserter" and es.get("type") == "burner":
+                burner = 0.0  # a burner inserter lives on a few coal for hours; the fuel count is sized by the machines
+            volume = (p.get("fluid_box") or {}).get("volume") if isinstance(p.get("fluid_box"), dict) else None
+            _info_cache[name] = EntityInfo(
+                name=name, kind=kind, w=w, h=h, dirs=4 if directional else 1,
+                variants=("input", "output") if kind == "underground-belt" else (),
+                drop=tuple(drop) if drop is not None else None,
+                pickup=tuple(p["pickup_position"]) if kind == "inserter" else None,
+                radius=float(p["resource_searching_radius"]) if kind == "mining-drill" else None,
+                burner_w=float(burner), fluid_volume=float(volume) if volume else None,
+                supply=float(p["supply_area_distance"]) if kind == "electric-pole" else None)
+        del raw
+    return {n: _info_cache[n] for n in names}
+
+
+class Channel(NamedTuple):
+    entity: int  # index into the vocabulary
+    direction: int
+    variant: str | None
+
+
+@dataclass(frozen=True)
+class Placement:
+    """One entity of an episode's starting layout (docs/MICRO.md 12.1)."""
+
+    entity: str
+    x: int
+    y: int
+    direction: int = 0
+    variant: str | None = None
+    items: tuple[tuple[str, int], ...] = ()
+    role: str | None = None  # "sink" | "feeder" | "drain" | "source"
+    agent: bool = False
+    params: tuple[tuple[str, float], ...] = ()
+
+
+@dataclass(frozen=True)
+class RewardSpec:
+    source: str = "stored"  # "stored" | "smelted" | "produced" | "flow"
+    item: str | None = None
+    scale: float = 0.1
+    cost: tuple[tuple[str, float], ...] = ()
+    cost_weight: float = 0.0
+
+
+@dataclass(frozen=True)
+class TaskSpec:
+    name: str
+    size: int = 24
+    inventory: tuple[tuple[str, int], ...] = ()
+    vocabulary: tuple[str, ...] | None = None
+    placement_steps: int = 8
+    runs: tuple[tuple[int, int], ...] = ()
+    final_ticks: int = 3600
+    reward: RewardSpec = RewardSpec()
+    resource: str = "iron-ore"
+    ore_unit: int = 40
+    items: tuple[str, ...] = ()
+    fluids: tuple[str, ...] = ()
+    goal_planes: int = 0
+    free_fuel: bool = True
+    remove: bool = True
+    fuel_entities: tuple[str, ...] = ()  # burner entities outside the vocabulary (layout) that need fuel sized
+
+    def __post_init__(self):
+        if not 4 <= self.size <= 32:
+            raise ValueError("size (arena = window) must be in 4..32")
+        if self.placement_steps < 1 or self.final_ticks < 1:
+            raise ValueError("placement_steps and final_ticks must be positive")
+        if self.reward.source not in ("stored", "smelted", "produced", "flow"):
+            raise ValueError(f"unknown reward source {self.reward.source!r}")
+        vocab = self.vocab
+        if len(set(vocab)) != len(vocab) or not vocab:
+            raise ValueError("the vocabulary must be non-empty and without repeats")
+        for n, c in self.inventory:
+            if n not in vocab:
+                raise ValueError(f"inventory entity {n!r} is not in the vocabulary")
+            if c < 0:
+                raise ValueError("negative inventory count")
+        for s, t in self.runs:
+            if not 1 <= s <= self.placement_steps or t < 1:
+                raise ValueError(f"bad scheduled run {(s, t)}")
+
+    @property
+    def vocab(self) -> tuple[str, ...]:
+        return tuple(self.vocabulary) if self.vocabulary is not None else tuple(n for n, _ in self.inventory)
+
+    def counts(self) -> np.ndarray:
+        d = dict(self.inventory)
+        return np.array([d.get(n, 0) for n in self.vocab], np.int64)
+
+
+@dataclass
+class EpisodeBatch:
+    """What a level's generator returns for ``n`` arenas."""
+
+    ore: np.ndarray  # [n, H, W] uint8, 0..15
+    layout: list  # one list of Placement per arena
+    blocked: np.ndarray | None = None  # [n, H, W] bool
+    goal: np.ndarray | None = None  # [n, G, H, W] float32
+    ideal: np.ndarray | None = None  # [n]
+    inventory: np.ndarray | None = None  # [n, n_types]
+
+
+class Level(Protocol):
+    task: TaskSpec
+
+    def generate(self, rng: np.random.Generator, n: int) -> EpisodeBatch: ...
+
+
+_LEVELS: dict[str, Callable[..., "Level"]] = {}
+
+
+def register_level(name: str, factory: Callable[..., "Level"]) -> None:
+    """Register a level factory under ``name`` (slice B registers the ladder this way)."""
+    _LEVELS[name] = factory
+
+
+def make_level(name: str, **kw) -> "Level":
+    if name not in _LEVELS:
+        raise KeyError(f"unknown level {name!r}; registered: {sorted(_LEVELS)}")
+    return _LEVELS[name](**kw)
+
+
+class ArenaSpec:
+    """Action, channel and plane layout of a task (docs/MICRO.md 12.3, 12.4).  Needs no running game."""
+
+    def __init__(self, task: TaskSpec):
+        self.task = task
+        self.W = self.H = task.size
+        self.cells = self.W * self.H
+        self.types = list(task.vocab)
+        self.n_types = len(self.types)
+        self.info = entity_info(self.types)
+        self.channels: list[Channel] = []
+        for k, name in enumerate(self.types):
+            inf = self.info[name]
+            for v in inf.variants or (None,):
+                for d in range(inf.dirs):
+                    self.channels.append(Channel(k, d, v))
+        self.n_place_channels = len(self.channels)
+        self.n_channels = self.n_place_channels + (1 if task.remove else 0)
+        self.remove_channel = self.n_place_channels if task.remove else None
+        self.n_actions = self.n_channels * self.cells + 1
+        if self.n_actions > 0xFFFF:
+            raise ValueError(f"{self.n_actions} actions: more than the 4 hex digits of the wire format allow")
+        self.A_DONE = self.n_actions - 1
+        self.chan_type = np.array([c.entity for c in self.channels], np.int64)
+        self.chan_dir = np.array([c.direction for c in self.channels], np.int64)
+        self.counts = task.counts()
+        self.placement_steps = task.placement_steps
+        self.runs = tuple(sorted(task.runs))
+        # ---- planes
+        names = ["ore"] + [f"occ:{n}" for n in self.types] + [f"dir:{d}" for d in range(4)]
+        names += ["drop", "pick", "fixed", "blocked", "open_belt", "open_pipe", "powered", "st:working", "st:no_power",
+                  "st:waiting", "st:blocked", "fill"]
+        names += [f"item:{n}" for n in task.items] + [f"fluid:{n}" for n in task.fluids]
+        names += [f"goal:{i}" for i in range(task.goal_planes)] + [f"inv:{n}" for n in self.types] + ["time", "run"]
+        if len(task.items) > 16 or len(task.fluids) > 8 or self.n_types > 64:
+            raise ValueError("at most 64 entities, 16 items and 8 fluids per task")
+        self.plane_names = names
+        self._plane = {n: i for i, n in enumerate(names)}
+        self.n_planes = len(names)
+        self.obs_shape = (self.n_planes, self.H, self.W)
+        self.obs_dim = self.n_planes * self.cells
+        # wire code -> plane index (-1: no plane)
+        c2p = np.full(256, -1, np.int64)
+        for k in range(self.n_types):
+            c2p[PLANE_CODE["OCC"] + k] = self._plane[f"occ:{self.types[k]}"]
+        for d in range(4):
+            c2p[PLANE_CODE["DIR"] + d] = self._plane[f"dir:{d}"]
+        for code, nm in (("DROP", "drop"), ("PICK", "pick"), ("FIXED", "fixed"), ("BLOCKED", "blocked"), ("OPEN_BELT", "open_belt"),
+                         ("OPEN_PIPE", "open_pipe"), ("POWERED", "powered"), ("FILL", "fill")):
+            c2p[PLANE_CODE[code]] = self._plane[nm]
+        for i, nm in enumerate(("working", "no_power", "waiting", "blocked")):
+            c2p[PLANE_CODE["ST"] + i] = self._plane[f"st:{nm}"]
+        for i, n in enumerate(task.items):
+            c2p[PLANE_CODE["ITEM"] + i] = self._plane[f"item:{n}"]
+        for i, n in enumerate(task.fluids):
+            c2p[PLANE_CODE["FLUID"] + i] = self._plane[f"fluid:{n}"]
+        self.code_to_plane = c2p
+        self.C_ORE = 0
+        self.C_OCC = self._plane[f"occ:{self.types[0]}"]
+        self.C_GOAL = self._plane["goal:0"] if task.goal_planes else -1
+        self.C_INV = self._plane[f"inv:{self.types[0]}"]
+        self.C_TIME, self.C_RUN = self._plane["time"], self._plane["run"]
+        # entity-derived planes cleared when an entity is removed
+        self.entity_planes = np.array([self._plane[n] for n in names if n.split(":")[0] in
+                                       ("occ", "dir", "open_belt", "open_pipe", "st", "fill", "item", "fluid")], np.int64)
+        self.dynamic_codes = ([PLANE_CODE["ST"] + i for i in range(4)] + [PLANE_CODE["FILL"], PLANE_CODE["OPEN_BELT"],
+                              PLANE_CODE["OPEN_PIPE"], PLANE_CODE["POWERED"]] + [PLANE_CODE["ITEM"] + i for i in range(len(task.items))]
+                              + [PLANE_CODE["FLUID"] + i for i in range(len(task.fluids))])
+        # mask classes: channels with the same entity and rotated footprint share their rows
+        self.class_of: list[int] = []
+        keys: dict = {}
+        for ch in self.channels:
+            inf = self.info[self.types[ch.entity]]
+            w, h = inf.footprint(ch.direction)
+            key = (ch.entity, w, h, ch.direction if inf.kind == "offshore-pump" else None)
+            self.class_of.append(keys.setdefault(key, len(keys)))
+        self.n_classes = len(keys)
+        self.chan_class = np.array(self.class_of, np.int64)
+
+    # ---------------------------------------------------------------- planes
+    def plane(self, name: str) -> int:
+        return self._plane[name]
+
+    # ---------------------------------------------------------------- actions
+    def type_index(self, t) -> int:
+        return self.types.index(t) if isinstance(t, str) else int(t)
+
+    def channel_index(self, entity, direction: int = 0, variant: str | None = None) -> int:
+        k = self.type_index(entity)
+        for i, ch in enumerate(self.channels):
+            if ch.entity == k and ch.direction == direction and ch.variant == variant:
+                return i
+        raise ValueError(f"no channel for {self.types[k]} direction={direction} variant={variant}")
+
+    def footprint(self, entity, direction: int = 0) -> tuple[int, int]:
+        return self.info[self.types[self.type_index(entity)]].footprint(direction)
+
+    def encode_action(self, entity, x: int, y: int, direction: int = 0, variant: str | None = None) -> int:
+        c = self.channel_index(entity, direction, variant)
+        w, h = self.footprint(entity, direction)
+        if not (0 <= x <= self.W - w and 0 <= y <= self.H - h):
+            raise ValueError(f"bad placement {entity} x={x} y={y} direction={direction}")
+        return c * self.cells + y * self.W + x
+
+    def encode_remove(self, x: int, y: int) -> int:
+        if self.remove_channel is None:
+            raise ValueError("this task has no remove channel")
+        if not (0 <= x < self.W and 0 <= y < self.H):
+            raise ValueError("bad tile")
+        return self.remove_channel * self.cells + y * self.W + x
+
+    def decode_action(self, a: int):
+        """-> ``None`` (done), ``("remove", x, y)`` or ``(entity, x, y, direction, variant)``."""
+        a = int(a)
+        if a == self.A_DONE:
+            return None
+        if not 0 <= a < self.A_DONE:
+            raise IndexError(a)
+        c, cell = divmod(a, self.cells)
+        x, y = cell % self.W, cell // self.W
+        if c == self.remove_channel:
+            return ("remove", x, y)
+        ch = self.channels[c]
+        return (self.types[ch.entity], x, y, ch.direction, ch.variant)
+
+    def describe_action(self, a: int) -> str:
+        d = self.decode_action(a)
+        if d is None:
+            return "done"
+        if d[0] == "remove":
+            return f"remove the entity on ({d[1]}, {d[2]})"
+        name, x, y, direction, variant = d
+        facing = f" facing {DIR_NAMES[direction]}" if self.info[name].dirs > 1 else ""
+        return f"place {name}{' (' + variant + ')' if variant else ''} at ({x}, {y}){facing}"
+
+    # ---------------------------------------------------------------- geometry
+    def tiles(self, entity, x: int, y: int, direction: int = 0) -> list[tuple[int, int]]:
+        w, h = self.footprint(entity, direction)
+        return [(x + i, y + j) for j in range(h) for i in range(w)]
+
+    def _vec_tile(self, entity, x, y, direction, key):
+        inf = self.info[self.types[self.type_index(entity)]]
+        vec = getattr(inf, key)
+        if vec is None:
+            return None
+        w, h = inf.footprint(direction)
+        vx, vy = rotate(vec, direction)
+        return math.floor(x + w / 2 + vx), math.floor(y + h / 2 + vy)
+
+    def drop_tile(self, entity, x: int, y: int, direction: int = 0):
+        return self._vec_tile(entity, x, y, direction, "drop")
+
+    def pickup_tile(self, entity, x: int, y: int, direction: int = 0):
+        return self._vec_tile(entity, x, y, direction, "pickup")
+
+    def unflatten(self, obs: torch.Tensor) -> torch.Tensor:
+        return obs.reshape(*obs.shape[:-1], *self.obs_shape)
+
+    @property
+    def fingerprint(self) -> str:
+        blob = json.dumps({"task": self.task.name, "types": self.types, "size": self.task.size, "steps": self.placement_steps,
+                           "channels": [list(c) for c in self.channels], "remove": self.remove_channel,
+                           "planes": self.plane_names, "geometry": {n: [i.w, i.h, i.dirs] for n, i in self.info.items()}},
+                          sort_keys=True)
+        return "arena-" + hashlib.sha1(blob.encode()).hexdigest()[:12]
+
+    def summary(self) -> str:
+        return (f"ArenaSpec[{self.task.name}] arena {self.W}x{self.H}, {self.n_actions} actions ({self.n_channels} channels, "
+                f"{self.n_classes} mask classes), obs {self.obs_shape}, {self.placement_steps} steps, runs {self.runs}, "
+                f"final window {self.task.final_ticks} ticks")
+
+
+# ---------------------------------------------------------------------------------------- the environment
+@dataclass
+class ArenaConfig:
+    instance_ids: tuple[int, ...] = (30, 31, 32, 33)
+    arenas_per_instance: int = 64
+    arena_gap: int = 4
+    seed: int = 0
+    device: str = "cpu"
+    game_speed: float = 100000.0
+    idle_speed: float | None = 100.0
+    single_thread_update: bool = True
+    start_timeout: float = 120.0
+    mask_deltas: bool = True  # False: every reply carries all mask rows (measurement only)
+    lane_capacity: float = 4.0  # items per belt lane and tile at saturation (measured: docs/MICRO.md section 13)
+    reset_chunk_chars: int = 60000  # ore characters per arena_reset request
+
+
+_DELTA = np.dtype([("a", ">u2"), ("c", "u1"), ("y", "u1"), ("r", ">u4")])
+_SENSE = np.dtype([("a", ">u2"), ("k", "u1"), ("x", "u1"), ("y", "u1"), ("v", "u1")])
+_ARECORD = np.dtype([("s", "u1"), ("t", "u1"), ("x", "u1"), ("y", "u1"), ("d", "u1"), ("o", "u1")])
+
+
+class ArenaVecEnv:
+    """Vectorised, level-agnostic placement environment on real Factorio servers (docs/MICRO.md Part II).
+
+    ``ArenaVecEnv(level_or_name, ArenaConfig(...))``; use as a context manager or call :meth:`close`.
+    """
+
+    def __init__(self, level, cfg: ArenaConfig | None = None, **overrides):
+        cfg = replace(cfg or ArenaConfig(), **overrides)
+        cfg.instance_ids = tuple(int(i) for i in cfg.instance_ids)
+        if not cfg.instance_ids or len(set(cfg.instance_ids)) != len(cfg.instance_ids):
+            raise ValueError("instance_ids must be a non-empty tuple of distinct ids")
+        if isinstance(level, str):
+            level = make_level(level)
+        self.level, self.cfg = level, cfg
+        self.task: TaskSpec = level.task
+        self.spec = spec = ArenaSpec(self.task)
+        if not 1 <= cfg.arenas_per_instance <= 0xFFFF:
+            raise ValueError("arenas_per_instance must be in 1..65535")
+        task = self.task
+        nums = task_numbers()
+        total_ticks = sum(t for _, t in task.runs) + task.final_ticks
+        burners = [spec.info[n].burner_w for n in spec.types] + [entity_info([n])[n].burner_w for n in task.fuel_entities]
+        power = max(burners + [0.0])
+        self.fuel_count = 0
+        if task.free_fuel:
+            self.fuel_count = max(5, math.ceil(total_ticks / 60.0 * power / nums["fuel_joules"]) + 1)
+            if self.fuel_count > nums["fuel_stack"]:
+                raise ValueError(f"{total_ticks} ticks need {self.fuel_count} fuel items, more than one stack")
+        self.device = torch.device(cfg.device)
+        self.n_instances = len(cfg.instance_ids)
+        self.arenas_per_instance = n = int(cfg.arenas_per_instance)
+        self.num_envs = self.n_instances * n
+        self.obs_shape, self.obs_dim, self.n_actions = spec.obs_shape, spec.obs_dim, spec.n_actions
+        self.placement_steps = spec.placement_steps
+        self._rng = np.random.default_rng(cfg.seed)
+        self._slices = [slice(k * n, (k + 1) * n) for k in range(self.n_instances)]
+        self._started = False
+        self.timing = {"step_rcon": 0.0, "run": 0.0, "collect": 0.0, "reset_rcon": 0.0, "wall": 0.0}
+        self._timing = np.zeros((self.n_instances, 4))
+        self.wire_bytes = {"mask": 0, "sense": 0, "records": 0, "request": 0}
+        self.game_info: list[dict] = []
+        self.episodes_done = 0
+        self.steps_done = 0
+        self._stats = np.zeros(8)
+        N, H, W, nt = self.num_envs, spec.H, spec.W, spec.n_types
+        self._planes = np.zeros((N, spec.n_planes, H, W), np.float32)
+        self._counts = np.zeros((N, 2, H, W), np.int16)  # drop / pick tiles claimed by entities
+        self._free = np.zeros((N, spec.n_classes, H, W), bool)
+        self._base_free = np.zeros((spec.n_classes, H, W), bool)
+        self._inv = np.zeros((N, nt), np.int64)
+        self._inv0 = np.ones((N, nt), np.int64)
+        self._own = np.zeros((N, H, W), bool)
+        self._locked = np.zeros(N, bool)
+        self._mask_np = np.zeros((N, spec.n_actions), bool)
+        self._ideal = np.ones(N)
+        self._ones = torch.ones(spec.n_actions, dtype=torch.float32, device=self.device)
+        self._t = 0
+        self._arange_w = np.arange(W, dtype=np.uint32)
+        z = lambda dt=np.float64: np.zeros(N, dt)  # noqa: E731
+        self._ep_return, self._ep_spent = z(), z()
+        self._ep_placed, self._ep_removed, self._ep_invalid, self._ep_steps = z(np.int64), z(np.int64), z(np.int64), z(np.int64)
+        self._cost = np.array([dict(task.reward.cost).get(n, 0.0) for n in spec.types])
+        self.last_records: np.ndarray | None = None
+        self._instances: list[FactorioInstance] = []
+        self._pool = ThreadPoolExecutor(max_workers=self.n_instances, thread_name_prefix="arena") if self.n_instances > 1 else None
+        self._finalizer = weakref.finalize(self, _close_instances, self._instances, self._pool)
+        try:
+            self._instances.extend(self._map(self._start_instance, list(cfg.instance_ids)))
+        except BaseException:
+            self.close()
+            raise
+
+    # ------------------------------------------------------------------ servers
+    _map = MicroVecEnv._map
+
+    def _types_request(self) -> list[dict]:
+        spec = self.spec
+        out = []
+        for k, n in enumerate(spec.types):
+            t = {"name": n, "dirs": spec.info[n].dirs, "count": int(spec.counts[k])}
+            if spec.info[n].variants:
+                t["variants"] = list(spec.info[n].variants)
+            out.append(t)
+        return out
+
+    def _start_instance(self, iid: int) -> FactorioInstance:
+        cfg, spec, task = self.cfg, self.spec, self.task
+        inst = FactorioInstance(instance_id=iid, mods=(MOD_NAME,), game_speed=cfg.game_speed, idle_speed=cfg.idle_speed,
+                                update_threads=1 if cfg.single_thread_update else None)
+        try:
+            save = inst.create_map("micro", seed=1, map_gen_settings=_tiny_map())
+            inst.start(save, timeout=cfg.start_timeout)
+            n = self.arenas_per_instance
+            volumes = {nm: i.fluid_volume for nm, i in spec.info.items() if i.fluid_volume}
+            req = {"n": n, "cols": math.ceil(math.sqrt(n)), "size": spec.W, "gap": cfg.arena_gap, "ore": task.resource,
+                   "ore_unit": task.ore_unit, "fuel_item": "coal", "fuel_count": self.fuel_count, "free_fuel": task.free_fuel,
+                   "remove": task.remove, "types": [], "items": list(task.items), "fluids": list(task.fluids),
+                   "lane_capacity": cfg.lane_capacity, "fluid_volume": volumes}
+            req["types"] = self._types_request()
+            info = inst.call("arena_setup", timeout=900.0, **req)
+            if info["n_actions"] != spec.n_actions or info["n_classes"] != spec.n_classes:
+                raise FactorioError(f"mod and ArenaSpec disagree: {info['n_actions']} actions / {info['n_classes']} classes "
+                                    f"vs {spec.n_actions} / {spec.n_classes}")
+            if info["code"] != PLANE_CODE:
+                raise FactorioError(f"plane codes differ between planes.lua and micro_env.py: {info['code']}")
+            if list(info["chan_cls"]) != [c + 1 for c in spec.class_of]:
+                raise FactorioError("mask classes differ between the mod and ArenaSpec")
+            for k, t in enumerate(info["types"]):
+                inf = spec.info[spec.types[k]]
+                if (t["w"], t["h"]) != (inf.w, inf.h) or t["kind"] != inf.kind:
+                    raise FactorioError(f"prototype geometry of {t['name']} differs between the data dump and the game: {t}")
+                if inf.dirs > 1 and not t["supports"]:
+                    raise FactorioError(f"{t['name']}: the data dump gives {inf.dirs} directions but the game says supports_direction=false")
+            self.game_info.append(info)
+            return inst
+        except BaseException:
+            inst.close()
+            raise
+
+    def close(self) -> None:
+        self._finalizer()
+
+    def __enter__(self) -> "ArenaVecEnv":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------ wire decoding
+    def _decode_rows(self, hexs: str) -> np.ndarray:
+        self.wire_bytes["mask"] += len(hexs)
+        return np.frombuffer(bytes.fromhex(hexs), _DELTA) if hexs else np.zeros(0, _DELTA)
+
+    def _decode_sense(self, hexs: str) -> np.ndarray:
+        self.wire_bytes["sense"] += len(hexs)
+        return np.frombuffer(bytes.fromhex(hexs), _SENSE) if hexs else np.zeros(0, _SENSE)
+
+    def _apply_rows(self, rows: np.ndarray, offset: int) -> None:
+        if rows.size:
+            bits = ((rows["r"][:, None] >> self._arange_w) & 1).astype(bool)
+            self._free[rows["a"].astype(np.int64) + offset, rows["c"].astype(np.int64), rows["y"].astype(np.int64)] = bits
+
+    def _apply_sense(self, rec: np.ndarray, offset: int) -> None:
+        if not rec.size:
+            return
+        spec, planes = self.spec, self._planes
+        a = rec["a"].astype(np.int64) + offset
+        k, x, y, v = rec["k"].astype(np.int64), rec["x"].astype(np.int64), rec["y"].astype(np.int64), rec["v"]
+        clear = k == PLANE_CODE["CLEAR"]
+        if clear.any():
+            for ai, code in zip(a[clear], v[clear]):
+                p = spec.code_to_plane[int(code)]
+                if p >= 0:
+                    planes[ai, p] = 0.0
+        keep = ~clear
+        a, k, x, y, v = a[keep], k[keep], x[keep], y[keep], v[keep]
+        pl = spec.code_to_plane[k]
+        for code, slot, name in ((PLANE_CODE["DROP"], 0, "drop"), (PLANE_CODE["PICK"], 1, "pick")):
+            m = k == code
+            if m.any():
+                np.add.at(self._counts, (a[m], slot, y[m], x[m]), np.where(v[m] > 0, 1, -1).astype(np.int16))
+                touched = np.unique(np.stack([a[m], y[m], x[m]], 1), axis=0)
+                planes[touched[:, 0], spec.plane(name), touched[:, 1], touched[:, 2]] = (
+                    self._counts[touched[:, 0], slot, touched[:, 1], touched[:, 2]] > 0)
+        m = (pl >= 0) & (k != PLANE_CODE["DROP"]) & (k != PLANE_CODE["PICK"])
+        planes[a[m], pl[m], y[m], x[m]] = v[m].astype(np.float32) / 255.0
+
+    # ------------------------------------------------------------------ one instance
+    def _layout_request(self, placements: list) -> list:
+        out = []
+        for p in placements:
+            watts = dict(p.params).get("watts", 1e8)
+            out.append([p.entity, int(p.x), int(p.y), int(p.direction), p.variant or "", p.role or "", 1 if p.agent else 0,
+                        [[n, int(c)] for n, c in p.items], float(watts)])
+        return out
+
+    def _inst_reset(self, k: int, batch: EpisodeBatch, sl: slice) -> tuple[np.ndarray, np.ndarray]:
+        """Reset the arenas ``sl`` of the batch (global indices) on server ``k``; -> mask rows, plane writes."""
+        t0 = time.perf_counter()
+        spec, cfg = self.spec, self.cfg
+        lo, hi = sl.start, sl.stop
+        chunk = max(1, cfg.reset_chunk_chars // spec.cells)
+        rows, sense = [], []
+        for a0 in range(lo, hi, chunk):
+            a1 = min(hi, a0 + chunk)
+            req = {"ore": _LEVEL_CHARS[batch.ore[a0:a1]].tobytes().decode("ascii"),
+                   "lay": [self._layout_request(batch.layout[i]) for i in range(a0, a1)],
+                   "ids": list(range(a0 - lo, a1 - lo)), "full": not cfg.mask_deltas}
+            if batch.blocked is not None and batch.blocked[a0:a1].any():
+                req["blocked"] = "".join("1" if b else "0" for b in batch.blocked[a0:a1].reshape(-1))
+            if batch.inventory is not None:
+                req["inv"] = [[int(c) for c in row] for row in batch.inventory[a0:a1]]
+            res = self._instances[k].call("arena_reset", timeout=600.0, **req)
+            r, s = self._decode_rows(res["m"]), self._decode_sense(res["s"])
+            self.wire_bytes["request"] += len(json.dumps(req))
+            rows.append(r)
+            sense.append(s)
+        self._timing[k, 3] += time.perf_counter() - t0
+        return np.concatenate(rows), np.concatenate(sense)
+
+    def _inst_step(self, k: int, actions: np.ndarray):
+        t0 = time.perf_counter()
+        spec = self.spec
+        res = self._instances[k].call("arena_step", a="".join(f"{int(a):04x}" for a in actions), full=not self.cfg.mask_deltas)
+        n = actions.shape[0]
+        self.wire_bytes["records"] += len(res["r"])
+        rec = np.frombuffer(bytes.fromhex(res["r"]), _ARECORD).reshape(n)
+        out = (rec, self._decode_rows(res["m"]), self._decode_sense(res["s"]))
+        self._timing[k, 0] += time.perf_counter() - t0
+        return out
+
+    def _inst_runs(self, k: int, ticks: list[int], final: bool):
+        """Scheduled runs for server ``k``, then (``final``) the reward window.  -> counters or None."""
+        inst, cfg = self._instances[k], self.cfg
+        t0 = time.perf_counter()
+        for t in ticks:
+            inst.run_ticks(t)
+        if ticks:
+            res = inst.call("arena_sense", timeout=300.0)
+            self.wire_bytes["sense"] += len(res["s"])
+            mid = self._decode_sense(res["s"])
+        else:
+            mid = np.zeros(0, _SENSE)
+        t1 = time.perf_counter()
+        self._timing[k, 1] += t1 - t0
+        if not final:
+            return mid, None, np.zeros(0, _SENSE)
+        inst.call("arena_mark", item=self.task.reward.item)
+        t2 = time.perf_counter()
+        inst.run_ticks(self.task.final_ticks)
+        t3 = time.perf_counter()
+        col = inst.call("arena_collect", timeout=300.0)
+        counters = np.array([[int(col["p"][i:i + 6], 16) for i in range(j, j + 30, 6)] for j in range(0, len(col["p"]), 30)], np.int64)
+        res = inst.call("arena_sense", timeout=300.0)
+        self.wire_bytes["sense"] += len(res["s"])
+        end = self._decode_sense(res["s"])
+        self._timing[k, 1] += t3 - t2 + t2 - t1
+        self._timing[k, 2] += time.perf_counter() - t3
+        return mid, counters, end
+
+    # ------------------------------------------------------------------ episode state
+    def _generate(self) -> EpisodeBatch:
+        spec = self.spec
+        b = self.level.generate(self._rng, self.num_envs)
+        N, H, W = self.num_envs, spec.H, spec.W
+        if b.ore.shape != (N, H, W) or int(np.max(b.ore, initial=0)) > ORE_LEVELS:
+            raise ValueError("EpisodeBatch.ore must be [N, H, W] with levels 0..15")
+        if len(b.layout) != N:
+            raise ValueError("EpisodeBatch.layout needs one list per arena")
+        if self.task.goal_planes and (b.goal is None or b.goal.shape != (N, self.task.goal_planes, H, W)):
+            raise ValueError("EpisodeBatch.goal must be [N, goal_planes, H, W]")
+        return b
+
+    def _begin_episode(self, batch: EpisodeBatch, rows: list, sense: list) -> None:
+        spec, task = self.spec, self.task
+        self._planes[:] = 0.0
+        self._counts[:] = 0
+        self._free[:] = self._base_free
+        self._planes[:, 0] = batch.ore.astype(np.float32) / ORE_LEVELS
+        if batch.blocked is not None:
+            self._planes[:, spec.plane("blocked")] = batch.blocked
+        if task.goal_planes:
+            self._planes[:, spec.C_GOAL:spec.C_GOAL + task.goal_planes] = batch.goal
+        for k, (r, s) in enumerate(zip(rows, sense)):
+            off = k * self.arenas_per_instance
+            self._apply_rows(r, off)
+            self._apply_sense(s, off)
+        inv = (batch.inventory if batch.inventory is not None else np.broadcast_to(spec.counts, (self.num_envs, spec.n_types))).copy()
+        spent = np.zeros(self.num_envs)
+        own = np.zeros_like(self._own)
+        for i, lay in enumerate(batch.layout):
+            for p in lay:
+                if p.agent:
+                    k = spec.type_index(p.entity) if p.entity in spec.types else None
+                    if k is not None:
+                        spent[i] += self._cost[k]
+                    for (x, y) in spec.tiles(p.entity, p.x, p.y, p.direction) if p.entity in spec.types else []:
+                        own[i, y, x] = True
+        self._own[:] = own
+        # layout entities "placed by the agent" already left the inventory in the mod; mirror it here
+        for i, lay in enumerate(batch.layout):
+            for p in lay:
+                if p.agent and p.entity in spec.types:
+                    inv[i, spec.type_index(p.entity)] -= 1
+        self._inv0[:] = np.maximum(np.broadcast_to(batch.inventory if batch.inventory is not None else spec.counts,
+                                                  (self.num_envs, spec.n_types)), 1)
+        self._inv[:] = inv
+        self._locked[:] = False
+        self._ideal[:] = batch.ideal if batch.ideal is not None else 1.0
+        self._t = 0
+        for a in (self._ep_return, self._ep_placed, self._ep_removed, self._ep_invalid, self._ep_steps):
+            a[:] = 0
+        self._ep_spent[:] = spent
+
+    def _build_mask(self) -> None:
+        spec, N = self.spec, self.num_envs
+        m = self._mask_np
+        npc, cells = spec.n_place_channels, spec.cells
+        live = ~self._locked
+        ok = (self._inv > 0)[:, spec.chan_type] & live[:, None]  # [N, channels]
+        m[:, :npc * cells] = (self._free[:, spec.chan_class].reshape(N, npc, cells) & ok[:, :, None]).reshape(N, -1)
+        if spec.remove_channel is not None:
+            m[:, npc * cells:-1] = (self._own & live[:, None, None]).reshape(N, -1)
+        m[:, -1] = True
+
+    def _observe(self) -> tuple[torch.Tensor, torch.Tensor]:
+        spec, planes, N = self.spec, self._planes, self.num_envs
+        planes[:, spec.C_INV:spec.C_INV + spec.n_types] = (self._inv / self._inv0).astype(np.float32)[:, :, None, None]
+        planes[:, spec.C_TIME] = (self.placement_steps - self._t) / self.placement_steps
+        runs = spec.runs
+        planes[:, spec.C_RUN] = (sum(1 for s, _ in runs if s > self._t) / len(runs)) if runs else 0.0
+        self._build_mask()
+        return torch.from_numpy(planes.reshape(N, -1).copy()).to(self.device), torch.from_numpy(self._mask_np.copy()).to(self.device)
+
+    # ------------------------------------------------------------------ API
+    def reset(self, seed: int | None = None, batch: EpisodeBatch | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Start a new episode in every arena (a fresh batch from the level, or ``batch``)."""
+        t0 = time.perf_counter()
+        if seed is not None:
+            self._rng = np.random.default_rng(seed)
+        if not self._started:
+            self._base_free[:] = self._read_base()
+        if batch is None:
+            batch = self._generate()
+        out = self._map(lambda k: self._inst_reset(k, batch, self._slices[k]), range(self.n_instances))
+        self._begin_episode(batch, [o[0] for o in out], [o[1] for o in out])
+        self._started = True
+        self._collect_timing(time.perf_counter() - t0)
+        return self._observe()
+
+    def _read_base(self) -> np.ndarray:
+        spec = self.spec
+        hexs = self.game_info[0]["base"]
+        rows = np.frombuffer(bytes.fromhex(hexs), ">u4").reshape(spec.n_classes, spec.H)
+        return ((rows[..., None] >> self._arange_w) & 1).astype(bool)
+
+    def step(self, actions: torch.Tensor):
+        """-> ``obs, mask, reward, done, info`` (docs/MICRO.md 12.5)."""
+        if not self._started:
+            raise RuntimeError("call reset() first")
+        spec, task, N = self.spec, self.task, self.num_envs
+        t0 = time.perf_counter()
+        act = actions.detach().to("cpu").long().numpy().reshape(N).copy()
+        out_of_range = (act < 0) | (act >= spec.n_actions)
+        act[out_of_range] = spec.A_DONE
+        invalid = out_of_range | ~self._mask_np[np.arange(N), act]
+        act[invalid] = spec.A_DONE
+        self._ep_invalid += invalid
+        s_idx = self._t + 1
+        results = self._map(lambda k: self._inst_step(k, act[self._slices[k]]), range(self.n_instances))
+        rec = np.concatenate([r[0] for r in results])
+        self.last_records = rec
+        if np.any((rec["s"] == 2) & ~invalid):
+            bad = int(np.nonzero((rec["s"] == 2) & ~invalid)[0][0])
+            raise FactorioError(f"the game rejected a masked-valid action in env {bad}: {spec.describe_action(act[bad])}")
+        for k, r in enumerate(results):
+            off = k * self.arenas_per_instance
+            self._apply_rows(r[1], off)
+        self._apply_records(rec)
+        for k, r in enumerate(results):
+            self._apply_sense(r[2], k * self.arenas_per_instance)
+        was_locked = self._locked.copy()
+        self._locked |= (rec["s"] == 1) | (rec["s"] == 2)
+        self._ep_steps += (rec["s"] == 0) | (rec["s"] == 3) | ((rec["s"] == 1) & ~was_locked)
+        self._t = s_idx
+        self.steps_done += N
+        finish = s_idx >= self.placement_steps or bool(self._locked.all())
+        due: list[int] = []
+        for s, ticks in spec.runs:
+            if (s == s_idx) or (finish and s_idx <= s <= self.placement_steps):
+                due.append(ticks)
+        zeros = torch.zeros(N, dtype=torch.bool, device=self.device)
+        info: dict = {"terminated": zeros, "truncated": zeros, "episodes": []}
+        as_t = lambda a: torch.from_numpy(np.asarray(a, np.float32)).to(self.device)  # noqa: E731
+        reward = np.zeros(N)
+        if due or finish:
+            res = self._map(lambda k: self._inst_runs(k, due, finish), range(self.n_instances))
+            for k, r in enumerate(res):
+                self._apply_sense(r[0], k * self.arenas_per_instance)
+        if not finish:
+            obs, mask = self._observe()
+            self._collect_timing(time.perf_counter() - t0)
+            info["terms"] = {"value": as_t(np.zeros(N)), "cost": as_t(np.zeros(N))}
+            return obs, mask, as_t(reward), zeros.clone(), info
+        # ---- the end of the episode: reward window measured, summaries, next episode
+        for k, r in enumerate(res):
+            self._apply_sense(r[2], k * self.arenas_per_instance)
+        counters = np.concatenate([r[1] for r in res])  # [N, 5]: smelted, produced, stored, sink, drained
+        rw = task.reward
+        value = {"stored": counters[:, 2], "smelted": counters[:, 0], "produced": counters[:, 1],
+                 "flow": counters[:, 3] * (TICKS_PER_MINUTE / task.final_ticks)}[rw.source].astype(np.float64)
+        cost = rw.cost_weight * self._ep_spent
+        reward = rw.scale * value / self._ideal - cost
+        self._ep_return += reward
+        self._t = self.placement_steps
+        final_obs, _ = self._observe()
+        info["final_obs"] = final_obs
+        info["terminated"] = torch.ones(N, dtype=torch.bool, device=self.device)
+        ret, placed, removed, inv_n, steps, spent = (self._ep_return.tolist(), self._ep_placed.tolist(), self._ep_removed.tolist(),
+                                                     self._ep_invalid.tolist(), self._ep_steps.tolist(), self._ep_spent.tolist())
+        c = counters.tolist()
+        info["episodes"] = [
+            {"env": i, "return": ret[i], "length": self.placement_steps, "value": float(value[i]), "stored": c[i][2],
+             "smelted": c[i][0], "produced": c[i][1], "drained": c[i][4], "sink": c[i][3], "flow": c[i][3] * (TICKS_PER_MINUTE / task.final_ticks),
+             "placed": placed[i], "removed": removed[i], "invalid": inv_n[i], "steps": steps[i], "spent": spent[i]}
+            for i in range(N)]
+        self.episodes_done += N
+        self._stats += (N, value.sum(), (value > 0).sum(), self._ep_placed.sum(), self._ep_removed.sum(), self._ep_invalid.sum(),
+                        self._ep_steps.sum(), cost.sum())
+        info["terms"] = {"value": as_t(value), "cost": as_t(cost)}
+        reward_t = as_t(reward)
+        nxt = self._generate()
+        out = self._map(lambda k: self._inst_reset(k, nxt, self._slices[k]), range(self.n_instances))
+        self._begin_episode(nxt, [o[0] for o in out], [o[1] for o in out])
+        obs, mask = self._observe()
+        self._collect_timing(time.perf_counter() - t0)
+        return obs, mask, reward_t, info["terminated"].clone(), info
+
+    def _apply_records(self, rec: np.ndarray) -> None:
+        """Bookkeeping from the game's answers: inventory, ownership, planes of removed entities."""
+        spec, planes = self.spec, self._planes
+        for status in (0, 3):
+            idx = np.nonzero(rec["s"] == status)[0]
+            if idx.size == 0:
+                continue
+            for i in idx.tolist():
+                k, x, y, d = int(rec["t"][i]), int(rec["x"][i]), int(rec["y"][i]), int(rec["d"][i])
+                d = 0 if d == _NONE else d
+                tiles = spec.tiles(k, x, y, d)
+                if status == 0:
+                    self._inv[i, k] -= 1
+                    self._ep_placed[i] += 1
+                    self._ep_spent[i] += self._cost[k]
+                    for tx, ty in tiles:
+                        self._own[i, ty, tx] = True
+                else:
+                    self._inv[i, k] += 1
+                    self._ep_removed[i] += 1
+                    self._ep_spent[i] -= self._cost[k]
+                    for tx, ty in tiles:
+                        self._own[i, ty, tx] = False
+                        planes[i, spec.entity_planes, ty, tx] = 0.0
+
+    def pop_stats(self) -> dict[str, float]:
+        n, value, any_, placed, removed, invalid, steps, cost = self._stats
+        self._stats[:] = 0.0
+        if n == 0:
+            return {}
+        return {"arena/episodes": float(n), "arena/value": value / n, "arena/any": any_ / n, "arena/placed": placed / n,
+                "arena/removed": removed / n, "arena/invalid": invalid / n, "arena/steps": steps / n, "arena/cost": cost / n}
+
+    def action_seconds(self, actions: torch.Tensor) -> torch.Tensor:
+        return self._ones[actions.to(self.device).long()]
+
+    def _collect_timing(self, wall: float) -> None:
+        t = self._timing.max(axis=0)
+        for i, key in enumerate(("step_rcon", "run", "collect", "reset_rcon")):
+            self.timing[key] += float(t[i])
+        self.timing["wall"] += wall
+        self._timing[:] = 0.0
+
+    # ------------------------------------------------------------------ views, ground truth
+    @property
+    def mask(self) -> torch.Tensor:
+        return torch.from_numpy(self._mask_np.copy()).to(self.device)
+
+    @property
+    def steps_left(self) -> int:
+        return self.placement_steps - self._t
+
+    def _locate(self, env_ids):
+        ids = list(range(self.num_envs)) if env_ids is None else [int(i) for i in env_ids]
+        per: dict[int, list[int]] = {}
+        for i in ids:
+            per.setdefault(i // self.arenas_per_instance, []).append(i)
+        return ids, per
+
+    def ground_truth(self, env_ids=None) -> list[dict]:
+        """What the game holds in the given arenas (entities with position, direction, status, belt
+        neighbours, contents; ore amounts), read from the surface.  Slow; for tests."""
+        ids, per = self._locate(env_ids)
+        out = {}
+        for k, members in per.items():
+            res = self._instances[k].call("arena_dump", timeout=300.0, ids=[i % self.arenas_per_instance for i in members])
+            for i, d in zip(members, res):
+                d["env"] = i
+                out[i] = d
+        return [out[i] for i in ids]
+
+    def brute_force_mask(self, env_ids=None) -> np.ndarray:
+        """``[len(env_ids), n_actions]`` bool: the mask recomputed from scratch with one fresh
+        ``can_place_entity`` call per placement action, combined with the mod's inventory, lock and ownership."""
+        spec = self.spec
+        ids, per = self._locate(env_ids)
+        out = {}
+        for k, members in per.items():
+            res = self._instances[k].call("arena_mask_check", timeout=900.0, ids=[i % self.arenas_per_instance for i in members])
+            for i, d in zip(members, res):
+                bits = np.frombuffer(d["bits"].encode("ascii"), np.uint8) == ord("1")
+                inv = np.asarray(d["inv"], np.int64)
+                m = np.ones(spec.n_actions, bool)
+                npc = spec.n_place_channels * spec.cells
+                m[:npc] = bits & np.repeat(inv[spec.chan_type] > 0, spec.cells) & (not d["locked"])
+                if spec.remove_channel is not None:
+                    own = np.frombuffer(d["own"].encode("ascii"), np.uint8) == ord("1")
+                    m[npc:-1] = own & (not d["locked"])
+                out[i] = m
+        return np.stack([out[i] for i in ids])
+
+    def server_status(self) -> list[dict]:
+        return [inst.call("arena_status") for inst in self._instances]
+
+
+# ---------------------------------------------------------------------------------------- demo levels
+def _demo_ore(n: int, size: int) -> np.ndarray:
+    return np.zeros((n, size, size), np.uint8)
+
+
+class DemoChestChain:
+    """Demo level for tests (not the ladder): a source chest full of plates at a random tile of a 12 x 12
+    arena; the agent places a burner inserter and a wooden chest so that plates are carried out.
+    Reward: plates stored in the agent's chest per window (``stored``)."""
+
+    def __init__(self, size: int = 12, plates: int = 200, final_ticks: int = 1200):
+        self.task = TaskSpec(name="demo-chest-chain", size=size, inventory=(("burner-inserter", 1), ("wooden-chest", 1)),
+                             placement_steps=3, final_ticks=final_ticks, reward=RewardSpec("stored", "iron-plate", 0.1),
+                             items=("iron-plate",))
+        self.plates = plates
+
+    def generate(self, rng: np.random.Generator, n: int) -> EpisodeBatch:
+        size = self.task.size
+        pos = rng.integers(2, size - 3, (n, 2))
+        layout = [[Placement("wooden-chest", int(x), int(y), items=(("iron-plate", self.plates),))] for x, y in pos]
+        return EpisodeBatch(ore=_demo_ore(n, size), layout=layout)
+
+
+class DemoBelt:
+    """Demo level for tests: a source chest with plates and a burner inserter put plates on the tile ``(2, y)``;
+    a burner inserter and a sink chest wait at the far end (an inserter picks up on the side it faces and
+    drops on the opposite side, so facing west it carries items eastward).  The agent lays transport belts from tile
+    ``x = 2`` eastward for ``length`` tiles.  Reward: plates per minute in the sink chest (``flow``), against 60."""
+
+    def __init__(self, size: int = 16, length: int = 6, final_ticks: int = 1800):
+        self.task = TaskSpec(name="demo-belt", size=size, inventory=(("transport-belt", length + 2),),
+                             vocabulary=("transport-belt", "underground-belt", "splitter"), placement_steps=length + 2,
+                             runs=((length // 2, 300),), final_ticks=final_ticks,
+                             reward=RewardSpec("flow", "iron-plate", 0.1), items=("iron-plate",), fuel_entities=("burner-inserter",))
+        self.length = length
+
+    def generate(self, rng: np.random.Generator, n: int) -> EpisodeBatch:
+        size, L = self.task.size, self.length
+        ys = rng.integers(1, size - 1, n)
+        layout = []
+        for y in ys:
+            y = int(y)
+            layout.append([
+                Placement("wooden-chest", 0, y, items=(("iron-plate", 400),)),
+                Placement("burner-inserter", 1, y, direction=3),
+                Placement("burner-inserter", 2 + L, y, direction=3),
+                Placement("wooden-chest", 3 + L, y, role="sink"),
+            ])
+        return EpisodeBatch(ore=_demo_ore(n, size), layout=layout, ideal=np.full(n, 60.0))
+
+
+register_level("demo-chest-chain", DemoChestChain)
+register_level("demo-belt", DemoBelt)

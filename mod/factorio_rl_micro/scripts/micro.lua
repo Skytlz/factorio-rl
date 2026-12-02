@@ -493,4 +493,783 @@ bridge.register("dump", dump)
 bridge.register("mask_check", mask_check)
 bridge.register("status", status)
 
+-- ============================================================================= arena engine v2
+-- Ops arena_setup / arena_reset / arena_step / arena_sense / arena_mark / arena_collect / arena_dump /
+-- arena_mask_check / arena_status (docs/MICRO.md Part II).  Level-agnostic: entity types, channels,
+-- directions, variants, footprints and the observation planes (scripts/planes.lua) come from the
+-- request and from the game's own prototypes.  Everything is stored in storage.arena; the ops above
+-- (storage.micro, levels 1 to 3) are untouched.
+local planes = require("scripts.planes")
+local CODE = planes.CODE
+
+local TILE_FREE = "lab-dark-1"
+local TILE_BLOCKED = "water"
+local DYNAMIC_CODES -- planes cleared before a full re-read, built at setup
+local ENC             -- the plane encoder (has a metatable, so it is kept out of `storage`)
+
+local function E(A)
+  if not ENC then ENC = planes.new(A.enc_cfg) end
+  return ENC
+end
+
+local function astate()
+  local A = storage.arena
+  if not A then error("arena: call the 'arena_setup' op first") end
+  return A
+end
+
+local function geo(A, name)
+  local g = A.geo[name]
+  if not g then
+    local p = prototypes.entity[name]
+    if not p then error("arena: unknown entity '" .. tostring(name) .. "'") end
+    g = { w = p.tile_width, h = p.tile_height, dir = p.supports_direction, kind = p.type }
+    g.rot = g.dir and g.w ~= g.h
+    g.radius = (p.type == "mining-drill") and p.mining_drill_radius or nil
+    A.geo[name] = g
+  end
+  return g
+end
+
+--- footprint of `name` facing direction index d (0..3)
+local function dims(g, d)
+  if g.rot and d % 2 == 1 then return g.h, g.w end
+  return g.w, g.h
+end
+
+local function mark_dirty(ar, cl, y)
+  local key = cl * 64 + y
+  if not ar.dirty[key] then
+    ar.dirty[key] = true
+    ar.dlist[#ar.dlist + 1] = key
+  end
+end
+
+--- re-ask the game about the anchors of every mask class whose footprint touches tiles
+--- [x0..x1] x [y0..y1]; `both`: also anchors that are not free now (an entity was removed)
+local function a_refresh(A, ar, x0, x1, y0, y1, both)
+  local cp = A.surface.can_place_entity
+  local W, H = A.W, A.H
+  for cl = 1, A.ncls do
+    local C = A.cls[cl]
+    local rows = ar.rows[cl]
+    local arg = C.cp_arg
+    local pos = arg.position
+    local ax0, ax1 = max(0, x0 - C.w + 1), min(W - C.w, x1)
+    for y = max(0, y0 - C.h + 1), min(H - C.h, y1) do
+      local row = rows[y + 1]
+      local new = row
+      pos[2] = ar.oy + y + C.hh
+      for x = ax0, ax1 do
+        local bit = POW[x]
+        local free = row % (bit + bit) >= bit
+        if free or both then
+          pos[1] = ar.ox + x + C.hw
+          local ok = cp(arg)
+          if ok and not free then new = new + bit
+          elseif (not ok) and free then new = new - bit end
+        end
+      end
+      if new ~= row then
+        rows[y + 1] = new
+        mark_dirty(ar, cl, y)
+      end
+    end
+  end
+end
+
+-- ------------------------------------------------------------------------------- setup
+
+--- Request: n, cols, size, gap, ore, ore_unit, fuel_item, fuel_count, free_fuel, remove,
+---   types = { {name, dirs, variants = {"input","output"} | nil, count}, ... } (vocabulary order),
+---   items = {names}, fluids = {names}, lane_capacity, fluid_volume = {name -> volume}
+local function arena_setup(req)
+  local old = storage.arena
+  local gen = (old and old.gen or 0) + 1
+  if old and old.surface and old.surface.valid then game.delete_surface(old.surface) end
+  storage.arena = nil
+
+  local W, H = req.size, req.size
+  local gap, n, cols = req.gap or 4, req.n, req.cols
+  if type(n) ~= "number" or n < 1 or n > 65535 or type(cols) ~= "number" or cols < 1 then error("arena: bad arena count") end
+  if W > 32 then error("arena: size > 32 is not supported by the 32-bit mask rows") end
+  if gap < 4 then error("arena: gap must be >= 4 tiles") end
+  if type(req.types) ~= "table" or #req.types == 0 then error("arena: no entity types given") end
+  local nrows = ceil(n / cols)
+  local px, py = W + gap, H + gap
+
+  local surface = game.create_surface("arena-" .. gen, { width = 0, height = 0 })
+  surface.generate_with_lab_tiles = true
+  local ex, ey = cols * px, nrows * py
+  surface.request_to_generate_chunks({ ex / 2, ey / 2 }, ceil(max(ex, ey) / 64) + 1)
+  surface.force_generate_chunk_requests()
+  for _, e in pairs(surface.find_entities_filtered({})) do e.destroy() end
+  game.map_settings.pollution.enabled = false
+  game.tick_paused = true
+
+  local tiles, k = {}, 0
+  for ty = -gap, ey - 1 do
+    local row_in = ty >= 0 and (ty % py) < H
+    local base = floor(ty / py) * cols
+    for tx = -gap, ex - 1 do
+      local inside = row_in and tx >= 0 and (tx % px) < W and (base + floor(tx / px)) < n
+      if not inside then
+        k = k + 1
+        tiles[k] = { name = "out-of-map", position = { tx, ty } }
+      end
+    end
+  end
+  surface.set_tiles(tiles, false)
+
+  local A = {
+    gen = gen, surface = surface, n = n, cols = cols, W = W, H = H, gap = gap, nrows = nrows,
+    ore_name = req.ore or "iron-ore", ore_unit = req.ore_unit or 40,
+    fuel_item = req.fuel_item or "coal", fuel_count = req.fuel_count or 0, free_fuel = req.free_fuel and true or false,
+    types = {}, geo = {}, chan_t = {}, chan_d = {}, chan_v = {}, chan_cls = {}, cls = {}, arenas = {},
+    resets = 0, steps = 0, rig = {},
+  }
+  A.ore_arg = { name = A.ore_name, position = { 0, 0 }, amount = 1, enable_tree_removal = false, enable_cliff_removal = false, snap_to_tile_center = true }
+  A.count_arg = { area = { { 0, 0 }, { 0, 0 } }, type = "resource" }
+
+  -- vocabulary, channels, mask classes
+  local type_index, cls_key = {}, {}
+  for t, spec in ipairs(req.types) do
+    local g = geo(A, spec.name)
+    local T = { name = spec.name, kind = g.kind, ndir = spec.dirs, variants = spec.variants, count = spec.count or 0,
+                supports = g.dir, w = g.w, h = g.h, dir_dep = (g.kind == "offshore-pump") }
+    if (g.dir and true or false) ~= (spec.dirs > 1) then
+      -- the game and the data dump disagree about rotation; reported to Python, which raises
+      T.dir_mismatch = true
+    end
+    A.types[t] = T
+    type_index[spec.name] = t - 1
+    for _, v in ipairs(spec.variants or { false }) do
+      for d = 1, spec.dirs do
+        local dn = (spec.dirs > 1) and (d - 1) or 0
+        local w, h = dims(g, dn)
+        local key = spec.name .. ":" .. w .. "x" .. h .. (T.dir_dep and (":" .. dn) or "")
+        local cl = cls_key[key]
+        if not cl then
+          cl = #A.cls + 1
+          cls_key[key] = cl
+          A.cls[cl] = {
+            t = t, w = w, h = h, hw = w / 2, hh = h / 2,
+            cp_arg = { name = spec.name, position = { 0, 0 }, direction = DIRS[dn + 1], force = "player", build_check_type = CHECK },
+          }
+        end
+        A.chan_t[#A.chan_t + 1] = t
+        A.chan_d[#A.chan_d + 1] = dn
+        A.chan_v[#A.chan_v + 1] = v or false
+        A.chan_cls[#A.chan_cls + 1] = cl
+      end
+    end
+  end
+  A.nt, A.n_chan, A.ncls = #A.types, #A.chan_t, #A.cls
+  if A.ncls > 255 then error("arena: more than 255 mask classes") end
+  A.remove_chan = req.remove and A.n_chan or nil   -- 0-based channel index of `remove`
+  A.n_chan_total = A.n_chan + (req.remove and 1 or 0)
+  A.n_actions = A.n_chan_total * W * H + 1
+  if A.n_actions > 65535 then error("arena: more than 65535 actions") end
+
+  local item_index, fluid_index = {}, {}
+  for i, name in ipairs(req.items or {}) do item_index[name] = i - 1 end
+  for i, name in ipairs(req.fluids or {}) do fluid_index[name] = i - 1 end
+  -- the encoder object has a metatable and must not live in `storage`; only its configuration does
+  local directional = {}
+  for _, spec in ipairs(req.types) do directional[spec.name] = spec.dirs > 1 or nil end
+  A.enc_cfg = { types = type_index, items = item_index, fluids = fluid_index, lane_capacity = req.lane_capacity or 4,
+                fluid_volume = req.fluid_volume or {}, directional = directional }
+  A.open_types = { "transport-belt", "underground-belt", "splitter", "pipe", "pipe-to-ground" }
+  ENC = planes.new(A.enc_cfg)
+  DYNAMIC_CODES = {}
+  for i = 0, 3 do DYNAMIC_CODES[#DYNAMIC_CODES + 1] = CODE.ST + i end
+  for _, c in ipairs({ CODE.FILL, CODE.OPEN_BELT, CODE.OPEN_PIPE, CODE.POWERED }) do DYNAMIC_CODES[#DYNAMIC_CODES + 1] = c end
+  for i = 0, #(req.items or {}) - 1 do DYNAMIC_CODES[#DYNAMIC_CODES + 1] = CODE.ITEM + i end
+  for i = 0, #(req.fluids or {}) - 1 do DYNAMIC_CODES[#DYNAMIC_CODES + 1] = CODE.FLUID + i end
+
+  -- base rows: the empty arena's real can_place_entity results (identical in every arena)
+  local cp = surface.can_place_entity
+  local base = {}
+  for cl = 1, A.ncls do
+    local C = A.cls[cl]
+    local arg, pos = C.cp_arg, C.cp_arg.position
+    local rows = {}
+    for y = 0, H - 1 do
+      local row = 0
+      pos[2] = y + C.hh
+      for x = 0, W - 1 do
+        pos[1] = x + C.hw
+        if cp(arg) then row = row + POW[x] end
+      end
+      rows[y + 1] = row
+    end
+    base[cl] = rows
+  end
+  A.base = base
+
+  for i = 1, n do
+    local c, r = (i - 1) % cols, floor((i - 1) / cols)
+    local ar = {
+      ox = c * px, oy = r * py, rows = {}, dirty = {}, dlist = {}, inv = {}, ents = {}, owner = {}, sinks = {},
+      feeders = {}, drains = {}, drained = 0, locked = false, steps = 0, water = {}, base_counts = { 0, 0, 0, 0, 0 },
+    }
+    ar.ctx = { ai = i - 1, ox = ar.ox, oy = ar.oy, W = W, H = H }
+    ar.find_arg = { area = { { ar.ox - 2, ar.oy - 2 }, { ar.ox + W + 2, ar.oy + H + 2 } } }
+    for cl = 1, A.ncls do ar.rows[cl] = { unpack(base[cl]) } end
+    for t = 1, A.nt do ar.inv[t] = A.types[t].count end
+    A.arenas[i] = ar
+  end
+  storage.arena = A
+
+  local types, hexrows = {}, {}
+  for t, T in ipairs(A.types) do
+    types[t] = { name = T.name, kind = T.kind, w = T.w, h = T.h, dirs = T.ndir, supports = T.supports or false, mismatch = T.dir_mismatch or false }
+  end
+  for cl = 1, A.ncls do hexrows[cl] = fmt(rep("%08x", H), unpack(base[cl])) end
+  return {
+    surface = surface.name, n = n, size = W, gap = gap, types = types, n_actions = A.n_actions, n_chan = A.n_chan_total,
+    n_classes = A.ncls, base = concat(hexrows), tick = game.tick, version = script.active_mods["base"],
+    code = CODE, chan_cls = A.chan_cls,
+  }
+end
+
+-- ------------------------------------------------------------------------------- entities
+
+local function put_fuel(A, e)
+  if A.free_fuel and A.fuel_count > 0 then
+    local fi = e.get_fuel_inventory()
+    if fi then fi.insert({ name = A.fuel_item, count = A.fuel_count }) end
+  end
+end
+
+--- create an entity with its footprint's top-left tile at (x, y); -> entity or nil
+local function a_create(A, ar, name, x, y, d, variant)
+  local g = geo(A, name)
+  local w, h = dims(g, d)
+  local arg = { name = name, position = { ar.ox + x + w / 2, ar.oy + y + h / 2 }, direction = DIRS[d + 1], force = "player",
+                create_build_effect_smoke = false }
+  if variant then arg.type = variant end
+  return A.surface.create_entity(arg)
+end
+
+--- register an entity the arena knows about; emits its static planes; -> record
+local function a_register(A, ar, e, agent, out)
+  local ctx = ar.ctx
+  local x0, y0, w, h, d = E(A):_box(e, ctx)
+  local rec = { e = e, x = x0, y = y0, w = w, h = h, d = d, agent = agent, t = E(A).types[e.name] }
+  ar.ents[#ar.ents + 1] = rec
+  if agent then
+    for j = 0, h - 1 do
+      for i = 0, w - 1 do ar.owner[(y0 + j) * 64 + x0 + i] = rec end
+    end
+  else
+    for j = 0, h - 1 do
+      for i = 0, w - 1 do
+        local x, y = x0 + i, y0 + j
+        if x >= 0 and y >= 0 and x < A.W and y < A.H then out[#out + 1] = fmt("%04x%02x%02x%02x%02x", ctx.ai, CODE.FIXED, x, y, 255) end
+      end
+    end
+  end
+  E(A):static(e, ctx, out)
+  return rec
+end
+
+local function neighbours_open(A, ar, rec, out)
+  local x0, y0, w, h = rec.x, rec.y, rec.w, rec.h
+  local ox, oy = ar.ox, ar.oy
+  local area = { { ox + x0 - 1, oy + y0 - 1 }, { ox + x0 + w + 1, oy + y0 + h + 1 } }
+  local list = A.surface.find_entities_filtered({ area = area, type = A.open_types })
+  for i = 1, #list do
+    local e2 = list[i]
+    if e2 ~= rec.e then E(A):open(e2, ar.ctx, out) end
+  end
+end
+
+local function power_refresh(A, ar, out)
+  out[#out + 1] = fmt("%04x%02x%02x%02x%02x", ar.ctx.ai, CODE.CLEAR, 0, 0, CODE.POWERED)
+  local list = {}
+  for i = 1, #ar.ents do
+    local e = ar.ents[i].e
+    if e.valid and (e.type == "electric-pole" or e.type == "electric-energy-interface") then list[#list + 1] = e end
+  end
+  E(A):power(list, ar.ctx, out)
+end
+
+local function a_sense(A, ar, out)
+  local enc, ctx = E(A), ar.ctx
+  for i = 1, #DYNAMIC_CODES do out[#out + 1] = fmt("%04x%02x%02x%02x%02x", ctx.ai, CODE.CLEAR, 0, 0, DYNAMIC_CODES[i]) end
+  local list = {}
+  for i = 1, #ar.ents do
+    local e = ar.ents[i].e
+    if e.valid then
+      enc:dynamic(e, ctx, out)
+      list[#list + 1] = e
+    end
+  end
+  enc:power(list, ctx, out)
+end
+
+-- ------------------------------------------------------------------------------- reset
+
+local function item_list(e, items)
+  if items then
+    for _, it in ipairs(items) do e.insert({ name = it[1], count = it[2] }) end
+  end
+end
+
+local function reset_arena(A, ar, ore, base_i, blocked, lay, inv, out)
+  local surface = A.surface
+  local found = surface.find_entities_filtered(ar.find_arg)
+  for j = 1, #found do found[j].destroy() end
+  if #ar.water > 0 then
+    local ts = {}
+    for j, p in ipairs(ar.water) do ts[j] = { name = TILE_FREE, position = p } end
+    surface.set_tiles(ts, false)
+    ar.water = {}
+  end
+  local W, H = A.W, A.H
+  if blocked then
+    local ts = {}
+    for k = 1, W * H do
+      if byte(blocked, base_i + k) == 49 then
+        local c = k - 1
+        local p = { ar.ox + c % W, ar.oy + floor(c / W) }
+        ts[#ts + 1] = { name = TILE_BLOCKED, position = p }
+        ar.water[#ar.water + 1] = p
+      end
+    end
+    if #ts > 0 then surface.set_tiles(ts, false) end
+  end
+  local cells = { byte(ore, base_i + 1, base_i + W * H) }
+  local arg, ce, unit = A.ore_arg, surface.create_entity, A.ore_unit
+  local pos = arg.position
+  local ox, oy = ar.ox + 0.5, ar.oy + 0.5
+  for k = 1, W * H do
+    local b = cells[k]
+    if b ~= 48 then
+      local c = k - 1
+      pos[1] = ox + c % W
+      pos[2] = oy + floor(c / W)
+      arg.amount = ((b <= 57) and (b - 48) or (b - 87)) * unit
+      ce(arg)
+    end
+  end
+  for cl = 1, A.ncls do
+    local rows, base = ar.rows[cl], A.base[cl]
+    for y = 1, H do rows[y] = base[y] end
+  end
+  if #ar.water > 0 then a_refresh(A, ar, 0, W - 1, 0, H - 1, false) end
+  for t = 1, A.nt do ar.inv[t] = inv and inv[t] or A.types[t].count end
+  ar.ents, ar.owner, ar.sinks, ar.feeders, ar.drains = {}, {}, {}, {}, {}
+  ar.drained, ar.locked, ar.steps = 0, false, 0
+  ar.base_counts = { 0, 0, 0, 0, 0 }
+
+  -- the episode's layout: fixed scenery, or entities placed "by the agent" (reverse-curriculum prefix)
+  for _, p in ipairs(lay or {}) do
+    -- p = {name, x, y, dir, variant, role, agent, items, watts}
+    local name, x, y, d, variant, role, agent, items, watts = p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]
+    if variant == "" then variant = nil end
+    if items and #items == 0 then items = nil end
+    local e = a_create(A, ar, name, x, y, d, variant)
+    if not e then error(fmt("arena: layout entity %s at (%d, %d) could not be created", name, x, y)) end
+    put_fuel(A, e)
+    item_list(e, items)
+    local rec = a_register(A, ar, e, agent == 1, out)
+    if agent == 1 then
+      local t = rec.t
+      if t then ar.inv[t + 1] = ar.inv[t + 1] - 1 end
+    end
+    if role == "sink" then
+      ar.sinks[#ar.sinks + 1] = e
+      rec.sink = true
+    elseif role == "feeder" then ar.feeders[#ar.feeders + 1] = { e = e, item = items and items[1][1] or A.ore_name }
+    elseif role == "drain" then ar.drains[#ar.drains + 1] = e
+    elseif role == "source" then
+      e.electric_buffer_size = watts
+      e.power_production = watts / 60
+      e.power_usage = 0
+    end
+    a_refresh(A, ar, rec.x, rec.x + rec.w - 1, rec.y, rec.y + rec.h - 1, false)
+  end
+  for i = 1, #ar.ents do
+    local r = ar.ents[i]
+    E(A):open(r.e, ar.ctx, out)
+  end
+  a_sense(A, ar, out)
+end
+
+local function emit_rows(A, ar, full, out)
+  local ai = ar.ctx.ai
+  if full then
+    for cl = 1, A.ncls do
+      local rows = ar.rows[cl]
+      for y = 0, A.H - 1 do out[#out + 1] = fmt("%04x%02x%02x%08x", ai, cl - 1, y, rows[y + 1]) end
+    end
+  else
+    local dl = ar.dlist
+    for j = 1, #dl do
+      local key = dl[j]
+      local cl, y = floor(key / 64), key % 64
+      out[#out + 1] = fmt("%04x%02x%02x%08x", ai, cl - 1, y, ar.rows[cl][y + 1])
+    end
+  end
+  ar.dirty, ar.dlist = {}, {}
+end
+
+--- Request: ore (W*H chars per arena), blocked (W*H chars '0'/'1' per arena, optional), lay (per arena a
+--- list of {name, x, y, dir, variant, role, agent, items, watts}), inv (per arena counts, optional),
+--- full (send every mask row).  Reply: m = mask rows that differ from the empty arena (or all), s = plane writes.
+local function arena_reset(req)
+  local A = astate()
+  A.open_types = A.open_types or { "transport-belt", "underground-belt", "splitter", "pipe", "pipe-to-ground" }
+  local ore, blocked, lays, invs = req.ore, req.blocked, req.lay, req.inv
+  local WH = A.W * A.H
+  local ids = req.ids
+  local count = ids and #ids or A.n
+  if #ore ~= count * WH then error(fmt("arena: ore string has %d characters, expected %d x %d", #ore, count, WH)) end
+  local mout, sout = {}, {}
+  A.rig_list = {}
+  for j = 1, count do
+    local ar = A.arenas[ids and (ids[j] + 1) or j]
+    if not ar then error("arena: bad arena id") end
+    reset_arena(A, ar, ore, (j - 1) * WH, blocked, lays and lays[j] or nil, invs and invs[j] or nil, sout)
+    -- rows that differ from the empty arena
+    for cl = 1, A.ncls do
+      local rows, base = ar.rows[cl], A.base[cl]
+      for y = 0, A.H - 1 do
+        if req.full or rows[y + 1] ~= base[y + 1] then
+          mout[#mout + 1] = fmt("%04x%02x%02x%08x", ar.ctx.ai, cl - 1, y, rows[y + 1])
+        end
+      end
+    end
+    ar.dirty, ar.dlist = {}, {}
+  end
+  for i = 1, A.n do
+    local ar = A.arenas[i]
+    if #ar.feeders > 0 or #ar.drains > 0 then A.rig_list[#A.rig_list + 1] = ar end
+  end
+  A.resets = A.resets + 1
+  return { m = concat(mout), s = concat(sout) }
+end
+
+-- ------------------------------------------------------------------------------- step
+
+local R_FMT = rep("%02x", 6)
+local R_DONE = fmt(R_FMT, 1, NONE, NONE, NONE, NONE, 0)
+local R_INVALID = fmt(R_FMT, 2, NONE, NONE, NONE, NONE, 0)
+
+--- one action per arena (4 hex digits).  Reply: r = 6-byte record per arena (status 0 placed / 1 done /
+--- 2 invalid / 3 removed, type, x, y, direction, aux), m = changed mask rows, s = plane writes
+local function arena_step(req)
+  local A = astate()
+  local s = req.a
+  local n, arenas = A.n, A.arenas
+  if #s ~= 4 * n then error(fmt("arena: action string has %d characters, expected %d", #s, 4 * n)) end
+  local W, WH = A.W, A.W * A.H
+  local done_a = A.n_actions - 1
+  local surface = A.surface
+  local count = surface.count_entities_filtered
+  local count_arg = A.count_arg
+  local lt, rb = count_arg.area[1], count_arg.area[2]
+  local enc = E(A)
+  local recs, mout, sout = {}, {}, {}
+  local full = req.full
+
+  for i = 1, n do
+    local ar = arenas[i]
+    local a = tonumber(sub(s, 4 * i - 3, 4 * i), 16)
+    local rec
+    if ar.locked or a == done_a then
+      rec = R_DONE
+      ar.locked = true
+    elseif a == nil or a > done_a then
+      rec = R_INVALID
+      ar.locked = true
+    else
+      local c = floor(a / WH)
+      local cell = a - c * WH
+      local x, y = cell % W, floor(cell / W)
+      if A.remove_chan and c == A.remove_chan then
+        local r = ar.owner[y * 64 + x]
+        if not r or not r.e.valid then
+          rec = R_INVALID
+          ar.locked = true
+        else
+          enc:static_off(r.e, ar.ctx, sout)
+          local t = r.t
+          local rx, ry, rw, rh, rd = r.x, r.y, r.w, r.h, r.d
+          local kind = r.e.type
+          r.e.destroy()
+          for j = 1, #ar.ents do
+            if ar.ents[j] == r then table.remove(ar.ents, j) break end
+          end
+          for j = 0, rh - 1 do
+            for i2 = 0, rw - 1 do ar.owner[(ry + j) * 64 + rx + i2] = nil end
+          end
+          if t then ar.inv[t + 1] = ar.inv[t + 1] + 1 end
+          a_refresh(A, ar, rx, rx + rw - 1, ry, ry + rh - 1, true)
+          neighbours_open(A, ar, r, sout)
+          if kind == "electric-pole" or kind == "electric-energy-interface" then power_refresh(A, ar, sout) end
+          rec = fmt(R_FMT, 3, t or NONE, rx, ry, rd or NONE, 0)
+          ar.steps = ar.steps + 1
+        end
+      else
+        local ci = c + 1
+        local t = A.chan_t[ci]
+        local T = A.types[t]
+        local cl = A.chan_cls[ci]
+        local bit = POW[x]
+        if ar.inv[t] <= 0 or ar.rows[cl][y + 1] % (bit + bit) < bit then
+          rec = R_INVALID
+          ar.locked = true
+        else
+          local d = A.chan_d[ci]
+          local v = A.chan_v[ci]
+          local e = a_create(A, ar, T.name, x, y, d, v or nil)
+          if not e then
+            rec = R_INVALID
+            ar.locked = true
+          else
+            put_fuel(A, e)
+            ar.inv[t] = ar.inv[t] - 1
+            local r = a_register(A, ar, e, true, sout)
+            local ores = 0
+            local g = A.geo[T.name]
+            if g.radius then
+              local p = e.position
+              lt[1], lt[2], rb[1], rb[2] = p.x - g.radius, p.y - g.radius, p.x + g.radius, p.y + g.radius
+              ores = min(count(count_arg), 254)
+            end
+            a_refresh(A, ar, r.x, r.x + r.w - 1, r.y, r.y + r.h - 1, false)
+            enc:open(e, ar.ctx, sout)
+            neighbours_open(A, ar, r, sout)
+            local kind = e.type
+            if kind == "electric-pole" or kind == "electric-energy-interface" then power_refresh(A, ar, sout) end
+            rec = fmt(R_FMT, 0, t - 1, r.x, r.y, r.d or NONE, ores)
+            ar.steps = ar.steps + 1
+          end
+        end
+      end
+    end
+    recs[i] = rec
+    emit_rows(A, ar, full, mout)
+  end
+  A.steps = A.steps + 1
+  return { r = concat(recs), m = concat(mout), s = concat(sout) }
+end
+
+-- ------------------------------------------------------------------------------- sense, mark, collect
+
+--- the dynamic planes of every arena, re-read from the game (after a run)
+local function arena_sense()
+  local A = astate()
+  local out = {}
+  for i = 1, A.n do a_sense(A, A.arenas[i], out) end
+  return { s = concat(out) }
+end
+
+local function measure(A, ar, item)
+  local smelted, produced, stored, sink = 0, 0, 0, 0
+  local ents = ar.ents
+  for i = 1, #ents do
+    local r = ents[i]
+    local e = r.e
+    if e.valid then
+      local kind = e.type
+      if kind == "furnace" then
+        smelted = smelted + e.products_finished
+      elseif kind == "assembling-machine" then
+        produced = produced + e.products_finished
+      elseif kind == "container" and (r.agent or r.sink) then
+        local c = e.get_item_count(item)
+        stored = stored + c
+        if r.sink then sink = sink + c end
+      end
+    end
+  end
+  return { smelted, produced, stored, sink, ar.drained }
+end
+
+--- start of the reward window: snapshot every counter.  Request: item (nil: all items)
+local function arena_mark(req)
+  local A = astate()
+  A.item = req.item
+  for i = 1, A.n do
+    local ar = A.arenas[i]
+    ar.base_counts = measure(A, ar, A.item)
+  end
+  return { tick = game.tick }
+end
+
+--- counters since the mark: 5 x 6 hex digits per arena (smelted, produced, stored, sink, drained)
+local function arena_collect()
+  local A = astate()
+  local out = {}
+  for i = 1, A.n do
+    local ar = A.arenas[i]
+    local m, b = measure(A, ar, A.item), ar.base_counts
+    out[i] = fmt("%06x%06x%06x%06x%06x", min(max(m[1] - b[1], 0), 0xffffff), min(max(m[2] - b[2], 0), 0xffffff),
+      min(max(m[3] - b[3], 0), 0xffffff), min(max(m[4] - b[4], 0), 0xffffff), min(max(m[5] - b[5], 0), 0xffffff))
+  end
+  return { p = concat(out), tick = game.tick }
+end
+
+-- ------------------------------------------------------------------------------- rig (measurement only)
+
+local function on_tick_rig()
+  local A = storage.arena
+  if not A or not A.rig_list or #A.rig_list == 0 then return end
+  for k = 1, #A.rig_list do
+    local ar = A.rig_list[k]
+    for i = 1, #ar.feeders do
+      local f = ar.feeders[i]
+      if f.e.valid then
+        for li = 1, 2 do
+          local line = f.e.get_transport_line(li)
+          if line.can_insert_at_back() then line.insert_at_back({ name = f.item, count = 1 }) end
+        end
+      end
+    end
+    for i = 1, #ar.drains do
+      local e = ar.drains[i]
+      if e.valid then
+        for li = 1, e.get_max_transport_line_index() do
+          local line = e.get_transport_line(li)
+          local c = line.get_item_count()
+          if c > 0 then
+            ar.drained = ar.drained + c
+            line.clear()
+          end
+        end
+      end
+    end
+  end
+end
+micro.events = { [defines.events.on_tick] = on_tick_rig }
+
+-- ------------------------------------------------------------------------------- ground truth
+
+local function arena_dump(req)
+  local A = astate()
+  local out = {}
+  local ids = req.ids
+  if not ids then
+    ids = {}
+    for i = 1, A.n do ids[i] = i - 1 end
+  end
+  for j, id in ipairs(ids) do
+    local ar = A.arenas[id + 1]
+    local ents = {}
+    for _, e in pairs(A.surface.find_entities_filtered(ar.find_arg)) do
+      local p = e.position
+      local d = { name = e.name, type = e.type, x = p.x - ar.ox, y = p.y - ar.oy }
+      if e.type == "resource" then
+        d.amount = e.amount
+      elseif e.type == "item-entity" then
+        d.item = e.stack.name
+        d.count = e.stack.count
+      else
+        d.direction = DIR_INDEX[e.direction]
+        d.status = STATUS_NAME[e.status]
+        local bb = e.bounding_box
+        d.box = { bb.left_top.x - ar.ox, bb.left_top.y - ar.oy, bb.right_bottom.x - ar.ox, bb.right_bottom.y - ar.oy }
+        local fuel = e.get_fuel_inventory()
+        if fuel then d.fuel = fuel.get_item_count() end
+        if e.type == "mining-drill" or e.type == "inserter" then
+          local dp = e.drop_position
+          d.drop = { dp.x - ar.ox, dp.y - ar.oy }
+        end
+        if e.type == "inserter" then
+          local pp = e.pickup_position
+          d.pickup = { pp.x - ar.ox, pp.y - ar.oy }
+        end
+        if e.type == "underground-belt" then d.variant = e.belt_to_ground_type end
+        local ok, nb = pcall(function() return e.belt_neighbours end)
+        if ok and nb then
+          d.belt_in, d.belt_out = #nb.inputs, #nb.outputs
+          d.belt_out_at = {}
+          for _, o in ipairs(nb.outputs) do d.belt_out_at[#d.belt_out_at + 1] = { o.position.x - ar.ox, o.position.y - ar.oy } end
+        end
+        if e.type == "pipe" then
+          local nn = 0
+          for _, g in pairs(e.fluidbox_neighbours) do nn = nn + #g end
+          d.fluid_neighbours = nn
+        elseif e.type == "pipe-to-ground" then
+          local open = 0
+          for _, cc in pairs(e.get_fluid_box_pipe_connections(1) or {}) do
+            if cc.target == nil then open = open + 1 end
+          end
+          d.open_connections = open
+        end
+        if e.type == "electric-pole" or e.type == "electric-energy-interface" then d.network = e.electric_network_id end
+        if e.type == "furnace" or e.type == "assembling-machine" then d.products_finished = e.products_finished end
+        if e.type == "container" then d.items = e.get_item_count() end
+        if e.type == "transport-belt" or e.type == "underground-belt" or e.type == "splitter" then
+          local total = 0
+          for li = 1, e.get_max_transport_line_index() do total = total + e.get_transport_line(li).get_item_count() end
+          d.on_belt = total
+        end
+      end
+      ents[#ents + 1] = d
+    end
+    out[j] = { id = id, entities = ents, inv = ar.inv, locked = ar.locked, origin = { ar.ox, ar.oy }, drained = ar.drained }
+  end
+  return out
+end
+
+--- every placement action asked afresh: bits per channel in action order, anchors 0..W-1 x 0..H-1
+local function arena_mask_check(req)
+  local A = astate()
+  local W, H = A.W, A.H
+  local cp = A.surface.can_place_entity
+  local out = {}
+  local ids = req.ids
+  if not ids then
+    ids = {}
+    for i = 1, A.n do ids[i] = i - 1 end
+  end
+  for j, id in ipairs(ids) do
+    local ar = A.arenas[id + 1]
+    local bits = {}
+    for c = 1, A.n_chan do
+      local T = A.types[A.chan_t[c]]
+      local g = geo(A, T.name)
+      local w, h = dims(g, A.chan_d[c])
+      local arg = { name = T.name, position = { 0, 0 }, direction = DIRS[A.chan_d[c] + 1], force = "player", build_check_type = CHECK }
+      for y = 0, H - 1 do
+        for x = 0, W - 1 do
+          arg.position[1] = ar.ox + x + w / 2
+          arg.position[2] = ar.oy + y + h / 2
+          bits[#bits + 1] = cp(arg) and "1" or "0"
+        end
+      end
+    end
+    local own = {}
+    for y = 0, H - 1 do
+      for x = 0, W - 1 do own[#own + 1] = ar.owner[y * 64 + x] and "1" or "0" end
+    end
+    out[j] = { id = id, bits = concat(bits), own = concat(own), inv = ar.inv, locked = ar.locked }
+  end
+  return out
+end
+
+local function arena_status()
+  local A = storage.arena
+  if not A then return { ready = false, tick = game.tick } end
+  return {
+    ready = true, tick = game.tick, n = A.n, resets = A.resets, steps = A.steps, surface = A.surface.name,
+    entities = A.surface.count_entities_filtered({}), tick_paused = game.tick_paused, speed = game.speed,
+  }
+end
+
+bridge.register("arena_setup", arena_setup)
+bridge.register("arena_reset", arena_reset)
+bridge.register("arena_step", arena_step)
+bridge.register("arena_sense", arena_sense)
+bridge.register("arena_mark", arena_mark)
+bridge.register("arena_collect", arena_collect)
+bridge.register("arena_dump", arena_dump)
+bridge.register("arena_mask_check", arena_mask_check)
+bridge.register("arena_status", arena_status)
+
 return micro

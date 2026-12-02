@@ -604,3 +604,485 @@ def test_project_ppo_trains_on_it_unchanged(env1):
     assert row["episode/length_mean"] == 2 and row["policy/valid_actions"] > 100
     eps = agent.evaluate(env1, ppo.policy, 16)
     assert len(eps) == 16 and all("plates" in e for e in eps)
+
+
+# ====================================================================================================
+# Arena engine v2 (docs/MICRO.md Part II).  Instance ids 43-49 (the tests above use 40-42).
+# ====================================================================================================
+import hashlib  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+import subprocess  # noqa: E402
+
+from factorio_rl.envs import micro_env as _me  # noqa: E402
+from factorio_rl.envs.micro_env import (  # noqa: E402
+    PLANE_CODE, ArenaConfig, ArenaSpec, ArenaVecEnv, EpisodeBatch, Placement, RewardSpec, TaskSpec, entity_info, make_level,
+)
+
+REPO = Path(__file__).resolve().parent.parent
+KITCHEN = ("transport-belt", "underground-belt", "splitter", "inserter", "long-handed-inserter", "fast-inserter",
+           "burner-inserter", "pipe", "pipe-to-ground", "small-electric-pole", "wooden-chest", "electric-mining-drill",
+           "stone-furnace", "assembling-machine-1")
+
+
+def kitchen_task(size=24, steps=3, **kw):
+    return TaskSpec(name=f"kitchen-{size}", size=size, inventory=tuple((n, 3) for n in KITCHEN), placement_steps=steps,
+                    final_ticks=kw.pop("final_ticks", 60), **kw)
+
+
+class FixedLevel:
+    """A level for tests: ``layout(i)`` gives the fixed layout of arena ``i``, ``ore`` an optional patch."""
+
+    def __init__(self, task, layout=None, ore=None, ideal=None):
+        self.task, self._layout, self._ore, self._ideal = task, layout or (lambda i: []), ore, ideal
+
+    def generate(self, rng, n):
+        S = self.task.size
+        ore = np.zeros((n, S, S), np.uint8) if self._ore is None else np.broadcast_to(self._ore, (n, S, S)).copy()
+        ideal = None if self._ideal is None else np.full(n, float(self._ideal))
+        return EpisodeBatch(ore=ore, layout=[list(self._layout(i)) for i in range(n)], ideal=ideal)
+
+
+@pytest.fixture
+def no_game(monkeypatch):
+    """A test that uses this fixture fails if anything tries to start a Factorio server."""
+    def boom(*a, **k):
+        raise AssertionError("a pure test must not start the game")
+    monkeypatch.setattr(_me, "FactorioInstance", boom)
+
+
+def script_actions(spec, scripts, t):
+    """Action of every arena at step ``t``: ``scripts[i][t]`` (an int, or None / missing = done)."""
+    return torch.tensor([s[t] if t < len(s) and s[t] is not None else spec.A_DONE for s in scripts])
+
+
+# ---------------------------------------------------------------------------------------------- pure
+def test_arena_channels_follow_the_prototypes(no_game):
+    spec = ArenaSpec(kitchen_task(32))
+    n_dirs = {n: spec.info[n].dirs for n in KITCHEN}
+    # directional: belts, undergrounds, splitter, every inserter, pipe-to-ground, drill; the rest has one channel
+    assert {n for n, d in n_dirs.items() if d == 4} == {"transport-belt", "underground-belt", "splitter", "inserter", "long-handed-inserter",
+                                                        "fast-inserter", "burner-inserter", "pipe-to-ground", "electric-mining-drill"}
+    per = {n: sum(1 for c in spec.channels if spec.types[c.entity] == n) for n in KITCHEN}
+    assert per["underground-belt"] == 8 and per["transport-belt"] == per["splitter"] == per["pipe-to-ground"] == 4
+    assert per["pipe"] == per["wooden-chest"] == per["stone-furnace"] == per["assembling-machine-1"] == per["small-electric-pole"] == 1
+    assert spec.n_place_channels == 45 and spec.n_channels == 46 and spec.remove_channel == 45
+    assert spec.n_actions == 46 * 32 * 32 + 1 == spec.A_DONE + 1 and spec.n_actions > 4095
+    assert spec.n_classes < spec.n_place_channels  # directions and variants of one entity share rows
+    # the splitter rotates its footprint, the 3x3 assembler and the 2x2 drill do not
+    assert spec.footprint("splitter", 0) == (2, 1) and spec.footprint("splitter", 1) == (1, 2) and spec.footprint("assembling-machine-1", 1) == (3, 3)
+    assert spec.footprint("electric-mining-drill", 0) == (3, 3)
+
+
+def test_arena_action_roundtrip_and_limits(no_game):
+    spec = ArenaSpec(kitchen_task(32))
+    seen = set()
+    for a in list(range(0, spec.A_DONE, 37)) + [spec.A_DONE - 1]:
+        d = spec.decode_action(a)
+        if d[0] == "remove":
+            assert spec.encode_remove(d[1], d[2]) == a
+        else:
+            w, h = spec.footprint(d[0], d[3])
+            if d[1] <= spec.W - w and d[2] <= spec.H - h:  # anchors whose footprint leaves the arena exist as indices only
+                assert spec.encode_action(d[0], d[1], d[2], d[3], d[4]) == a
+        seen.add(d[0])
+    assert spec.decode_action(spec.A_DONE) is None and spec.describe_action(spec.A_DONE) == "done"
+    assert spec.encode_action("underground-belt", 31, 31, 3, "output") > 4095
+    with pytest.raises(ValueError):
+        spec.encode_action("splitter", 31, 0, 0)  # a 2 x 1 splitter does not fit at the last column
+    assert spec.encode_action("splitter", 31, 0, 1) > 0  # facing east it is 1 x 2
+    with pytest.raises(ValueError):
+        spec.encode_action("underground-belt", 0, 0, 0)  # an underground belt needs a variant
+    assert "(input)" in spec.describe_action(spec.encode_action("underground-belt", 2, 3, 1, "input"))
+    # 65 535 actions is the wire limit: a vocabulary that needs more is refused
+    more = ("fast-underground-belt", "express-underground-belt", "fast-transport-belt", "express-transport-belt", "fast-splitter",
+            "express-splitter", "bulk-inserter", "iron-chest")
+    with pytest.raises(ValueError, match="hex digits"):
+        ArenaSpec(TaskSpec(name="big", size=32, inventory=tuple((n, 1) for n in KITCHEN + more)))
+    assert ArenaSpec(TaskSpec(name="ok", size=32, inventory=tuple((n, 1) for n in KITCHEN + more[2:4]))).n_actions < 65536
+    assert ArenaSpec(kitchen_task(32)).fingerprint == ArenaSpec(kitchen_task(32)).fingerprint != ArenaSpec(kitchen_task(24)).fingerprint
+
+
+def test_arena_planes_and_task_validation(no_game):
+    spec = ArenaSpec(kitchen_task(24, items=("iron-plate", "copper-plate"), fluids=("water",), goal_planes=2))
+    n = spec.plane_names
+    assert n[0] == "ore" and n[1] == "occ:transport-belt" and spec.plane("dir:3") == spec.plane("dir:0") + 3
+    assert n[-2:] == ["time", "run"] and spec.plane("goal:1") == spec.plane("goal:0") + 1 and spec.unflatten(torch.zeros(2, spec.obs_dim)).shape == (2, spec.n_planes, 24, 24)
+    assert len(set(n)) == len(n) and spec.n_planes == len(n)
+    codes = spec.code_to_plane
+    assert codes[PLANE_CODE["OCC"]] == 1 and codes[PLANE_CODE["ITEM"] + 1] == spec.plane("item:copper-plate") and codes[200] == -1
+    with pytest.raises(ValueError):
+        TaskSpec(name="x", size=33, inventory=(("wooden-chest", 1),))
+    with pytest.raises(ValueError):
+        TaskSpec(name="x", inventory=(("wooden-chest", 1),), vocabulary=("stone-furnace",))
+    with pytest.raises(ValueError):
+        TaskSpec(name="x", inventory=(("wooden-chest", 1),), runs=((99, 10),))
+    with pytest.raises(KeyError):
+        ArenaSpec(TaskSpec(name="x", inventory=(("not-an-entity", 1),)))
+    assert make_level("demo-chest-chain").task.name == "demo-chest-chain" and make_level("demo-belt").task.size == 16
+
+
+def test_entity_info_reads_the_dump(no_game):
+    inf = entity_info(["electric-energy-interface", "inserter", "long-handed-inserter", "pipe", "small-electric-pole", "boiler", "burner-mining-drill"])
+    assert (inf["electric-energy-interface"].w, inf["electric-energy-interface"].dirs) == (2, 1)
+    assert inf["long-handed-inserter"].pickup == (0, -2) and inf["small-electric-pole"].supply == 2.5
+    assert inf["pipe"].fluid_volume == 100 and inf["pipe"].dirs == 1
+    assert (inf["boiler"].w, inf["boiler"].h, inf["boiler"].dirs) == (3, 2, 4) and inf["boiler"].burner_w > 1e6
+    assert inf["burner-mining-drill"].burner_w > 0 and inf["inserter"].burner_w == 0
+
+
+def test_planes_encoder_master_and_copy_are_identical(tmp_path):
+    sys.path.insert(0, str(REPO / "scripts"))
+    try:
+        import sync_planes
+    finally:
+        sys.path.pop(0)
+    master, copy = sync_planes.MASTER, sync_planes.COPY
+    assert master.exists() and copy.exists(), "run python scripts/sync_planes.py"
+    norm = lambda p: hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()  # noqa: E731
+    assert norm(master) == norm(copy), "mod/factorio_rl_bridge/scripts/planes.lua differs from the master: run scripts/sync_planes.py"
+    assert sync_planes.main(["--check"]) == 0
+    # the check fails when the copy is edited
+    other = tmp_path / "planes.lua"
+    other.write_bytes(copy.read_bytes() + b"\n-- edited\n")
+    assert sync_planes.main(["--check", "--copy", str(other)]) == 1
+    assert sync_planes.main(["--copy", str(other)]) == 0 and sync_planes.main(["--check", "--copy", str(other)]) == 0
+
+
+def test_plane_codes_in_python_equal_the_lua_master():
+    text = (REPO / "mod" / "factorio_rl_micro" / "scripts" / "planes.lua").read_text()
+    block = text[text.index("planes.CODE = {"):text.index("}", text.index("planes.CODE = {"))]
+    lua = {k: int(v) for k, v in re.findall(r"^\s*(\w+)\s*=\s*(\d+)", block, re.M)}
+    assert lua == PLANE_CODE
+
+
+# ---------------------------------------------------------------------------------------------- game
+@pytest.fixture(scope="module")
+def kitchen24():
+    spec = ArenaSpec(kitchen_task(24, steps=6))
+    n = spec.n_place_channels + 3
+    with ArenaVecEnv(FixedLevel(kitchen_task(24, steps=6)), ArenaConfig(instance_ids=(43,), arenas_per_instance=n, seed=0)) as env:
+        yield env
+
+
+def finish(env):
+    """Step with `done` everywhere until the episode ends; -> the last info."""
+    while True:
+        obs, mask, r, done, info = env.step(torch.full((env.num_envs,), env.spec.A_DONE))
+        if done.all():
+            return info
+
+
+@factorio
+def test_every_channel_places_removes_and_shows_in_its_plane(kitchen24):
+    env = kitchen24
+    spec = env.spec
+    N = env.num_envs
+    obs, mask0 = env.reset(seed=1)
+    mask0 = mask0.clone()
+    assert mask0.shape == (N, spec.n_actions) and bool((mask0[:, :spec.remove_channel * spec.cells]).any())
+    assert not mask0[:, spec.remove_channel * spec.cells:-1].any()  # nothing to remove yet
+    acts = [i * spec.cells + 10 * spec.W + 10 if i < spec.n_place_channels else None for i in range(N)]
+    obs, mask, r, done, info = env.step(script_actions(spec, [[a] for a in acts], 0))
+    planes = spec.unflatten(obs).numpy()
+    truth = env.ground_truth()
+    for i in range(spec.n_place_channels):
+        ch = spec.channels[i]
+        name = spec.types[ch.entity]
+        tiles = set(spec.tiles(name, 10, 10, ch.direction))
+        occ = planes[i, spec.plane(f"occ:{name}")]
+        assert {(x, y) for y, x in zip(*np.nonzero(occ))} == tiles, (name, ch)
+        assert planes[i, spec.C_OCC:spec.C_OCC + spec.n_types].sum() == len(tiles)  # no other type's plane lights up
+        dirs = planes[i, spec.plane("dir:0"):spec.plane("dir:0") + 4]
+        if spec.info[name].dirs > 1:
+            assert {(x, y) for y, x in zip(*np.nonzero(dirs[ch.direction]))} == tiles and dirs.sum() == len(tiles), (name, ch)
+        else:
+            assert dirs.sum() == 0
+        ents = [e for e in truth[i]["entities"] if e["type"] not in ("resource", "item-entity")]
+        assert len(ents) == 1 and ents[0]["name"] == name
+        w, h = spec.footprint(name, ch.direction)
+        assert (ents[0]["x"] - w / 2, ents[0]["y"] - h / 2) == (10, 10), (name, ents[0])
+        if spec.info[name].dirs > 1:
+            assert ents[0]["direction"] == ch.direction, (name, ch, ents[0])
+        if ch.variant:
+            assert ents[0]["variant"] == ch.variant
+        assert truth[i]["inv"][ch.entity] == 2
+        assert mask[i, spec.remove_channel * spec.cells + 10 * spec.W + 10] and mask[i, spec.remove_channel * spec.cells:-1].sum() == len(tiles)
+        assert not mask[i, i * spec.cells + 10 * spec.W + 10]  # the spot is taken
+    # remove: the tile of the entity is enough; planes and mask return to the start
+    rem = [spec.encode_remove(10, 10) if i < spec.n_place_channels else None for i in range(N)]
+    obs, mask, r, done, info = env.step(script_actions(spec, [[a, b] for a, b in zip(acts, rem)], 1))
+    planes = spec.unflatten(obs).numpy()
+    for i in range(spec.n_place_channels):
+        assert planes[i, spec.C_OCC:spec.C_OCC + spec.n_types].sum() == 0 and planes[i, spec.plane("dir:0"):spec.plane("dir:0") + 4].sum() == 0
+        assert planes[i, spec.plane("drop")].sum() == 0 and planes[i, spec.plane("pick")].sum() == 0
+        assert planes[i, spec.C_INV + spec.channels[i].entity].min() == 1.0
+    live = torch.arange(N) < spec.n_place_channels
+    assert torch.equal(mask[live], mask0[live])
+    truth = env.ground_truth(range(spec.n_place_channels))
+    assert all(not [e for e in t["entities"] if e["type"] not in ("resource", "item-entity")] for t in truth)
+    assert all(t["inv"][spec.channels[i].entity] == 3 for i, t in enumerate(truth))
+    info = finish(env)
+    assert [e["placed"] for e in info["episodes"][:spec.n_place_channels]] == [1] * spec.n_place_channels
+    assert all(e["removed"] == 1 for e in info["episodes"][:spec.n_place_channels])
+
+
+def _kitchen8(steps):
+    return TaskSpec(name="kitchen-8", size=8, inventory=tuple((n, 4) for n in KITCHEN), placement_steps=steps, final_ticks=60)
+
+
+@factorio
+def test_mask_equals_fresh_can_place_entity_for_belts_undergrounds_splitters_and_the_rest():
+    """The brute-force check of the old test, extended to the whole new vocabulary: every action of every
+    arena, at every step of a random episode in an arena so small that entities keep colliding."""
+    steps = 14
+    with ArenaVecEnv(FixedLevel(_kitchen8(steps)), ArenaConfig(instance_ids=(44,), arenas_per_instance=6, seed=2)) as env:
+        spec = env.spec
+        obs, mask = env.reset(seed=4)
+        gen = torch.Generator().manual_seed(9)
+        bits_checked = 0
+        for t in range(steps):
+            brute = torch.from_numpy(env.brute_force_mask())
+            assert torch.equal(brute, mask), f"step {t}: {(brute != mask).sum()} mask bits differ from can_place_entity"
+            bits_checked += mask.numel()
+            m = mask.clone()
+            m[:, spec.A_DONE] = False
+            m[:, spec.A_DONE] = ~m.any(1)  # done only when nothing else is possible
+            a = random_valid_actions(m, gen)
+            if t == steps - 1:
+                break
+            obs, mask, r, done, info = env.step(a)
+            planes = spec.unflatten(obs).numpy()
+            # while we are here: the planes agree with what the game holds
+            for i, arena in enumerate(env.ground_truth()):
+                occ = np.zeros((spec.n_types, 8, 8), bool)
+                for e in arena["entities"]:
+                    if e["type"] in ("resource", "item-entity"):
+                        continue
+                    k = spec.types.index(e["name"])
+                    d = e.get("direction") or 0
+                    w, h = spec.footprint(e["name"], d)
+                    x0, y0 = round(e["x"] - w / 2), round(e["y"] - h / 2)
+                    occ[k, y0:y0 + h, x0:x0 + w] = True
+                assert np.array_equal(planes[i, spec.C_OCC:spec.C_OCC + spec.n_types] > 0.5, occ), (t, i)
+        assert bits_checked > 100_000
+        assert env.last_records is not None
+
+
+@factorio
+def test_mask_deltas_reconstruct_the_full_mask_and_are_smaller():
+    steps = 10
+    cfg = dict(arenas_per_instance=6, seed=3)
+    with ArenaVecEnv(FixedLevel(_kitchen8(steps)), ArenaConfig(instance_ids=(45,), mask_deltas=True, **cfg)) as a, \
+            ArenaVecEnv(FixedLevel(_kitchen8(steps)), ArenaConfig(instance_ids=(46,), mask_deltas=False, **cfg)) as b:
+        oa, ma = a.reset(seed=5)
+        ob, mb = b.reset(seed=5)
+        assert torch.equal(oa, ob) and torch.equal(ma, mb)
+        gen = torch.Generator().manual_seed(1)
+        for t in range(steps - 1):
+            act = random_valid_actions(ma, gen)
+            oa, ma, ra, da, _ = a.step(act)
+            ob, mb, rb, db, _ = b.step(act)
+            assert torch.equal(ma, mb) and torch.equal(oa, ob) and torch.equal(ra, rb), f"step {t}"
+        assert a.wire_bytes["mask"] * 3 < b.wire_bytes["mask"]  # deltas are much smaller than full rows (here 8 x 8)
+
+
+@factorio
+def test_open_end_planes_match_what_the_game_reports(kitchen24):
+    env, spec = kitchen24, kitchen24.spec
+    N = env.num_envs
+    env.reset(seed=2)
+    B = lambda x, y, d=1: spec.encode_action("transport-belt", x, y, d)  # noqa: E731
+    P = lambda x, y: spec.encode_action("pipe", x, y)  # noqa: E731
+    G = lambda x, y, d: spec.encode_action("pipe-to-ground", x, y, d)  # noqa: E731
+    S = lambda x, y, d: spec.encode_action("splitter", x, y, d)  # noqa: E731
+    U = lambda x, y, v: spec.encode_action("underground-belt", x, y, 1, v)  # noqa: E731
+    scripts = [None] * N
+    scripts[0] = [B(3, 3), B(4, 3), B(5, 3)]                      # a growing belt line: only the last tile is open
+    scripts[1] = [P(3, 5), P(5, 5), P(4, 5)]                      # two pipes with a gap, then the pipe that joins them
+    scripts[2] = [G(3, 8, 1), G(9, 8, 3), P(10, 8), P(2, 8)]      # pipe-to-ground pair facing each other, with pipes beside them
+    scripts[3] = [B(3, 3), B(4, 3), S(5, 3, 1), B(6, 3)]          # belts into a splitter (east: 1 x 2), belt after it
+    scripts[4] = [U(3, 4, "input"), U(7, 4, "output"), B(8, 4)]   # underground entrance and exit with a belt behind
+    for t in range(4):
+        acts = torch.tensor([(sc[t] if sc and t < len(sc) else spec.A_DONE) for sc in scripts])
+        obs, mask, r, done, info = env.step(acts)
+        planes = spec.unflatten(obs).numpy()
+        truth = env.ground_truth(range(5))
+        for i in range(5):
+            ob, op = planes[i, spec.plane("open_belt")], planes[i, spec.plane("open_pipe")]
+            exp_b, exp_p = np.zeros_like(ob, bool), np.zeros_like(op, bool)
+            for e in truth[i]["entities"]:
+                if e["type"] in ("resource", "item-entity"):
+                    continue
+                d = e.get("direction") or 0
+                w, h = spec.footprint(e["name"], d)
+                x0, y0 = round(e["x"] - w / 2), round(e["y"] - h / 2)
+                if "belt_out" in e and e["type"] in ("transport-belt", "underground-belt", "splitter"):
+                    exp_b[y0:y0 + h, x0:x0 + w] = e["belt_out"] == 0
+                if e["type"] == "pipe":
+                    exp_p[y0, x0] = e["fluid_neighbours"] < 2
+                if e["type"] == "pipe-to-ground":
+                    exp_p[y0, x0] = e["open_connections"] > 0
+            assert np.array_equal(ob > 0.5, exp_b), f"arena {i} step {t}: open_belt\n{ob}\n{exp_b}"
+            assert np.array_equal(op > 0.5, exp_p), f"arena {i} step {t}: open_pipe"
+        if t < 3:  # the hand-checked cases: the belt line is open at its last tile only
+            ys, xs = np.nonzero(planes[0, spec.plane("open_belt")])
+            assert xs.tolist() == [3 + t] and ys.tolist() == [3]
+        if t == 1:  # two lone pipes: both open
+            assert planes[1, spec.plane("open_pipe"), 5, 3] == planes[1, spec.plane("open_pipe"), 5, 5] == 1
+        if t == 2:  # the joining pipe has two neighbours: closed, the ends stay open
+            assert planes[1, spec.plane("open_pipe"), 5, 4] == 0 and planes[1, spec.plane("open_pipe"), 5, 3] == planes[1, spec.plane("open_pipe"), 5, 5] == 1
+    finish(env)
+
+
+@factorio
+def test_larger_arena_and_action_indices_above_4095():
+    task = kitchen_task(32, steps=2)
+    with ArenaVecEnv(FixedLevel(task), ArenaConfig(instance_ids=(47,), arenas_per_instance=3, seed=0)) as env:
+        spec = env.spec
+        assert spec.n_actions == 47105 and env.obs_shape[1:] == (32, 32) and env.n_actions > 4095
+        obs, mask = env.reset()
+        assert mask.shape == (3, 47105)
+        a = spec.encode_action("electric-mining-drill", 28, 29, 2)  # the last anchors of a 32 x 32 arena
+        assert a > 4095 and mask[:, a].all()
+        b = spec.encode_action("splitter", 31, 30, 1)
+        assert b > 4095
+        obs, mask, r, done, info = env.step(torch.tensor([a, b, spec.A_DONE]))
+        truth = env.ground_truth()
+        e0 = [e for e in truth[0]["entities"] if e["type"] == "mining-drill"][0]
+        e1 = [e for e in truth[1]["entities"] if e["type"] == "splitter"][0]
+        assert (round(e0["x"] - 1.5), round(e0["y"] - 1.5), e0["direction"]) == (28, 29, 2)
+        assert (round(e1["x"] - 0.5), round(e1["y"] - 1), e1["direction"]) == (31, 30, 1)
+        planes = spec.unflatten(obs).numpy()
+        assert planes[0, spec.plane("occ:electric-mining-drill"), 29:32, 28:31].sum() == 9
+        assert planes[1, spec.plane("occ:splitter"), 30:32, 31].sum() == 2
+        env.step(torch.full((3,), spec.A_DONE))
+
+
+def power_level(size=12):
+    task = TaskSpec(name="power", size=size, vocabulary=("inserter", "small-electric-pole", "wooden-chest"),
+                    inventory=(("inserter", 1), ("small-electric-pole", 2), ("wooden-chest", 1)), placement_steps=4,
+                    runs=((4, 120),), final_ticks=1200, reward=RewardSpec("stored", "iron-plate", 0.1), items=("iron-plate",))
+
+    def layout(i):
+        return [Placement("wooden-chest", 3, 5, items=(("iron-plate", 100),)), Placement("electric-energy-interface", 8, 8, role="source")]
+    return FixedLevel(task, layout)
+
+
+@factorio
+def test_an_electric_inserter_does_nothing_without_poles_and_works_with_them():
+    level = power_level()
+    with ArenaVecEnv(level, ArenaConfig(instance_ids=(48,), arenas_per_instance=4, seed=0)) as env:
+        spec = env.spec
+        obs, mask = env.reset()
+        I = spec.encode_action("inserter", 4, 5, 3)   # picks the chest on its west side, drops on (5, 5)
+        C = spec.encode_action("wooden-chest", 5, 5)
+        pole_near = spec.encode_action("small-electric-pole", 6, 6)  # supply area 5 x 5 reaches the source at (8, 8) and the inserter
+        no_pole = [I, C, None, None]
+        wired = [I, C, pole_near, None]
+        scripts = [no_pole, wired, wired, no_pole]
+        tick0 = env.server_status()[0]["tick"]
+        for t in range(3):
+            obs, mask, r, done, info = env.step(script_actions(spec, scripts, t))
+        assert not done.any()
+        planes = spec.unflatten(obs).numpy()
+        pw = spec.plane("powered")
+        assert planes[1, pw, 5, 4] == 1 and planes[1, pw].sum() > 0 and planes[0, pw].sum() == 0  # coverage plane
+        obs, mask, r, done, info = env.step(script_actions(spec, scripts, 3))
+        eps = info["episodes"]
+        assert eps[0]["stored"] == 0 and eps[3]["stored"] == 0, "an unpowered inserter must not move anything"
+        assert eps[1]["stored"] > 5 and eps[1]["stored"] == eps[2]["stored"]
+        assert env.server_status()[0]["tick"] - tick0 == 120 + 1200
+        fo = spec.unflatten(info["final_obs"]).numpy()
+        assert fo[0, spec.plane("st:no_power")].sum() >= 1 and fo[1, spec.plane("st:no_power")].sum() == 0
+        assert fo[1, spec.plane("item:iron-plate"), 5, 5] > 0  # the chest in the pole's reach holds plates
+
+
+def belt_run_level(length=6, final_ticks=3600, runs=(), source_ticks=None):
+    task = TaskSpec(name="belt-run", size=16, vocabulary=("transport-belt", "underground-belt", "splitter"),
+                    inventory=(("transport-belt", length),), placement_steps=length, runs=tuple(runs), final_ticks=final_ticks,
+                    reward=RewardSpec("flow", "iron-plate", 1.0), items=("iron-plate",))
+
+    def layout(i):
+        y = 3 + i
+        return [Placement("transport-belt", 0, y, 1, role="feeder", items=(("iron-plate", 1),)),
+                Placement("transport-belt", 1 + length, y, 1, role="drain")]
+    return FixedLevel(task, layout, ideal=1.0)
+
+
+@factorio
+def test_a_belt_run_built_by_actions_carries_items_at_the_prototype_speed():
+    length = 6
+    level = belt_run_level(length, final_ticks=3600, runs=((length, 600),))  # the mid run fills the belt first
+    speed = json.loads((_me.paths.GAMEDATA_CACHE / "data-raw-dump.json").read_text())["transport-belt"]["transport-belt"]["speed"]
+    with ArenaVecEnv(level, ArenaConfig(instance_ids=(49,), arenas_per_instance=4, seed=0)) as env:
+        spec = env.spec
+        obs, mask = env.reset()
+        scripts = [[spec.encode_action("transport-belt", 1 + k, 3 + i, 1) for k in range(length)] for i in range(4)]
+        scripts[3] = scripts[3][:-1]  # one belt missing: the run has a gap and nothing arrives
+        for t in range(length):
+            obs, mask, r, done, info = env.step(script_actions(spec, scripts, t))
+        eps = info["episodes"]
+        per_s = [e["drained"] * 60 / 3600 for e in eps]
+        assert eps[3]["drained"] == 0
+        full = speed * 60 * 8  # tiles/s x items per tile: the wiki's 15 items/s (8 items per tile: measured below as `fill`)
+        assert all(0.97 * full <= p <= 1.03 * full for p in per_s[:3]), per_s
+        assert eps[0]["drained"] == eps[1]["drained"] == eps[2]["drained"]  # deterministic, identical in every arena
+        assert spec.unflatten(info["final_obs"]).numpy()[0, spec.plane("fill"), 3, 3] > 0.9  # a saturated belt tile
+
+
+@factorio
+def test_scheduled_runs_and_the_reward_window():
+    """The reward counts the final window only: window(0..600) + window(600..1800 after a mid run of 600) == window(0..1800)."""
+    def go(runs, final, iid):
+        level = belt_run_level(3, final_ticks=final, runs=runs)
+        with ArenaVecEnv(level, ArenaConfig(instance_ids=(iid,), arenas_per_instance=2, seed=0)) as env:
+            spec = env.spec
+            obs, mask = env.reset()
+            tick0 = env.server_status()[0]["tick"]
+            scripts = [[spec.encode_action("transport-belt", 1 + k, 3 + i, 1) for k in range(3)] for i in range(2)]
+            for t in range(3):
+                obs, mask, r, done, info = env.step(script_actions(spec, scripts, t))
+                if runs and t + 1 == runs[0][0] and t + 1 < 3:
+                    assert env.server_status()[0]["tick"] - tick0 == runs[0][1]  # the mid-episode run happened after this step
+                    assert not done.any()
+            return info["episodes"][0]["drained"], env.server_status()[0]["tick"] - tick0
+    first, t1 = go((), 600, 30)
+    late, t2 = go(((3, 600),), 1200, 31)
+    both, t3 = go((), 1800, 32)
+    assert (t1, t2, t3) == (600, 1800, 1800)
+    assert first > 0 and late > 0 and first + late == both
+
+
+@factorio
+def test_all_arenas_done_early_still_runs_the_scheduled_windows():
+    task = TaskSpec(name="early", size=8, vocabulary=("wooden-chest",), inventory=(("wooden-chest", 1),), placement_steps=4,
+                    runs=((2, 100), (4, 300)), final_ticks=200)
+    with ArenaVecEnv(FixedLevel(task), ArenaConfig(instance_ids=(33,), arenas_per_instance=3)) as env:
+        spec = env.spec
+        obs, mask = env.reset()
+        tick0 = env.server_status()[0]["tick"]
+        obs, mask, r, done, info = env.step(torch.full((3,), spec.A_DONE))
+        assert done.all()  # every arena said done on the first step: the episode ends at once
+        assert env.server_status()[0]["tick"] - tick0 == 100 + 300 + 200
+        assert info["episodes"][0]["steps"] == 1 and info["episodes"][0]["length"] == 4
+
+
+@factorio
+def test_arena_episodes_are_deterministic_for_a_fixed_seed():
+    steps = 8
+    def episode(env, seed):
+        obs, mask = env.reset(seed=seed)
+        h = hashlib.sha256()
+        gen = torch.Generator().manual_seed(seed)
+        for t in range(steps):
+            h.update(obs.numpy().tobytes()); h.update(mask.numpy().tobytes())
+            obs, mask, r, done, info = env.step(random_valid_actions(mask, gen))
+            h.update(r.numpy().tobytes())
+        return h.hexdigest()
+    with ArenaVecEnv(FixedLevel(_kitchen8(steps)), ArenaConfig(instance_ids=(34,), arenas_per_instance=4)) as env, \
+            ArenaVecEnv(FixedLevel(_kitchen8(steps)), ArenaConfig(instance_ids=(35,), arenas_per_instance=4, seed=99)) as other:
+        d1, d2 = episode(env, 7), episode(env, 7)
+        d3 = episode(other, 7)
+        assert d1 == d2 == d3
+        assert episode(env, 8) != d1
