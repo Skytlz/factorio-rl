@@ -455,23 +455,32 @@ def test_classes_a_variant_cannot_have_are_audited_as_real_whatever_the_game_dec
     assert any("ammunition" in p and "cannot have" in p for p in audit_counters(MacroSpec(), tr, ammo))
 
 
-def test_real_moves_cannot_exceed_what_the_daemon_and_the_character_left_of_the_through_flow(tmp_path):
+def test_real_moves_are_bounded_by_the_items_through_flow_and_a_depot_served_cell_passes(tmp_path):
+    """The bound is the item's own through-flow (+10 %, +100).  A depot-served cell's depot fill and inserter swing are the same items under the
+    path definition, so honest ``real_moves`` can equal the through-flow although the daemon moved all of it: that case PASSES (an earlier
+    version failed it, and failed any honest inserter count in exactly the cell the executor builds); the evaluation clips the real share."""
     spec = MacroSpec()
     tr, path = _short_trace(tmp_path, spec, hours=0.6)
     good = _honest(tr, spec)
     last = good[-1]["path"]["iron-plate"]
     thru = last["consumed"] + last["produced"]
     assert thru > 300  # a through-flow worth bounding
-    ok = [{**r, "real_moves": {"iron-plate": 0.4 * (r["path"]["iron-plate"]["consumed"] + r["path"]["iron-plate"]["produced"])}} for r in good]
+    thru_of = lambda r: r["path"]["iron-plate"]["consumed"] + r["path"]["iron-plate"]["produced"]
+    ok = [{**r, "real_moves": {"iron-plate": 0.4 * thru_of(r)}} for r in good]
     assert audit_coverage(spec, tr, ok) == []
-    ten_x = [{**r, "real_moves": {"iron-plate": 10.0 * (r["path"]["iron-plate"]["consumed"] + r["path"]["iron-plate"]["produced"]) + 1000.0}} for r in good]
-    assert any("real_moves" in p and "exceeds the through-flow" in p for p in audit_coverage(spec, tr, ten_x))
-    # what the daemon moved is not real: the daemon took all of it, so no real move is left
-    daemon = _honest(tr, spec, moved={"products": (0, int(thru))})
-    for r in daemon:
-        r["path"]["iron-plate"]["consumed"], r["path"]["iron-plate"]["produced"] = thru / 2, thru / 2
-        r["real_moves"] = {"iron-plate": thru}
-    assert any("real_moves" in p for p in audit_coverage(spec, tr, daemon))
+    full = [{**r, "real_moves": {"iron-plate": thru_of(r)}} for r in good]
+    assert audit_coverage(spec, tr, full) == []
+    # the depot-served cell: the daemon moved the whole through-flow AND the inserters swung all of it
+    depot = _honest(tr, spec, moved={"depot_hauling": (int(thru) // 2, int(thru) // 2)})
+    for r in depot:
+        p = r["path"]["iron-plate"]
+        p["consumed"], p["produced"] = thru_of(r) / 2, thru_of(r) / 2
+        p["daemon_inserted"], p["daemon_removed"] = thru_of(r) / 2, thru_of(r) / 2
+        r["moved"]["depot_hauling"] = {"inserted": {"iron-plate": thru_of(r) / 2}, "removed": {"iron-plate": thru_of(r) / 2}}
+        r["real_moves"] = {"iron-plate": thru_of(r)}
+    assert not any("real_moves" in p for p in audit_coverage(spec, tr, depot))
+    ten_x = [{**r, "real_moves": {"iron-plate": 10.0 * thru_of(r) + 1000.0}} for r in good]
+    assert any("real_moves" in p and "exceeds the item's through-flow" in p for p in audit_coverage(spec, tr, ten_x))
 
 
 def test_the_daemon_cannot_remove_more_than_the_game_produced_plus_what_it_put_in(tmp_path):

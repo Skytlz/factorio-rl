@@ -219,10 +219,13 @@ out of the spec-based figures (the statistics cover the spec's items only).
   declared** (clearing has no real cost yet); drop that rule when it does.
 * `real_moves` (optional): per item, the count a **real entity** (inserter, belt, pipe) moved.  It is the only positive evidence of real
   movement the format can carry; without it the table prints real as "not measured".  **Bound, checked by the audit per item and report:**
-  `real_moves[item] <= 1.10 x max(0, (consumed + produced) - (daemon_inserted + daemon_removed) - hand) + 100`, where `hand` is the
-  character's hand-crafted products and ingredients and MINE yield in the trace (the three-part split of section 3): what the daemon moved
-  or the character made cannot also be real.  Cheap emitters count inserter swings per item or the
-  items a belt or pipe delivers into a consumer; until one exists the executor omits the key.
+  `real_moves[item] <= 1.10 x (consumed + produced) + 100`: a real entity cannot move more than the item's through-flow.  `real_moves`
+  counts **every move a real entity makes**, inserter swings per item included: under the path definition a depot-served cell's depot fill
+  (the daemon) and the inserter swing out of the chest are the same items, so an honest `real_moves` can equal the through-flow although the
+  daemon moved all of it.  **The evaluation, not the emitter, decides how much of it counts as real**: the reported real share is clipped to
+  what the daemon and the character left (`virtual_share` does this), so a depot-served item reads daemon share 1 and real 0, and nobody
+  can read inserter swings from a daemon-filled chest as real logistics.  Cheap emitters count inserter swings per item or the items a
+  belt or pipe delivers into a consumer; until one exists the executor omits the key.
 * **Cumulative, checked:** no `path`, `moved`, `entities`, `other_moves`, `placed`, `cleared` or `real_moves` counter falls between lines.
   Unknown names are rejected.
 * **Coverage of the game, checked by the audit** (`factorio_rl.trace.audit_coverage`, not by the parser, because it needs the trace):
@@ -294,7 +297,8 @@ The list is final.  The executor emits:
 8. Jobs carry `store_dist` (5.2).
 9. The `refused` key (`null` or a reason) on **every** BUILD step (5.4).
 10. `enemies`, `defence` and `logistics` in the trace `meta` (`play.py`).
-11. `real_moves` only from real entity counts (inserter, belt or pipe), within the bound of 5.1.
+11. `real_moves` only from real entity counts (inserter, belt or pipe), every move such an entity makes (swings of a depot-served cell
+    included), within the bound of 5.1 (the item's through-flow); the evaluation clips it to what the daemon and the character left.
 12. The reference for `job_eta` and `flow_eta` is `factorio_rl/flow.py` (`research_rate`, `ideal_rates`, `rocket_part_rate`, `lab_bonus_of`):
     do not write a second one.  The three names are `factory_eta` (LOGI-EVAL), `job_eta` (the job record) and `flow_eta` (the per-item
     `RawObs` feature).

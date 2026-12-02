@@ -311,6 +311,21 @@ def test_a_default_game_cannot_print_a_nonzero_real_share(game):
     assert "never called real" in text and "unattributed" in text
 
 
+def test_a_depot_served_item_reads_daemon_one_and_real_zero_even_with_inserter_swings_counted(game):
+    """The daemon fills the depot chest and empties the output chest; the inserters swing the same items: real_moves = the through-flow, and
+    the table still says daemon 1, real 0, so inserter swings from a daemon-filled chest are not read as real logistics."""
+    it = "iron-plate"
+    rec = {"format": COUNTERS_FORMAT, "t": 3600.0, "virtual_scope": ["depot_hauling"],
+           "path": {it: {"consumed": 400.0, "daemon_inserted": 400.0, "produced": 400.0, "daemon_removed": 400.0}},
+           "real_moves": {it: 800.0}}
+    vs = le.virtual_share(SPEC, [rec])
+    assert vs["items"][it]["virtual"] == 1.0 and vs["items"][it]["real"] == 0.0 and vs["items"][it]["unattributed"] == 0.0
+    assert vs["virtual"] == 1.0 and vs["real"] == 0.0 and vs["real_evidence"] == "real_moves of the counters"
+    half = {**rec, "path": {it: {**rec["path"][it], "daemon_inserted": 400.0, "daemon_removed": 0.0}}}  # the daemon moved half: the swings may be real
+    vs = le.virtual_share(SPEC, [half])
+    assert vs["items"][it]["virtual"] == 0.5 and vs["items"][it]["real"] == pytest.approx(0.5)
+
+
 def test_enemies_are_read_never_inferred():
     import copy
     base = _game(SPEC, 0.3)
