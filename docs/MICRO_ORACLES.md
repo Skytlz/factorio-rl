@@ -31,8 +31,11 @@ access, and the game tests run every oracle with the level's `solutions`, `histo
   holds why an arena got no plan (it then says `done` every step), `oracle.notes[i]` what it could not do (level 6's boiler),
   `oracle.plan_lengths[i]` the number of placements, `oracle.invalid_plan_actions` the number of planned actions the mask forbids (a bug; 0 in every run).
 * **Only from an empty arena.**  The reverse curriculum's prefix is not supported: an arena in which the mask offers `remove` (which it does only for
-  entities the agent itself placed) is reported "prefix-assisted" and not planned.  The `occ:` planes cannot tell: scenery of a vocabulary type
-  (the pole lattice of levels 4, 6 and 7, level 6's furnace) also lights them (finding 1, section 6).  The oracle is for the unassisted task, which is what the gates measure.
+  entities the agent itself placed) is reported "prefix-assisted" and not planned.  The `occ:` planes alone do not say who built a tile: scenery of a vocabulary type
+  (the pole lattice of levels 4, 6 and 7, level 6's furnace) also lights them; agent-built is `occ` AND NOT `fixed` (the mod writes `fixed` for every non-agent entity and never for an agent one), and the remove channel says the same directly (finding 1, section 5).  The oracle is for the unassisted task, which is what the gates measure.
+
+**No hidden state, structurally.**  The oracle has no level object in hand: it is built from an `ArenaSpec` and gets only `obs` and `mask`, so it cannot read hidden state.  The AST test and the trap tests are tripwires that
+would catch an accidental use of the names above, but they would miss a level rebuilt from the registry inside the oracle; the guarantee is the constructor's signature and review of the module's imports.
 
 ## 2. The oracles, level by level
 
@@ -86,17 +89,19 @@ game included).
 | `level-9` | 47.4 | 47.392 (47: 1245, 48: 803) | 2048 / 2048 | 0 / 16384 | 0 in all | 9.09 (14.02); `shortest_runs` (hop cost 8) 11.31 | 38.5 (planning 23 s of 53 s) | 79 |
 
 Level 6, labelled **not gate-ready**: the oracle feeds the furnace **and** the boiler; the reward is plates smelted (31 of 31.25, in all 2 048) and
-`Level6.fuel_report` on the final observation reads furnace fuelled 100.000 % and boiler fuelled 100.000 % (diagnostic).  Of the random policy's 16 384 episodes, `fuel_report` reads furnace fuelled in 0.629 % and boiler fuelled in 0.629 % (equal rates; whether they are the same arenas was not tabulated),
-against 103 full scores (0.629 %).  The reviewer's cross-check found 22 of 3 072 full and 2 of those 22 with the boiler fed (different draw and policy details); both are point results of a measure that cannot see the boiler.
+`Level6.fuel_report` on the final observation reads furnace fuelled 100.000 % and boiler fuelled 100.000 % (diagnostic).  Of the random policy's 16 384 episodes, `fuel_report` reads furnace fuelled in 0.629 % and boiler fuelled in 0.629 % (equal rates), against 103 full scores (0.629 %).  The reviewer's own measurement (a point result): two random draws of 2 048 arenas (arena seeds 1 and 4444) gave 18 and 11 full scores; every full score had the furnace fuelled and the boiler not, and
+the furnace-fed and boiler-fed sets never overlapped.  So the `fuel_report` rates above should not be read as "the same arenas"; the measure cannot see the boiler.
 
 **Invalid actions: 0 in every episode of every run, oracle and random** (the random policy samples from the mask).  **Oracle failures: none** in 2 048 arenas at any level (no
 arena was unsolvable, no oracle limitation met, no arena planned with a reason).  Level 9 speed: oracle planning is about 23 s of 53 s (Python Dijkstra over hop states; 11 ms an arena).  Every random policy episode places until the inventory or the steps end (level 7: 15 of 16 steps, 14 belts and the drill).
 
 ## 5. Findings
 
-1. **The `occ:` planes show scenery of a vocabulary type**, contrary to docs/MICRO_LEVELS.md section 3 ("scenery shows only in `fixed`"): the pole lattice of levels 4, 6 and 7 and level 6's furnace light
-   `occ:small-electric-pole` / `occ:stone-furnace` at step 0.  So `occ:` cannot say "the agent built this".  The agent's own entities are readable only from the mask's `remove` channel (the mask allows
-   removing exactly what the agent placed).  It matters for the oracle's prefix check and for any policy that reads `occ:` as "mine".  Not changed (slice B's and A's files).
+**Pending re-measurement (level 9).**  The level 9 generator is being fixed on another branch (its reference solutions could contain a belt loop).  The generator-side numbers (level 9's 14.02 placements, `shortest_runs` 11.31) and the level 9 row should be re-measured after that merges; the oracle-side numbers (values, success, placements, invalid actions) depend only on the goal planes and the mask.
+
+1. **The `occ:` planes show scenery of a vocabulary type**: the pole lattice of levels 4, 6 and 7 and level 6's furnace light `occ:small-electric-pole` / `occ:stone-furnace` at step 0.  This is an error in
+   docs/MICRO_LEVELS.md section 3 ("scenery shows only in `fixed`"; another builder is correcting that file), not a loss of information: the mod writes `fixed` for every non-agent entity and never for an agent one, so
+   agent-built is exactly `occ` AND NOT `fixed` (the reviewer measured level 4 at step 0: 576 `occ` tiles, all 576 also `fixed`), and the mask's `remove` channel (which the oracle uses) says the same.  A policy that reads `occ:` as "mine" without `fixed` is wrong.
 2. **Level 7 trains a shorter task than its generator** (as docs/MICRO_LEVELS.md already measures): the oracle needs 3.64 belts on average against the generator's route of 7.75 belts.  The oracle equals `level.shortest_runs` in belts: 3.64 and 3.64.
 3. **At levels 8a and 8b the generator's route is already a shortest route** (5.50 and 9.45 placements after the rig change, equal to the oracle's and `shortest_runs`): the arenas leave no shorter solution.
 4. **Level 9**: the oracle needs 9.09 pieces, the generator's solution 14.02 and the `hop_cost=8` search 11.31; the fewest-placement route also hops over land where an underground saves belts (inventory: two pairs).  Use `--hop-cost 8` for demonstrations that hop only where a barrier forces it.

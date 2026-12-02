@@ -27,7 +27,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .micro_env import ArenaSpec, entity_reach, task_numbers
+from .micro_env import ORE_LEVELS, ArenaSpec, entity_reach, task_numbers
 
 ORACLE_ONLY = "ORACLE ONLY: a measuring instrument and a demonstration source; it is never the policy and nothing here was learned"
 DIRV = ((0, -1), (1, 0), (0, 1), (-1, 0))  # N E S W: the direction indices of the action layout (micro_env.DIR_NAMES)
@@ -127,8 +127,8 @@ class Oracle:
     def _solve(self, pl: np.ndarray, m: np.ndarray):
         spec = self.spec
         if spec.remove_channel is not None and m[spec.remove_channel * spec.cells:(spec.remove_channel + 1) * spec.cells].any():
-            # the mask allows removing exactly what the agent itself placed: the occ planes also show scenery of a vocabulary type
-            # (the pole lattice, the furnace and boiler of level 6), so they cannot tell an assisted arena from an empty one
+            # the mask allows removing exactly what the agent itself placed (agent-built is also `occ AND NOT fixed`: the occ planes show scenery of a
+            # vocabulary type too, but the mod writes `fixed` for every non-agent entity); the remove channel is the direct answer
             return None, "prefix-assisted arena: entities of the agent already stand, and the oracle plans only from an empty arena"
         self._note = ""
         try:
@@ -219,7 +219,7 @@ class Level3uOracle(Oracle):
     def plan(self, v):
         spec, task = self.spec, self.task
         D, F, I, C = self.kind("mining-drill"), self.kind("furnace"), self.kind("inserter"), self.kind("container")
-        ore = v.plane("ore") * 15 * task.ore_unit  # 15 = ORE_LEVELS: the plane holds amount / (15 * ore_unit)
+        ore = v.plane("ore") * ORE_LEVELS * task.ore_unit  # the plane holds amount / (ORE_LEVELS * ore_unit)
         r, (w, h) = spec.info[D].radius, spec.footprint(D, 0)
         sites = sorted((-ore_in_area(ore, x, y, w, h, r), y, x) for y in range(spec.H - h + 1) for x in range(spec.W - w + 1))
         sites = [s for s in sites if s[0] < 0]
@@ -371,7 +371,7 @@ class Level5Oracle(Oracle):
         srect, maxn = bbox(src), v.have(P)
         net = PoleNet(v, P)
         base = net.layers(net.cover(srect), net.free0, maxn)
-        ore = v.plane("ore") * 15 * task.ore_unit
+        ore = v.plane("ore") * ORE_LEVELS * task.ore_unit
         r, (w, h) = spec.info[D].radius, spec.footprint(D, 0)
         need = ore_needed(spec, D)
         sites = []
@@ -482,7 +482,7 @@ class Level7Oracle(Oracle):
         if not free[T[1], T[0]]:
             raise NoPlan("the sink's pickup tile is not free for a belt")
         field = bfs_field(free, T)
-        ore = v.plane("ore") * 15 * task.ore_unit
+        ore = v.plane("ore") * ORE_LEVELS * task.ore_unit
         r, (w, h) = spec.info[D].radius, spec.footprint(D, 0)
         need = ore_needed(spec, D)
         pw = v.plane("powered") > 0

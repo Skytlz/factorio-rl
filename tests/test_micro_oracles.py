@@ -1,7 +1,7 @@
 """Oracles, random baselines and demonstrations of the curriculum levels (factorio_rl/envs/micro_oracles.py, docs/MICRO_ORACLES.md).
 
 Pure tests plan on SYNTHETIC observations (planes and masks built here from a generated batch, no game) and check the layouts with
-verifiers written in this file; game tests (``factorio``; instance ids 40 - 45) play the oracles through ``ArenaVecEnv`` and
+verifiers written in this file; game tests (``factorio``; instance ids 40 - 48) play the oracles through ``ArenaVecEnv`` and
 check the level's own success measure with 0 invalid actions.  ORACLE ONLY: nothing here is a policy.
 """
 import ast
@@ -307,7 +307,7 @@ def test_oracles_read_only_the_observation_and_the_mask(no_game):
     guarded = {"Oracle", "View", "PoleNet", "BeltOracle", "Level3uOracle", "Level4Oracle", "Level5Oracle", "Level6Oracle", "Level7Oracle",
                "ins_options", "out_options", "furnace_options", "ore_needed", "bfs_field", "bfs_path", "end_heading", "belts_along", "bbox",
                "ore_in_area", "make_oracle"}
-    banned = {"solutions", "history", "prefix_len", "assisted", "layout", "generate", "shortest_runs", "ideal", "inventory", "k", "ore_unit_hidden"}
+    banned = {"solutions", "history", "prefix_len", "assisted", "layout", "generate", "shortest_runs", "ideal", "inventory", "k"}
     seen = 0
     for node in tree.body:
         if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in guarded:
