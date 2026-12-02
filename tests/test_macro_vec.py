@@ -171,7 +171,7 @@ def test_a_backend_of_another_logistics_stage_is_refused(codec):
         with pytest.raises(ValueError, match="different specs"):
             MacroVecEnv(be, codec)
     lcodec = MacroCodec(MacroSpec(spec.gd, logistics="inserters"))
-    be.spec = MacroSpec(spec.gd, logistics="belts")
+    be.spec = MacroSpec(spec.gd, logistics="belts", _unlanded=True)
     with pytest.raises(ValueError, match="different specs"):
         MacroVecEnv(be, lcodec)
     be.spec = MacroSpec(spec.gd, logistics="inserters")  # the same MDP, built a second time

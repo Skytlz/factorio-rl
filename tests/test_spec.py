@@ -7,7 +7,7 @@ import sys
 import pytest
 import torch
 
-from factorio_rl.spec import CRAFT_QUEUE_MAX, LOGISTICS_ITEMS, LOGISTICS_STAGES, MacroCodec, MacroSpec, START_ITEMS
+from factorio_rl.spec import CRAFT_QUEUE_MAX, IDLE_CAUSES, LOGISTICS_FIELDS, LOGISTICS_ITEMS, LOGISTICS_LAYOUT, LOGISTICS_SELECTABLE, LOGISTICS_STAGES, MacroCodec, MacroSpec, START_ITEMS
 
 
 @pytest.fixture(scope="module")
@@ -380,8 +380,13 @@ def test_a_research_that_reads_as_complete_is_still_to_be_finished(spec, codec, 
 DEFAULT_FINGERPRINTS = {"peaceful": "55897a13be6c", "defence": "b6eec2a0d3cf", "research_switch": "bd71220efd8c", "both": "e87ffc8938e4"}
 DEFAULT_FLAGS = {"peaceful": {}, "defence": {"defence": True}, "research_switch": {"research_switch": True},
                  "both": {"defence": True, "research_switch": True}}
-STORED_BATCH_DIGESTS = {"peaceful": "11ea5f581fa6cd26", "defence": "78cc5f83d50fd1e8", "research_switch": "56ac839d0ae633ad",
-                        "both": "5febd47043946a3b"}
+STORED_BATCH_STATS = {
+    "peaceful": {"masks": "30a49d4ab3561e32", "encode": 127632.10876540405, "encode_weighted": 514302.6254645641, "reward": 4743.679460525513},
+    "defence": {"masks": "de0d7751400ac4b8", "encode": 150597.780439058, "encode_weighted": 603666.7836573021, "reward": 5237.055213928223},
+    "research_switch": {"masks": "298cf80d2c87e263", "encode": 129705.0750765608, "encode_weighted": 522582.6047450359, "reward": 4556.405113220215},
+    "both": {"masks": "11b3bc85f0359ca4", "encode": 153219.36875859805, "encode_weighted": 613889.8258274543, "reward": 4999.913625717163},
+}
+STATS_RTOL = 2e-7  # the float sums are float64 sums of float32 values: other builds differ by rounding, 1e-6 of scale must still fail
 # the fields RawObs had before the variant; the batch is built from these alone
 _OLD_FIELDS = ("t", "stock", "produced", "consumed", "machines", "working", "tech_done", "research_cur", "research_frac", "tech_progress",
                "queue_len", "queue_time", "power_cap", "power_demand", "power_sat", "ore", "spots_free", "mine_ok", "site_ok",
@@ -410,24 +415,39 @@ def stored_batch(codec, seed, batch=24):
     return raw
 
 
-def codec_digest(spec):
+def codec_stats(spec):
+    """What the codec makes of three stored batches: an exact digest of every boolean mask, and float64 sums of the
+    observations (plain and position-weighted) and of the rewards, to compare with a relative tolerance."""
     codec = MacroCodec(spec)
-    h = hashlib.sha1()
+    h, enc, wenc, rew = hashlib.sha1(), 0.0, 0.0, 0.0
     for seed in (1, 2, 3):
         raw, raw2 = stored_batch(codec, seed), stored_batch(codec, seed + 100)
         raw2.t = raw.t + 30.0
         st = codec.init_state(raw)
         reward, st2, _ = codec.step_state(st, raw2)
-        for x in (codec.action_mask(raw), codec.action_mask(raw2), codec.encode(raw, st), codec.encode(raw2, st2), reward):
-            h.update(x.contiguous().numpy().tobytes())
-    return h.hexdigest()[:16]
+        for m in (codec.action_mask(raw), codec.action_mask(raw2)):
+            h.update(m.contiguous().numpy().tobytes())
+        for o in (codec.encode(raw, st), codec.encode(raw2, st2)):
+            o = o.double()
+            enc += float(o.sum())
+            wenc += float((o * (1.0 + torch.arange(o.shape[-1], dtype=torch.float64) % 7.0)).sum())
+        rew += float(reward.double().sum())
+    return {"masks": h.hexdigest()[:16], "encode": enc, "encode_weighted": wenc, "reward": rew}
+
+
+def check_stats(got, want):
+    """The masks exactly, the float sums to STATS_RTOL."""
+    assert got["masks"] == want["masks"]
+    for k in ("encode", "encode_weighted", "reward"):
+        assert got[k] == pytest.approx(want[k], rel=STATS_RTOL, abs=0), k
 
 
 @pytest.mark.parametrize("name", list(DEFAULT_FLAGS))
 def test_the_default_mdp_is_unchanged_bit_for_bit(spec, name):
     """The check list of docs/LEARNED_LOGISTICS.md section 6: without the flag the fingerprint is what it was, and the
-    codec makes the same masks, observations and rewards of a stored batch of RawObs (digests recorded on the commit
-    before the variant).  The pinned digest is of float32 bytes: another torch build may need it re-recorded."""
+    codec makes the same masks, observations and rewards of a stored batch of RawObs (recorded on the commit
+    before the variant: the masks as an exact digest, the float tensors as float64 sums compared to a relative 2e-7, as
+    PEACEFUL_FINGERPRINT is, so that another torch or CPU build passes and a 1e-6 change of scale does not)."""
     sp = MacroSpec(spec.gd, **DEFAULT_FLAGS[name])
     assert sp.logistics is None and sp.to_json()["logistics"] is None and "logistics" not in sp.summary()
     assert sp.fingerprint == DEFAULT_FINGERPRINTS[name]
@@ -439,7 +459,7 @@ def test_the_default_mdp_is_unchanged_bit_for_bit(spec, name):
     codec = MacroCodec(sp)
     assert codec.logistics_dim == 0
     assert codec.obs_dim == 3 * sp.n_items + 4 * sp.n_kinds + 3 * sp.n_techs + 22 + (4 if sp.defence else 0) + (sp.n_techs if sp.research_switch else 0)
-    assert codec_digest(sp) == STORED_BATCH_DIGESTS[name]
+    check_stats(codec_stats(sp), STORED_BATCH_STATS[name])
     if name == "peaceful":
         assert (sp.n_items, sp.n_kinds, sp.n_techs, sp.n_actions) == (61, 116, 47, 203)
 
@@ -456,7 +476,7 @@ def lcodec(lspec):
 
 def test_logistics_is_a_variant_with_its_own_fingerprint(spec, lspec):
     assert lspec.logistics == "inserters" and lspec.to_json()["logistics"] == "inserters" and "+logistics-inserters" in lspec.summary()
-    specs = {(st, d, r): MacroSpec(spec.gd, defence=d, research_switch=r, logistics=st)
+    specs = {(st, d, r): MacroSpec(spec.gd, defence=d, research_switch=r, logistics=st, _unlanded=True)
              for st in (None, "inserters", "belts", "robots") for d in (False, True) for r in (False, True)}
     assert len({sp.fingerprint for sp in specs.values()}) == 16  # every combination is an MDP of its own ...
     names = {(False, False): "peaceful", (True, False): "defence", (False, True): "research_switch", (True, True): "both"}
@@ -468,6 +488,18 @@ def test_logistics_is_a_variant_with_its_own_fingerprint(spec, lspec):
     assert MacroSpec(spec.gd, logistics="inserters").fingerprint == lspec.fingerprint  # built a second time: the same MDP
     with pytest.raises(ValueError, match="logistics must be"):
         MacroSpec(spec.gd, logistics="trains")
+    # only "inserters" can be selected today; the others are built through the private argument that keeps them covered
+    assert LOGISTICS_SELECTABLE == ("inserters",)
+    for stage in ("belts", "robots"):
+        with pytest.raises(ValueError, match="not available yet"):
+            MacroSpec(spec.gd, logistics=stage)
+        with pytest.raises(ValueError, match="not available yet"):
+            MacroSpec(spec.gd, defence=True, logistics=stage)
+        assert MacroSpec(spec.gd, logistics=stage, _unlanded=True).logistics == stage
+    # the fingerprint hashes the stage together with the layout version
+    blob = {"items": lspec.items, "kinds": [k.name for k in lspec.kinds], "hand": lspec.hand, "techs": lspec.techs,
+            "n_actions": lspec.n_actions, "version": lspec.gd.version, "logistics": f"inserters/{LOGISTICS_LAYOUT}"}
+    assert lspec.fingerprint == hashlib.sha1(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:12]
     # the pinned numbers (docs/MACRO_SPEC.md section 10): items, kinds, technologies, actions
     got = {k: (sp.n_items, sp.n_kinds, sp.n_techs, sp.n_actions) for k, sp in specs.items()}
     assert got[(None, False, False)] == (61, 116, 47, 203) and got[("inserters", False, False)] == (64, 122, 48, 213)
@@ -478,7 +510,7 @@ def test_logistics_is_a_variant_with_its_own_fingerprint(spec, lspec):
 def test_the_logistics_vocabulary_adds_only_what_the_closure_lacks(spec):
     gd = spec.gd
     for stage_no, stage in enumerate(LOGISTICS_STAGES):
-        sp = MacroSpec(gd, logistics=stage)
+        sp = MacroSpec(gd, logistics=stage, _unlanded=True)
         named = [i for st in LOGISTICS_STAGES[:stage_no + 1] for i in LOGISTICS_ITEMS[st]]
         assert not set(named) & set(spec.items), "a listed item is in the default vocabulary already"
         extra = set(sp.items) - set(spec.items)
@@ -518,7 +550,7 @@ def test_the_logistics_stage_adds_no_action_but_those_of_its_vocabulary(spec, ls
 def test_the_logistics_observation_is_appended_last(spec, lspec, lcodec):
     s = lspec
     base = 3 * s.n_items + 4 * s.n_kinds + 3 * s.n_techs + 22
-    assert lcodec.logistics_dim == 4 * s.n_kinds + s.n_items + s.n_kinds + 5 + 1 + 2 + 4 * s.n_kinds + 3
+    assert lcodec.logistics_dim == 4 * s.n_kinds + s.n_items + s.n_kinds + 5 + 1 + 2 + 5 * s.n_kinds + 3
     assert lcodec.obs_dim == base + lcodec.logistics_dim
     # on top of defence and research switching, last
     for kw in ({"defence": True}, {"research_switch": True}, {"defence": True, "research_switch": True}):
@@ -546,7 +578,7 @@ def test_the_logistics_observation_is_appended_last(spec, lspec, lcodec):
     feats = lcodec._logistics_features(raw)
     assert torch.isfinite(feats).all() and float(feats.max()) <= 2.0 + 1e-6 and float(feats.min()) >= 0.0
     # RawObs.index and .to carry the new fields
-    assert raw.index(slice(1, 3)).idle_cause.shape == (2, s.n_kinds, 4) and raw.to("cpu").skill_record.shape == (3, s.n_kinds, 4)
+    assert raw.index(slice(1, 3)).idle_cause.shape == (2, s.n_kinds, 4) and raw.to("cpu").skill_record.shape == (3, s.n_kinds, 5)
 
 
 def test_the_logistics_variant_changes_no_mask_in_wave_1(lspec, lcodec):
@@ -574,7 +606,8 @@ def test_a_backend_of_another_logistics_stage_is_refused(spec, lspec, lcodec):
     from factorio_rl.sim import FactorySim, SimConfig
     sim = FactorySim(lspec, 1, "cpu", SimConfig.deterministic())
     assert MacroVecEnv(sim, lcodec).spec is lspec
-    for other in (MacroSpec(spec.gd), MacroSpec(spec.gd, logistics="belts"), MacroSpec(spec.gd, defence=True, logistics="inserters")):
+    for other in (MacroSpec(spec.gd), MacroSpec(spec.gd, logistics="belts", _unlanded=True),
+                  MacroSpec(spec.gd, defence=True, logistics="inserters")):
         with pytest.raises(ValueError, match="another spec"):
             FactorySim(lspec, 1, "cpu", SimConfig.deterministic(), codec=MacroCodec(other))
         with pytest.raises(ValueError, match="different specs"):
@@ -596,12 +629,15 @@ def _script(name):
 
 def test_train_macro_builds_the_logistics_mdp(spec):
     from factorio_rl import train_macro
-    args = vars(train_macro.build_parser().parse_args(["--logistics", "belts", "--defence"]))
-    assert args["logistics"] == "belts" and "logistics" not in vars(train_macro.build_parser().parse_args([]))
-    with pytest.raises(SystemExit):
-        train_macro.build_parser().parse_args(["--logistics", "trains"])
+    args = vars(train_macro.build_parser().parse_args(["--logistics", "inserters", "--defence"]))
+    assert args["logistics"] == "inserters" and "logistics" not in vars(train_macro.build_parser().parse_args([]))
+    for refused in ("trains", "belts", "robots"):  # (the stages whose waves have not landed cannot be selected)
+        with pytest.raises(SystemExit):
+            train_macro.build_parser().parse_args(["--logistics", refused])
+    with pytest.raises(ValueError, match="not available yet"):  # nor through the settings of a resumed run
+        train_macro.build_env({"backend": "sim", "num_envs": 2, "logistics": "robots"}, 2, torch.device("cpu"), 0)
     for setting, expect in (({}, None), ({"logistics": "none"}, None), ({"logistics": "inserters"}, "inserters"),
-                            ({"logistics": "robots", "defence": True}, "robots")):
+                            ({"logistics": "inserters", "defence": True}, "inserters")):
         env = train_macro.build_env({"backend": "sim", "num_envs": 2, **setting}, 2, torch.device("cpu"), 0)
         sp = env.spec
         assert sp.logistics == expect
@@ -609,7 +645,7 @@ def test_train_macro_builds_the_logistics_mdp(spec):
         assert env.codec.obs_dim == 3 * sp.n_items + 4 * sp.n_kinds + 3 * sp.n_techs + 22 + (4 if sp.defence else 0) + env.codec.logistics_dim
         train_macro.macro_action_groups(env)  # the action groups follow the vocabulary
         raw = env.backend.raw()
-        assert raw.idle_cause.shape == (2, sp.n_kinds, 4) and not raw.skill_record.any()
+        assert raw.idle_cause.shape == (2, sp.n_kinds, 4) and raw.skill_record.shape == (2, sp.n_kinds, 5) and not raw.skill_record.any()
         env.close()
 
 
@@ -618,7 +654,7 @@ def test_play_and_eval_real_take_the_logistics_flag(spec, monkeypatch, tmp_path)
     monkeypatch.chdir(tmp_path)  # play.py writes runs/play/<name>.jsonl under the working directory
     play_script = _script("play")
     short = ["--backend", "sim", "--max-steps", "8", "--quiet"]
-    for stage in ("inserters", "robots"):
+    for stage in ("inserters",):
         monkeypatch.setattr(sys, "argv", ["play.py", "--policy", "random", "--logistics", stage, "--name", stage, *short])
         assert play_script.main() == 0
         tr = Trace.load(tmp_path / "runs" / "play" / f"{stage}.jsonl")
@@ -626,9 +662,10 @@ def test_play_and_eval_real_take_the_logistics_flag(spec, monkeypatch, tmp_path)
     monkeypatch.setattr(sys, "argv", ["play.py", "--policy", "random", "--name", "default", *short])
     assert play_script.main() == 0
     assert Trace.load(tmp_path / "runs" / "play" / "default.jsonl").spec_fingerprint == spec.fingerprint
-    monkeypatch.setattr(sys, "argv", ["play.py", "--policy", "random", "--logistics", "trains", *short])
-    with pytest.raises(SystemExit):
-        play_script.main()
+    for refused in ("trains", "belts", "robots"):
+        monkeypatch.setattr(sys, "argv", ["play.py", "--policy", "random", "--logistics", refused, *short])
+        with pytest.raises(SystemExit):
+            play_script.main()
     # eval_real passes the flag on to the game it starts (and starts none here)
     eval_script = _script("eval_real")
     started = []
@@ -643,13 +680,89 @@ def test_play_and_eval_real_take_the_logistics_flag(spec, monkeypatch, tmp_path)
     (tmp_path / "runs" / "play").mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(eval_script, "ROOT", tmp_path)
     monkeypatch.setattr(eval_script.subprocess, "Popen", popen)
-    for argv in (["--logistics", "belts", "--defence"], []):
+    for argv in (["--logistics", "inserters", "--defence"], []):
         started.clear()
         monkeypatch.setattr(sys, "argv", ["eval_real.py", "--policy", "random", "--seeds", "1", *argv])
         with pytest.raises(Stop):
             eval_script.main()
         cmd = started[0]
         if argv:
-            assert cmd[cmd.index("--logistics"):cmd.index("--logistics") + 2] == ["--logistics", "belts"] and "--defence" in cmd
+            assert cmd[cmd.index("--logistics"):cmd.index("--logistics") + 2] == ["--logistics", "inserters"] and "--defence" in cmd
         else:
             assert "--logistics" not in cmd
+
+
+def test_the_stored_batch_check_is_strong_enough(spec, monkeypatch):
+    """Proof that the check of the default MDP is not vacuous: an encoding scaled by 1 + 1e-6, one flipped mask bit and a
+    reward shifted by 1e-3 each make it fail, and the unperturbed codec passes."""
+    check_stats(codec_stats(spec), STORED_BATCH_STATS["peaceful"])
+    real_encode, real_mask, real_step = MacroCodec.encode, MacroCodec.action_mask, MacroCodec.step_state
+
+    def scaled(self, raw, st, *a, **kw):
+        return real_encode(self, raw, st, *a, **kw) * (1.0 + 1e-6)
+
+    def flipped(self, raw):
+        m = real_mask(self, raw).clone()
+        m[0, 0] = ~m[0, 0]
+        return m
+
+    def shifted(self, st, raw):
+        reward, st2, terms = real_step(self, st, raw)
+        return reward + 1e-3, st2, terms
+
+    for name, patched in (("encode", scaled), ("action_mask", flipped), ("step_state", shifted)):
+        with monkeypatch.context() as m:
+            m.setattr(MacroCodec, name, patched)
+            with pytest.raises(AssertionError):
+                check_stats(codec_stats(spec), STORED_BATCH_STATS["peaceful"])
+
+
+def test_the_logistics_layout_is_versioned_with_its_fields(lspec):
+    """Change the fields or their encoding => bump LOGISTICS_LAYOUT (it is in the fingerprint), and this pin with it.  A
+    change of the same size would otherwise load an old checkpoint silently."""
+    from dataclasses import fields as dc_fields
+    from factorio_rl.spec import RawObs, SKILL_RECORD
+    assert (LOGISTICS_LAYOUT, LOGISTICS_FIELDS, IDLE_CAUSES, SKILL_RECORD) == (
+        1, ("idle_cause", "flow_eta", "site_dist", "ore_dist", "water_dist", "base_extent", "skill_record", "builder_busy",
+            "link_tiles", "entities_per_pack"),
+        ("no-ingredients", "output-full", "no-power", "no-fuel"), ("success", "placements", "items", "ticks", "jobs"))
+    assert tuple(f.name for f in dc_fields(RawObs))[-len(LOGISTICS_FIELDS):] == LOGISTICS_FIELDS == _LOGISTICS_FIELDS
+    assert f"inserters/{LOGISTICS_LAYOUT}" in json.dumps({"logistics": f"inserters/{LOGISTICS_LAYOUT}"})
+    # the job count tells "no jobs yet" from a success share of 0
+    codec = MacroCodec(lspec)
+    raw = codec.blank_raw(1)
+    none_yet = codec._logistics_features(raw)
+    raw.skill_record[0, 0, 4] = 3.0
+    after = codec._logistics_features(raw)
+    assert (after != none_yet).sum() == 1 and (after - none_yet).max().item() == pytest.approx(math.log1p(3.0) / 4.0)
+
+
+def test_a_wrongly_sized_measured_field_is_a_bridge_error(lspec):
+    """The executor's value for a measured feature must have the field's size; anything else is named, not a bare reshape error."""
+    import numpy as np
+    from factorio_rl.envs.real_backend import RealBackend
+    from factorio_rl.instance import BridgeError
+    be = RealBackend(lspec, 1, instance_ids=[95], seed=1)  # (no game is started before reset)
+    try:
+        raw = MacroCodec(lspec).blank_raw(1)
+        obs = {}
+        for f in dc_fields_of(raw):
+            v = getattr(raw, f)[0].numpy()
+            obs[f] = v
+        be._obs = [dict(obs)]
+        assert not be.raw().idle_cause.any()  # a well-sized value is taken
+        obs["skill_record"] = np.ones((lspec.n_kinds, 4), np.float32)  # the layout before the job count
+        be._obs = [obs]
+        with pytest.raises(BridgeError, match=r"skill_record.*%d values, expected %d" % (lspec.n_kinds * 4, lspec.n_kinds * 5)):
+            be.raw()
+        obs["skill_record"] = np.zeros((lspec.n_kinds, 5), np.float32)
+        obs["idle_cause"] = np.full((lspec.n_kinds, 4), 0.25, np.float32)
+        be._obs = [obs]
+        assert float(be.raw().idle_cause.mean()) == pytest.approx(0.25)
+    finally:
+        be.close()
+
+
+def dc_fields_of(raw):
+    from dataclasses import fields as dc_fields
+    return [f.name for f in dc_fields(raw)]

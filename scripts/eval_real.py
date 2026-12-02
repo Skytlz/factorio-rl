@@ -21,7 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from factorio_rl.spec import LOGISTICS_STAGES  # noqa: E402
+from factorio_rl.spec import LOGISTICS_SELECTABLE  # noqa: E402
 from factorio_rl.trace import Trace  # noqa: E402
 
 
@@ -40,7 +40,7 @@ def main() -> int:
     ap.add_argument("--defence", action="store_true", help="the defence MDP (policies trained with --defence)")
     ap.add_argument("--research-switch", action="store_true",
                     help="the MDP with research switching (policies trained with --research-switch; not for --policy scripted)")
-    ap.add_argument("--logistics", choices=LOGISTICS_STAGES, default=None,
+    ap.add_argument("--logistics", choices=LOGISTICS_SELECTABLE, default=None,
                     help="the logistics MDP (policies trained with --logistics); the abstraction header of the result is "
                          "still 'virtual logistics' until the executor of slice E reports real movement")
     ap.add_argument("--no-render", action="store_true")

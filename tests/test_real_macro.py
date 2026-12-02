@@ -1581,7 +1581,7 @@ def test_the_logistics_variant_plays_in_the_real_game_with_unmeasured_features()
                   "link_tiles", "entities_per_pack"):
             x = getattr(raw, f)
             assert x.shape[0] == 1 and not bool(x.any()), f
-        assert raw.idle_cause.shape == (1, lspec.n_kinds, 4) and raw.skill_record.shape == (1, lspec.n_kinds, 4)
+        assert raw.idle_cause.shape == (1, lspec.n_kinds, 4) and raw.skill_record.shape == (1, lspec.n_kinds, 5)
         assert raw.flow_eta.shape == (1, lspec.n_items) and raw.ore_dist.shape == (1, len(RESOURCES))
         assert game.stock("iron-plate") == 8
         game.do("craft", "burner-inserter")  # a recipe of the variant's vocabulary, enabled from the start

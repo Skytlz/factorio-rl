@@ -35,7 +35,8 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 import torch
 
-from ..spec import CRAFT_QUEUE_MAX, MINE_TARGETS, RESOURCES, TICKS_PER_SECOND, MacroCodec, MacroSpec, RawObs
+from ..spec import (CRAFT_QUEUE_MAX, IDLE_CAUSES, MINE_TARGETS, RESOURCES, SKILL_RECORD, TICKS_PER_SECOND, MacroCodec, MacroSpec,
+                    RawObs)
 from .threat import ThreatModel
 
 _F32 = torch.float32
@@ -548,8 +549,8 @@ class FactorySim:
             # The measured features of the logistics variant: the simulator has no model of them yet (wave 1 is the variant's
             # plumbing; the skill-outcome overlay is fitted from job logs in wave 2, docs/LEARNED_LOGISTICS.md section 5), so
             # they read "not measured" (zero) in every spec, the variants included.
-            idle_cause=zeros(spec.n_kinds, 4), flow_eta=zeros(spec.n_items), site_dist=zeros(spec.n_kinds),
-            ore_dist=zeros(len(RESOURCES)), water_dist=zeros(), base_extent=zeros(2), skill_record=zeros(spec.n_kinds, 4),
+            idle_cause=zeros(spec.n_kinds, len(IDLE_CAUSES)), flow_eta=zeros(spec.n_items), site_dist=zeros(spec.n_kinds),
+            ore_dist=zeros(len(RESOURCES)), water_dist=zeros(), base_extent=zeros(2), skill_record=zeros(spec.n_kinds, len(SKILL_RECORD)),
             builder_busy=zeros(), link_tiles=zeros(), entities_per_pack=zeros(),
         )
 

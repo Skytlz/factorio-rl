@@ -24,7 +24,7 @@ from pathlib import Path
 import torch
 
 from . import paths
-from .spec import LOGISTICS_STAGES
+from .spec import LOGISTICS_SELECTABLE
 from .agent import PPO, Policy, PPOConfig, evaluate, summarize_episodes
 
 TOY_BACKENDS = ("toy-techtree", "toy-sometimes", "toy-rate", "dummy")
@@ -78,7 +78,7 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--research-switch", action=argparse.BooleanOptionalAction, default=S,
                    help="train the MDP with research switching (MacroSpec(research_switch=True): RESEARCH may replace a running "
                         "research, which keeps its progress)")
-    g.add_argument("--logistics", choices=("none",) + LOGISTICS_STAGES, default=S,
+    g.add_argument("--logistics", choices=("none",) + LOGISTICS_SELECTABLE, default=S,
                    help="train the logistics MDP (MacroSpec(logistics=...), docs/MACRO_SPEC.md section 10): the vocabulary of the "
                         "stage and the measured features; the simulator does not model them yet (wave 1: all zero).  'none' "
                         "returns a resumed run to the default MDP")

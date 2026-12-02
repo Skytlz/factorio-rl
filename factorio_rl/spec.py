@@ -81,17 +81,24 @@ LOGISTICS_ITEMS = {
     "robots": ("roboport", "construction-robot", "logistic-robot", "passive-provider-chest", "storage-chest",
                "requester-chest", "active-provider-chest", "buffer-chest"),
 }
-# Technologies the agent may research for a stage (their prerequisites are added automatically); those already in the
-# default technology list (automation, logistics, steam-power) add nothing and are named for the record.
-LOGISTICS_TECHS = {
-    "inserters": ("automation", "fast-inserter"),
-    "belts": ("logistics", "steam-power"),
-    "robots": ("construction-robotics", "logistic-robotics", "logistic-system"),
-}
+# The technologies of a stage are not listed: they are the technologies of the game's data that unlock its items (their
+# prerequisites follow from the closure), so the list cannot drift from the game.
+# What can be selected today.  "belts" and "robots" have their vocabulary (above) but their waves have not landed
+# (docs/LEARNED_LOGISTICS.md section 8): MacroSpec refuses them, except through the private ``_unlanded`` argument that keeps
+# the nesting of the stages and their closure under test.  Their fingerprints will change when CONNECT arrives.
+LOGISTICS_SELECTABLE = ("inserters",)
 # Measured features of the variant (RawObs, appended to the observation): the causes an idle machine is idle for, and
-# the four numbers of a kind's skill record over its last jobs.
+# the numbers of a kind's skill record over its last jobs (the job count tells a success share of 0 from "no jobs yet").
 IDLE_CAUSES = ("no-ingredients", "output-full", "no-power", "no-fuel")
-SKILL_RECORD = ("success", "placements", "items", "ticks")
+SKILL_RECORD = ("success", "placements", "items", "ticks", "jobs")
+# The RawObs fields of the variant, in the order of their features, and the version of this layout.  The fingerprint hashes
+# "<stage>/<LOGISTICS_LAYOUT>": BUMP THE VERSION whenever a field is added, removed, reordered or reshaped, an entry of
+# IDLE_CAUSES or SKILL_RECORD changes, or the encoding of a feature changes (_logistics_features) - also when the number of
+# features stays the same, because a checkpoint trained on the old meaning would otherwise load silently.
+# tests/test_spec.py pins the version together with these lists, so changing one without the other fails.
+LOGISTICS_LAYOUT = 1
+LOGISTICS_FIELDS = ("idle_cause", "flow_eta", "site_dist", "ore_dist", "water_dist", "base_extent", "skill_record",
+                    "builder_busy", "link_tiles", "entities_per_pack")
 
 
 @dataclass(frozen=True)
@@ -177,7 +184,7 @@ class RawObs:
     ore_dist: torch.Tensor  # [B, 5] tiles from the centre of the factory to the nearest ore of each RESOURCES entry
     water_dist: torch.Tensor  # [B] tiles from the centre of the factory to the nearest water
     base_extent: torch.Tensor  # [B, 2] bounding box of the factory, tiles (x, y)
-    skill_record: torch.Tensor  # [B, K, 4] per kind over its last jobs: success share, mean placements, mean items spent, mean ticks
+    skill_record: torch.Tensor  # [B, K, 5] per kind over its last jobs: success share, mean placements, mean items spent, mean ticks, job count
     builder_busy: torch.Tensor  # [B] seconds until the builder (the character) is free again
     link_tiles: torch.Tensor  # [B] belt and pipe tiles per machine
     entities_per_pack: torch.Tensor  # [B] entities placed per science pack produced so far
@@ -220,7 +227,7 @@ class MacroSpec:
 
     def __init__(self, gd: GameData | None = None, *, goal_tech: str = "rocket-silo",
                  optional_techs: tuple[str, ...] = OPTIONAL_TECHS, defence: bool = False, research_switch: bool = False,
-                 logistics: str | None = None):
+                 logistics: str | None = None, _unlanded: bool = False):
         self.gd = gd or GameData.load()
         gd = self.gd
         self.goal_tech = goal_tech
@@ -240,12 +247,16 @@ class MacroSpec:
         # executor's daemon; its vocabulary, masks and encoding are unchanged by this argument.
         if logistics is not None and logistics not in LOGISTICS_STAGES:
             raise ValueError(f"logistics must be None or one of {LOGISTICS_STAGES}, not {logistics!r}")
+        if logistics is not None and logistics not in LOGISTICS_SELECTABLE and not _unlanded:
+            raise ValueError(f"logistics={logistics!r} is not available yet: its wave of docs/LEARNED_LOGISTICS.md has not "
+                             f"landed (selectable today: {LOGISTICS_SELECTABLE})")
         self.logistics = logistics
         stages = LOGISTICS_STAGES[:LOGISTICS_STAGES.index(logistics) + 1] if logistics else ()
         if self.defence:
             optional_techs = tuple(optional_techs) + tuple(t for t in DEFENCE_TECHS if t in gd.techs)
-        for stage in stages:
-            optional_techs = tuple(optional_techs) + tuple(t for t in LOGISTICS_TECHS[stage] if t in gd.techs)
+        for stage in stages:  # the technologies that unlock the stage's items (any already in the default list add nothing)
+            optional_techs = tuple(optional_techs) + tuple(
+                t for item in LOGISTICS_ITEMS[stage] for t, tech in gd.techs.items() if item in tech.unlocks)
 
         # ---- technologies -------------------------------------------------------------
         closure = gd.tech_closure(goal_tech)
@@ -715,7 +726,7 @@ class MacroSpec:
         if self.research_switch:  # same vocabularies, another MDP (only then: the other fingerprints stay what they were)
             parts["research_switch"] = True
         if self.logistics:  # likewise; the stage's own vocabulary is in the lists above, the variant's semantics only here
-            parts["logistics"] = self.logistics
+            parts["logistics"] = f"{self.logistics}/{LOGISTICS_LAYOUT}"  # the layout version: see LOGISTICS_LAYOUT
         blob = json.dumps(parts, sort_keys=True)
         return hashlib.sha1(blob.encode()).hexdigest()[:12]
 
@@ -762,7 +773,7 @@ class MacroCodec:
         self.item_time = t(np.array([s.hand_time[ih[i]] if ih[i] >= 0 else 0.0 for i in range(I)], np.float32))
         self.item_ing = t(np.stack([s.hand_in[ih[i]] if ih[i] >= 0 else np.zeros(I, np.float32) for i in range(I)]))
         self.obs_dim = 3 * I + 4 * s.n_kinds + 3 * s.n_techs + 22 + (4 if s.defence else 0) + (s.n_techs if s.research_switch else 0)
-        self.logistics_dim = (4 * s.n_kinds + s.n_items + s.n_kinds + len(RESOURCES) + 1 + 2 + 4 * s.n_kinds + 3) if s.logistics else 0
+        self.logistics_dim = (len(IDLE_CAUSES) * s.n_kinds + s.n_items + s.n_kinds + len(RESOURCES) + 1 + 2 + len(SKILL_RECORD) * s.n_kinds + 3) if s.logistics else 0
         self.obs_dim += self.logistics_dim
 
     def blank_raw(self, batch: int = 1) -> RawObs:
@@ -976,12 +987,13 @@ class MacroCodec:
     # ------------------------------------------------------------------ observation
     def _logistics_features(self, raw: RawObs) -> torch.Tensor:
         """[B, logistics_dim]: idle shares by cause (4K) | flow eta (I) | free-window distance per kind (K) | ore distances (5) |
-        water distance (1) | base extent (2) | skill record per kind (4K) | builder busy, link tiles, entities per pack (3).
+        water distance (1) | base extent (2) | skill record per kind (5K) | builder busy, link tiles, entities per pack (3).
         Shares enter as measured (clamped to 0..1, the eta to 0..2), distances and counts as log1p(x) / c so that one tile and a hundred are both seen."""
         f = lambda x: x.float()
         B = raw.t.shape[0]
-        rec = f(raw.skill_record)  # success | placements | items | ticks
-        skill = torch.stack([rec[..., 0].clamp(0.0, 1.0), torch.log1p(rec[..., 1]) / 4.0, torch.log1p(rec[..., 2]) / 6.0, torch.log1p(rec[..., 3]) / 10.0], -1)
+        rec = f(raw.skill_record)  # SKILL_RECORD: success | placements | items | ticks | jobs
+        skill = torch.stack([rec[..., 0].clamp(0.0, 1.0), torch.log1p(rec[..., 1]) / 4.0, torch.log1p(rec[..., 2]) / 6.0,
+                             torch.log1p(rec[..., 3]) / 10.0, torch.log1p(rec[..., 4]) / 4.0], -1)
         return torch.cat([
             f(raw.idle_cause).clamp(0.0, 1.0).reshape(B, -1),
             f(raw.flow_eta).clamp(0.0, 2.0),

@@ -24,7 +24,7 @@ import numpy as np
 import torch
 
 from ..instance import BridgeError, FactorioError, FactorioInstance, map_gen_settings
-from ..spec import MINE_TARGETS, RESOURCES, TICKS_PER_SECOND, MacroSpec, RawObs
+from ..spec import IDLE_CAUSES, MINE_TARGETS, RESOURCES, SKILL_RECORD, TICKS_PER_SECOND, MacroSpec, RawObs
 
 # ids 10-29 are reserved for the macro backend (tests use 90+, the micro env 30-49)
 DEFAULT_INSTANCE_BASE = 10
@@ -141,14 +141,22 @@ class RealBackend:
         f32, b = torch.float32, torch.bool
         sp = self.spec
         # (RawObs field, shape without the batch dimension) of the measured logistics features
-        logistics_fields = (("idle_cause", (sp.n_kinds, 4)), ("flow_eta", (sp.n_items,)), ("site_dist", (sp.n_kinds,)),
+        logistics_fields = (("idle_cause", (sp.n_kinds, len(IDLE_CAUSES))), ("flow_eta", (sp.n_items,)), ("site_dist", (sp.n_kinds,)),
                             ("ore_dist", (len(RESOURCES),)), ("water_dist", ()), ("base_extent", (2,)),
-                            ("skill_record", (sp.n_kinds, 4)), ("builder_busy", ()), ("link_tiles", ()),
+                            ("skill_record", (sp.n_kinds, len(SKILL_RECORD))), ("builder_busy", ()), ("link_tiles", ()),
                             ("entities_per_pack", ()))
 
         def measured(name: str, shape: tuple[int, ...]) -> torch.Tensor:
-            rows = [np.zeros(shape, np.float32) if not isinstance(o, dict) or o.get(name) is None
-                    else np.asarray(o[name], np.float32).reshape(shape) for o in obs]
+            rows = []
+            for o in obs:
+                v = o.get(name) if isinstance(o, dict) else None
+                if v is None:
+                    rows.append(np.zeros(shape, np.float32))
+                    continue
+                v = np.asarray(v, np.float32)
+                if v.size != int(np.prod(shape)):
+                    raise BridgeError(f"observation field {name} has {v.size} values, expected {int(np.prod(shape))} (shape {shape})")
+                rows.append(v.reshape(shape))
             return torch.as_tensor(np.stack(rows), dtype=f32, device=d)
 
         return RawObs(

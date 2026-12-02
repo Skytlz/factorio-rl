@@ -1819,7 +1819,7 @@ def test_fuzz_with_the_logistics_variants(spec, stage, defence):
     """Wave 1 gives the simulator the variant's vocabulary and fields, no new dynamics: random valid actions under the
     variant's mask are all accepted (mask => precondition), the new items are crafted and made by assemblers like any
     other, and the measured features read zero ("not measured") throughout."""
-    sp = MacroSpec(spec.gd, defence=defence, logistics=stage)
+    sp = MacroSpec(spec.gd, defence=defence, logistics=stage, _unlanded=True)  # (the later stages stay under test, built privately)
     codec = MacroCodec(sp)
     sim = make(sp, 32, seed=21, cfg=SimConfig())
     rich_state(sim, sp, seed=7)
@@ -1842,7 +1842,7 @@ def test_fuzz_with_the_logistics_variants(spec, stage, defence):
 
 
 def test_the_simulator_of_one_logistics_stage_refuses_the_codec_of_another(spec):
-    lspec, bspec = MacroSpec(spec.gd, logistics="inserters"), MacroSpec(spec.gd, logistics="belts")
+    lspec, bspec = MacroSpec(spec.gd, logistics="inserters"), MacroSpec(spec.gd, logistics="belts", _unlanded=True)
     with pytest.raises(ValueError, match="another spec"):
         FactorySim(spec, 1, "cpu", SimConfig.deterministic(), codec=MacroCodec(lspec))
     with pytest.raises(ValueError, match="another spec"):
@@ -1855,9 +1855,9 @@ def test_the_simulator_of_one_logistics_stage_refuses_the_codec_of_another(spec)
     assert again is not lspec and MacroVecEnv(make(again), MacroCodec(lspec)).spec is lspec
 
 
-def test_the_default_simulation_is_the_same_game_with_the_new_fields(spec):
-    """The default spec's RawObs has the new fields too, all zero, and its pinned trajectory (PEACEFUL_FINGERPRINT above)
-    is unchanged: the simulator's state and rewards do not depend on them."""
+def test_the_default_simulator_reports_the_new_fields_as_zeros(spec):
+    """The default spec's RawObs has the new fields too, with their shapes and all zero.  (That the default game itself is
+    unchanged is PEACEFUL_FINGERPRINT above and the stored-batch check in tests/test_spec.py.)"""
     sim = make(spec, 4, seed=1, cfg=SimConfig())
     raw = sim.raw()
     assert raw.idle_cause.shape == (4, spec.n_kinds, 4) and raw.flow_eta.shape == (4, spec.n_items)
