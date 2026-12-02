@@ -26,8 +26,9 @@ refused with exit status 2: decoding it under another vocabulary would read the 
 
 Exit status (the worst over the traces wins: 2 over 1 over 3 over 0): 1 if an item exceeds what was produced (or the daemon moved
 items in a real scope, the game's virtual_scope lacks a class its variant must declare, or the counters do not cover the game);
-2 if a trace could not be audited (unknown fingerprint, unreadable counters); 3 if a logistics-variant trace has no counters (or
-an empty file): it is UNAUDITED, which is not a pass and must not be quoted as one.
+2 if a trace could not be audited (unknown fingerprint, unreadable counters); 3 if a logistics-variant trace has no counters, or
+ANY trace has an empty counters file: it is UNAUDITED, which is not a pass and must not be quoted as one (scripts/logi_eval.py gives
+the same verdict for the same file).
 """
 from __future__ import annotations
 
@@ -38,7 +39,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.spec import START_ITEMS  # noqa: E402
-from factorio_rl.trace import (Trace, UnknownFingerprint, audit_counters, describe_variant, load_counters,  # noqa: E402
+from factorio_rl.trace import (Trace, UnknownFingerprint, audit_counters, counters_state, describe_variant, load_counters,  # noqa: E402
                                sidecar_path, spec_for_fingerprint)
 
 NON_MACHINE_ENTITIES = ("wooden-chest", "iron-chest", "small-electric-pole", "medium-electric-pole")
@@ -108,7 +109,13 @@ def main() -> int:
             print("  ground truth: " + "; ".join(rows) + ("   MORE MINED THAN REMOVED" if bad_ground else ""))
         scope_problems: list[str] = []
         counters_path = sidecar_path(path, ".counters.jsonl")
-        if counters_path.exists() and counters_path.read_text(encoding="utf-8").strip():
+        try:
+            state = counters_state(counters_path)
+        except UnicodeDecodeError as e:  # bytes that are not UTF-8: unreadable, like a malformed line (not a crash)
+            print(f"  daemon scopes: REFUSED: {counters_path.name} is not UTF-8 text ({e})")
+            worst = bump(worst, 2)
+            continue
+        if state == "present":
             try:
                 counters = load_counters(counters_path, spec.gd.items)
             except ValueError as e:
@@ -118,9 +125,8 @@ def main() -> int:
             scope_problems = audit_counters(spec, tr, counters)
             print(f"  daemon scopes: {len(counters)} reports, virtual_scope {len(counters[-1]['virtual_scope'])} classes"
                   + ("   " + "; ".join(scope_problems) if scope_problems else "   no item moved in a real scope, every class the variant must declare virtual is declared, and the counters cover the game"))
-        elif spec.logistics:
-            print(f"  daemon scopes: UNAUDITED (variant {describe_variant(spec)}: the counters file is "
-                  + ("empty" if counters_path.exists() else "missing") + ")")
+        elif spec.logistics or state == "empty":  # an empty file says "there were counters" and holds none: unaudited in every variant
+            print(f"  daemon scopes: UNAUDITED (variant {describe_variant(spec)}: the counters file is {state})")
             worst = bump(worst, 3)
         worst = bump(worst, 1 if (excess or short or bad_ground or scope_problems) else 0)
     return worst

@@ -20,6 +20,11 @@ number comes from, what is measured today, what waits for the executor (slice E)
 
 Run mode takes the cooperative game lock ``../.factorio_game.lock`` (several agents share one game install) for each game, and
 refreshes its modification time every 5 minutes while the game runs: other holders treat a lock untouched for 45 minutes as stale.
+The lock file is deliberately OUTSIDE the repository (the directory above the checkout, shared by every worktree of this machine);
+``--lock-file`` moves it, ``--lock-file ''`` runs without one.
+
+Only a game that exits 0 is scored.  Before each game its trace and sidecars of an earlier run with the same tag are deleted; a cell
+without a result (crash, wall limit, no trace) is printed as ``missing cell`` and makes the exit status 2.
 """
 from __future__ import annotations
 
@@ -39,9 +44,9 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from factorio_rl.flow import free_supply, hand_flows, ideal_rates, lab_bonus_of, rocket_part_rate, research_rate  # noqa: E402
-from factorio_rl.spec import MINE_TARGETS, MacroSpec  # noqa: E402
+from factorio_rl.spec import LOGISTICS_SELECTABLE, MINE_TARGETS, MacroSpec  # noqa: E402
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
-from factorio_rl.trace import (VIRTUAL_SCOPE_ALL, Trace, UnknownFingerprint, audit_counters,  # noqa: E402
+from factorio_rl.trace import (VIRTUAL_SCOPE_ALL, Trace, UnknownFingerprint, audit_counters, counters_state,  # noqa: E402
                                describe_variant, load_counters, load_jobs, sidecar_path, spec_for_fingerprint)
 
 STANDARD_SEEDS = tuple(range(100, 900, 100))  # the eight maps of DESIGN.md section 7.2
@@ -57,6 +62,8 @@ REFRESH_S = 300.0  # the game lock's mtime is touched this often while a game ru
 LOCK_NAME = ".factorio_game.lock"
 LOCK_STALE_MIN = 45
 WALL_LIMIT_MIN = 40.0  # below the lock's staleness limit
+KILL_GRACE_S = 10.0  # POSIX: how long play.py gets to close its instance after SIGTERM before everything left is SIGKILLed
+SIDECARS = (".logi.json", ".audit.txt", ".counters.jsonl", ".jobs.jsonl", ".counts.json")  # next to a trace X.jsonl; deleted before a game
 
 
 # ------------------------------------------------------------------------------------------------ one trace
@@ -178,8 +185,13 @@ def mix_eta(spec: MacroSpec, full: list[dict], T: np.ndarray, last_research_t: f
 
 
 def _units(spec: MacroSpec, a: dict, tech_i: dict) -> float:
-    """Research units done by the snapshot ``a``: finished technologies plus the running one's progress."""
-    u = sum(float(spec.tech_cost[tech_i[t]]) for t in a["techs"])
+    """Research units done by the snapshot ``a``: finished technologies plus the running one's progress.  A research-switch trace
+    carries ``tech_progress`` (where every unfinished technology was left, the running one included: docs/MACRO_SPEC.md section 9);
+    then every technology counts with its own progress, as ``MacroCodec.research_units`` does, and ``research_frac`` is not added again."""
+    done = set(a["techs"])
+    u = sum(float(spec.tech_cost[tech_i[t]]) for t in done)
+    if "tech_progress" in a:
+        return u + sum(float(f) * float(spec.tech_cost[tech_i[t]]) for t, f in a["tech_progress"].items() if t in tech_i and t not in done)
     r = a.get("research")
     if r in tech_i:
         u += a.get("research_frac", 0.0) * float(spec.tech_cost[tech_i[r]])
@@ -224,7 +236,8 @@ def factory_eta(spec: MacroSpec, tr: Trace, full: list[dict], T: np.ndarray, win
         bonus /= wt  # the labs' research-speed bonus, time-weighted over the window (additive, as FactorySim)
         i0, i1 = _at(T, lo), _at(T, hi)
         a0, a1 = (full[i0] if i0 >= 0 else tr.start), full[i1]
-        free = free_supply(spec, [tr.steps[i] for i in inside], a0, a1, window_s)
+        before = [(tr.steps[i - 1]["after"] if i > 0 else tr.start).get("stock", {}) for i in inside]  # the stock each craft was queued on
+        free = free_supply(spec, [tr.steps[i] for i in inside], a0, a1, window_s, before)
         researching = last_research_t is None or hi <= last_research_t + window_s
         if sum(tw.values()) >= 0.5 * window_s and researching:
             tot = sum(tw.values())
@@ -337,21 +350,22 @@ def skill_reliability(jobs: list[dict]) -> dict:
             "by_status": {s: sum(1 for j in jobs if j["status"] == s) for s in sorted({j["status"] for j in jobs})}}
 
 
-def audit_status(spec: MacroSpec, tr: Trace, counters: list[dict] | None) -> dict:
+def audit_status(spec: MacroSpec, tr: Trace, counters: list[dict] | None, counters_file: str = "missing") -> dict:
     """The audit of the counters the way ``scripts/audit_trace.py`` does it: ``audited`` (counters present, no problem),
-    ``failed`` (problems listed), ``unaudited`` (a logistics variant without counters: nothing to check, so no claim of realism can be
-    quoted as audited) or ``not applicable`` (the default variant, which has no counters to check).  ``refused`` (unreadable
-    records) is a ValueError at load time and puts the trace in the REFUSED list instead."""
+    ``failed`` (problems listed), ``unaudited`` (a logistics variant without counters, or any variant with an EMPTY counters file
+    (``counters_file``: "missing", "empty" or "present"): nothing was checked, so no claim of realism can be quoted as audited;
+    the same verdict as ``audit_trace.py``) or ``not applicable`` (the default variant, which has no counters to check).  ``refused``
+    (unreadable records) is a ValueError at load time and puts the trace in the REFUSED list instead."""
     if counters:
         problems = audit_counters(spec, tr, counters)
         return {"status": "failed" if problems else "audited", "problems": problems}
-    if spec.logistics:
-        return {"status": "unaudited", "problems": ["no counters file (or an empty one)"]}
+    if spec.logistics or counters_file == "empty":
+        return {"status": "unaudited", "problems": [f"the counters file is {'empty' if counters_file == 'empty' else 'missing'}"]}
     return {"status": "not applicable", "problems": []}
 
 
 def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict | None = None, counters: list[dict] | None = None,
-                   jobs: list[dict] | None = None, counts: dict | None = None, with_eta: bool = True) -> dict:
+                   jobs: list[dict] | None = None, counts: dict | None = None, with_eta: bool = True, counters_file: str = "missing") -> dict:
     """All metrics of section 7.1 that the data allows, for one game.  Values that cannot be computed are the string
     "not measured" (or None inside a structure that says why), never zero."""
     spec = spec or spec_for_fingerprint(tr.spec_fingerprint)
@@ -389,7 +403,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         "logistics_features": ("its measured features are in the trace (a logistics block in %d snapshots)" % sum(1 for a in full if a.get("logistics"))
                                if any(a.get("logistics") for a in full) else
                                "the trace has no logistics block: its features were not measured (the executor fills them when RealConfig.measure_logistics is on)"),
-        "point_result": "one game; not a rate", "audit": audit_status(spec, tr, counters),
+        "point_result": "one game; not a rate", "audit": audit_status(spec, tr, counters, counters_file),
     }
 
     # ---- outcome at the marks
@@ -551,11 +565,17 @@ def load_game(path: Path) -> dict:
     """A trace and every sidecar that is next to it, evaluated."""
     tr = Trace.load(path)
     spec = spec_for_fingerprint(tr.spec_fingerprint)
-    settings = json.loads(sidecar_path(path, ".logi.json").read_text()) if sidecar_path(path, ".logi.json").exists() else {}
+    lpath = sidecar_path(path, ".logi.json")
+    settings = json.loads(lpath.read_text()) if lpath.exists() else {}
     cpath, jpath, kpath = (sidecar_path(path, s) for s in (".counters.jsonl", ".jobs.jsonl", ".counts.json"))
-    res = evaluate_trace(tr, spec, settings=settings, counters=load_counters(cpath, spec.gd.items) if cpath.exists() else None,
+    state = counters_state(cpath)  # an EMPTY file is not unreadable: it is unaudited, as in audit_trace.py (load_counters would raise)
+    res = evaluate_trace(tr, spec, settings=settings, counters=load_counters(cpath, spec.gd.items) if state == "present" else None, counters_file=state,
                          jobs=load_jobs(jpath, spec.items, spec.kind_index) if jpath.exists() else None, counts=json.loads(kpath.read_text()) if kpath.exists() else None)
     res["trace"] = str(path)
+    if not lpath.exists():
+        res["warnings"].append(f"no {lpath.name}: how the game was run (enemies, caps, exit status) is not recorded, so a game that did not finish cannot be told from one that did")
+    elif settings.get("exit", 0) != 0:
+        res["warnings"].append(f"{lpath.name} records exit {settings['exit']!r} for play.py: this trace may not be of a finished game (run mode scores only exit 0)")
     return res
 
 
@@ -743,7 +763,70 @@ def release_lock(path: Path) -> None:
         pass
 
 
-def kill_tree(proc: subprocess.Popen) -> str:
+def _posix_descendants(root_pid: int, table: str | None = None) -> dict[int, int]:
+    """{pid: process group} of every process below ``root_pid`` (children, their children, ...), from ``ps -e -o pid=,ppid=,pgid=``
+    (``table``: that output, for the tests).  The parent links are followed whatever session or group a process is in: the Factorio
+    server is in a session of its own (``FactorioInstance.start`` uses ``start_new_session=True``), which a killpg of play.py's
+    session does not reach."""
+    if table is None:
+        table = subprocess.run(["ps", "-e", "-o", "pid=,ppid=,pgid="], capture_output=True, text=True, timeout=20).stdout
+    kids: dict[int, list[tuple[int, int]]] = {}
+    for line in table.splitlines():
+        f = line.split()
+        if len(f) == 3:
+            kids.setdefault(int(f[1]), []).append((int(f[0]), int(f[2])))
+    found: dict[int, int] = {}
+    todo = [root_pid]
+    while todo:
+        for pid, pgid in kids.get(todo.pop(), []):
+            if pid not in found:
+                found[pid] = pgid
+                todo.append(pid)
+    return found
+
+
+def _kill_posix(proc: subprocess.Popen, grace_s: float) -> str:
+    """The POSIX half of :func:`kill_tree`.  NOT EXERCISED ON WINDOWS (the test of it runs on POSIX only).
+
+    1. Snapshot the descendants of play.py while it is alive (afterwards they are re-parented to init and cannot be found).
+    2. SIGTERM to play.py's session, then wait ``grace_s``.  play.py has NO SIGTERM handler today, so it dies at once, closes nothing, and
+       the grace period is unused: the server is always SIGKILLed in step 3.  The grace only helps if play.py later handles the
+       signal and closes its instance.
+    3. SIGKILL what is left: play.py's session, and every snapshot process (its whole process group when that is not ours, else the
+       process alone) that is still in the group it had at the snapshot, which also covers the server's own session.  A pid that
+       has gone, or whose group changed (a reused pid), is skipped."""
+    import signal
+    try:
+        below = _posix_descendants(proc.pid)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        below = {}  # no ps: play.py's own session is all we can reach
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=grace_s)
+    except subprocess.TimeoutExpired:
+        pass
+    ours = os.getpgrp()
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    for pid, pgid in below.items():
+        try:
+            if os.getpgid(pid) != pgid:
+                continue
+            if pgid != ours:
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    return "SIGTERM to play.py's session, then SIGKILL (killpg) of what was left: play.py's session and the groups of its descendants (the server's own session)"
+
+
+def kill_tree(proc: subprocess.Popen, grace_s: float = KILL_GRACE_S) -> str:
     """Stop the process ``proc`` (the Popen handle of ``play.py``) and everything below it, so that no ``factorio.exe`` it started
     outlives the game lock.  Returns the method used ("already exited" when there was nothing to do).
 
@@ -751,20 +834,20 @@ def kill_tree(proc: subprocess.Popen) -> str:
     child: it can only reach descendants of the process we spawned (the game server is ``play.py``'s child:
     ``factorio_rl/instance.py``), and because the parent is alive when we call it, its PID cannot have been reused (the earlier
     objection to ``taskkill /T`` in the launcher was about a parent that had already exited).  No image-name kill, so a
-    ``factorio.exe`` of another agent is never touched.  POSIX: ``killpg`` of the session ``play.py`` was started in
-    (``start_new_session``), which holds only its descendants."""
+    ``factorio.exe`` of another agent is never touched.
+
+    POSIX (:func:`_kill_posix`, not run on Windows): ``play.py`` is started in a session of its own, but the Factorio server it
+    starts is in ANOTHER session (``start_new_session=True`` in ``FactorioInstance.start``), so a killpg of play.py's session leaves
+    the server running.  So the descendants are listed through the parent links first, ``play.py`` gets SIGTERM and ``grace_s`` seconds
+    (unused today: play.py has no SIGTERM handler, so the server is SIGKILLed), and what is still alive is then killed, each
+    descendant's own process group included."""
     if proc.poll() is not None:
         return "already exited"
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=60)
         method = "taskkill /PID <play.py pid> /T /F (the live parent's tree)"
     else:
-        import signal
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        method = "killpg of play.py's own session"
+        method = _kill_posix(proc, grace_s)
     try:
         proc.wait(timeout=15)
     except subprocess.TimeoutExpired:
@@ -791,9 +874,13 @@ def play_cmd(a: argparse.Namespace, seed: int, enemies: bool, name: str, instanc
     return cmd
 
 
-def run_set(a: argparse.Namespace) -> list[Path]:
+def run_set(a: argparse.Namespace, missing: list[str] | None = None) -> list[Path]:
     """Play every cell, one game at a time; the lock is taken per game (and kept fresh while it runs), so a long set never holds
-    the install longer than one game and other agents can interleave."""
+    the install longer than one game and other agents can interleave.
+
+    ``play.py`` writes its trace only when the episode ends, so a trace file proves nothing about THIS game: before each game the
+    trace and sidecars of an earlier run with the same tag are deleted, and only a cell whose game exited 0 and wrote a trace is
+    scored.  Every other cell is printed as ``missing cell: <name> (<why>)`` and appended to ``missing`` when given."""
     seeds = a.seeds or list(STANDARD_SEEDS)
     cells = [(s, e) for e in {"off": [False], "on": [True], "both": [True, False]}[a.enemies] for s in seeds]
     (ROOT / "runs" / "play").mkdir(parents=True, exist_ok=True)
@@ -802,6 +889,9 @@ def run_set(a: argparse.Namespace) -> list[Path]:
     for seed, enemies in cells:
         name = f"logi_{a.tag}_{'on' if enemies else 'off'}_s{seed}"
         cmd = play_cmd(a, seed, enemies, name, a.instance)
+        path = ROOT / "runs" / "play" / f"{name}.jsonl"
+        for stale in [path, *(sidecar_path(path, s) for s in SIDECARS)]:  # nothing of an earlier game may be mistaken for this one
+            stale.unlink(missing_ok=True)
         keeper = LockKeeper(lock, f"slice G logi_eval {name}") if lock else None
         if keeper:
             keeper.__enter__()
@@ -822,9 +912,14 @@ def run_set(a: argparse.Namespace) -> list[Path]:
         finally:
             if keeper:
                 keeper.__exit__(None, None, None)
-        path = ROOT / "runs" / "play" / f"{name}.jsonl"
         print(f"    exit {code}, {wall:.0f} s wall", flush=True)
-        if not path.exists():
+        if code != 0 or not path.exists():
+            why = f"exit {code}" if code != 0 else "exit 0 but no trace"
+            if code != 0 and path.exists():
+                why += ", a trace was left behind and is not scored"
+            print(f"missing cell: {name} ({why}; log runs/play/{name}.log)", flush=True)
+            if missing is not None:
+                missing.append(f"{name}: {why}")
             continue
         settings = {"tag": a.tag, "commit": git_commit(), "command": cmd, "enemies": enemies, "defence": enemies, "logistics": a.logistics,
                     "policy": a.policy, "seed": seed, "max_hours": a.max_hours, "max_steps": a.max_steps, "instance": a.instance,
@@ -848,21 +943,25 @@ def main() -> int:
     ap.add_argument("--enemies", choices=("on", "off", "both"), default="both", help="'both': enemies on with defence, and the enemy-free control")
     ap.add_argument("--max-hours", type=float, default=CAP_HOURS)
     ap.add_argument("--max-steps", type=int, default=DECISION_CAPS[0], help=f"decision cap: one of {DECISION_CAPS} (both are in use: DESIGN.md 7.2 and 9)")
-    ap.add_argument("--logistics", choices=("inserters",), default=None)
+    ap.add_argument("--logistics", choices=LOGISTICS_SELECTABLE, default=None, help="play the logistics variant of this stage (as play.py and eval_real.py)")
     ap.add_argument("--instance", type=int, default=10, help="Factorio instance id (macro runs use 10 - 29)")
     ap.add_argument("--tag", default="eval")
     ap.add_argument("--no-render", action="store_true")
     ap.add_argument("--skill-checkpoint", default=None)
     ap.add_argument("--wall-limit-min", type=float, default=WALL_LIMIT_MIN, help="kill a game after this long (below the lock's 45 minute staleness limit)")
-    ap.add_argument("--lock-file", default=str(ROOT.parent / LOCK_NAME), help="the cooperative game lock ('' to run without)")
+    ap.add_argument("--lock-file", default=str(ROOT.parent / LOCK_NAME),
+                    help=f"the cooperative game lock ('' to run without).  The default is {LOCK_NAME} in the directory ABOVE the checkout, "
+                         "outside the repository on purpose: every agent and worktree of this machine that shares the one game install must "
+                         "find the same file; a lone checkout can ignore it or pass --lock-file ''")
     ap.add_argument("--out", default=None, help="json of the results (default runs/logi_eval_<tag>.json)")
     a = ap.parse_args()
+    missing: list[str] = []
     if a.dry:
         paths = [Path(p) for pat in a.traces for p in (sorted(glob.glob(pat)) or [pat])]
         if not paths:
             ap.error("--dry needs trace files")
     else:
-        paths = run_set(a)
+        paths = run_set(a, missing)
     results, refused = [], []
     for p in paths:
         try:
@@ -871,13 +970,17 @@ def main() -> int:
             refused.append(f"{Path(p).name}: {e}")
             print(f"{p}: REFUSED: {e}", file=sys.stderr)
     if not results:
+        for m in missing:
+            print(f"missing cell: {m}", file=sys.stderr)
         return 2
     print(format_results(results, refused))
+    if missing:
+        print("\nMISSING CELLS (no result: not in the table, exit status 2):\n" + "\n".join(f"  {m}" for m in missing))
     out = Path(a.out) if a.out else ROOT / "runs" / f"logi_eval_{a.tag}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"commit": git_commit(), "results": results}, indent=1, default=float))
     print(f"\njson: {out}")
-    return 2 if refused else 0
+    return 2 if refused or missing else 0
 
 
 if __name__ == "__main__":

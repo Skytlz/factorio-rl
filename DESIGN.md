@@ -384,6 +384,8 @@ machines lost and rebuilt, 355 gun turrets made (160 standing at the end), 13 16
 evolution 0.38 at the launch.  Replaying the game gives the same game to the last digit - the
 engine is deterministic with enemies too.
 
+*Note, 2026-12-02: on Windows the start tick depends on the wall clock, so real games there were not repeatable from a seed (a rerun of seed 100 diverged at step 65); see the 2026-12-02 row of docs/LEDGER.md on repeatability.*
+
 **What was built for it** (two engineers' work, reviewed and measured in the real game):
 
 * *Contract.*  Gun and flamethrower turret kinds, magazines, repair packs, the military
