@@ -349,6 +349,11 @@ def test_the_logistics_feature_text_follows_the_trace_and_refused_builds_are_not
     for s in builds:
         s["refused"] = None
     assert le.evaluate_trace(tr, spec, with_eta=False)["builds_refused"]["refused"] == 0  # recorded and zero: a measurement
+    del builds[-1]["refused"]  # the key on some BUILD steps but not all: the rest would silently count as accepted
+    res = le.evaluate_trace(tr, spec, with_eta=False)
+    assert res["builds_refused"] == "not measured" and res["warnings"] and "BUILD steps" in res["warnings"][0]
+    text = le.format_results([{**res, "trace": "t.jsonl"}])
+    assert "WARNING [t.jsonl]" in text and f"on {len(builds) - 1} of {len(builds)} BUILD steps" in text
 
 
 def test_skill_reliability_from_job_logs():

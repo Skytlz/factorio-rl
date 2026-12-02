@@ -207,16 +207,21 @@ out of the spec-based figures (the statistics cover the spec's items only).
   | key | what | abstraction that must be declared |
   |---|---|---|
   | `mine` | hand mining yield | `hand_mining_bookkeeping` |
-  | `pickup` | machine and chest items an exhausted drill returns when it is picked up | `free_drill_moves` |
-  | `ore_moved` | ore relocated under burner drills | `free_drill_moves` |
+  | `pickup` | the machine item and chest items an exhausted drill returns to the stockpile when no fresh slot exists | `free_drill_moves` |
+  | `ore_moved` | ore relocated under a burner drill (amounts conserved) | `free_drill_moves` |
+  | `drill_moved` | a drill and its chest re-created on a fresh slot at no cost (`move_drill`) | `free_drill_moves` |
   | `cheat` | the test-only `macro_cheat` op | **none: a positive count always fails the audit of a real game** |
 
-  The mapping of `pickup` and `ore_moved` to `free_drill_moves` is my reading of the executor's section 14.1 (the executor was asked to
-  confirm it); a new key is a format change.
+  The mapping is confirmed by the executor's builder (and read from its section 14.1 and `derive_virtual`).  A new key is a format change.
+  **Every count in `other_moves`, `cheat` included, is cumulative and never negative**: a removal is counted as a positive count of its own,
+  never subtracted (version 3 refuses a falling or negative count).
 * `placed`: entities placed so far (a number).  `cleared`: `{trees, rocks}` cleared so far.  A positive `cleared` **requires `free_clearing`
   declared** (clearing has no real cost yet); drop that rule when it does.
 * `real_moves` (optional): per item, the count a **real entity** (inserter, belt, pipe) moved.  It is the only positive evidence of real
-  movement the format can carry; without it the table prints real as "not measured".  Cheap emitters count inserter swings per item or the
+  movement the format can carry; without it the table prints real as "not measured".  **Bound, checked by the audit per item and report:**
+  `real_moves[item] <= 1.10 x max(0, (consumed + produced) - (daemon_inserted + daemon_removed) - hand) + 100`, where `hand` is the
+  character's hand-crafted products and ingredients and MINE yield in the trace (the three-part split of section 3): what the daemon moved
+  or the character made cannot also be real.  Cheap emitters count inserter swings per item or the
   items a belt or pipe delivers into a consumer; until one exists the executor omits the key.
 * **Cumulative, checked:** no `path`, `moved`, `entities`, `other_moves`, `placed`, `cleared` or `real_moves` counter falls between lines.
   Unknown names are rejected.
@@ -271,30 +276,34 @@ when no full window was measured.
 
 ### 5.3 For the executor slice (slice E): the contract
 
-1. Emit `logi-counters/3` and `logi-job/2` exactly as above (**the counters version is 3**: nothing merged emits version 2, but the
-   executor's stage 1 branch does and must change: steam goes into `moved` and `path` by name, `moved_unlisted` is dropped, `other_moves`,
-   `placed` and `cleared` are required).  Required fields may not be dropped or renamed; optional ones are only those listed here
-   (`real_moves`), and an unknown key is refused.
-2. Counters are cumulative, with at least one report every 10 game minutes and one at the end; `virtual_scope` is constant through a game.
-3. **The abstraction flags are derived from the mod's state, not from a hand-written list.**  The audit cannot see them (below), so the
-   executor must compute, for example, `inventory_bonus` from the character's actual inventory bonus and `flat_build_time` from whether
-   BUILD charges game time.
-4. Every daemon move is counted in its **true scope**, with a game test on a known layout that checks the counters (an ingredient feed
-   must land in `ingredients`, not in `depot_hauling`).
-5. Jobs carry `store_dist` (5.2).  A default game declares `depot_hauling` only if a depot exists (it does not): the audit no longer requires
-   it, and a declared class cannot be audited (a feed mislabelled into a declared scope passes), so derive it from what exists.
-5b. Never write a `cheat` count in a real game; every `other_moves` key has its abstraction declared when its count is positive;
-   `free_clearing` is declared while `cleared` is positive.
-5c. BUILD steps carry the `refused` key (5.4).
-6. The reference for `job_eta` and `flow_eta` is `factorio_rl/flow.py` (`research_rate`, `ideal_rates`, `rocket_part_rate`, `lab_bonus_of`):
-   do not write a second one.  The three names are `factory_eta` (LOGI-EVAL), `job_eta` (the job record) and `flow_eta` (the per-item
-   `RawObs` feature).
+The list is final.  The executor emits:
+
+1. `logi-counters/3` and `logi-job/2` exactly as above (nothing merged emits version 2, but the executor's stage 1 branch does and must change).
+   Required fields may not be dropped or renamed; the only optional counters key is `real_moves`; **no other top-level key** (an unknown
+   key is refused).
+2. **Steam and every fluid by name** in `moved` and `path`; `moved_unlisted` is dropped.
+3. `other_moves` limited to `mine`, `pickup`, `ore_moved`, `drill_moved`, `cheat`, **all cumulative and non-negative** (a removal is a positive
+   count, never a subtraction).  A positive count needs its abstraction declared; a positive `cheat` always fails.
+4. `placed` and `cleared` required; a positive `cleared` requires `free_clearing` declared.
+5. Counters cumulative, at least one report every 10 game minutes and one at the end; `virtual_scope` constant through a game.
+6. **The abstraction flags derived from the mod's state, not from a hand-written list** (the audit cannot see them, below): for example
+   `inventory_bonus` from the character's actual inventory bonus, `flat_build_time` from whether BUILD charges game time.  Do not declare a
+   class the variant cannot have (section 6: `depot_hauling` in a default game).
+7. Every daemon move counted in its **true scope**, with a game test on a known layout that checks the counters (an ingredient feed must
+   land in `ingredients`).
+8. Jobs carry `store_dist` (5.2).
+9. The `refused` key (`null` or a reason) on **every** BUILD step (5.4).
+10. `enemies`, `defence` and `logistics` in the trace `meta` (`play.py`).
+11. `real_moves` only from real entity counts (inserter, belt or pipe), within the bound of 5.1.
+12. The reference for `job_eta` and `flow_eta` is `factorio_rl/flow.py` (`research_rate`, `ideal_rates`, `rocket_part_rate`, `lab_bonus_of`):
+    do not write a second one.  The three names are `factory_eta` (LOGI-EVAL), `job_eta` (the job record) and `flow_eta` (the per-item
+    `RawObs` feature).
 
 **What the audit cannot see.**  It checks that the records agree with each other and with the trace, not that a move was labelled with its
-true scope: an ingredient feed relabelled as `depot_hauling` passes.  Abstractions without a counter (`inventory_bonus` and the like) can
-only be declared, so a game that lies about them is not caught.  A class the game declares virtual is never audited for its own moves
-(that is what declaring it means), which is why a class that cannot occur in a variant (`depot_hauling` in a default game) must not be
-required or declared there.  All of this is the executor's responsibility (items 3 and 4).
+true scope: an ingredient feed relabelled into a class the variant can have and the game declares passes.  Abstractions without a counter (`inventory_bonus` and the like) can
+only be declared, so a game that lies about them is not caught.  A class the game declares virtual is not audited for its own moves
+(that is what declaring it means), except the classes the variant cannot have at all, which are audited as real whatever is declared
+(section 6).  Everything else is the executor's responsibility (items 6 and 7).
 
 ### 5.4 In the trace itself
 
@@ -303,7 +312,8 @@ required or declared there.  All of this is the executor's responsibility (items
 contains: "a logistics block in N snapshots" or "no logistics block: not measured".
 
 A BUILD step may carry the optional key **`refused`**: `null` when the BUILD was accepted, else the reason (a short string: builder busy,
-bill short, enemies on the site, ...).  Once the executor writes it, it writes it on **every** BUILD step, so zero refusals differ from
+bill short, enemies on the site, ...).  A trace with the key on some BUILD steps but not all is flagged: the table prints a WARNING and the figure is "not measured" (the steps
+without it would otherwise count as accepted).  Once the executor writes it, it writes it on **every** BUILD step, so zero refusals differ from
 "not recorded"; `logi_eval` reads it from `trace.steps[i]["refused"]` and prints "builds refused, by reason" (table column and detail
 line), and prints "not measured" for a trace whose BUILD steps do not have the key.
 
@@ -325,8 +335,14 @@ files.**  Declaring more is always allowed.  `research_switch` changes nothing.
 requiring it made the executor declare it, which blinded the scope rule to an ingredient feed mislabelled as `depot_hauling`.  It stays in
 the `inserters` minimum.  Checked the same way, entry by entry: nothing else in a minimum has a count that can only ever be zero.  Within
 the flow scopes, `ammunition` and `repairs` (with defence) and `silo_parts` can be zero in one game but not by construction; the
-abstractions have no counter at all (they are declared, not counted), so "zero" does not apply to them.  What the minimum cannot do: a
-class declared virtual is not audited for its own moves.
+abstractions have no counter at all (they are declared, not counted), so "zero" does not apply to them.  What the minimum cannot do alone: a
+class declared virtual is not audited for its own moves, so the audit also has **`cannot_occur(spec)`**: classes a variant cannot have are
+audited as real whatever the game declares (a declaration alone is not an error; any move in such a scope fails).  The sets: default
+variant `depot_hauling`, `port_selection`, `oracle_skill_stub`; any variant without `defence` also `ammunition`, `repairs`,
+`battery_planner`, `pole_healing`; the inserters variant (with defence) has none.  Only the flow scopes can show a count (the others are
+flags), so in effect the rule closes `depot_hauling` in a default game and `ammunition` and `repairs` without defence.  Checked against
+`docs/LEARNED_LOGISTICS.md` section 2 and the executor's `derive_virtual` (each class has its own condition: a depot, a depot service, a job
+kind, a turret): no class is wrong for a variant.  A class that cannot occur is also not in the variant's minimum, which is consistent.
 
 Sources (`docs/LEARNED_LOGISTICS.md`): see the docstring of `min_virtual_scope` for the row-by-row list (sections 2.2 stage columns,
 2.5 table rows 2 to 5, 3.7, 5.1).  Summary: the default's flow scopes are the daemon's by section 1.1; its abstractions are the
@@ -424,5 +440,9 @@ is noise**; differences between rows, and between these rows and `DESIGN.md`, ar
   mode (which writes `X.logi.json`) has `enemies` = `unknown`.
 * **The executor** should write the `refused` key on every BUILD step (section 5.4), and emit `real_moves` once inserter or belt counts exist;
   until then "builds refused" and the real share print "not measured".
+* A buffer-capacity bound on `daemon_inserted`: `daemon_inserted - consumed` is bounded by what machines and depot chests can hold (needs
+  the number of buffers and their capacity per item in the counters or the spec).
+* Whether `ore_moved` (ore relocated under burner drills) deserves an abstraction of its own instead of `free_drill_moves`.
+* Move `min_virtual_scope` and `cannot_occur` beside the spec's variant constants (slice F's files).
 * **No change to `spec.py` is needed** for fluids (the format validates against the game data).  If the project wants steam in the spec's
   item vocabulary anyway, it is a spec change that moves every fingerprint (`docs/MACRO_SPEC.md` section 10).

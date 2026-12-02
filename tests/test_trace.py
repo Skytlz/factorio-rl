@@ -380,7 +380,8 @@ def test_fluids_are_names_of_the_format_and_nothing_in_a_counters_line_is_ignore
         load_counters(tmp_path / "c.jsonl", spec.items)  # the spec's own item list does not have it: callers pass the game data's names
     for mut, why in [({"moved_unlisted": {"steam": {"inserted": {"steam": 5.0}, "removed": {}}}}, "moved_unlisted"), ({"surprise": 1}, "unknown keys"),
                      ({"other_moves": {"teleport": {}}}, "other_moves must map"), ({"other_moves": {"mine": {"iron-ore": "9"}}}, "not a finite number"),
-                     ({"other_moves": {"mine": {"no-such": 1.0}}}, "unknown item"), ({"placed": "3"}, "placed"), ({"placed": -1.0}, "below 0"),
+                     ({"other_moves": {"mine": {"no-such": 1.0}}}, "unknown item"), ({"other_moves": {"cheat": {"iron-plate": -2.0}}}, "below 0"),
+                     ({"other_moves": {"drill_moved": {"iron-plate": -2.0}}}, "below 0"), ({"placed": "3"}, "placed"), ({"placed": -1.0}, "below 0"),
                      ({"cleared": {"trees": 1.0}}, "cleared must be"), ({"cleared": {"trees": 1.0, "rocks": "x"}}, "cleared"),
                      ({"real_moves": []}, "real_moves must map"), ({"real_moves": {"iron-plate": -1.0}}, "below 0")]:
         _write(tmp_path / "bad.jsonl", [{**rec, **mut}])
@@ -408,7 +409,8 @@ def test_unlisted_moves_obey_the_scope_rule_like_listed_ones_and_the_other_keys_
     assert any("scope 'steam'" in p for p in audit_scopes([rec]))
     base = _counters(10.0, {})
     assert audit_abstractions([base]) == []
-    for key, abst in (("mine", "hand_mining_bookkeeping"), ("pickup", "free_drill_moves"), ("ore_moved", "free_drill_moves")):
+    for key, abst in (("mine", "hand_mining_bookkeeping"), ("pickup", "free_drill_moves"), ("ore_moved", "free_drill_moves"),
+                      ("drill_moved", "free_drill_moves")):
         real = {**base, "virtual_scope": [s for s in VIRTUAL_SCOPE_ALL if s != abst], "other_moves": {key: {"iron-ore": 5.0}}}
         assert any(key in p and abst in p and "declared real" in p for p in audit_abstractions([real])), key
         assert audit_abstractions([{**real, "virtual_scope": list(VIRTUAL_SCOPE_ALL)}]) == []  # declared: fine
@@ -428,6 +430,48 @@ def test_the_default_minimum_does_not_require_depot_hauling_so_a_mislabelled_fee
     assert "depot_hauling" not in declared
     feed = _counters(10.0, {"depot_hauling": (50, 0)}, declared)  # an ingredient feed relabelled as depot_hauling
     assert any("scope 'depot_hauling', which is declared real" in p for p in audit_scopes([feed]))
+
+
+def test_classes_a_variant_cannot_have_are_audited_as_real_whatever_the_game_declares(tmp_path):
+    from factorio_rl.trace import audit_counters, cannot_occur
+    v = spec_variants()
+    default, defence, inserters = v["55897a13be6c"], v["b6eec2a0d3cf"], v["cf2b31eaa26b"]
+    assert cannot_occur(default) == {"depot_hauling", "port_selection", "oracle_skill_stub", "ammunition", "repairs", "battery_planner", "pole_healing"}
+    assert cannot_occur(defence) == {"depot_hauling", "port_selection", "oracle_skill_stub"}
+    assert cannot_occur(inserters) == {"ammunition", "repairs", "battery_planner", "pole_healing"}
+    assert cannot_occur(v["5603e85e514b"]) == set() and cannot_occur(v["41ddec34a675"]) == set()  # inserters + defence: everything can occur
+    tr, path = _short_trace(tmp_path, MacroSpec(), hours=0.6)
+    # the reviewer's hole: an ingredient feed relabelled as depot_hauling, in a default game that DECLARES depot_hauling
+    feed = _honest(tr, MacroSpec(), VIRTUAL_SCOPE_ALL, {"depot_hauling": (50, 0)})
+    assert audit_scopes(feed) == []  # the plain scope rule is blind to it
+    assert any("depot_hauling" in p and "cannot have" in p for p in audit_counters(MacroSpec(), tr, feed))
+    clean = _honest(tr, MacroSpec(), VIRTUAL_SCOPE_ALL, {"ingredients": (50, 0)})
+    assert audit_counters(MacroSpec(), tr, clean) == []
+    # a declaration alone is not an error, and a move in a scope the variant can have but the game declares real is still the old finding
+    undeclared = _honest(tr, MacroSpec(), [s for s in VIRTUAL_SCOPE_ALL if s != "ingredients"], {"ingredients": (5, 0)})
+    assert any("declared real" in p for p in audit_counters(MacroSpec(), tr, undeclared))
+    # the same through the audit script, in a defence-less game that declares ammunition and moves magazines
+    ammo = _honest(tr, MacroSpec(), VIRTUAL_SCOPE_ALL, {"ammunition": (3, 0)})
+    assert any("ammunition" in p and "cannot have" in p for p in audit_counters(MacroSpec(), tr, ammo))
+
+
+def test_real_moves_cannot_exceed_what_the_daemon_and_the_character_left_of_the_through_flow(tmp_path):
+    spec = MacroSpec()
+    tr, path = _short_trace(tmp_path, spec, hours=0.6)
+    good = _honest(tr, spec)
+    last = good[-1]["path"]["iron-plate"]
+    thru = last["consumed"] + last["produced"]
+    assert thru > 300  # a through-flow worth bounding
+    ok = [{**r, "real_moves": {"iron-plate": 0.4 * (r["path"]["iron-plate"]["consumed"] + r["path"]["iron-plate"]["produced"])}} for r in good]
+    assert audit_coverage(spec, tr, ok) == []
+    ten_x = [{**r, "real_moves": {"iron-plate": 10.0 * (r["path"]["iron-plate"]["consumed"] + r["path"]["iron-plate"]["produced"]) + 1000.0}} for r in good]
+    assert any("real_moves" in p and "exceeds the through-flow" in p for p in audit_coverage(spec, tr, ten_x))
+    # what the daemon moved is not real: the daemon took all of it, so no real move is left
+    daemon = _honest(tr, spec, moved={"products": (0, int(thru))})
+    for r in daemon:
+        r["path"]["iron-plate"]["consumed"], r["path"]["iron-plate"]["produced"] = thru / 2, thru / 2
+        r["real_moves"] = {"iron-plate": thru}
+    assert any("real_moves" in p for p in audit_coverage(spec, tr, daemon))
 
 
 def test_the_daemon_cannot_remove_more_than_the_game_produced_plus_what_it_put_in(tmp_path):

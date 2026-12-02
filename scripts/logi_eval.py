@@ -465,7 +465,13 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
     # bill short, enemies on the site ...).  The key is present on EVERY build step once the executor writes it, so zero refusals are
     # distinguishable from "not recorded"; until then the figure is not measured, never zero.
     builds = [s for s in steps if s["action"].startswith("build(")]
-    if builds and any("refused" in s for s in builds):
+    warnings: list[str] = []
+    n_key = sum(1 for s in builds if "refused" in s)
+    if 0 < n_key < len(builds):
+        # the key is written on every BUILD step or on none: a trace with it on some steps would count the rest as accepted
+        warnings.append(f"`refused` appears on {n_key} of {len(builds)} BUILD steps: the builds-refused figure is not measured (the steps without the key are not known to be accepted)")
+        refused_builds = NOT_MEASURED
+    elif builds and n_key == len(builds):
         by: dict[str, int] = {}
         for s in builds:
             if s.get("refused"):
@@ -533,7 +539,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
                    "note": "the trace counts machines lost (RawObs.losses); poles, belts, inserters, turrets and rebuilds are in the executor's counters"},
         "science_per_hour": {"per_pack": per_hour, "total": total_per_hour, "research_units": units_per_hour},
         "evolution": evolution, "entities_and_power": entities, "idle_machines": idle, "footprint": footprint,
-        "builds_refused": refused_builds, "factory_eta": factory, "mix_eta": mix, "virtual_share": share, "virtual_share_at_marks": share_marks,
+        "builds_refused": refused_builds, "warnings": warnings, "factory_eta": factory, "mix_eta": mix, "virtual_share": share, "virtual_share_at_marks": share_marks,
         "skill_reliability": skill_reliability(jobs) if jobs else {"value": NOT_MEASURED, "reason": "no job log (slice E)"},
         "return": {"value": tr.total_reward(), "note": "comparable only inside one variant: MACRO_SPEC section 10"},
         "wall_s": settings.get("wall_s"),
@@ -602,6 +608,9 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
             lines.append(f"{_f(h['seed'], '{}'):>5} {'yes' if r['launch_rate']['launched'] else 'no':>6} {h['game_hours']:6.2f} {h['ended_by'][:26]:<26} {at14:>21} "
                          f"{m['end']['techs']:>7}/{m['end']['machines']:<6} {_f(r['survival']['hours']):>6}{'+' if r['survival']['censored_at_end'] else ' '} "
                          f"{r['losses']['machines_lost']:5.0f} {sci:8.0f} {r['evolution']['end']:5.2f} {e10:>12} {e1h:>12} {vs_s:>12} {br_s:>14} {r['return']['value']:8.1f}")
+        for r in rows:
+            for w in r.get("warnings", []):
+                lines.append(f"   WARNING [{Path(r['trace']).name}]: {w}")
         n = len(rows)
         lines.append(f"   launched {sum(r['launch_rate']['launched'] for r in rows)} of {n} game(s) (n={n}, one game per map: a count, not a rate); "
                      f"'*' = the game ended before the 14 h mark; 'surv h +' = alive at the end; sci/h pk = best hour, packs of every colour; "

@@ -328,7 +328,8 @@ ENTITY_CLASSES = ("machines", "poles", "belts", "inserters", "turrets", "other")
 # Script moves that belong to no flow scope (``other_moves`` of the counters line), and the abstraction each one is an instance of: a
 # positive count of a key whose abstraction the game does not declare is a finding.  ``cheat`` (the test-only macro_cheat op) belongs
 # to none: it always fails the audit of a real game.
-OTHER_MOVES = {"mine": "hand_mining_bookkeeping", "pickup": "free_drill_moves", "ore_moved": "free_drill_moves", "cheat": None}
+OTHER_MOVES = {"mine": "hand_mining_bookkeeping", "pickup": "free_drill_moves", "ore_moved": "free_drill_moves",
+               "drill_moved": "free_drill_moves", "cheat": None}
 COUNTERS_REQUIRED = ("t", "virtual_scope", "moved", "path", "entities", "other_moves", "placed", "cleared")
 COUNTERS_OPTIONAL = ("real_moves",)  # items a REAL entity (inserter, belt, pipe) moved: the only positive evidence of real movement
 CLEARED_KEYS = ("trees", "rocks")
@@ -623,12 +624,46 @@ def audit_abstractions(counters: list[dict]) -> list[str]:
     return problems
 
 
+def cannot_occur(spec: MacroSpec) -> frozenset[str]:
+    """Classes a game of this variant cannot have at all, whatever it declares: a depot (``depot_hauling``), port selection and the
+    oracle skill stub need the logistics variant's cells and jobs, and turrets (``ammunition``, ``repairs``, ``battery_planner``,
+    ``pole_healing``) need ``defence``.  A move counted in such a flow scope is a finding even when the game declares the class virtual
+    (a declaration alone is not an error): otherwise declaring it would hide an ingredient feed mislabelled into it.  Like
+    ``min_virtual_scope`` this belongs beside the spec's variant constants.  Sources: docs/LEARNED_LOGISTICS.md section 2.2 (the
+    default stage has no depot or cell service), section 2.5 (turrets exist only with ``defence``), section 3.7 (port selection and the
+    skill stub are the logistics variant's); ``derive_virtual`` in the executor gives each of them its own condition (a depot, a depot
+    service, a job kind, a turret)."""
+    out: set[str] = set()
+    if spec.logistics is None:
+        out |= {"depot_hauling", "port_selection", "oracle_skill_stub"}
+    if not spec.defence:
+        out |= {"ammunition", "repairs", "battery_planner", "pole_healing"}
+    return frozenset(out)
+
+
+def audit_cannot_occur(spec: MacroSpec, counters: list[dict]) -> list[str]:
+    """A positive move in a flow scope the variant cannot have (``cannot_occur``), declared virtual or not."""
+    bad = cannot_occur(spec)
+    problems, seen = [], set()
+    for rec in counters:
+        for scope, d in rec["moved"].items():
+            tot = sum(float(v) for side in d.values() for v in side.values() if float(v) > 0)
+            if scope in bad and tot > 0 and scope not in seen:
+                seen.add(scope)
+                problems.append(f"t={rec['t']:.0f}s: the daemon moved {tot:g} items in scope {scope!r}, a class a {describe_variant(spec)} game cannot have "
+                                f"(declaring it virtual does not excuse a move: a mislabelled feed)")
+    return problems
+
+
 def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[str]:
     """Every audit of a counters file, in one place (``scripts/audit_trace.py`` and LOGI-EVAL's audit status use it): moves in a scope
     declared real, the other keys against the declared abstractions, the minimum ``virtual_scope`` of the variant, and the coverage
     of the game with the agreement against the trace's statistics."""
-    return (audit_scopes(counters) + audit_abstractions(counters) + audit_virtual_scope(spec, counters[-1]["virtual_scope"])
-            + audit_coverage(spec, tr, counters))
+    bad = cannot_occur(spec)
+    # a class the variant cannot have is audited by its own rule, declared or not: take it out of the scope rule (no double report)
+    declared_plus = [{**r, "virtual_scope": list(r["virtual_scope"]) + sorted(bad)} for r in counters]
+    return (audit_scopes(declared_plus) + audit_cannot_occur(spec, counters) + audit_abstractions(counters)
+            + audit_virtual_scope(spec, counters[-1]["virtual_scope"]) + audit_coverage(spec, tr, counters))
 
 
 # ------------------------------------------------------------------------------------------------ coverage of the game
@@ -667,11 +702,12 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[s
     if end_t - prev > COVER_GAP_S:
         problems.append(f"the last report is at t={prev:.0f}s, {end_t - prev:.0f}s before the end of the game ({end_t:.0f}s): the counters do not cover the game")
     import bisect
-    from .flow import hand_and_mined
+    from .flow import hand_flows
     from .spec import START_ITEMS
     made_by_machines = {spec.items[i] for i in range(spec.n_items) if (spec.kind_out[:, i] > 0).any()}  # wood, clearing yields: no machine makes them
     order = sorted(range(len(tr.steps)), key=lambda k: tr.steps[k]["after"]["t"])
     hm_total: dict[str, float] = {}  # what the character made or mined in the decisions up to the report (cumulative, reports are in time order)
+    hc_total: dict[str, float] = {}  # what its hand crafts consumed
     next_step = 0
     for rec in counters:
         t = float(rec["t"])
@@ -681,8 +717,11 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[s
         lo_s = snaps[max(j - 1, 0)]
         hi_s = snaps[min(j, len(snaps) - 1)] if j < len(snaps) else snaps[-1]
         while next_step < len(order) and tr.steps[order[next_step]]["after"]["t"] <= lo_s["t"]:
-            for it, v in hand_and_mined(spec, [tr.steps[order[next_step]]]).items():
+            hp, hc = hand_flows(spec, [tr.steps[order[next_step]]])
+            for it, v in hp.items():
                 hm_total[it] = hm_total.get(it, 0.0) + v
+            for it, v in hc.items():
+                hc_total[it] = hc_total.get(it, 0.0) + v
             next_step += 1
         done = set(lo_s.get("techs", []))
         need = {p: sum(float(spec.tech_packs[k, spec.item_index[p]] * spec.tech_cost[k]) for k in range(spec.n_techs) if spec.techs[k] in done)
@@ -706,6 +745,16 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[s
                 bad.append(f"{it}: the daemon removed {float(d['daemon_removed']):g} from entities but the game produced {phi:g} and the daemon put in {float(d.get('daemon_inserted', 0.0)):g}")
             if it in need and pc < 0.9 * need[it] - COUNT_ABS:
                 bad.append(f"{it}: path.consumed {pc:g} is below the {need[it]:g} the finished research needed")
+        # real_moves (positive evidence of real movement) cannot exceed what the daemon and the character left of the through-flow
+        real_bad = []
+        for it, rm in rec.get("real_moves", {}).items():
+            d = rec["path"].get(it, {})
+            thru = float(d.get("consumed", 0.0)) + float(d.get("produced", 0.0))
+            left = thru - float(d.get("daemon_inserted", 0.0)) - float(d.get("daemon_removed", 0.0)) - hm_total.get(it, 0.0) - hc_total.get(it, 0.0)
+            if float(rm) > (1 + PRODUCED_UPPER) * max(0.0, left) + COUNT_ABS:
+                real_bad.append(f"{it}: real_moves {float(rm):g} exceeds the through-flow {thru:g} minus what the daemon moved and the character made "
+                                f"({max(0.0, left):g} left)")
+        bad = real_bad + bad  # first: the message is cut after four findings
         if bad:
             problems.append(f"t={t:.0f}s: " + "; ".join(bad[:4]) + (f" (and {len(bad) - 4} more)" if len(bad) > 4 else ""))
             break  # one report's worth is evidence enough; the rest would repeat it
