@@ -380,3 +380,223 @@ What the curves show:
 
 All scripts take `--first-id` (default 30; ids 30-49 belong to this component) and stop their
 servers on exit, also on SIGTERM.
+
+
+---
+
+# Part II. The arena engine v2 (wave 1, slice A)
+
+Part I (sections 1 to 11) describes `MicroVecEnv`, the three fixed levels on a 12 x 12 arena.  It is
+unchanged: the same ops, the same wire format, the same scores, and `scripts/micro_train.py` and
+`scripts/micro_baselines.py` keep running as they are.  Part II adds a second, level-agnostic
+interface **beside** it (`ArenaVecEnv`, new ops with the prefix `arena_` in the same mod), because
+the old wire format cannot carry arenas above 16 x 16 or more than 4 095 actions without changing
+the bytes that the old env sends.  Everything below is the contract for slices B (levels), C
+(oracles), D (skill training) and E (the job protocol in the macro mod).  It was committed before
+the implementation; later changes are listed in section 12.9.
+
+## 12. Interface (the contract)
+
+### 12.1 Declaring a level
+
+A level is a plain Python object with a `task` and a generator.  Slice B writes levels in
+`factorio_rl/envs/micro_levels.py` and registers them; nothing else is needed.
+
+```python
+@dataclass(frozen=True)
+class Placement:                 # one entity of an episode's starting layout
+    entity: str                  # prototype name
+    x: int; y: int               # anchor = top-left tile of the entity's footprint in this direction
+    direction: int = 0           # 0 N, 1 E, 2 S, 3 W
+    variant: str | None = None   # "input" | "output" for underground-belt, else None
+    items: tuple[tuple[str, int], ...] = ()   # inserted into the entity's inventory (chests, machines)
+    role: str | None = None      # "sink": chest counted by reward source "flow"; "feeder": a belt that is
+                                 # topped up with items[0] on both lanes every tick (measurement rig);
+                                 # "drain": a belt end whose items are removed and counted every tick (rig);
+                                 # "source": an electric-energy-interface, the free power (`watts` in params)
+    agent: bool = False          # True: placed as if by the agent (uses inventory, removable, charged by the
+                                 # cost term): the reverse-curriculum prefix.  False: fixed scenery
+    params: tuple[tuple[str, float], ...] = ()
+
+@dataclass(frozen=True)
+class RewardSpec:
+    source: str = "stored"       # "stored" | "smelted" | "produced" | "flow"
+    item: str | None = None      # item counted by "stored" / "flow" (None: all items)
+    scale: float = 0.1           # reward = scale * value / ideal - cost_weight * spent
+    cost: tuple[tuple[str, float], ...] = ()  # weight per entity name (raw-material cost, from GameData)
+    cost_weight: float = 0.0
+
+@dataclass(frozen=True)
+class TaskSpec:
+    name: str
+    size: int = 24                          # arena side = window side, 4..32
+    inventory: tuple[tuple[str, int], ...] = ()  # (entity, count): what the agent may place
+    vocabulary: tuple[str, ...] | None = None    # entities that own channels, in order; default = inventory names.
+                                            # Levels that share a vocabulary share one action layout.
+    placement_steps: int = 8                # steps per episode: place, remove or done (padding after done)
+    runs: tuple[tuple[int, int], ...] = ()  # (after_step, ticks): scheduled mid-episode runs, observation only
+    final_ticks: int = 3600                 # the reward window, after the last step
+    reward: RewardSpec = RewardSpec()
+    resource: str = "iron-ore"; ore_unit: int = 40
+    items: tuple[str, ...] = ()             # items that get a "content" plane
+    fluids: tuple[str, ...] = ()            # fluids that get a "fluid" plane
+    goal_planes: int = 0                    # extra planes the level fills (ports, sinks, targets)
+    free_fuel: bool = True                  # the environment fuels burner entities (until level 6)
+    remove: bool = True                     # the remove channel exists
+
+@dataclass
+class EpisodeBatch:              # what a level's generator returns for n arenas
+    ore: np.ndarray              # [n, H, W] uint8, 0..15 (amount = level * ore_unit)
+    blocked: np.ndarray | None   # [n, H, W] bool, water tiles (nothing can be built)
+    layout: list[list[Placement]]# one list per arena
+    goal: np.ndarray | None      # [n, goal_planes, H, W] float32
+    ideal: np.ndarray | None     # [n] ideal value of the reward measure (default 1)
+    inventory: np.ndarray | None # [n, n_types] counts, overriding task.inventory for this episode
+
+class Level(Protocol):
+    task: TaskSpec
+    def generate(self, rng: np.random.Generator, n: int) -> EpisodeBatch: ...
+
+register_level(name: str, factory: Callable[..., Level]) -> None
+make_level(name: str, **kw) -> Level          # ArenaVecEnv accepts a Level or a registered name
+```
+
+Built-in demo levels for tests (not the ladder): `"demo-chest-chain"` (a source chest with plates, the
+agent places an inserter and a chest, powered by a free source) and `"demo-belt"` (a source chest and
+inserter, the agent lays belts to a sink chest).
+
+### 12.2 The environment
+
+```python
+@dataclass
+class ArenaConfig:
+    instance_ids: tuple[int, ...] = (30, 31, 32, 33); arenas_per_instance: int = 64
+    arena_gap: int = 4; seed: int = 0; device: str = "cpu"
+    game_speed: float = 100000.0; idle_speed: float | None = 100.0; start_timeout: float = 120.0
+    mask_deltas: bool = True     # False: the mod sends the full mask rows every reply (measurement only)
+
+class ArenaVecEnv:               # same shape of interface as MicroVecEnv / MacroVecEnv
+    spec: ArenaSpec
+    num_envs, obs_dim, obs_shape, n_actions, device, placement_steps
+    reset(seed=None, batch=None) -> (obs, mask)           # batch: an EpisodeBatch for all num_envs arenas
+    step(actions) -> (obs, mask, reward, done, info)      # obs [N, C*H*W] float32, mask [N, A] bool (torch)
+    action_seconds(actions); pop_stats(); close(); context manager
+    ground_truth(env_ids=None) -> list[dict]              # the mod reads the arena back from the surface
+    brute_force_mask(env_ids=None) -> np.ndarray          # fresh can_place_entity for every action
+    server_status() -> list[dict]; wire_bytes -> dict     # reply bytes per op, summed since creation
+```
+
+### 12.3 Actions and masks (`ArenaSpec`)
+
+`ArenaSpec(task)` needs no running game.  `a = channel * H * W + y * W + x`.  The **channels** are,
+in vocabulary order, for every entity its (variant, direction) pairs - `underground-belt` has 8
+(`input` N..W, then `output` N..W), every directional entity has 4 (the data dump decides: a drill, an
+inserter, a belt, a splitter, a pipe-to-ground, any entity with a non-square footprint or with fluid
+connections on fewer than four sides; the game's `supports_direction` is cross-checked at set-up), the
+rest have 1 - then one `remove` channel (if `task.remove`).  The last index is `A_DONE`;
+`n_actions = n_channels * H * W + 1`, at most 65 535.
+
+```python
+spec.channels      # list[Channel(entity, direction, variant)] ; spec.n_channels ; spec.remove_channel
+spec.encode_action(entity, x, y, direction=0, variant=None) -> int
+spec.encode_remove(x, y) -> int ; spec.A_DONE
+spec.decode_action(a) -> None | ("remove", x, y) | (entity, x, y, direction, variant)
+spec.footprint(entity, direction) -> (w, h)       # rotated: a splitter facing east is 1 x 2
+spec.tiles(entity, x, y, direction) -> list[(x, y)]
+spec.drop_tile(entity, x, y, direction) / spec.pickup_tile(...)    # from the prototype vectors
+spec.fingerprint ; spec.summary()
+```
+
+`mask[n, a]` is true iff: (placement) the game's `can_place_entity` allows that entity, direction and
+anchor now, the arena's inventory holds one of that entity, and the arena is not finished; (remove) the
+tile is covered by an entity the agent itself placed (`Placement.agent` included); `done` is always
+true.  Invalid actions never reach the game: they count as `done` (`invalid` in the episode summary).
+
+### 12.4 Observation (`obs` is `[N, C*H*W]`, `spec.unflatten` gives `[N, C, H, W]`)
+
+Planes in this order; `spec.plane(name) -> index` (for example `spec.plane("occ:transport-belt")`,
+`spec.plane("dir:2")`), `spec.plane_names`.
+
+| plane | content | written when |
+|---|---|---|
+| `ore` | amount / (15 * ore_unit) | reset |
+| `occ:<entity>` per vocabulary entity | tile covered by an entity of that type | placement, remove |
+| `dir:0..3` | tile covered by a directional entity facing N / E / S / W | placement, remove |
+| `drop`, `pick` | the game's drop / pickup position of a placed drill or inserter lies here | placement, remove |
+| `fixed` | tile covered by scenery or a non-removable layout entity | reset |
+| `blocked` | water tile | reset |
+| `open_belt` | a belt, underground or splitter whose output has no belt to go to (`belt_neighbours.outputs` empty) | placement, remove (the neighbours too), every run |
+| `open_pipe` | a pipe with fewer than two neighbours, or a pipe-to-ground connection with no neighbour (`get_fluid_box_pipe_connections`) | same |
+| `powered` | tile inside the supply area of a pole whose network holds a power source | same |
+| `st:working`, `st:no_power`, `st:waiting`, `st:blocked` | the game's `entity.status` of the entity on the tile, grouped | after every run |
+| `fill` | share of a belt tile's lane capacity or of a pipe's volume in use | after every run |
+| `item:<name>` per `task.items`, `fluid:<name>` per `task.fluids` | amount of that item (belts: per lane capacity; chests and machines: per stack) or fluid on or in the entity | after every run |
+| `goal:0..G-1` | the level's goal planes | reset |
+| `inv:<entity>` | constant: remaining / initial count | every step |
+| `time`, `run` | constants: steps left / placement steps; scheduled runs left / runs | every step |
+
+### 12.5 Step semantics, scheduled runs and the reward window
+
+One step is one action per arena: place, remove or done.  `done` locks the arena; later steps pad.
+After step `s`, if `(s, ticks)` is in `task.runs`, the game runs `ticks` ticks for every arena of the
+server (one shared clock) and the dynamic planes are re-read.  When the last step is done (step
+`placement_steps`, or every arena is locked, in which case the remaining scheduled runs still happen in
+their place) the reward window of `final_ticks` follows.  **Only the window counts for the reward**:
+the mod snapshots its counters when the window starts, so mid-episode runs change what the policy sees
+and nothing else.  The reward is paid on the last step:
+
+`reward = scale * value / ideal - cost_weight * sum(cost[entity] for entities placed and kept)`
+
+with `value` = items of `item` that arrived in all chests during the window (`stored`), products
+finished by furnaces (`smelted`) or by assemblers (`produced`), or items per minute that arrived in the
+chests flagged `sink` (`flow`).  `info` holds `terminated`, `truncated`, `final_obs`, `terms`
+(`value`, `cost`) and `episodes` (per arena: `env return length value stored smelted produced drained
+flow placed removed invalid steps spent`).  Arenas reset in place when the episode ends.
+
+### 12.6 How an oracle places entities
+
+An oracle is a function of `(obs, mask)` returning one action index per arena, exactly like a policy:
+it reads planes by name and builds actions with `spec.encode_action`.  It must not call the game.
+Demonstration writers (slice C) store `(obs, mask, action)` triples from `env.step`.  The reverse
+curriculum (slice B) puts the first `n - k` oracle entities into the layout with `agent=True`: they use
+inventory, appear removable, and the episode's `placement_steps` count only the steps that remain.
+
+### 12.7 Wire format between Python and the mod (ops `arena_*`)
+
+Actions: 4 hex digits per arena.  Records: fixed-width hex strings decoded with `numpy.frombuffer`.
+Mask: per *mask class* (an entity and rotated footprint; the directions and variants of one entity share
+rows unless the entity's placement depends on its direction) and tile row, one 32-bit word, bit `x` =
+anchor column `x`.  Replies carry only the rows that changed since the last reply of that arena
+(`arena_reset` replies relative to the empty arena's rows, which `arena_setup` returns once):
+`record = arena (4 hex) class (2) y (2) row (8)`.  Plane writes: `arena (4) code (2) x (2) y (2)
+value (2)`; the plane codes are defined in `planes.lua` (`planes.CODE`) and echoed by `arena_setup`.
+Ops: `arena_setup`, `arena_reset`, `arena_step`, `arena_sense`, `arena_mark`, `arena_collect`,
+`arena_dump`, `arena_mask_check`, `arena_status`.  Limits: arena side <= 32, 4 hex digits per action
+(65 535 actions), 255 mask classes, 65 535 arenas per server.
+
+### 12.8 The plane encoder and the job protocol pieces slice E reuses
+
+`mod/factorio_rl_micro/scripts/planes.lua` is the master; `mod/factorio_rl_bridge/scripts/planes.lua` is
+a byte-identical copy written by `scripts/sync_planes.py` (`--check` exits 1 when they differ;
+`tests/test_micro.py` has the hash test).  It does not depend on the arena code:
+
+```lua
+local planes = require("scripts.planes")
+planes.CODE                          -- plane code table (see 12.7)
+local enc = planes.new{ types = {name -> 0-based index}, items = {name -> index}, fluids = {name -> index},
+                        lane_capacity = 4 }
+enc:static(e, ctx, out)    -- occ, dir, drop, pick of one entity.   ctx = {ai = arena id, ox, oy, W, H}
+enc:dynamic(e, ctx, out)   -- status, fill, item/fluid contents, open_belt, open_pipe of one entity
+enc:open(e, ctx, out)      -- only the two open-end planes (used for the neighbours of a change)
+enc:power(entities, ctx, out)  -- the powered plane from the poles and power sources in `entities`
+enc:window(surface, area, ctx, out)  -- all of the above for every entity in `area` (slice E's window)
+planes.format(out) -> string      -- 12 hex digits per record
+```
+
+Slice E's job protocol reuses: the action layout of 12.3 (`ArenaSpec` is plain Python and can be built
+from a skill checkpoint's task), `planes.lua` for the real window's observation, and the step semantics
+of 12.5 (`place`, `remove`, `done`; a scheduled run after step `s` becomes charged game time).
+
+### 12.9 Changes after this commit
+
+(none yet)
