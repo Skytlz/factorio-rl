@@ -507,7 +507,7 @@ def test_logistics_is_a_variant_with_its_own_fingerprint(spec, lspec):
     # the pinned numbers (docs/MACRO_SPEC.md section 10): items, kinds, technologies, actions
     got = {k: (sp.n_items, sp.n_kinds, sp.n_techs, sp.n_actions) for k, sp in specs.items()}
     assert got[(None, False, False)] == (61, 116, 47, 203) and got[("inserters", False, False)] == (64, 122, 48, 213)
-    # (belts and robots carry the CONNECT actions: 46 and 47 targets, docs/MACRO_SPEC.md section 10.4; their items, kinds, techs are as before)
+    # (belts and robots carry the CONNECT actions: 46 and 47 targets, docs/MACRO_SPEC.md section 10.5; their items, kinds, techs are as before)
     assert got[("belts", False, False)] == (67, 128, 48, 268) and got[("robots", False, False)] == (76, 146, 51, 299)
     assert got[("inserters", True, False)] == (72, 140, 62, 253)
 
@@ -808,7 +808,7 @@ def dc_fields_of(raw):
     return [f.name for f in dc_fields(raw)]
 
 # ============================================================================================================================
-# The job settings of slice N (docs/MACRO_SPEC.md sections 10.1 - 10.6): REMOVE, the bill clause, the builder-busy clause, belts with
+# The job settings of slice N (docs/MACRO_SPEC.md sections 10.1 - 10.7): REMOVE, the bill clause, the builder-busy clause, belts with
 # CONNECT, cliffs, caps off.  Each is off by default, enters the fingerprint only when set and has a test where its clause changes
 # a mask, an observation or a table.
 # ============================================================================================================================
@@ -1162,7 +1162,7 @@ def test_the_bill_clause_is_off_without_the_setting_and_the_table_is_always_ther
     c = MacroCodec(spec)
     raw = with_stock(c, stone_furnace=1)
     assert c.action_mask(raw)[0, spec.build_slice.start + spec.kind_index["stone-furnace:iron-plate"]]  # the default rule: the machine suffices
-    assert spec.to_json()["bill_items"] is None and spec.to_json()["kind_bill"] is None
+    assert "bill_items" not in spec.to_json() and "kind_bill" not in spec.to_json()
     sp = MacroSpec(spec.gd, bill=True)
     assert sp.to_json()["bill_items"] == dict(BILL_ITEMS) and len(sp.to_json()["kind_bill"]) == sp.n_kinds
 
@@ -1268,13 +1268,13 @@ def test_caps_off_removes_the_stock_cap_and_nothing_else(spec):
     cap = c.caps(machines)
     assert (cap < 1e6).all() and (cap >= torch.as_tensor(spec.cap_base)).all()  # the default: finite caps (200 / 1000 / 50 / 10000 and the consumers')
     capo = co.caps(machines)
-    assert capo.shape == cap.shape and (capo == CAPS_OFF).all() and torch.isfinite(capo).all() and CAPS_OFF == 1e30
-    assert off.to_json()["caps_off"] is True and spec.to_json()["caps_off"] is False
+    assert capo.shape == cap.shape and (capo == CAPS_OFF).all() and torch.isfinite(capo).all() and CAPS_OFF == 1e20
+    assert off.to_json()["caps_off"] is True and "caps_off" not in spec.to_json()
     # the tables, masks, observation and reward are the default's: only the cap differs
     assert sizes(off) == sizes(spec) and co.obs_dim == c.obs_dim
     raw = stored_batch(c, 5)
     assert torch.equal(co.action_mask(raw), c.action_mask(raw)) and torch.equal(co.encode(raw, co.init_state(raw)), c.encode(raw, c.init_state(raw)))
-    assert (off.cap_base == spec.cap_base).all()  # the static table stays; the bridge mod must read the flag (docs/MACRO_SPEC.md 10.5)
+    assert (off.cap_base == spec.cap_base).all()  # the static table stays; the bridge mod must read the flag (docs/MACRO_SPEC.md 10.7)
 
 
 # ------------------------------------------------------------------------------------------------------------------ CONNECT
@@ -1425,3 +1425,39 @@ def test_cliffs_off_leaves_the_vocabulary_unchanged(spec):
     for n, a in (("explosives", 10), ("grenade", 1), ("barrel", 1)):
         raw.stock[0, on.item_index[n]] = a
     assert f"craft({CLIFF_ITEM})" in valid(on, c, raw)
+
+
+ORIGIN_JSON = {  # sha1[:16] of json.dumps(to_json(), sort_keys=True) of the spec at origin 6026e5f, before slice N
+    (): "c6eb9c5e030c0f60", (("defence", True),): "9a7a6b1ea51f89c4", (("research_switch", True),): "ff7497355480ed75",
+    (("defence", True), ("research_switch", True)): "6ea0dd12eec5ff60", (("logistics", "inserters"),): "b8d23e95731fe87e",
+    (("logistics", "inserters"), ("defence", True)): "cbf31a1ef4fba0c9",
+}
+
+
+@pytest.mark.parametrize("kw", list(ORIGIN_JSON))
+def test_to_json_of_specs_without_job_settings_is_byte_identical_to_origin(spec, kw):
+    j = json.dumps(MacroSpec(spec.gd, **dict(kw)).to_json(), sort_keys=True)
+    assert hashlib.sha1(j.encode()).hexdigest()[:16] == ORIGIN_JSON[kw]
+
+
+def test_to_json_new_keys_only_when_set(spec):
+    base = set(spec.to_json())
+    assert set(MacroSpec(spec.gd, remove=True).to_json()) == base | {"remove"}
+    assert set(MacroSpec(spec.gd, bill=True).to_json()) == base | {"bill", "bill_items", "kind_bill"}
+    assert "connect_items" in MacroSpec(spec.gd, logistics="belts").to_json() and "connect_items" not in spec.to_json()
+
+
+def test_bill_items_are_guarded_by_prototype_type(spec, monkeypatch):
+    from factorio_rl import spec as S
+    S._check_bill_items(spec.gd)
+    monkeypatch.setitem(S.BILL_ITEMS, "inserter", "transport-belt")  # a belt is not an inserter
+    if S._prototype_names(spec.gd, "inserter") is not None:
+        with pytest.raises(ValueError, match="not a inserter prototype"):
+            S._check_bill_items(spec.gd)
+    monkeypatch.setitem(S.BILL_ITEMS, "inserter", "no-such-item")
+    with pytest.raises(ValueError, match="not a placeable item"):
+        S._check_bill_items(spec.gd)
+    monkeypatch.setitem(S.BILL_ITEMS, "inserter", "inserter")
+    monkeypatch.setattr(S, "CONNECT_ALWAYS", ("iron-plate",))
+    with pytest.raises(ValueError, match="not a fluid"):
+        S._check_bill_items(spec.gd)

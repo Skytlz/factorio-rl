@@ -85,7 +85,7 @@ LOGISTICS_ITEMS = {
 # prerequisites follow from the closure), so the list cannot drift from the game.
 # What can be selected today.  "robots" has its vocabulary (above) but its wave has not landed (docs/LEARNED_LOGISTICS.md section
 # 8): MacroSpec refuses it, except through the private ``_unlanded`` argument that keeps the nesting of the stages and their closure
-# under test.  "belts" is selectable from slice N: it adds the CONNECT(item) actions (docs/MACRO_SPEC.md section 10.4).  Both
+# under test.  "belts" is selectable from slice N: it adds the CONNECT(item) actions (docs/MACRO_SPEC.md section 10.5).  Both
 # backends can only report "no connection possible" for them until the executor (slice E3 onwards) and the simulator (slice M) land.
 LOGISTICS_SELECTABLE = ("inserters", "belts")
 # Measured features of the variant (RawObs, appended to the observation): the causes an idle machine is idle for, and
@@ -101,7 +101,7 @@ LOGISTICS_LAYOUT = 1
 LOGISTICS_FIELDS = ("idle_cause", "flow_eta", "site_dist", "ore_dist", "water_dist", "base_extent", "skill_record",
                     "builder_busy", "link_tiles", "entities_per_pack")
 
-# ---- job settings (slice N of docs/SCRIPTED_EXECUTOR.md section 8; docs/MACRO_SPEC.md sections 10.1 to 10.6) --------------------
+# ---- job settings (slice N of docs/SCRIPTED_EXECUTOR.md section 8; docs/MACRO_SPEC.md sections 10.1 to 10.7) --------------------
 # Opt-in keywords of MacroSpec, all off by default.  Each enters the fingerprint ONLY when set, as "v<version>" under its own key, so
 # the specs without it hash exactly as before.  BUMP A VERSION whenever the meaning of its setting changes (a mask clause, an
 # encoding, a duration, the bill table), also when no shape changes: a checkpoint trained on the old meaning must not load silently.
@@ -112,14 +112,56 @@ CONNECT_LAYOUT = 1
 # The RawObs fields that these settings read (all default to "not reported", see RawObs.__post_init__).
 JOB_FIELDS = ("pending_job", "connect_ok", "connect_need")
 PENDING_NONE, PENDING_HOUSEKEEPING = -1, -2  # RawObs.pending_job: no job on the builder / a job the executor made itself
-DUR_ISSUE = DUR_CRAFT  # builder_jobs: BUILD, REMOVE and CONNECT return after this many ticks; the job runs on beside the strategist
-CAPS_OFF = 1e30  # MacroCodec.caps under caps_off: no stock cap (finite, so that arithmetic on it cannot make NaN)
+# builder_jobs: BUILD, REMOVE and CONNECT return after this many ticks and the job runs on beside the strategist.  The value is the issue
+# time "like CRAFT's" of docs/SCRIPTED_EXECUTOR.md section 5; it is NOT the game time of one placement (open owner question 2 there, place_ticks).
+DUR_ISSUE = DUR_CRAFT
+# MacroCodec.caps under caps_off: no stock cap.  1e20 is the simulator's own "no cap" (_BIG in sim/factory_sim.py): finite, and small enough
+# that its room divisions stay finite in float32 (1e30 overflows to inf there before a clamp saves it).
+CAPS_OFF = 1e20
 # Item NAMES chosen by the design for the bill of a cell and for the pieces of a CONNECT run; everything else (recipes, who makes
 # what, ports, burner or electric) comes from GameData.  One item per role: the clause counts no substitute (iron chest, medium pole).
 BILL_ITEMS = {"inserter": "inserter", "chest": CHEST_PRIORITY[0], "pole": POLE_PRIORITY[0], "belt": "transport-belt", "pipe": "pipe"}
 POWER_TARGET = "power"  # the last CONNECT target: a pole run (the others are items some machine consumes)
 CONNECT_ALWAYS = ("water",)  # CONNECT targets that no recipe names: the boilers' water
 CLIFF_ITEM = "cliff-explosives"  # the capsule of MacroSpec(cliffs=True); its recipe, ingredients and technologies come from GameData
+
+
+_PROTO_NAMES: dict = {}
+
+
+def _prototype_names(gd: GameData, typ: str) -> set[str] | None:
+    """Names of the prototypes of data.raw type ``typ`` in the cached dump of this game version (read once per process, only the types the
+    spec guards), or None when no dump of this version is at hand (a GameData built from a private dict): the guards then cannot check."""
+    from . import paths
+    dump = paths.GAMEDATA_CACHE / "data-raw-dump.json"
+    if not dump.exists():
+        return None
+    ver = dump.parent / "version.txt"
+    if ver.exists() and ver.read_text().strip() != gd.version:
+        return None
+    if "raw" not in _PROTO_NAMES:
+        raw = json.loads(dump.read_text())
+        _PROTO_NAMES["raw"] = {t: set(raw.get(t, {})) for t in ("inserter", "transport-belt", "pipe")}
+    return _PROTO_NAMES["raw"].get(typ)
+
+
+def _check_bill_items(gd: GameData) -> None:
+    """The names of BILL_ITEMS and CONNECT_ALWAYS are the design's; refuse a game whose data does not hold them with the expected prototype type
+    (an item that places an entity of that type: the chest a container, the pole an electric pole, the inserter, belt and pipe their own types)."""
+    for role, name in BILL_ITEMS.items():
+        it = gd.items.get(name)
+        if it is None or it.place_result is None:
+            raise ValueError(f"bill: {role} item {name!r} is not a placeable item of this game (data version {gd.version})")
+        ent = it.place_result
+        ok = {"chest": ent in gd.containers, "pole": ent in gd.poles}.get(role)
+        if ok is None:
+            names = _prototype_names(gd, {"inserter": "inserter", "belt": "transport-belt", "pipe": "pipe"}[role])
+            ok = True if names is None else ent in names
+        if not ok:
+            raise ValueError(f"bill: {role} item {name!r} places {ent!r}, which is not a {role} prototype of this game (data version {gd.version})")
+    for name in CONNECT_ALWAYS:
+        if name not in gd.items or not gd.items[name].is_fluid:
+            raise ValueError(f"connect: {name!r} is not a fluid of this game (data version {gd.version})")
 
 
 @dataclass(frozen=True)
@@ -289,7 +331,7 @@ class MacroSpec:
                              f"landed (selectable today: {LOGISTICS_SELECTABLE})")
         self.logistics = logistics
         stages = LOGISTICS_STAGES[:LOGISTICS_STAGES.index(logistics) + 1] if logistics else ()
-        # The job settings (docs/MACRO_SPEC.md section 10.1 - 10.6).  remove: REMOVE(kind) actions.  bill: the BUILD mask asks for
+        # The job settings (docs/MACRO_SPEC.md section 10.1 - 10.7).  remove: REMOVE(kind) actions.  bill: the BUILD mask asks for
         # the bill of the cell.  builder_jobs: BUILD / REMOVE / CONNECT return at issue and the builder-busy mask.  cliffs: the
         # cliff capsule joins the vocabulary.  caps_off: no stock caps.  connect: CONNECT(target) actions, from stage "belts" on.
         # All off by default; the vocabularies, actions, masks and encoding of a spec without them are unchanged by these arguments.
@@ -650,14 +692,15 @@ class MacroSpec:
         self.cap_base = np.maximum(base, static).astype(f32)
         self.kind_cons_rate = (self.kind_rate[:, None] * self.kind_in).astype(f32)  # [K, I] per machine per second
 
-        # The bill of a cell (docs/MACRO_SPEC.md section 10.2): what one BUILD of the kind puts into the world, without the electric
+        # The bill of a cell (docs/MACRO_SPEC.md section 10.3): what one BUILD of the kind puts into the world, without the electric
         # poles (RawObs.pole_need, a state of the map).  Static, always built (the simulator returns it on a REMOVE); the BUILD mask reads it
         # only under ``bill``.  A MINIMUM bill, one piece per port (the cell solvers may use more): the machine; for crafters and the silo one
         # inserter per solid ingredient, one per solid product and, for a burner crafter, one for its fuel; one depot chest for the
         # ingredients and one for the products; for a lab and a turret one inserter and one chest; for a miner the chest it drops into.
         # Fluid ports (pipes) belong to the fluid solvers and are not in it.
+        _check_bill_items(gd)
         for role, name in BILL_ITEMS.items():
-            if role in ("inserter", "chest", "pole") and name not in ix:
+            if name not in ix:
                 raise ValueError(f"bill: item {name!r} ({role}) is not in the vocabulary of this game (data version {gd.version})")
         self.hand_final_items = hand_items[depth[hand_items] == 0]  # hand-craftable and used in no hand recipe: the first level of a bill plan
         self.kind_bill = np.zeros((K, I), f32)
@@ -805,7 +848,7 @@ class MacroSpec:
         """Everything the bridge mod needs to act as the executor (sent on reset)."""
         gd = self.gd
         sparse = lambda row: {self.items[i]: float(row[i]) for i in np.nonzero(row)[0]}
-        return {
+        out = {
             "version": gd.version,
             "items": [{"name": n, "fluid": bool(self.is_fluid[i]), "cap_base": float(self.cap_base[i])} for i, n in enumerate(self.items)],
             "kinds": [
@@ -830,14 +873,20 @@ class MacroSpec:
             "defence": self.defence,
             "research_switch": self.research_switch,
             "logistics": self.logistics,
-            "remove": self.remove, "bill": self.bill, "builder_jobs": self.builder_jobs, "cliffs": self.cliffs, "caps_off": self.caps_off,
-            "connect_items": list(self.connect_items),
-            "bill_items": dict(BILL_ITEMS) if self.bill else None,
-            "kind_bill": [sparse(self.kind_bill[k.index]) for k in self.kinds] if self.bill else None,
             "ammo_priority": [a for a in AMMO_PRIORITY if a in self.item_index],
             "turret_fluid_priority": [f for f in TURRET_FLUID_PRIORITY if f in self.item_index],
             "repair_item": REPAIR_ITEM if REPAIR_ITEM in self.item_index else None,
         }
+        # the keys of the job settings only when set, so that the JSON of every spec without them is byte-identical to what it was
+        for name in JOB_SETTINGS:
+            if getattr(self, name):
+                out[name] = True
+        if self.connect:
+            out["connect_items"] = list(self.connect_items)
+        if self.bill:
+            out["bill_items"] = dict(BILL_ITEMS)
+            out["kind_bill"] = [sparse(self.kind_bill[k.index]) for k in self.kinds]
+        return out
 
     @cached_property
     def fingerprint(self) -> str:
@@ -949,7 +998,7 @@ class MacroCodec:
     def caps(self, machines: torch.Tensor) -> torch.Tensor:
         """[B, I] stock level above which machine output of an item stays in the machine."""
         dyn = CAP_SECONDS * (machines.float() @ self.kind_cons_rate)
-        if self.spec.caps_off:  # MacroSpec(caps_off=True): output never stays in a machine for want of room (docs/MACRO_SPEC.md 10.5)
+        if self.spec.caps_off:  # MacroSpec(caps_off=True): output never stays in a machine for want of room (docs/MACRO_SPEC.md 10.7)
             return torch.full_like(dyn, CAPS_OFF)
         return torch.maximum(self.cap_base.expand_as(dyn), dyn)
 
@@ -1008,7 +1057,7 @@ class MacroCodec:
         gain = extra[:, 0] + self.hand_out[h]
         return ok, consume[:, 0], gain, seconds[:, 0] + self.hand_time[h]
 
-    # ------------------------------------------------------------------ bill of a cell (MacroSpec(bill=True), docs/MACRO_SPEC.md 10.2)
+    # ------------------------------------------------------------------ bill of a cell (MacroSpec(bill=True), docs/MACRO_SPEC.md 10.3)
     def _bill_plan(self, stock: torch.Tensor, tech_done: torch.Tensor, need: torch.Tensor, want_flows: bool):
         """The hand planner on a bill: ``need`` [B, X, I] is what each of X candidate builds takes (only items of ``MacroSpec.bill_covered``, a
         table that is checked at construction).  -> (feasible [B, X], consume, extra, seconds) as :meth:`hand_plan`."""

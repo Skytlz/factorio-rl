@@ -428,7 +428,9 @@ names the four roles: inserter, wooden chest, small electric pole and, for CONNE
 Hand-worked, pinned: `stone-furnace:iron-plate` = 1 stone furnace + 3 inserters + 2 wooden chests; `electric-mining-drill:iron-ore` = the
 drill + 1 chest; `lab` = lab + 1 inserter + 1 chest; `offshore-pump` = the pump.  A cell solver may use more inserters than the minimum (a
 throughput question, slice J); the mask is the floor.  Only the named items count: an iron chest or a medium pole in stock does not make
-a bill complete (open question 1 below).  Construction raises `ValueError` if a bill or CONNECT item is outside the hand planner's levels.
+a bill complete (open question 1 below).  Construction raises `ValueError` if a bill or CONNECT item is outside the hand planner's levels, or if the game's data does not hold it with the expected prototype type (the inserter, belt and pipe by their own types, the chest a container, the pole an electric pole, `"water"` a fluid).
+
+**Status of the bill: `bill: v1`, a floor.**  Burner drills and boilers get no fuel inserter yet; slice J's counts will make `bill: v2` with re-pinned tests.  The clause is **much stricter** than the default clauses: on 256 envs x 150 steps the reviewer counted 116,808 BUILDs legal under the default only and 10,128 under the bill only.  **The simulator does not execute `build_execute`** until the follow-up of slice M; until then the bill gates the mask only.
 
 `MacroCodec.bill_feasible(stock, tech_done, pole_need) -> [B, K]` is the clause; `MacroCodec.build_execute(stock, tech_done, kind, pole_need) -> (ok, consume, gain, seconds)`
 is the same plan with its flows, as `craft_execute` is for CRAFT: `consume` leaves the stock at the start of the job (stock items used, and the ingredients of
@@ -457,6 +459,7 @@ The stage adds the underground belt, the splitter and the pipe-to-ground (`LOGIS
 extends a line toward the machines most starved of the target (`docs/LEARNED_LOGISTICS.md` section 3.4).  The strategist names no coordinates.
 
 * **Targets** (`spec.connect_items`, derived from `GameData`): every vocabulary item that some machine consumes (recipe ingredients of the crafter and silo kinds, the packs of the labs, the fuel of burner machines and boilers, the ammunition and fluids of turrets), the boilers' water, then `"power"` (the pole run).  46 for "belts" on the default vocabulary, in the order of `spec.items`, `"power"` last.
+* **Not yet a target:** steam (no steam fluid target; boilers are fed water, the steam pipe is the fluid solvers' business, slice Q).
 * **Mover** (`spec.connect_mover`): a belt for a solid, a pipe for a fluid, a small pole for power (`BILL_ITEMS`).
 * **Mask.**  `CONNECT(t)` is legal when the backend reports a route and the pieces of the minimum run are in stock or hand-craftable (the same planner as the bill, `connect_feasible`): `RawObs.connect_ok[t]` and `RawObs.connect_need[t]` pieces of the mover.  Both are inputs
 from the backend, like `site_ok` and `pole_need`: a route needs the map, which the codec does not have.  Not reported (the default today) means never legal.  A field of any other size than `C` raises `ValueError`.  With `builder_jobs` also only while the builder is idle.
@@ -477,7 +480,7 @@ The new items and technologies earn the `first_item`, `first_recipe_built` and `
 
 ### 10.7 Caps off: `MacroSpec(caps_off=True)`
 
-`MacroCodec.caps` returns `CAPS_OFF` = 1e30 for every item: the stock cap (section 3, rule 1b) is gone, so a later step can claim no virtual physics of the class `stock_caps` (`docs/SCRIPTED_EXECUTOR.md` section 7.2).  Everything else is the default's: the tables, `cap_base` (kept in `to_json`, which now also carries `caps_off`), the masks, the observation.  What it needs from the backends: **the simulator** takes its caps from `codec.caps`, so output never waits for stock room, and its dynamics must then supply the real limit (chests and belts that fill); **the bridge mod** computes its own cap from `cap_base` and `cap_seconds` (`macro.lua`) and must read `caps_off` from the spec JSON; until it does, a real game under `caps_off` still caps, and its header must keep `stock_caps` declared.  The scripted strategist (`baselines/scripted.py`) repeats the cap and ignores the setting.
+`MacroCodec.caps` returns `CAPS_OFF` = 1e20 (the simulator's own "no cap", `_BIG`: finite, and small enough that its room divisions stay finite in float32) for every item: the stock cap (section 3, rule 1b) is gone, so a later step can claim no virtual physics of the class `stock_caps` (`docs/SCRIPTED_EXECUTOR.md` section 7.2).  Everything else is the default's: the tables, `cap_base` (kept in `to_json`, which carries `caps_off` only when it is set), the masks, the observation.  What it needs from the backends: **the simulator** takes its caps from `codec.caps`, so output never waits for stock room, and its dynamics must then supply the real limit (chests and belts that fill); **the bridge mod** computes its own cap from `cap_base` and `cap_seconds` (`macro.lua`) and must read `caps_off` from the spec JSON; until it does, a real game under `caps_off` still caps, and its header must keep `stock_caps` declared.  The scripted strategist (`baselines/scripted.py`) repeats the cap and ignores the setting.  `craft_cap` (the owner's flag arriving with the merge) does nothing under `caps_off`: there is no cap left to tighten.
 
 ### 10.8 What the backends and the executor must supply
 
@@ -490,7 +493,7 @@ The new items and technologies earn the `first_item`, `first_recipe_built` and `
 | the electric poles the next placement takes | `RawObs.pole_need` | `[B, K]` float32, as today | bill clause | as today |
 | machines per kind | `RawObs.machines` | `[B, K]` float32, as today | REMOVE mask | as today |
 
-Specs (`spec.to_json()` for the mod): `remove`, `bill`, `builder_jobs`, `cliffs`, `caps_off` (booleans), `connect_items` (list; empty without belts), and with `bill` `bill_items` and `kind_bill` (per kind, sparse).  Codec entry points for the simulator and the executor:
+Specs (`spec.to_json()` for the mod; every key below only when its setting is set, so the JSON of a spec without them is byte-identical to before): `remove`, `bill`, `builder_jobs`, `cliffs`, `caps_off` (booleans), `connect_items` (list, with belts), and with `bill` `bill_items` and `kind_bill` (per kind, sparse).  Codec entry points for the simulator and the executor:
 `build_execute` (the bill's flows), `bill_feasible`, `connect_feasible`, `caps`; tables `spec.kind_bill [K, I]`, `spec.kind_removable [K]`, `spec.connect_mover [C]`, `spec.remove_slice`, `spec.connect_slice`, `spec.decode_action`.  `RawObs` constructors that omit the three new fields still work (they default to "not reported");
 `blank_raw` fills them with the shapes of the spec.
 
