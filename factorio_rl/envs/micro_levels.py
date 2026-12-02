@@ -41,6 +41,7 @@ STAGE1 = ("inserter", "stone-furnace", "wooden-chest", "electric-mining-drill", 
 BELTS = ("transport-belt", "underground-belt", "splitter")  # levels 8, 9, 10: one action layout
 SCENERY_CHEST = "iron-chest"  # sources and obstacles: not in any vocabulary, so the agent's own chests stay distinguishable
 POLE, SOURCE = "small-electric-pole", "electric-energy-interface"
+BURNER_INS = "burner-inserter"  # the scenery inserters of the belt levels 8 and 9 (free fuel; MICRO.md 13.6)
 DIRV = ((0, -1), (1, 0), (0, 1), (-1, 0))  # N E S W
 
 
@@ -780,40 +781,21 @@ class Level6(_Ladder):
                                   "RewardSpec.source has no such source (docs/MICRO.md 'Left for later'); the reward is plates smelted")
 
 # ------------------------------------------------------------------------------------------------ level 8
-def _rig(rng, occ: set, ins: tuple[int, int], size: int | None = None):
-    """Local free power for the inserter on tile ``ins``: a small pole beside it and a free source within the pole's supply area, on
-    tiles outside ``occ`` (the set is extended).  -> [pole, source] placements or None."""
-    sides = [(ins[0] + dx, ins[1] + dy) for dx, dy in DIRV]
-    rng.shuffle(sides)
-    for pole in sides:
-        if pole in occ or (size is not None and not (0 <= pole[0] < size and 0 <= pole[1] < size)):
-            continue
-        anchors = [(ax, ay) for ax in range(pole[0] - 4, pole[0] + 4) for ay in range(pole[1] - 4, pole[1] + 4)
-                   if pole_covers(pole, (ax, ay, ax + 1, ay + 1)) and (size is None or (0 <= ax < size - 1 and 0 <= ay < size - 1))
-                   and not ({(ax, ay), (ax + 1, ay), (ax, ay + 1), (ax + 1, ay + 1)} & (occ | {pole}))]
-        if anchors:
-            ax, ay = anchors[int(rng.integers(len(anchors)))]
-            occ |= {pole, (ax, ay), (ax + 1, ay), (ax, ay + 1), (ax + 1, ay + 1)}
-            return [Placement(POLE, *pole), Placement(SOURCE, ax, ay, role="source")]
-    return None
-
-
 class Level8(_Ladder):
     """The belt run.  A chest of iron plates and a source inserter put plates on the tile ``P`` (goal plane 0); the sink is an
     inserter that picks from the tile ``T`` (goal plane 1) and a sink chest behind it; the agent lays transport belts from ``P`` to
     ``T``.  ``T`` lies at Manhattan distance 3 - 6 (band A) or 7 - 10 (band B) from ``P`` in a random direction and orientation, so a run
     is straight or has bends.  The band names the DEMANDED run: the fewest belts of any route from ``P`` to ``T`` around everything that
-    stands, minus 1 (``shortest_runs(batch) - 1``); an arena whose scenery forces a longer run than the band is resampled.  Both inserters are electric, each with a pole and a free
-    source beside it (scenery on tiles off the reserved route); obstacles: off.  Measure: plates per minute arriving in the sink
-    chest in the window, against the ideal of one inserter (``ideal_flow``: 0.857 items/s from MICRO.md 13.1, 51.4 per minute).  The
-    sink inserter is the bottleneck, so the measure saturates at 1 once plates arrive continuously."""
+    stands, minus 1 (``shortest_runs(batch) - 1``): with no obstacles it is the Manhattan distance, which is inside the band by construction.
+    Both inserters are BURNER inserters fed by the arena's free fuel (docs/MICRO.md 13.6: every powered arena is its own electric network and
+    costs game speed; the inserters are scenery here), so no pole, no source and no electric network stands in the arena; obstacles: off.
+    Measure: plates per minute arriving in the sink chest in the window, against the ideal of one burner inserter (``ideal_flow``: 0.790
+    items/s from MICRO.md 13.1, 47.4 per minute).  The sink inserter is the bottleneck, so the measure saturates at 1 once plates arrive
+    continuously."""
 
     def __init__(self, band: str = "a", size: int | None = None, placement_steps: int | None = None, final_ticks: int = 3600,
-                 mid_ticks: int = 300, warm_ticks: int = 600, k: int | None = None, full_fraction: float = 0.5,
-                 shared_source: bool = False):
+                 mid_ticks: int = 300, warm_ticks: int = 600, k: int | None = None, full_fraction: float = 0.5):
         super().__init__(k, full_fraction)
-        self.band_tried = self.band_rejected = 0  # arenas whose demanded run was checked / resampled for lying outside the band
-        self.shared_source = shared_source  # speed experiment: one free source for both inserters (a second pole joins the first's network)
         if band not in ("a", "b"):
             raise ValueError("band must be 'a' (run 3 - 6) or 'b' (run 7 - 10)")
         self.band, self.lo, self.hi = band, *((3, 6) if band == "a" else (7, 10))
@@ -822,11 +804,11 @@ class Level8(_Ladder):
         if steps < self.hi + 1:
             raise ValueError("placement_steps must allow the longest run (distance + 1 belts)")
         self.name = f"level-8{band}"
-        self.ideal = ideal_flow("inserter", "inserter")
+        self.ideal = ideal_flow(BURNER_INS, BURNER_INS)
         self.task = TaskSpec(
             name=self.name, size=size, vocabulary=BELTS, inventory=(("transport-belt", steps),), placement_steps=steps,
             final_ticks=final_ticks, runs=_runs(steps, mid_ticks, warm_ticks), reward=RewardSpec("flow", "iron-plate", 1.0),
-            items=("iron-plate",), goal_planes=2, layout_entities=(SCENERY_CHEST, "inserter", POLE, SOURCE))
+            items=("iron-plate",), goal_planes=2, layout_entities=(SCENERY_CHEST,), fuel_entities=(BURNER_INS,))
 
     def _route(self, rng, occ: set):
         """Canonical frame: source chest (0, 0), inserter (1, 0) carrying east, ``P`` = (2, 0); a monotone route to ``T``."""
@@ -843,17 +825,6 @@ class Level8(_Ladder):
         occ |= set(path)
         return path, dirs
 
-    enforce_band = True  # False only for the bias measurement in docs/MICRO_LEVELS.md
-    OFF = 24  # canonical-frame offset of the box in which a detour is searched
-
-    def _detour(self, occ: set, P, T, limit: int):
-        """The shortest belt route P -> T around ``occ`` in the canonical frame (a box of +-OFF): [(tile, direction)] or None."""
-        sh = lambda t: (t[0] + self.OFF, t[1] + self.OFF)  # noqa: E731
-        plan = shortest_route(2 * self.OFF + 16, {sh(t) for t in occ} - {sh(P), sh(T)}, sh(P), sh(T), hop_max=0)
-        if plan is None or len(plan) > limit:
-            return None
-        return [((e[1] - self.OFF, e[2] - self.OFF), e[3]) for e in plan]
-
     def _arena(self, rng):
         S = self.task.size
         path, dirs = self._route(rng, set())
@@ -864,35 +835,8 @@ class Level8(_Ladder):
         if not sinks:
             return None
         f, q, c = sinks[int(rng.integers(len(sinks)))]
-        occ = {(0, 0), (1, 0), P, T, q, c}  # the scenery is placed WITHOUT looking at the rest of the route: a hint-free arena
-        rigs = []
-        for ins in ((1, 0), q):
-            if self.shared_source and ins == q:
-                p1 = (rigs[0].x, rigs[0].y)
-                sides = [(q[0] + dx, q[1] + dy) for dx, dy in DIRV]
-                rng.shuffle(sides)
-                ok = [t for t in sides if t not in occ and _wire(p1, t) <= 7.4]
-                if not ok:
-                    return None
-                occ.add(ok[0])
-                rigs.append(Placement(POLE, *ok[0]))
-                continue
-            r = _rig(rng, occ, ins)
-            if r is None:
-                return None
-            rigs += r
-        if occ & set(path) - {P, T}:  # the scenery stands on the sampled route: the solution is the shortest way round it
-            detour = self._detour(occ, P, T, min(self.task.placement_steps, len(path) + 6))
-            if detour is None:
-                return None
-            path, dirs = [t for t, _ in detour], [d for _, d in detour]
-        if self.enforce_band:  # the band names the demanded run: shortest belts from P to T, minus 1 (= the route's steps)
-            self.band_tried += 1
-            if not self.lo <= len(path) - 1 <= self.hi:
-                self.band_rejected += 1
-                return None
-        fixed = [Placement(SCENERY_CHEST, 0, 0, items=(("iron-plate", 400),)), Placement("inserter", 1, 0, ins_dir(1)),
-                 Placement("inserter", q[0], q[1], ins_dir(f)), Placement(SCENERY_CHEST, c[0], c[1], role="sink")] + rigs
+        fixed = [Placement(SCENERY_CHEST, 0, 0, items=(("iron-plate", 400),)), Placement(BURNER_INS, 1, 0, ins_dir(1)),
+                 Placement(BURNER_INS, q[0], q[1], ins_dir(f)), Placement(SCENERY_CHEST, c[0], c[1], role="sink")]
         belts = [Placement("transport-belt", x, y, d) for (x, y), d in zip(path, dirs)]
         xf = _fit(rng, [t for p in fixed + belts for t in _tiles(p)], S)
         if xf is None:
@@ -905,7 +849,7 @@ class Level8(_Ladder):
 class Level9(_Ladder):
     """Belt run with a barrier: a strip of water 1 - 4 tiles wide crosses the whole arena between the source and the sink (the only
     way over is one underground belt pair: the prototype's ``max_distance`` allows 4 tiles between entrance and exit), the route bends,
-    and scenery walls (short lines of chests) stand beside it.  Source, sink, power, goal planes and measure as in level 8 (a
+    and scenery walls (short lines of chests) stand beside it.  Source, sink (burner inserters on free fuel, no electric network), goal planes and measure as in level 8 (a
     window of 24, 32 placements, inventory: belts and two underground pairs).  Orientation and mirror are random."""
 
     name = "level-9"
@@ -916,12 +860,12 @@ class Level9(_Ladder):
         super().__init__(k, full_fraction)
         from .micro_env import entity_reach
         self.walls, self.max_water = tuple(walls), int(entity_reach("underground-belt")) - 1
-        self.ideal = ideal_flow("inserter", "inserter")
+        self.ideal = ideal_flow(BURNER_INS, BURNER_INS)
         self.task = TaskSpec(
             name=self.name, size=size, vocabulary=BELTS, inventory=(("transport-belt", placement_steps), ("underground-belt", 4)),
             placement_steps=placement_steps, final_ticks=final_ticks, runs=_runs(placement_steps, mid_ticks, warm_ticks),
             reward=RewardSpec("flow", "iron-plate", 1.0), items=("iron-plate",), goal_planes=2,
-            layout_entities=(SCENERY_CHEST, "inserter", POLE, SOURCE))
+            layout_entities=(SCENERY_CHEST,), fuel_entities=(BURNER_INS,))
 
     @staticmethod
     def _stairs(rng, a, b):
@@ -964,12 +908,6 @@ class Level9(_Ladder):
             return None
         f, q, c = sinks[int(rng.integers(len(sinks)))]
         occ |= {q, c}
-        rigs = []
-        for ins in ((px - 1, py), q):
-            r = _rig(rng, occ, ins, S)
-            if r is None:
-                return None
-            rigs += r
         wall_tiles = []
         for _ in range(int(rng.integers(self.walls[0], self.walls[1] + 1))):
             for _ in range(10):
@@ -979,8 +917,8 @@ class Level9(_Ladder):
                     occ |= set(line)
                     wall_tiles += line
                     break
-        fixed = ([Placement(SCENERY_CHEST, px - 2, py, items=(("iron-plate", 400),)), Placement("inserter", px - 1, py, ins_dir(1)),
-                  Placement("inserter", q[0], q[1], ins_dir(f)), Placement(SCENERY_CHEST, c[0], c[1], role="sink")] + rigs
+        fixed = ([Placement(SCENERY_CHEST, px - 2, py, items=(("iron-plate", 400),)), Placement(BURNER_INS, px - 1, py, ins_dir(1)),
+                  Placement(BURNER_INS, q[0], q[1], ins_dir(f)), Placement(SCENERY_CHEST, c[0], c[1], role="sink")]
                  + [Placement(SCENERY_CHEST, x, y) for x, y in wall_tiles])
         belt = lambda tiles, dirs: [Placement("transport-belt", x, y, d) for (x, y), d in zip(tiles, dirs)]  # noqa: E731
         sol = (belt(left, ldirs) + [Placement("underground-belt", bx - 1, ye, 1, "input"), Placement("underground-belt", bx + w, ye, 1, "output")]
