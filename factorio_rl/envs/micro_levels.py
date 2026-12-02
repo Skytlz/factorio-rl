@@ -276,7 +276,7 @@ class _Ladder:
     @property
     def success_floor(self) -> int:
         """An episode succeeds at or above ``floor(ideal) - 1``: values are whole items (plates stored or smelted, items in the sink in a
-        window), a perfect layout reads 18 of 18.75 at level 4 and 51 or 52 of 51.42 on the belt levels, so a fractional-ideal fraction
+        window), a perfect layout reads 18 of 18.75 at level 4 and 47 or 48 of 47.4 on the belt levels, so a fractional-ideal fraction
         is too fragile; one item of slack for the quantisation of the window."""
         return int(math.floor(self.ideal)) - 1
 
@@ -451,6 +451,15 @@ def shortest_route(S, wall, P, T, hop_max=4, hop_cost=8):
             plan.append(("underground-belt", t[0], t[1], nxt[2], "input"))
         else:
             plan.append(("transport-belt", t[0], t[1], nxt[2] if nxt else h))
+    # the last belt keeps its incoming heading unless that faces a tile of the route itself (the exit of a hop, say): items would circulate
+    tiles = {(e[1], e[2]) for e in plan}
+    _, lx, ly, lh = plan[-1][:4]
+    ahead = lambda d: (lx + DIRV[d][0], ly + DIRV[d][1])  # noqa: E731
+    free = [d for d in dict.fromkeys([lh, 0, 1, 2, 3]) if ahead(d) not in tiles]
+    inside = [d for d in free if 0 <= ahead(d)[0] < S and 0 <= ahead(d)[1] < S]
+    if not free:
+        return None
+    plan[-1] = ("transport-belt", lx, ly, (inside or free)[0])
     return plan
 
 
@@ -960,7 +969,7 @@ class Level7(_Ladder):
                  run: tuple[int, int] = (3, 8), obstacles: tuple[int, int] = (0, 2), k: int | None = None, full_fraction: float = 0.5):
         super().__init__(k, full_fraction)
         self.run, self.obstacles = tuple(run), tuple(obstacles)
-        self.ideal = final_ticks / drill_ticks()
+        self.ideal = TICKS_PER_MINUTE / drill_ticks()  # items per MINUTE, the unit of the "flow" reward, whatever the window
         self.task = TaskSpec(
             name=self.name, size=size, vocabulary=BELTS + ("electric-mining-drill",),
             inventory=(("electric-mining-drill", 1), ("transport-belt", placement_steps - 2)), placement_steps=placement_steps,

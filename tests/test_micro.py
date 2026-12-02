@@ -2,7 +2,7 @@
 
 Offline tests (encoding, geometry, the timing formula, the oracle's planning) need only the
 cached prototype dump; everything marked ``factorio`` starts headless servers with the
-``factorio_rl_micro`` mod (instance ids 40-47; the whole file takes about 20 seconds).
+``factorio_rl_micro`` mod (instance ids 40-49, which no default of the micro scripts takes: ``--first-id 30`` with 4 instances is 30-33; the whole file takes about 20 seconds).
 """
 import math
 import sys
@@ -607,7 +607,7 @@ def test_project_ppo_trains_on_it_unchanged(env1):
 
 
 # ====================================================================================================
-# Arena engine v2 (docs/MICRO.md Part II).  Instance ids 43-49 (the tests above use 40-42).
+# Arena engine v2 (docs/MICRO.md Part II).  Instance ids 43-49 (the module fixtures above hold 40-42 until the file ends; one server at a time, except the pairs that run side by side).
 # ====================================================================================================
 import hashlib  # noqa: E402
 import math  # noqa: E402
@@ -1068,9 +1068,9 @@ def test_scheduled_runs_and_the_reward_window():
                     assert env.server_status()[0]["tick"] - tick0 == runs[0][1]  # the mid-episode run happened after this step
                     assert not done.any()
             return info["episodes"][0]["drained"], env.server_status()[0]["tick"] - tick0
-    first, t1 = go((), 600, 30)
-    late, t2 = go(((3, 600),), 1200, 31)
-    both, t3 = go((), 1800, 32)
+    first, t1 = go((), 600, 43)
+    late, t2 = go(((3, 600),), 1200, 44)
+    both, t3 = go((), 1800, 45)
     assert (t1, t2, t3) == (600, 1800, 1800)
     assert first > 0 and late > 0 and first + late == both
 
@@ -1079,7 +1079,7 @@ def test_scheduled_runs_and_the_reward_window():
 def test_all_arenas_done_early_still_runs_the_scheduled_windows():
     task = TaskSpec(name="early", size=8, vocabulary=("wooden-chest",), inventory=(("wooden-chest", 1),), placement_steps=4,
                     runs=((2, 100), (4, 300)), final_ticks=200)
-    with ArenaVecEnv(FixedLevel(task), ArenaConfig(instance_ids=(33,), arenas_per_instance=3)) as env:
+    with ArenaVecEnv(FixedLevel(task), ArenaConfig(instance_ids=(43,), arenas_per_instance=3)) as env:
         spec = env.spec
         obs, mask = env.reset()
         tick0 = env.server_status()[0]["tick"]
@@ -1101,8 +1101,8 @@ def test_arena_episodes_are_deterministic_for_a_fixed_seed():
             obs, mask, r, done, info = env.step(random_valid_actions(mask, gen))
             h.update(r.numpy().tobytes())
         return h.hexdigest()
-    with ArenaVecEnv(FixedLevel(_kitchen8(steps)), ArenaConfig(instance_ids=(34,), arenas_per_instance=4)) as env, \
-            ArenaVecEnv(FixedLevel(_kitchen8(steps)), ArenaConfig(instance_ids=(35,), arenas_per_instance=4, seed=99)) as other:
+    with ArenaVecEnv(FixedLevel(_kitchen8(steps)), ArenaConfig(instance_ids=(44,), arenas_per_instance=4)) as env, \
+            ArenaVecEnv(FixedLevel(_kitchen8(steps)), ArenaConfig(instance_ids=(45,), arenas_per_instance=4, seed=99)) as other:
         d1, d2 = episode(env, 7), episode(env, 7)
         d3 = episode(other, 7)
         assert d1 == d2 == d3
@@ -1111,7 +1111,7 @@ def test_arena_episodes_are_deterministic_for_a_fixed_seed():
 
 # ====================================================================================================
 # Review fixes: arena isolation, power from real producers, the offshore pump, save and load, speed-ups.
-# Instance ids 36-39.
+# Instance ids 46-49.
 # ====================================================================================================
 def _raw(kind, name):
     return json.loads((_me.paths.GAMEDATA_CACHE / "data-raw-dump.json").read_text())[kind][name]
@@ -1198,7 +1198,7 @@ def _border_probe(iid, gap_override=None):
 @factorio
 def test_neighbouring_arenas_do_not_connect_across_their_shared_border():
     """A pole, an underground belt and a pipe to ground on the facing edges of two arenas stay unconnected."""
-    probe = _border_probe(36)
+    probe = _border_probe(46)
     spec_gap = ArenaSpec(border_level().task).min_gap
     assert probe["gap"] == max(4, spec_gap) and probe["gap"] > 4
     assert probe["network"][0] != probe["network"][1], probe
@@ -1211,7 +1211,7 @@ def test_neighbouring_arenas_do_not_connect_across_their_shared_border():
 @factorio
 def test_the_leak_is_real_without_the_computed_gap():
     """Control for the test above: with the old gap of 4 the same layout does connect, so the probe can fail."""
-    probe = _border_probe(37, gap_override=4)
+    probe = _border_probe(47, gap_override=4)
     assert probe["gap"] == 4
     assert probe["network"][0] == probe["network"][1], probe
     assert probe["paired"] == [True, True] and probe["drained"] > 0, probe
@@ -1232,7 +1232,7 @@ def solar_level(size=12):
 @factorio
 def test_the_powered_plane_counts_a_real_generator_not_only_the_rig_source():
     level = solar_level()
-    with ArenaVecEnv(level, ArenaConfig(instance_ids=(38,), arenas_per_instance=2, seed=0)) as env:
+    with ArenaVecEnv(level, ArenaConfig(instance_ids=(48,), arenas_per_instance=2, seed=0)) as env:
         spec = env.spec
         env.reset()
         I = spec.encode_action("inserter", 4, 5, 3)
@@ -1291,7 +1291,7 @@ def test_the_manual_check_allows_the_pump_only_on_the_shore_and_drills_only_over
     """Under the player's rules the pump needs the shore facing the water and a drill needs resources in its mining area;
     under ghost_revive (the old levels) both go anywhere on land.  Every mask equals the fresh game answer."""
     patch = (6, 10, 5, 9, 5)  # rows 6..9, columns 5..8
-    with ArenaVecEnv(_WaterLevel(shore_task("manual"), ore=patch), ArenaConfig(instance_ids=(39,), arenas_per_instance=2, seed=0)) as env:
+    with ArenaVecEnv(_WaterLevel(shore_task("manual"), ore=patch), ArenaConfig(instance_ids=(49,), arenas_per_instance=2, seed=0)) as env:
         spec = env.spec
         obs, mask = env.reset()
         m = mask.numpy()
@@ -1316,7 +1316,7 @@ def test_the_manual_check_allows_the_pump_only_on_the_shore_and_drills_only_over
                     if x >= 2 and y >= 0 and x + inf.w <= 12 and y + inf.h <= 12:
                         assert (x, y) in valid, (name, x, y)
             assert (2, 1) not in valid  # nowhere near the ore
-    with ArenaVecEnv(_WaterLevel(shore_task("ghost_revive"), ore=patch), ArenaConfig(instance_ids=(39,), arenas_per_instance=2, seed=0)) as env:
+    with ArenaVecEnv(_WaterLevel(shore_task("ghost_revive"), ore=patch), ArenaConfig(instance_ids=(49,), arenas_per_instance=2, seed=0)) as env:
         spec = env.spec
         obs, mask = env.reset()
         m = mask.numpy()
@@ -1328,7 +1328,7 @@ def test_the_manual_check_allows_the_pump_only_on_the_shore_and_drills_only_over
 @factorio
 def test_a_pump_on_the_shore_pumps_water_and_a_pump_on_land_does_not():
     def run(check, anchor_of):
-        with ArenaVecEnv(_WaterLevel(shore_task(check, steps=4)), ArenaConfig(instance_ids=(38,), arenas_per_instance=2, seed=0)) as env:
+        with ArenaVecEnv(_WaterLevel(shore_task(check, steps=4)), ArenaConfig(instance_ids=(48,), arenas_per_instance=2, seed=0)) as env:
             spec = env.spec
             obs, mask = env.reset()
             d, x, y = anchor_of(spec, mask.numpy()[0])
@@ -1357,7 +1357,7 @@ def test_ore_that_runs_out_changes_the_drill_mask_and_the_mask_follows():
                     inventory=(("burner-mining-drill", 1), ("electric-mining-drill", 1), ("wooden-chest", 1)), placement_steps=3,
                     runs=((2, 3600),), final_ticks=60, ore_unit=1, build_check="manual")
     level = _WaterLevel(task, ore=(6, 8, 6, 8, 1))   # four tiles with one ore each
-    with ArenaVecEnv(level, ArenaConfig(instance_ids=(37,), arenas_per_instance=2, seed=0)) as env:
+    with ArenaVecEnv(level, ArenaConfig(instance_ids=(47,), arenas_per_instance=2, seed=0)) as env:
         spec = env.spec
         obs, mask = env.reset()
         east = spec.channel_index("electric-mining-drill")
@@ -1384,7 +1384,7 @@ def test_masks_of_the_other_entities_are_identical_under_both_check_types():
     def task(check):
         return TaskSpec(name="other", size=12, inventory=tuple((n, 3) for n in names), placement_steps=steps, final_ticks=60, build_check=check)
     runs = {}
-    for check, iid in (("ghost_revive", 36), ("manual", 37)):
+    for check, iid in (("ghost_revive", 46), ("manual", 47)):
         with ArenaVecEnv(FixedLevel(task(check)), ArenaConfig(instance_ids=(iid,), arenas_per_instance=6, seed=1)) as env:
             obs, mask = env.reset(seed=3)
             gen = torch.Generator().manual_seed(11)
@@ -1409,8 +1409,8 @@ def test_mask_deltas_stay_exact_under_manual_with_ore_and_water():
                         build_check="manual")
         return _WaterLevel(task, ore=(5, 10, 4, 10, 6))
     cfg = dict(arenas_per_instance=6, seed=3)
-    with ArenaVecEnv(level(), ArenaConfig(instance_ids=(36,), mask_deltas=True, **cfg)) as a, \
-            ArenaVecEnv(level(), ArenaConfig(instance_ids=(37,), mask_deltas=False, **cfg)) as b:
+    with ArenaVecEnv(level(), ArenaConfig(instance_ids=(46,), mask_deltas=True, **cfg)) as a, \
+            ArenaVecEnv(level(), ArenaConfig(instance_ids=(47,), mask_deltas=False, **cfg)) as b:
         oa, ma = a.reset(seed=5)
         ob, mb = b.reset(seed=5)
         assert torch.equal(oa, ob) and torch.equal(ma, mb) and np.array_equal(ma.numpy(), a.brute_force_mask())
@@ -1461,7 +1461,7 @@ def _spill_level(size=12):
 
 @factorio
 def test_items_spilled_on_the_ground_do_not_change_the_mask_and_do_not_block_a_build():
-    with ArenaVecEnv(_spill_level(), ArenaConfig(instance_ids=(38,), arenas_per_instance=2, seed=0)) as env:
+    with ArenaVecEnv(_spill_level(), ArenaConfig(instance_ids=(48,), arenas_per_instance=2, seed=0)) as env:
         spec = env.spec
         obs, mask = env.reset()
         here = spec.encode_action("inserter", 5, 5, 0)
@@ -1490,7 +1490,7 @@ def test_the_mask_equals_the_game_after_every_run_of_a_random_episode_with_ore_w
                 Placement("wooden-chest", 5, 11, items=(("iron-plate", 100),)), Placement("electric-energy-interface", 11, 11, role="source")]
     level = _WaterLevel(task, layout, ore=(5, 11, 4, 11, 4))
     runs_seen = removed = spilled = 0
-    with ArenaVecEnv(level, ArenaConfig(instance_ids=(37,), arenas_per_instance=8, seed=1)) as env:
+    with ArenaVecEnv(level, ArenaConfig(instance_ids=(47,), arenas_per_instance=8, seed=1)) as env:
         spec = env.spec
         for seed in (3, 4):
             obs, mask = env.reset(seed=seed)
@@ -1521,7 +1521,7 @@ def test_manual_allows_nothing_that_would_stack_two_entities_and_ignores_items()
              "medium-electric-pole", "wooden-chest", "iron-chest", "steel-chest", "stone-furnace", "steel-furnace", "assembling-machine-1",
              "assembling-machine-2", "electric-mining-drill", "burner-mining-drill", "offshore-pump", "boiler", "steam-engine", "lab"]
     lst = "{" + ",".join(f'"{n}"' for n in names) + "}"
-    with ArenaVecEnv("demo-belt", ArenaConfig(instance_ids=(36,), arenas_per_instance=1)) as env:
+    with ArenaVecEnv("demo-belt", ArenaConfig(instance_ids=(46,), arenas_per_instance=1)) as env:
         inst, surf = env._instances[0], env.server_status()[0]["surface"]
         mc, fr, gh = ("defines.build_check_type." + k for k in ("manual", "ghost_revive", "ghost_revive"))
         code = f"""
@@ -1573,7 +1573,7 @@ rcon.print(table.concat(out, ' ; '))
 @factorio
 def test_a_saved_and_reloaded_server_continues_the_episode():
     level = power_level()
-    with ArenaVecEnv(level, ArenaConfig(instance_ids=(38,), arenas_per_instance=4, seed=0)) as env:
+    with ArenaVecEnv(level, ArenaConfig(instance_ids=(48,), arenas_per_instance=4, seed=0)) as env:
         spec = env.spec
         env.reset()
         I = spec.encode_action("inserter", 4, 5, 3)
@@ -1603,8 +1603,8 @@ def test_the_fused_mark_and_the_skipped_final_sense_change_no_result():
             for t in range(3):
                 obs, mask, r, done, info = env.step(script_actions(spec, scripts, t))
             return r.tolist(), [e["drained"] for e in info["episodes"]], "final_obs" in info, env.wire_bytes["sense"]
-    r1, d1, has1, sense1 = episode(36)
-    r2, d2, has2, sense2 = episode(37, final_obs=False)
+    r1, d1, has1, sense1 = episode(46)
+    r2, d2, has2, sense2 = episode(47, final_obs=False)
     assert r1 == r2 and d1 == d2 and d1[0] > 0
     assert has1 and not has2 and sense2 < sense1
 
@@ -1635,3 +1635,69 @@ def test_the_powered_plane_of_a_pole_lattice_is_the_union_of_the_supply_areas():
         obs, mask, r, done, info = env.step(torch.full((4,), int(env.spec.A_DONE)))
         pw = env.spec.unflatten(info["final_obs"]).numpy()[:, env.spec.plane("powered")]
         assert all(np.array_equal(pw[i], expect) for i in range(4))
+
+
+# ============================================================================================ owner review fixes (slice R2)
+@pytest.fixture
+def offline(no_game, monkeypatch):
+    """An ArenaVecEnv that is built but starts no server: only its Python side is under test."""
+    monkeypatch.setattr(ArenaVecEnv, "_start_instance", lambda self, iid: object())
+
+
+def _own_env(task, level=None):
+    return ArenaVecEnv(level or FixedLevel(task), ArenaConfig(instance_ids=(40,), arenas_per_instance=2, seed=0))
+
+
+def test_an_agent_entity_outside_the_vocabulary_is_refused(offline):
+    """The game records every agent==1 entity as the agent's (a_register), so Python must be able to name it: _begin_episode owns only
+    vocabulary types, and a removal of any other would arrive with the type NONE."""
+    task = TaskSpec(name="own", size=8, inventory=(("wooden-chest", 1),), layout_entities=("iron-chest",))
+    env = _own_env(task)
+    ore = np.zeros((2, 8, 8), np.uint8)
+    good = EpisodeBatch(ore=ore, layout=[[Placement("wooden-chest", 1, 1, agent=True), Placement("iron-chest", 5, 5)], []])
+    assert env._validate(good) is good  # scenery is not the agent's
+    bad = EpisodeBatch(ore=ore, layout=[[], [Placement("iron-chest", 5, 5, agent=True)]])
+    with pytest.raises(ValueError, match="iron-chest.*vocabulary"):
+        env._validate(bad)
+
+
+def test_the_cost_term_charges_only_what_the_policy_placed(offline):
+    reward = RewardSpec("stored", "iron-plate", 1.0, cost=(("wooden-chest", 2.0),), cost_weight=0.5)
+    task = TaskSpec(name="cost", size=8, inventory=(("wooden-chest", 3),), placement_steps=3, reward=reward)
+    env = _own_env(task, FixedLevel(task, lambda i: [Placement("wooden-chest", 1, 1, agent=True)] if i == 0 else []))
+    k = env.spec.type_index("wooden-chest")
+    env._begin_episode(env._validate(env._generate()), [np.zeros(0)], [np.zeros(0)])
+    assert env._ep_spent.tolist() == [0.0, 0.0] and env._own[0, 1, 1] and not env._own[1].any()  # the prefix chest is owned, not charged
+    assert env._inv[:, k].tolist() == [2, 3]
+
+    def record(arena, status, x, y):
+        rec = np.zeros(2, _me._ARECORD)
+        rec["s"], rec["t"] = 255, k
+        rec["s"][arena], rec["x"][arena], rec["y"][arena] = status, x, y
+        env._apply_records(rec)
+    record(0, 3, 1, 1)  # the policy removes the pre-placed chest: no refund, so no negative cost
+    assert env._ep_spent.tolist() == [0.0, 0.0]
+    record(0, 0, 3, 3)
+    record(1, 0, 3, 3)
+    assert env._ep_spent.tolist() == [2.0, 2.0] and (reward.cost_weight * env._ep_spent).tolist() == [1.0, 1.0]
+    record(0, 3, 3, 3)  # its own chest comes back out: refunded
+    assert env._ep_spent.tolist() == [0.0, 2.0]
+    plain = RewardSpec("stored", "iron-plate", 1.0, cost=(("wooden-chest", 2.0),))  # cost_weight 0 (the default): the term is always 0
+    assert plain.cost_weight * env._ep_spent.max() == 0.0
+
+
+def test_fuel_is_sized_for_burners_listed_only_in_layout_entities(offline):
+    def fuel(**kw):
+        task = TaskSpec(name="fuel", size=8, inventory=(("wooden-chest", 1),), final_ticks=36000, **kw)
+        return _own_env(task).fuel_count
+    base = fuel()
+    assert base == 5  # the floor: nothing in the arena burns
+    assert fuel(layout_entities=("stone-furnace",)) == fuel(fuel_entities=("stone-furnace",)) > base
+
+
+def test_planes_lua_checks_valid_before_it_reads_a_property_of_an_entity():
+    """Reading ``e.type`` of an invalid entity raises in the game: ``e.valid`` must come first in every test of it (review: Enc:power)."""
+    text = (REPO / "mod" / "factorio_rl_micro" / "scripts" / "planes.lua").read_text(encoding="utf-8")
+    bad = [ln for ln in text.splitlines() if re.search(r"\be\.type\b.*\band\s+e\.valid\b", ln)]
+    assert not bad, bad
+    assert "e.valid and e.type == SOURCE" in text and "e.valid and e.type == POLE" in text

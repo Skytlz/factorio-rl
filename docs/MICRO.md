@@ -243,7 +243,8 @@ touching ore existed there, so one chain is the true optimum.
 
 ## 8. Tests
 
-`.venv/bin/python -m pytest tests/test_micro.py -q` (22 tests, about 20 s, servers 40-47;
+`.venv/bin/python -m pytest tests/test_micro.py -q` (22 tests, about 20 s, servers 40-49: the game tests of `test_micro.py` and
+`test_micro_levels.py` stay clear of 30-33, the default of `micro_train`, `micro_eval` and `micro_bench` with 4 instances;
 7 of them need no server):
 
 * the oracle reaches exactly the expected plates on all three levels (14; 28, or 14 on the
@@ -414,8 +415,10 @@ class Placement:                 # one entity of an episode's starting layout
                                  # topped up with items[0] on both lanes every tick (measurement rig);
                                  # "drain": a belt end whose items are removed and counted every tick (rig);
                                  # "source": an electric-energy-interface, the free power (`watts` in params)
-    agent: bool = False          # True: placed as if by the agent (uses inventory, removable, charged by the
-                                 # cost term): the reverse-curriculum prefix.  False: fixed scenery
+    agent: bool = False          # True: placed as if by the agent (uses inventory, removable, owned): the reverse-curriculum
+                                 # prefix, not charged by the cost term.  Its entity must be in the vocabulary (_validate
+                                 # refuses it otherwise: the game records every agent entity, Python names only vocabulary
+                                 # types).  False: fixed scenery
     params: tuple[tuple[str, float], ...] = ()
 
 @dataclass(frozen=True)
@@ -444,6 +447,7 @@ class TaskSpec:
     free_fuel: bool = True                  # the environment fuels burner entities (until level 6)
     remove: bool = True                     # the remove channel exists
     fuel_entities: tuple[str, ...] = ()     # burner entities outside the vocabulary (placed by the layout) that need fuel sized
+                                            # (a burner machine only in layout_entities is sized too; a burner inserter counts as 0 W)
     fuel_count: int = 0                     # at least this much fuel in every burner entity (long windows, burner inserters)
     layout_entities: tuple[str, ...] = ()   # scenery and rig entities the layout places outside the vocabulary; with the
                                             # vocabulary and fuel_entities they set the arena gap (12.2)
@@ -598,7 +602,7 @@ Planes in this order; `spec.plane(name) -> index` (for example `spec.plane("occ:
 | `occ:<entity>` per vocabulary entity | tile covered by an entity of that type | placement, remove |
 | `dir:0..3` | tile covered by a directional entity facing N / E / S / W | placement, remove |
 | `drop`, `pick` | the game's drop / pickup position of a placed drill or inserter lies here | placement, remove |
-| `fixed` | tile covered by scenery or a non-removable layout entity | reset |
+| `fixed` | tile covered by scenery or a non-removable layout entity (never by an `agent=True` one); a scenery entity of a vocabulary type is in its `occ:` plane too, so an agent-built entity is `occ` and not `fixed` | reset |
 | `blocked` | water tile | reset |
 | `open_belt` | a belt, underground or splitter whose output has no belt to go to (`belt_neighbours.outputs` empty) | placement, remove (the neighbours too), every run |
 | `open_pipe` | a pipe with fewer than two neighbours, or a pipe-to-ground connection with no neighbour (`get_fluid_box_pipe_connections`) | same |
@@ -620,7 +624,10 @@ their place) the reward window of `final_ticks` follows.  **Only the window coun
 the mod snapshots its counters when the window starts, so mid-episode runs change what the policy sees
 and nothing else.  The reward is paid on the last step:
 
-`reward = scale * value / ideal - cost_weight * sum(cost[entity] for entities placed and kept)`
+`reward = scale * value / ideal - cost_weight * sum(cost[entity] for entities the policy placed and kept)`
+
+(the reverse-curriculum prefix, `agent=True` entities of the layout, is not charged, and removing one of them refunds nothing;
+at the default `cost_weight=0` the term is 0 either way)
 
 with `value` = items of `item` that arrived in all chests during the window (`stored`), products
 finished by furnaces (`smelted`) or by assemblers (`produced`), or items per minute that arrived in the
@@ -658,7 +665,9 @@ Ops: `arena_setup`, `arena_reset`, `arena_step`, `arena_sense`, `arena_mark`, `a
 
 `mod/factorio_rl_micro/scripts/planes.lua` is the master; `mod/factorio_rl_bridge/scripts/planes.lua` is
 a byte-identical copy written by `scripts/sync_planes.py` (`--check` exits 1 when they differ;
-`tests/test_micro.py` has the hash test).  It does not depend on the arena code:
+`tests/test_micro.py` has the hash test).  Nothing under `mod/factorio_rl_bridge` requires the copy yet: that is planned, the executor
+slice (E) will use it, so the sync only guards code that is not loaded for now.  Edit the master, then run the script.  It does not
+depend on the arena code:
 
 ```lua
 local planes = require("scripts.planes")
@@ -750,7 +759,8 @@ The document was not specific on the following points, and the most conservative
   scheduled runs still execute in place (fast-forward, so that the clock of all arenas stays equal) and the window follows.  Episodes
   therefore have different lengths: slices B and D must count episodes from the returned `info["episodes"]` (one dict per arena that finished,
   with its own `steps`), not from steps.
-- **Fuel.**  `TaskSpec.fuel_entities` and `fuel_count` size the free fuel of burner entities that are not in the vocabulary.  *Hand-written
+- **Fuel.**  `TaskSpec.fuel_entities` and `fuel_count` size the free fuel of burner entities that are not in the vocabulary (a burner
+  machine named only in `layout_entities` is counted too).  *Hand-written
   abstraction:* a burner inserter's burner power is forced to 0 in `entity_info` (the fuel count is sized by the machines, a burner
   inserter lives on a few coal for hours).  This is a training-rig abstraction under the owner's decision "free fuel until the fuel level is
   trained": it makes a burner inserter's fuel free, not its work.

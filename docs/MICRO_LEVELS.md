@@ -35,7 +35,9 @@ gate on `reward >= 0.9 * ideal` per episode.
 
 **Reward.**  The game's own outcome in the reward window, `RewardSpec(source, item, scale=1.0)`: plates stored in the agent's chests
 (`stored`: levels 3u, 4, 5), plates smelted by furnaces (`smelted`: level 6), items per minute that reached the sink chest (`flow`:
-levels 7, 8, 9).  `reward = scale * value / ideal`.  There is no shaping term: `cost_weight` is 0 and `cost` is empty.  Anything that is
+levels 7, 8, 9).  `reward = scale * value / ideal`.  There is no shaping term: `cost_weight` is 0 and `cost` is empty.  The ideal is in the unit of the reward source: `flow` levels (7, 8, 9) give
+items per MINUTE and their ideals do not depend on the window (`final_ticks`); `stored` and `smelted` levels (3u, 4, 5, 6) give items per
+WINDOW and their ideals scale with it.  Anything that is
 added later must be labelled "shaped" and be off by default (docs/LEARNED_LOGISTICS.md 4.2).  The `ideal` is stored per arena in
 `EpisodeBatch.ideal`; it is the same in every arena of a level, because the generators vary geometry and not speeds.
 
@@ -57,8 +59,8 @@ as the first three entries, 7 (the belt channels have the same indices in 7, 8 a
 
 **Scenery that is not in a vocabulary.**  Sources and obstacles are `iron-chest` (the agent's chests are `wooden-chest`, so the
 `occ:wooden-chest` plane shows only what the agent built); poles, the free source, inserters of the sink side and the boiler are listed in
-`TaskSpec.layout_entities` (the burner inserters of levels 8 and 9 in `fuel_entities`), which sets the arena gap (a small pole reaches 7.5 tiles: gap 9 for levels 4 to 7; 6 for levels 8 and 9 now that no pole stands there, set by the underground belt's reach; 3u as before).  Scenery shows in
-the `fixed` plane only, so **what the skill must connect to is marked by goal planes** (section 3 lists them per level).
+`TaskSpec.layout_entities` (the burner inserters of levels 8 and 9 in `fuel_entities`), which sets the arena gap (a small pole reaches 7.5 tiles: gap 9 for levels 4 to 7; 6 for levels 8 and 9 now that no pole stands there, set by the underground belt's reach; 3u as before).  Every scenery entity shows in
+the `fixed` plane (`a_register` writes it for every non-agent entity and never for an agent one); scenery whose type is in the vocabulary (the pole lattice of levels 4, 6 and 7, level 6's furnace) shows in its `occ:` plane as well (`Enc:static` writes `occ:` for any vocabulary type), scenery outside it (iron chests, the source, burner inserters, the boiler) in `fixed` alone.  An entity the agent built is exactly `occ` AND NOT `fixed`.  So **what the skill must connect to is marked by goal planes** (section 3 lists them per level).
 
 **The generators** build an arena *around* a solution, so every arena is solvable by construction: a canonical layout (source chest,
 chain, route) is drawn, rotated and mirrored at random (`_Xf`), shifted at random, and the scenery is added on free tiles.  The solution
@@ -174,7 +176,8 @@ side, rotation and mirror are random; ore patch as in level 5; the pole lattice,
 rejects an arena in which any drill position with ore in its mining area could drop onto the sink's pickup tile, its inserter or its chest
 (otherwise the drill itself would be the belt).  *Vocabulary* the three belt entities, then the drill; *inventory* 1 drill and 14 belts (a drill
 at the far side of the patch needs more belts than the generator's route); 16 steps; runs 300 after step 10 and 600 after step 16; window 3600.
-*Measure.*  Iron ore per minute that arrived in the sink chest (`flow` of `iron-ore`), ideal 3600 / 120 = 30 per minute: the drill's rate (mining
+*Measure.*  Iron ore per minute that arrived in the sink chest (`flow` of `iron-ore`), ideal `TICKS_PER_MINUTE / drill_ticks()` = 3600 / 120 = 30 per minute whatever the window (owner review: it was `final_ticks / drill_ticks()`, which
+equals the flow only at 3600 ticks; with `final_ticks=7200` the ideal was 60 and could never be reached, now it stays 30; `test_level_7_ideal_is_items_per_minute_whatever_the_window`): the drill's rate (mining
 time 1 s, mining speed 0.5 from the dump); the sink inserter takes 51.4 per minute, so the drill is the bottleneck.  *Builds on* 5 and 8.
 Power is the lattice (the agent places no pole here).
 *What the level really demands.*  The generator's route is only one legal layout: a player may put the drill anywhere legal (ore within the
@@ -219,6 +222,12 @@ One pair is enough in 999 of 1000 arenas.  The generator's route is a shortest r
 crosses at a random row `ye`, so it may bend away and back; mean 13.7 pieces against 11.1 for the cheapest route (re-measured after the rig ruling); a search that treats a
 hop as two pieces and lets hops over land save belts finds 8.7 on average).  `level.shortest_runs(batch, hop_cost=8)` returns the cheapest
 route's pieces.  The scenery walls are placed without looking at the route; if a wall stands on it, the solution is the cheapest route round it with the hop.
+*No loop at the end of a detour* (owner review): the last belt of a searched route keeps the heading it arrived with, which can face a tile of the
+route itself (the exit of the hop, say), so that items circulate.  `shortest_route` now gives the last belt the first heading that faces no tile of the route
+(its own first, then north, east, south, west; inside the arena first).  Before B2 this occurred in 1 of 1200 arenas (seed 103, arena 163); the generation of
+B2 produced none in 151 200 arenas scanned (150 seeds of 1000, and 1200 of seed 103), so the fix changes no arena of the current generator (levels 3u to 9 hash identically before and after for seeds 0 and 7,
+300 arenas each).  `tests/test_micro_levels.py` scans 5 200 arenas with a structural flow check that is independent of the generator and tests a constructed
+case that looped before the fix.
 ## 4. What slice C (oracles and baselines) must know
 
 * **Read the observation, not `level.solutions`.**  The solutions are the generator's ground truth for tests and the curriculum.
@@ -226,7 +235,7 @@ route's pieces.  The scenery walls are placed without looking at the route; if a
   `spec.pickup_tile` / `spec.drop_tile` give both tiles.  A drill's direction is the side it drops on.  A belt's direction is where it moves
   items.  The last belt of a finished run reads *open* in `open_belt` (no belt after it): it is the belt that ends at the sink inserter.
   An underground pair is two placements, `variant="input"` and `"output"`, same direction; the exit pushes straight on.
-* **Goal planes** (what the skill connects to; scenery shows only in `fixed`, with the poles, obstacles and the power rig of levels 4 to 7, and the burner inserters of levels 8 and 9):
+* **Goal planes** (what the skill connects to; scenery shows in `fixed`, and also in `occ:` where its type is in the vocabulary, see section 1: the poles, obstacles and the power rig of levels 4 to 7, and the burner inserters of levels 8 and 9):
 
 | level | goal:0 | goal:1 | goal:2 |
 |---|---|---|---|
@@ -286,7 +295,7 @@ Each is the most conservative reading; change them here and in the constructor a
    periods, so a perfect layout stores 18 or 19 plates (checked in the game); the reference's mean is within 5 % of the ideal for that reason.
 8. **Level 6** takes the plates-smelted measure only (3.4) and a 6000-tick window; its pre-load is one coal and one stack of ore.
 9. **Level 7's inventory** has 14 belts and 16 steps; level 9's route is at most 30 pieces long.
-10. **The cost term is off** (`cost_weight=0`): no raw-material weights are defined here; the ladder's "minus a cost term" can be switched on by
+10. **The cost term is off** (`cost_weight=0`; when switched on it charges only entities the policy placed, never the reverse-curriculum prefix): no raw-material weights are defined here; the ladder's "minus a cost term" can be switched on by
     passing `RewardSpec` weights from `GameData` in a later change.
 11. **The reverse curriculum** puts the solution entities in production order (source side first); `k` counts entities, poles included.
 12. **Success is `floor(ideal) - 1`** (section 2): quantised values make "reward >= 0.9 x ideal" per episode fragile (level 4's perfect layout reads 0.960, so 0.9 passes, but
@@ -294,7 +303,7 @@ Each is the most conservative reading; change them here and in the constructor a
 13. **Hint in the scenery.**  The Opus review found that scenery (power rigs, level 9 walls, obstacles) was never placed on the generator's route, so
     the route could be partly read from where scenery is not.  Levels 8 and 9 were fixed: the scenery is placed first, without looking at the sampled route, and when it
     stands on it the solution is a search result (shortest route round it).  After the rig ruling of item 18 level 8 has no scenery at all and level 9 only its walls, so the point is smaller.
-    Levels 4, 5, 6 and 7 are **not** fixed: their solution is a chain of fixed shape (a few tiles) and `_build_powered` draws the scenery (0 to 4 obstacles, ponds) on tiles
+    Levels 4, 6 and 7 are **not** fixed (level 5 draws no scenery: its obstacles are off): their solution is a chain of fixed shape (a few tiles) and `_build_powered` draws the scenery (0 to 4 obstacles, ponds) on tiles
     outside the placed chain; making it independent needs a solvability search per chain, which is left for a later change.  The hint at those levels is small: the chain's
     tiles are free, and nothing else is.
 14. **The reverse curriculum is the generator's own solution** (project manager's ruling): accepted as the curriculum source instead of waiting for

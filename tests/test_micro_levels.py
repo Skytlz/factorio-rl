@@ -1,5 +1,5 @@
 """The curriculum levels (factorio_rl/envs/micro_levels.py): generators (pure tests) and the game outcome of hand-written reference
-solutions placed through the arena engine's own actions (``factorio`` tests; instance ids 30 - 39).
+solutions placed through the arena engine's own actions (``factorio`` tests; instance ids 40 - 49, clear of the 30 - 33 that the micro scripts take by default).
 
 The reference solutions below are minimal and read only the observation (``obs`` planes and ``ArenaSpec`` geometry); they are not the
 oracles of slice C.  ``level.solutions`` (the generator's own solution) is used only by the reverse-curriculum tests.
@@ -277,8 +277,8 @@ def test_level_8_bands_runs_and_ideal(no_game, name, lo, hi):
         wall = {t_ for p in lay for t_ in tiles_of(p)}
         sol = level.solutions[i]
         shortest = bfs_belts(S, wall - {P, T}, P, T)  # independent search
-        assert d + 1 <= shortest == len(sol) <= t.placement_steps  # the solution is a shortest run; scenery may force a detour
-        assert lo <= shortest - 1 <= hi  # the band names the demanded run (shortest belts - 1), detours included
+        assert d + 1 <= shortest == len(sol) <= t.placement_steps  # the solution is a shortest run (no scenery here: the Manhattan distance)
+        assert lo <= shortest - 1 <= hi  # the band names the demanded run (shortest belts - 1)
         assert (sol[0].x, sol[0].y) == P and (sol[-1].x, sol[-1].y) == T
         detours += shortest > d + 1
         assert_route_connects(sol)
@@ -538,7 +538,7 @@ def prefix_check(env, ks=(0, 1, 2)):
 
 @factorio
 def test_level_3u_reference_reproduces_the_old_oracle_and_the_traps_score_zero():
-    with make_env("level-3u", 30, 32) as env:
+    with make_env("level-3u", 40, 32) as env:
         eps, r, plans, _ = reference(env, ref_level3u)
         assert values(eps) == [14.0] * 32 and all(e["invalid"] == 0 for e in eps)  # expected_plates(3600, via_inserter=True): the old oracle's 14
         assert np.allclose(r.numpy(), 0.1 * 14)  # the old reward 0.1 * plates, no shaping term
@@ -547,13 +547,13 @@ def test_level_3u_reference_reproduces_the_old_oracle_and_the_traps_score_zero()
         assert values(eps) == [0.0] * 32 and np.allclose(r.numpy(), 0)
         eps, r, _, _ = reference(env, ref_level3u, edit=lambda s, p: p[:2])  # drill and furnace, plates stay in the furnace
         assert values(eps) == [0.0] * 32
-    with make_env("level-3u", 31, 32, k=2, full_fraction=0.0, compute_solutions=True) as env:
+    with make_env("level-3u", 41, 32, k=2, full_fraction=0.0, compute_solutions=True) as env:
         assert set(prefix_check(env, (0, 1, 2, 3))) == {14.0}
 
 
 @factorio
 def test_level_4_reference_outcome_and_traps():
-    with make_env("level-4", 32, 32) as env:
+    with make_env("level-4", 42, 32) as env:
         eps, r, plans, _ = reference(env, ref_level4)
         v = values(eps)
         assert set(v) <= {18.0, 19.0}, v  # a furnace that never waits makes one plate per 192 ticks: 3600 / 192 = 18.75, so 18 or 19 in a window
@@ -569,7 +569,7 @@ def test_level_4_reference_outcome_and_traps():
 
 @factorio
 def test_level_5_reference_outcome_and_traps():
-    with make_env("level-5", 33, 24) as env:
+    with make_env("level-5", 43, 24) as env:
         eps, r, plans, _ = reference(env, ref_level5)
         v = values(eps)
         assert set(v) <= {18.0, 19.0}, v
@@ -586,7 +586,7 @@ def test_level_5_reference_outcome_and_traps():
 
 @factorio
 def test_level_6_reference_outcome_and_what_the_measure_cannot_see():
-    with make_env("level-6", 34, 24) as env:
+    with make_env("level-6", 44, 24) as env:
         eps, r, plans, info = reference(env, ref_level6)
         v = values(eps)
         assert set(v) <= {31.0, 32.0}, v  # 6000 / 192 = 31.25
@@ -603,7 +603,7 @@ def test_level_6_reference_outcome_and_what_the_measure_cannot_see():
 
 
 @factorio
-@pytest.mark.parametrize("name,iid", [("level-8a", 35), ("level-8b", 36)])
+@pytest.mark.parametrize("name,iid", [("level-8a", 45), ("level-8b", 46)])
 def test_level_8_reference_flow_and_traps(name, iid):
     with make_env(name, iid, 24) as env:
         eps, r, plans, _ = reference(env, ref_level8)
@@ -723,7 +723,7 @@ def test_level_9_barrier_hop_and_solvability(no_game):
 
 @factorio
 def test_level_9_reference_hops_the_barrier():
-    with make_env("level-9", 37, 24) as env:
+    with make_env("level-9", 47, 24) as env:
         eps, r, plans, _ = reference(env, ref_level9)
         v = values(eps)
         assert set(v) <= {47.0, 48.0}, v
@@ -807,7 +807,7 @@ def test_level_7_geometry_and_the_drill_cannot_drop_on_the_sink(no_game):
 
 @factorio
 def test_level_7_reference_ore_flow_and_traps():
-    with make_env("level-7", 38, 24) as env:
+    with make_env("level-7", 48, 24) as env:
         eps, r, plans, _ = reference(env, ref_level7)
         v = values(eps)
         assert set(v) <= {29.0, 30.0, 31.0}, v  # one ore per 120 ticks: 30 per minute
@@ -897,7 +897,7 @@ def test_level_9_hop_cannot_be_avoided_and_shortest_run_is_at_most_the_generator
 def test_a_k1_prefix_with_a_do_nothing_policy_scores_zero_at_every_level():
     """The last solution entity is always one the measure depends on, so a policy that places nothing gets no credit from the prefix."""
     for name in COMPLETE:
-        with make_env(name, 39, 16, k=1, full_fraction=0.0) as env:
+        with make_env(name, 49, 16, k=1, full_fraction=0.0) as env:
             eps = do_nothing(env)
             assert env.level.assisted and values(eps) == [0.0] * 16, (name, values(eps))
 
@@ -969,3 +969,83 @@ def test_the_documented_recipe_after_training_with_k_works(no_game):
     with pytest.raises(RuntimeError, match="exceed"):
         lv.success_rate(vals + [17.0])  # one episode more than were generated unassisted
 
+
+# ============================================================================================ owner review fixes (slice R2)
+def route_has_loop(sol):
+    """Structural check, independent of the generator: follow what each belt of a solution feeds (the tile it faces; an underground
+    entrance feeds its exit, the next output in line) and report a cycle, where items would circulate."""
+    at = {(p.x, p.y): p for p in sol}
+    nxt = {}
+    for p in sol:
+        dx, dy = ML.DIRV[p.direction]
+        if p.entity == "underground-belt" and p.variant == "input":
+            for k in range(1, 7):
+                q = at.get((p.x + k * dx, p.y + k * dy))
+                if q and q.entity == "underground-belt" and q.variant == "output" and q.direction == p.direction:
+                    nxt[(p.x, p.y)] = (q.x, q.y)
+                    break
+        elif (p.x + dx, p.y + dy) in at:
+            nxt[(p.x, p.y)] = (p.x + dx, p.y + dy)
+    for start in nxt:
+        seen, c = set(), start
+        while c in nxt:
+            if c in seen:
+                return True
+            seen.add(c)
+            c = nxt[c]
+    return False
+
+
+def test_the_loop_check_sees_a_loop_and_passes_a_chain():
+    B = lambda x, y, d: Placement("transport-belt", x, y, d)  # noqa: E731
+    assert route_has_loop([B(0, 0, 1), B(1, 0, 2), B(1, 1, 3), B(0, 1, 0)])  # a square of four belts
+    assert not route_has_loop([B(0, 0, 1), B(1, 0, 2), B(1, 1, 3)])
+    ug = [Placement("underground-belt", 2, 0, 1, "input"), Placement("underground-belt", 5, 0, 1, "output")]
+    assert not route_has_loop([B(1, 0, 1)] + ug + [B(6, 0, 2), B(6, 1, 2)])
+    assert route_has_loop([B(1, 0, 1)] + ug + [B(6, 0, 2), B(6, 1, 3), B(5, 1, 0)])  # the last belt feeds the exit it came from
+
+
+def test_shortest_route_last_belt_never_faces_the_route(no_game):
+    # found by search on the unfixed code: the detour arrives at T = (1, 3) heading west, into the hop's exit at (0, 3)
+    wall = {(0, 4), (0, 5), (1, 1), (1, 2), (1, 6), (1, 7), (2, 1), (2, 7), (3, 1), (4, 6), (4, 7), (6, 1), (6, 7), (7, 6), (7, 7)}
+    plan = ML.shortest_route(8, wall, (0, 7), (1, 3), hop_max=2)
+    assert plan is not None and len(plan) == 16 and plan[2][:2] == ("underground-belt", 0)
+    assert not route_has_loop([Placement(*e) for e in plan])
+    tiles = {(e[1], e[2]) for e in plan}
+    e = plan[-1]
+    assert (e[1], e[2]) == (1, 3) and (e[1] + ML.DIRV[e[3]][0], e[2] + ML.DIRV[e[3]][1]) not in tiles
+    assert plan[:-1] == [("transport-belt", 0, 7, 0), ("underground-belt", 0, 6, 0, "input"), ("underground-belt", 0, 3, 0, "output")] + plan[3:-1]
+
+
+def test_level_9_reference_solutions_contain_no_belt_loop(no_game):
+    """5 000 arenas over 5 seeds (the review's loop was seed 103, arena 163 of 1 200, found in the generation before B2)."""
+    level = make_level("level-9")
+    checked = 0
+    for seed in (103, 0, 1, 2, 3):
+        level.generate(np.random.default_rng(seed), 1000 if seed != 103 else 1200)
+        loops = [i for i, s in enumerate(level.solutions) if route_has_loop(s)]
+        assert not loops, (seed, loops)
+        checked += len(level.solutions)
+    assert checked == 5200
+
+
+def test_level_7_ideal_is_items_per_minute_whatever_the_window(no_game):
+    per_minute = ML.TICKS_PER_MINUTE / ML.drill_ticks()
+    short, long = make_level("level-7"), make_level("level-7", final_ticks=7200)
+    assert short.ideal == long.ideal == per_minute and short.success_floor == long.success_floor == int(per_minute) - 1
+    for lv in (short, long):  # the best the drill can do: one ore per drill_ticks; the reward's flow is sink * (3600 / final_ticks)
+        sink = lv.task.final_ticks / ML.drill_ticks()
+        flow = sink * ML.TICKS_PER_MINUTE / lv.task.final_ticks
+        assert lv.task.reward.source == "flow" and flow >= lv.success_floor and flow == pytest.approx(lv.ideal)
+    b = long.generate(np.random.default_rng(0), 4)
+    assert (b.ideal == per_minute).all()
+
+
+def test_every_ideal_is_in_the_unit_of_its_reward(no_game):
+    """'flow' rewards are items per minute (the ideal ignores the window); 'stored' and 'smelted' are items per window (it scales)."""
+    for name in ("level-7", "level-8a", "level-8b", "level-9"):
+        a, b = make_level(name), make_level(name, final_ticks=7200)
+        assert a.task.reward.source == "flow" and a.ideal == b.ideal, name
+    for name in ("level-4", "level-5"):
+        a, b = make_level(name), make_level(name, final_ticks=7200)
+        assert a.task.reward.source == "stored" and b.ideal == pytest.approx(2 * a.ideal), name
