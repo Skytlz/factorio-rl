@@ -63,12 +63,19 @@ from factorio_rl.trace import (ABSTRACTIONS, COUNTERS_FORMAT, FLOW_SCOPES, JOBS_
                                describe_variant, load_counters, load_jobs, sidecar_path, snapshot, spec_for_fingerprint,
                                spec_variants)
 
-# docs/MACRO_SPEC.md section 10 pins them: the four default fingerprints and the four of "inserters"
+# docs/MACRO_SPEC.md section 10 pins them: the four default fingerprints and the four of "inserters" (all mask-only flags off)
 KNOWN = {
     ("default", False, False): "55897a13be6c", ("default", False, True): "bd71220efd8c",
     ("default", True, False): "b6eec2a0d3cf", ("default", True, True): "e87ffc8938e4",
     ("inserters", False, False): "cf2b31eaa26b", ("inserters", False, True): "9b1b2196068d",
     ("inserters", True, False): "5603e85e514b", ("inserters", True, True): "41ddec34a675",
+}
+
+# (force_research, force_launch, craft_cap) of the default MDP: the fingerprints of the owner's branch fix-training-collapse
+MASK_ONLY_KNOWN = {
+    (False, False, True): "9f4029cb7d56", (False, True, False): "c210ba397381", (False, True, True): "8275e14aa3d5",
+    (True, False, False): "73a7c7d7fb64", (True, False, True): "184659751ae0", (True, True, False): "ef959eda916d",
+    (True, True, True): "1e22caa82d31",
 }
 
 
@@ -98,7 +105,15 @@ def _short_trace(tmp_path, spec, hours=0.5, name="t.jsonl"):
 
 def test_every_variant_has_its_fingerprint_and_is_found_by_it():
     variants = spec_variants()
-    assert len(variants) == 8 and set(variants) == set(KNOWN.values())
+    # 8 (logistics x defence x research_switch) times the 8 combinations of the three mask-only flags of docs/MACRO_SPEC.md section 11
+    assert len(variants) == 64 and set(KNOWN.values()) <= set(variants)
+    # the owner's branch computes these (default MDP, no defence, no research switch) for force_research / force_launch / craft_cap;
+    # compared on a git archive of his commit when the branches were merged
+    for (fr, fl, cc), fp in MASK_ONLY_KNOWN.items():
+        sp = spec_for_fingerprint(fp)
+        assert (sp.force_research, sp.force_launch, sp.craft_cap) == (fr, fl, cc) and sp.fingerprint == fp
+        assert sp.logistics is None and not sp.defence and not sp.research_switch
+    assert describe_variant(spec_for_fingerprint("ef959eda916d")) == "force-research+force-launch"
     for (stage, defence, switch), fp in KNOWN.items():
         sp = spec_for_fingerprint(fp)
         assert sp.fingerprint == fp and sp.defence == defence and sp.research_switch == switch
@@ -116,6 +131,17 @@ def test_an_unknown_fingerprint_is_refused_not_decoded_under_another_vocabulary(
     assert _audit_main(path) == 2
     err = capsys.readouterr().err
     assert "REFUSED" in err and "55897a13be6c" in err and "41ddec34a675" in err  # it names what it does know
+
+
+def test_a_header_without_a_spec_fingerprint_is_refused_with_exit_2_not_a_crash(tmp_path, capsys):
+    tr, path = _short_trace(tmp_path, MacroSpec(), hours=0.1)
+    lines = path.read_text().splitlines()
+    head = json.loads(lines[0])
+    assert "spec_fingerprint" in head
+    del head["spec_fingerprint"]
+    path.write_text("\n".join([json.dumps(head), *lines[1:]]) + "\n")
+    assert _audit_main(path) == 2
+    assert "REFUSED" in capsys.readouterr().err
 
 
 def test_audit_picks_the_spec_by_fingerprint_among_all_variants(tmp_path, capsys):
@@ -593,7 +619,7 @@ def test_the_variant_axes_are_one_table_that_drives_the_variants_and_their_names
     assert describe_variant(spec_variants()["41ddec34a675"]) == "logistics-inserters+defence+research-switch"
     monkeypatch.setattr(T, "VARIANT_AXES", tuple(a for a in T.VARIANT_AXES if a.flag != "research_switch"))
     fewer = T.spec_variants(copy.copy(spec_variants()["55897a13be6c"].gd))
-    assert len(fewer) == 4 and not any(sp.research_switch for sp in fewer.values())  # the table, and nothing else, decides
+    assert len(fewer) == 32 and not any(sp.research_switch for sp in fewer.values())  # the table, and nothing else, decides
 
 
 # ---------------------------------------------------------------------------------------------- slice P of wave 2 (docs/SCRIPTED_EXECUTOR.md section 8)
@@ -688,7 +714,7 @@ STEP_MIN = {  # docs/SCRIPTED_EXECUTOR.md section 7.2 as implemented: without de
 def test_the_minimum_virtual_scope_follows_the_executor_step():
     v = spec_variants()
     ins = [s for s in v.values() if s.logistics == "inserters"]
-    assert len(ins) == 4
+    assert len(ins) == 32
     for sp in ins:
         for step, (base, extra) in STEP_MIN.items():
             got = min_virtual_scope(sp, step)

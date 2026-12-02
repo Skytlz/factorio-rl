@@ -46,6 +46,11 @@ VARIANT_AXES: tuple[VariantAxis, ...] = (
     VariantAxis("logistics", (None, *LOGISTICS_SELECTABLE), lambda v: f"logistics-{v}" if v else None),
     VariantAxis("defence", (False, True), lambda v: "defence" if v else None),
     VariantAxis("research_switch", (False, True), lambda v: "research-switch" if v else None),
+    # the three mask-only flags (docs/MACRO_SPEC.md section 11; all booleans, so two values each): the recipe of docs/PPO.md section 12
+    # is force_research + force_launch, craft_cap is the variant of its ablations
+    VariantAxis("force_research", (False, True), lambda v: "force-research" if v else None),
+    VariantAxis("force_launch", (False, True), lambda v: "force-launch" if v else None),
+    VariantAxis("craft_cap", (False, True), lambda v: "craft-cap" if v else None),
 )
 
 _VARIANTS: dict[int | None, tuple[Any, dict[str, MacroSpec]]] = {}  # id(game data) (None: the default data) -> (that data, its variants)
@@ -53,7 +58,7 @@ _VARIANTS: dict[int | None, tuple[Any, dict[str, MacroSpec]]] = {}  # id(game da
 
 def spec_variants(gd=None) -> dict[str, MacroSpec]:
     """Every MacroSpec a trace can have been recorded with, by fingerprint: the product of ``VARIANT_AXES`` (the default MDP, each
-    selectable ``logistics`` stage, with and without ``defence`` and ``research_switch``).  Built once per game data object (the
+    selectable ``logistics`` stage, with and without ``defence``, ``research_switch`` and each of the mask-only flags: 64 variants).  Built once per game data object (the
     default data when ``gd`` is None): a different ``gd`` gets its own variants, not the ones of the first call."""
     key = None if gd is None else id(gd)
     if key not in _VARIANTS:
@@ -168,7 +173,7 @@ class Trace:
         with open(path) as f:
             head = json.loads(f.readline())
             steps = [json.loads(line) for line in f if line.strip()]
-        return cls(head["spec_fingerprint"], head["backend"], head.get("meta", {}), head.get("start", {}), steps, head.get("episode"))
+        return cls(head.get("spec_fingerprint") or "", head["backend"], head.get("meta", {}), head.get("start", {}), steps, head.get("episode"))
 
     # ------------------------------------------------------------------ summaries
     @property

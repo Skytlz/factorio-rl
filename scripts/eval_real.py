@@ -43,6 +43,11 @@ def main() -> int:
     ap.add_argument("--logistics", choices=LOGISTICS_SELECTABLE, default=None,
                     help="the logistics MDP (policies trained with --logistics); the abstraction header of the result is "
                          "still 'virtual logistics' until the executor of slice E reports real movement")
+    ap.add_argument("--force-research", action="store_true",
+                    help="the MDP in which idle laboratories must start a research that can run (policies trained with "
+                         "--force-research)")
+    ap.add_argument("--craft-cap", action="store_true", help="MacroSpec(craft_cap=True) (policies trained with --craft-cap)")
+    ap.add_argument("--force-launch", action="store_true", help="MacroSpec(force_launch=True) (policies trained with --force-launch)")
     ap.add_argument("--no-render", action="store_true")
     a = ap.parse_args()
     if a.research_switch and a.policy == "scripted":  # play.py refuses it (see there); say so before a game is started
@@ -50,7 +55,7 @@ def main() -> int:
                  "running research at almost every decision.  Its baseline is the evaluation without --research-switch.")
 
     seeds = a.seeds if a.seeds else [a.first_seed + 2 * i for i in range(a.n)]  # seeds 2n and 2n+1 are the same map
-    py = str(ROOT / ".venv" / "bin" / "python")
+    py = sys.executable  # the interpreter that runs this script (not a hardcoded .venv/bin/python, which does not exist on Windows)
     pending = list(seeds)
     running: dict[int, tuple[subprocess.Popen, int, float]] = {}
     free = list(range(a.instance_base, a.instance_base + a.parallel))
@@ -72,6 +77,12 @@ def main() -> int:
                 cmd.append("--research-switch")
             if a.logistics:
                 cmd.extend(["--logistics", a.logistics])
+            if a.force_research:
+                cmd.append("--force-research")
+            if a.craft_cap:
+                cmd.append("--craft-cap")
+            if a.force_launch:
+                cmd.append("--force-launch")
             log = open(ROOT / "runs" / "play" / f"{name}.log", "w")
             running[seed] = (subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT), inst, time.time())
         time.sleep(1.0)
@@ -103,7 +114,9 @@ def main() -> int:
             "magazines": last_full["produced"].get("firearm-magazine", 0.0) + last_full["produced"].get("piercing-rounds-magazine", 0.0),
         })
     out = ROOT / "runs" / f"eval_real_{a.tag}.json"
-    out.write_text(json.dumps({"policy": a.policy, "enemies": a.enemies, "max_hours": a.max_hours, "max_steps": a.max_steps, "episodes": rows}, indent=1))
+    out.write_text(json.dumps({"policy": a.policy, "enemies": a.enemies, "max_hours": a.max_hours, "max_steps": a.max_steps,
+                                **{k: getattr(a, k) for k in ("defence", "research_switch", "logistics", "force_research", "craft_cap", "force_launch")},
+                                "episodes": rows}, indent=1))
 
     print(f"\n{a.policy} on {len(seeds)} real maps  ({time.time() - t0:.0f}s wall, {a.parallel} servers in parallel)")
     war = "  evol  kills  lost turrets" if a.enemies else ""

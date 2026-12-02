@@ -16,7 +16,7 @@ import torch
 from ..spec import MacroCodec, RawObs, ShapingState, TICKS_PER_SECOND
 
 
-COST_TERMS = ("time", "decision", "lost")  # reward terms that are never positive
+COST_TERMS = ("time", "decision", "lost", "action")  # reward terms that are never positive
 
 
 class MacroBackend(Protocol):
@@ -45,6 +45,11 @@ class EnvConfig:
     # Stuck episodes are cut short so that experience concentrates on the agent's frontier
     # instead of hours of idling; None disables it (always disabled for evaluation).
     stall_seconds: float | None = None
+    # The game-time limit as a real end of the episode (terminated, value 0 after it) instead of a truncation
+    # that is bootstrapped from the critic.  The elapsed time is part of the observation, so the end can be
+    # foreseen; a bootstrapped cut at a limit that slower play reaches more often lets the critic's value of
+    # states never followed further stand in for the late game (docs/PPO.md 12).
+    time_limit_terminal: bool = False
     obs_time_scale: float = 36000.0  # normalisation of the elapsed-time feature
     # Append the action mask to the observation.  Several preconditions (e.g. whether a hand
     # craft is feasible through intermediates) are expensive to infer from raw quantities;
@@ -123,6 +128,10 @@ class MacroVecEnv:
         self.backend.step(actions)
         raw = self.backend.raw()
         reward, state, terms = self.codec.step_state(self._state, raw)
+        cost = self.codec.action_cost(actions)
+        if cost is not None:
+            reward = reward + cost
+            terms["action"] = cost
         self.ep_return += reward
         self.ep_len += 1
         # progress = any reward that is paid for getting somewhere; the costs (time, decisions, machines
@@ -130,7 +139,11 @@ class MacroVecEnv:
         progress = sum(v for k, v in terms.items() if k not in COST_TERMS) > 1e-6
         self.last_progress_t = torch.where(progress, raw.t, self.last_progress_t)
         terminated = raw.launched.clone()
-        truncated = (raw.t >= self.cfg.max_game_seconds) | (self.ep_len >= self.cfg.max_steps)
+        timeout = raw.t >= self.cfg.max_game_seconds
+        if self.cfg.time_limit_terminal:
+            terminated |= timeout
+            timeout = torch.zeros_like(timeout)
+        truncated = timeout | (self.ep_len >= self.cfg.max_steps)
         stalled = torch.zeros_like(truncated)
         if self.cfg.stall_seconds is not None:
             stalled = (raw.t - self.last_progress_t) >= self.cfg.stall_seconds

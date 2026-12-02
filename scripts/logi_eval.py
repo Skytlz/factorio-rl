@@ -431,7 +431,8 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         scope, scope_src = list(VIRTUAL_SCOPE_ALL), "assumed: every class (no executor counters; docs/MACRO_SPEC.md section 10)"
     header = {
         "variant": describe_variant(spec), "fingerprint": spec.fingerprint, "logistics": spec.logistics, "defence": spec.defence,
-        "research_switch": spec.research_switch, "backend": tr.backend, "policy": tr.meta.get("policy"), "seed": tr.meta.get("seed"),
+        "research_switch": spec.research_switch,
+        "force_research": spec.force_research, "force_launch": spec.force_launch, "craft_cap": spec.craft_cap, "backend": tr.backend, "policy": tr.meta.get("policy"), "seed": tr.meta.get("seed"),
         "enemies": enemies, "enemies_source": enemies_src, "virtual_scope": scope, "virtual_scope_source": scope_src,
         "skill_checkpoint": settings.get("skill_checkpoint", "none"),
         "caps": {"hours": settings.get("max_hours") or tr.meta.get("max_hours"), "decisions": settings.get("max_steps")},
@@ -924,6 +925,9 @@ def play_cmd(a: argparse.Namespace, seed: int, enemies: bool, name: str, instanc
         cmd += ["--enemies", "--defence"]  # biters from the start, with the defence MDP and the scripted defender
     if a.logistics:
         cmd += ["--logistics", a.logistics]
+    for flag in ("force_research", "force_launch", "craft_cap"):  # the mask-only MDPs of docs/MACRO_SPEC.md section 11 (a policy trained with them)
+        if getattr(a, flag, False):  # a caller that built its own Namespace need not know them
+            cmd.append("--" + flag.replace("_", "-"))
     return cmd
 
 
@@ -992,6 +996,7 @@ def run_set(a: argparse.Namespace, missing: list[str] | None = None) -> list[Pat
                 missing.append(f"{name}: {why}")
             continue
         settings = {"tag": a.tag, "commit": git_commit(), "command": cmd, "enemies": enemies, "defence": enemies, "logistics": a.logistics,
+                    **{f: bool(getattr(a, f, False)) for f in ("force_research", "force_launch", "craft_cap")},
                     "policy": a.policy, "seed": seed, "max_hours": a.max_hours, "max_steps": a.max_steps, "instance": a.instance,
                     "wall_s": round(wall, 1), "exit": code, "tree_kill": killed, "skill_checkpoint": "none", "lock": keeper.info if keeper else {}}
         settings.update(executor_settings(a))  # the step and piece table of the run: what the header and the audit read back (default: nothing added)
@@ -1015,6 +1020,9 @@ def main() -> int:
     ap.add_argument("--max-hours", type=float, default=CAP_HOURS)
     ap.add_argument("--max-steps", type=int, default=DECISION_CAPS[0], help=f"decision cap: one of {DECISION_CAPS} (both are in use: DESIGN.md 7.2 and 9)")
     ap.add_argument("--logistics", choices=LOGISTICS_SELECTABLE, default=None, help="play the logistics variant of this stage (as play.py and eval_real.py)")
+    ap.add_argument("--force-research", action="store_true", help="play the MDP with force_research (a policy trained with the owner's recipe, docs/PPO.md section 12)")
+    ap.add_argument("--force-launch", action="store_true", help="play the MDP with force_launch (as play.py and eval_real.py)")
+    ap.add_argument("--craft-cap", action="store_true", help="play the MDP with craft_cap (as play.py and eval_real.py)")
     ap.add_argument("--executor-step", choices=EXECUTOR_STEPS, default=None,
                     help="label the games with the executor step they run at (docs/SCRIPTED_EXECUTOR.md section 7.2); the audit's minimum virtual_scope follows it")
     ap.add_argument("--piece", action="append", default=[], metavar="NAME=VALUE",

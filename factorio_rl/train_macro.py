@@ -69,6 +69,9 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--final-eval", action="store_true", help="evaluate once when training ends")
     g.add_argument("--no-tensorboard", action="store_true")
     g.add_argument("--threads", type=int, default=0, help="torch CPU threads (0 = leave the default)")
+    g.add_argument("--resume-warmup", type=_int, default=0, metavar="DECISIONS",
+                   help="after --resume, play this many decisions per env without learning, so that the envs are "
+                        "spread over the phases of a game before the first update (0 = off)")
     g = p.add_argument_group("environment")
     g.add_argument("--max-game-hours", type=float, default=S, help="truncate episodes after this much game time (EnvConfig default)")
     g.add_argument("--max-steps", type=_int, default=S, help="truncate episodes after this many decisions (EnvConfig default)")
@@ -83,6 +86,15 @@ def build_parser() -> argparse.ArgumentParser:
                         "stage and the measured features; the simulator does not model them yet (wave 1: all zero).  'none' "
                         "is the default MDP; it does NOT turn a resumed logistics run into a default one (the observation size and the "
                         "fingerprint differ, so that checkpoint is refused)")
+    g.add_argument("--force-research", action=argparse.BooleanOptionalAction, default=S,
+                   help="train the MDP in which idle laboratories must start a research when one can run (MacroSpec("
+                        "force_research=True): while no research runs and a technology has all its packs in stock, only "
+                        "RESEARCH actions are valid); stored in run.json and inherited on resume")
+    g.add_argument("--craft-cap", action=argparse.BooleanOptionalAction, default=S,
+                   help="MacroSpec(craft_cap=True): a hand craft is valid only while its product is below the stock cap "
+                        "at which machines stop producing it; stored in run.json and inherited on resume")
+    g.add_argument("--force-launch", action=argparse.BooleanOptionalAction, default=S,
+                   help="MacroSpec(force_launch=True): while a rocket is ready, LAUNCH is the only valid action")
     g.add_argument("--env-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="further EnvConfig fields, e.g. mask_in_obs=False")
     g.add_argument("--sim-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="fields of the simulator's config dataclass")
     g.add_argument("--reward-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="fields of RewardConfig, e.g. decision=0.002")
@@ -147,15 +159,47 @@ def build_env(settings: dict, num_envs: int, device: torch.device, seed: int, *,
         sim_cfg = _dataclass_from(cfg_cls, sim_kw, cfg_cls.__name__)
     logistics = settings.get("logistics")
     spec = MacroSpec(defence=bool(settings.get("defence", False)), research_switch=bool(settings.get("research_switch", False)),
-                     logistics=None if logistics in (None, "none") else logistics)
+                     logistics=None if logistics in (None, "none") else logistics,
+                     force_research=bool(settings.get("force_research", False)), craft_cap=bool(settings.get("craft_cap", False)),
+                     force_launch=bool(settings.get("force_launch", False)))
     reward_kw = dict(settings.get("reward_cfg") or {})
     if evaluation:
         reward_kw.pop("decision", None)  # evaluation returns stay comparable between runs: the documented reward
+        reward_kw.pop("action_cost", None)
     from .spec import RewardConfig
 
     codec = MacroCodec(spec, device, _dataclass_from(RewardConfig, reward_kw, "RewardConfig") if reward_kw else None)
     sim = factory_sim.FactorySim(spec, num_envs, device, sim_cfg, seed)
     return MacroVecEnv(sim, codec, env_cfg)
+
+
+MASK_ONLY_FLAGS = ("force_research", "craft_cap", "force_launch")  # MacroSpec flags that change nothing but the mask
+
+
+def _base_of_forced(env, ckpt_path: Path) -> bool:
+    """True if the checkpoint was trained on the env's MDP with fewer of the mask-only rules (force_research,
+    craft_cap, force_launch).  Those change nothing but the mask (same vocabularies, observation and actions), so
+    such a policy can be trained on with more of them; its new checkpoints carry the env's fingerprint."""
+    spec = getattr(env, "spec", None)
+    on = [f for f in MASK_ONLY_FLAGS if getattr(spec, f, False)] if spec is not None else []
+    if not on:
+        return False
+    import itertools
+
+    from .spec import MacroSpec
+
+    fp = torch.load(ckpt_path, map_location="cpu", weights_only=True).get("spec_fingerprint")
+    for keep in itertools.product((False, True), repeat=len(on)):
+        if all(keep):
+            continue  # that is the env's own spec
+        kw = {f: k for f, k in zip(on, keep)}
+        base = MacroSpec(spec.gd, defence=spec.defence, research_switch=spec.research_switch,
+                         logistics=spec.logistics, **kw)  # logistics changes the observation: never mask-only
+        if fp == base.fingerprint:
+            print(f"note: {ckpt_path} was trained without {', '.join(f for f in on if not kw[f])} (spec {fp}); training on "
+                  f"in {spec.fingerprint}", flush=True)
+            return True
+    return False
 
 
 def macro_action_groups(env) -> dict[str, tuple[int, int]] | None:
@@ -206,7 +250,8 @@ def main(argv: list[str] | None = None) -> dict:
     """Entry point; returns a summary dict (also usable from Python: ``main(["--backend", "toy-techtree", ...])``)."""
     given = vars(build_parser().parse_args(argv))
     ppo_fields = {f.name for f in dataclasses.fields(PPOConfig)}
-    run_keys = ("backend", "num_envs", "max_game_hours", "max_steps", "stall_minutes", "defence", "research_switch", "logistics")
+    run_keys = ("backend", "num_envs", "max_game_hours", "max_steps", "stall_minutes", "defence", "research_switch", "logistics",
+                "force_research", "craft_cap", "force_launch")
 
     ckpt_path, saved = None, {}
     if given["resume"]:
@@ -259,10 +304,14 @@ def main(argv: list[str] | None = None) -> dict:
     trainer = PPO(env, cfg, run_dir=run_dir, action_groups=macro_action_groups(env), stats_hook=macro_live_stats,
                   tensorboard=not given["no_tensorboard"])
     if ckpt_path is not None:
-        trainer.load(ckpt_path)
+        trainer.load(ckpt_path, strict_spec=not _base_of_forced(env, ckpt_path))
         print(f"resumed {ckpt_path} at step {trainer.global_step} (update {trainer.update_idx})", flush=True)
         if trainer.global_step >= cfg.total_steps:
             print(f"nothing to do: --total-steps {cfg.total_steps} is not beyond the checkpoint's {trainer.global_step} steps", flush=True)
+        elif given["resume_warmup"] > 0:
+            t0 = time.time()
+            n = trainer.warm_up(given["resume_warmup"])
+            print(f"warm-up: {n} rollouts of {cfg.rollout_len} decisions per env without learning ({time.time() - t0:.0f} s)", flush=True)
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "run.json").write_text(json.dumps(
         {"settings": settings, "ppo": dataclasses.asdict(cfg), "device": str(device), "argv": list(sys.argv if argv is None else argv)},

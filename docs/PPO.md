@@ -163,7 +163,11 @@ i.e. `gamma` per `tau` seconds of game time (horizon `tau / (1 - gamma)` = 10 00
 hours, half-life 1.9 hours), in the returns, in GAE and in the reward-scaling statistics.  The
 reward of a decision is credited at the moment of the decision (no discounting inside an
 action); for the longest action that neglects at most `1 - 0.999^6` = 0.6 %.  `lambda` stays
-per decision.  The test `test_duration_aware_discounting_maximises_reward_rate` shows the
+per decision unless `lambda_tau` > 0, which applies it per `lambda_tau` game seconds
+(`lambda ** (action_seconds / lambda_tau)`, stored per step in `RolloutBuffer.lambdas`): then
+the advantage of a decision looks a span of game time ahead that does not shrink when the
+policy decides faster.  In section 12 it kept one continuation from collapsing and did worse
+than the control in another; it is off by default.  The test `test_duration_aware_discounting_maximises_reward_rate` shows the
 difference: an action paying 1 per second against one paying 3 per 20 seconds - the
 duration-aware agent collects 200 (the optimum), the per-decision agent 30.
 
@@ -219,6 +223,7 @@ policy is measured on the minibatch; if it exceeds `1.5 * target_kl` (0.03) the 
 | `stagger_resets` | True | section 3.6 |
 | `gamma`, `tau` | 0.999, 10.0 | discount per `tau` game seconds (per decision without `duration_discount`) |
 | `gae_lambda` | 0.95 | GAE lambda, per decision |
+| `lambda_tau` | 0 (off) | > 0: `gae_lambda` per this many game seconds instead of per decision (section 3.4) |
 | `duration_discount` | True | section 3.4 |
 | `bootstrap_truncation` | True | bootstrap from `V(final_obs)` at truncations |
 | `norm_reward`, `reward_scale`, `reward_clip` | True, 1.0, 0 (off) | section 3.5 |
@@ -228,6 +233,7 @@ policy is measured on the minibatch; if it exceeds `1.5 * target_kl` (0.03) the 
 | `update_epochs`, `minibatch_size` | 4, 8192 | |
 | `clip_coef`, `norm_adv` | 0.2, True | |
 | `vf_coef`, `clip_vloss`, `vf_clip_coef` | 0.5, False, 0.2 | |
+| `value_expectile` | 0.5 | expectile of the return the critic estimates (plain value loss only); below 0.5 a pessimistic critic - tested in section 12, worse |
 | `ent_coef`, `ent_coef_final`, `ent_schedule` | 0.01, 0.002, linear | |
 | `max_grad_norm` | 0.5 | 0 = off |
 | `target_kl` | 0.02 | stop the update at 1.5 x this; 0 = off |
@@ -273,7 +279,12 @@ weights, network class and constructor arguments, optimiser state, reward-scalin
 window of recent episodes.  `PPO.load` restores all of it; the environment state is not part
 of a checkpoint, so a resumed run starts fresh episodes.  Resuming with a larger
 `--total-steps` moves the learning-rate / entropy schedules back accordingly (they are
-functions of `steps / total_steps`).
+functions of `steps / total_steps`).  Because every env starts a new game at the resume, the
+next updates see almost only early-game states for tens of millions of decisions;
+`--resume-warmup N` (`PPO.warm_up`) first plays N decisions per env without learning, so that
+the staggered resets spread the envs over the phases of a game; that takes about as many
+decisions as the episode limit (`--max-steps`).  Neither the step counter nor the schedules move
+during the warm-up (the reward-scaling statistics do, and the value head follows them).
 
 `Policy.load(path, device, spec=...)` rebuilds the default MLP from the checkpoint alone and
 refuses a checkpoint trained for a different spec fingerprint (`strict_spec=False` overrides).
@@ -481,13 +492,12 @@ attribute was supplied on the instance in a scratch script).  That probe is not 
 
 * **Deploy the sampled policy** (section 6).  `Policy.act` samples by default; there is no
   temperature parameter.
-* **Hyper-parameters are untuned** on the simulator.  The recipe of `sim_slots_v1` has been
-  run with two seeds: with the second the policy learns to launch within the 5 000 decisions
-  of an episode and loses that again before the schedule ends, with the default MDP and with
-  research switching (DESIGN.md section 7.5).
+* **Hyper-parameters are untuned** on the simulator beyond section 12: three of the four runs of
+  the recipe of `sim_slots_v1` lost their launches; the recipe of section 12 held in five of six
+  runs of 200 M decisions (five seeds, both MDPs), ending at 91 - 98 %; seed 5 drifted to 62 %.
 * **Stall truncations are bootstrapped** like time limits: stalling costs the agent only the
-  discounting of what comes later.  If idling policies appear, treating `info["stalled"]` as a
-  termination in `PPO.collect` is the obvious experiment.
+  discounting of what comes later.  Treating `info["stalled"]` as a termination did not prevent
+  the drift of section 11 (item 7); the recipe of section 12 does without the stall rule.
 * **The staggering reaches into the env** (`env.ep_len`, `cfg.max_steps`, `cfg.max_game_seconds`);
   an env that renames them silently loses the staggering (`EpisodeStagger.create` returns `None`).
 * **Feed-forward network**: the observation is assumed to be a sufficient state.
@@ -613,3 +623,217 @@ evolution 0.59.  The launch of the `v3` checkpoint on seed 300 is audited like t
 1 556 machines lost and rebuilt - the silo among them, with 55 rocket parts in it - 332 gun
 turrets made (274 placed) and 378 flamethrower turrets (81 placed), evolution 0.58 at the
 launch.
+
+## 12. The training collapse: diagnosis and fix
+
+**Note, 2026-12-02 (merge into `Yunushans_Branch`).**  `docs/STABILITY_NOTES.md` was written in parallel on another branch and finds that no recipe it tried is stable, with a decision cost of 0.01.  The two were measured independently: different recipes, seeds and machines.  The recipe of this section has not yet been run on the seeds of that study, so the two accounts are not reconciled and neither refutes the other.
+
+**Symptom.**  Three of the four runs of the recipe of section 9 (`--stall-minutes 45`, 5 000
+decisions per episode, `gamma` 0.999 per 10 game seconds) lost their launches.  With seed 2 the
+default MDP learned to launch at 57 M decisions, peaked at 52 % of the training games at 68 M
+and launched in none of 256 games at 120 M, with or without the 5 000-decision cap of the
+evaluation, researching 38 of 47 technologies.  The research-switching MDP with seed 2 peaked
+at 64 % at 86 M and launched in none of 256 games within 5 000 decisions at 120 M (50.4 % given
+20 000 decisions; 0 % at 30 technologies after a continuation to 200 M).  The 95 % policy of
+seed 1 (`sim_slots_v1`), continued from 118 M to 160 M (`runs/scr_hc_ctrl`; the stretched
+schedule raises the learning rate 2.9-fold and the entropy coefficient 1.9-fold at the resume),
+ends at 0 % as well.  The fourth run, research switching with seed 1, launched in 94 % after a
+continuation to 200 M (`runs/sim_rswitch_to200M`, peak at 193 M).  Every collapsed policy of the
+default MDP ends in the same state: about 37 of 47 technologies, research no longer started
+although the packs for the next technologies are in stock, more and more half-second hand
+crafts, training episodes ending on the 5 000-decision limit after about three game hours.
+
+**How it was examined.**  Checkpoints from before a collapse (`ckpt_best.pt` of the seed-2 runs
+at 78.6 M and 85.2 M, `sim_slots_v1` at 118 M, and later the best checkpoint of a run with the
+first fixes, `runs/sim_fix_s1` at 65.5 M) were continued with one or more settings changed for
+35 - 46 M decisions and evaluated in 256 games (`runs/scr_*`, 44 arms); the unchanged control
+collapses or declines from each of them.  Two scripts measure what the trainer sees:
+`scripts/critic_check.py` compares the critic with the real discounted returns (by game hour,
+by action group, at RESEARCH decisions) and `scripts/advantage_check.py` the advantages the
+trainer computes, by action group and game phase.  Three effects were found.
+
+**1. Starting a research is penalised.**  At the healthy seed-2 checkpoint the advantage of
+RESEARCH actions is -0.20 standard deviations below the batch mean, the most negative of all
+groups; the reward at the decision is negligible, the critic's value falls when the research
+starts:
+
+| research started in game hours | decisions | critic: value change | real return: change |
+|---|---|---|---|
+| 0 - 2 | 7 539 | -0.03 | 0.000 |
+| 2 - 4 | 2 688 | -0.78 | -0.002 |
+| 4 - 12 | 781 | -2.27 | -0.005 |
+
+Starting a research costs nothing in reality, but the critic rates "research running" below
+"laboratories idle" - plausibly because a late technology is mostly seen running while it is
+stuck.  The gap is charged to the start; the matching gain appears when the research finishes,
+hundreds of decisions later.  A late technology is chosen once per game, so its probability
+erodes until it is never chosen and research ends at about 37 technologies.  At the end of its
+training `sim_slots_v1` shows almost no gap (-0.006); it opens during further training.  The
+same arithmetic erodes LAUNCH: a launch ends the game, its advantage is the reward minus the
+critic's value of the ready rocket, and that value is slightly too high (-1.31 standard
+deviations at a checkpoint that launches in 94 % of its training games), so a finished rocket
+waits.  **Fix:** `--force-research` (`MacroSpec(force_research=True)`, `docs/MACRO_SPEC.md`
+section 11): while no research runs and a technology has all its packs in stock, only RESEARCH
+actions are valid.  Continued with it, the three checkpoints launch in 91.8 %, 73.8 % and
+56.6 % of 256 games given 20 000 decisions (`scr_hc_force`, `scr_ds2_force`, `scr_rs2_force`;
+their controls 0 %).  `lambda_tau` 10 (lambda per game time) also kept the seed-2 checkpoint
+launching (62.9 %, `scr_ds2_lam`), presumably because the advantage of a late research start
+then reaches the research progress that follows it; it was not tried further.
+
+**2. Exits that faster play reaches.**  The 5 000-decision limit and the stall rule end an
+episode at a point that deciding faster reaches sooner, and both are bootstrapped from the
+critic's value of a state that is never followed further; the critic of a collapsed policy
+overestimates the real return by 27 (49.7 against 23.0).  **Change:** training episodes bounded
+by 12 game hours and a decision limit of 20 000, no stall rule.  In the continuations this
+added 2 - 12 points to forced research (93.4 %, 81.3 % and 68.4 %, `scr_*_force_free`; all
+evaluated with 20 000 decisions).  It matters more for policies that decide often, which need
+more than 5 000 decisions for a game (below).  From scratch, with seed 1 the two changes learn
+the end-game sooner than the old recipe (11 % of the training games launching at 37 M against
+a first launch at 76 M); with seed 2 later (none by 85 M against 1 % at 57 M).
+
+**3. The discount's horizon.**  With these two changes the runs still declined after their peak
+(`runs/sim_fix_*`, stopped at 80 - 85 M): seed 1 from 62 % of the training games at 63 M to
+18 % at 80 M, seed 3 from 66 % at 50 M to 33 % at 80 M; seed 2 had not launched by 85 M and
+research switching reached 3 %.  The policy decides more and more often - WAIT and MINE give
+way to hand crafts; continued from the s1 checkpoint, 15 650 decisions per game at 9.2 game
+hours - and launches less.  `gamma` 0.999 per 10 s halves the value every 1.9 game hours.  A
+launch about nine hours out with probability one half is then worth 0.5 x 100 x 0.698^9.3,
+about 1.8, of a start value of about 60, and seen from the second game hour a launch
+probability lower by 0.2 costs 0.2 x 100 x 0.698^7.3, about 1.4 - little against the research
+rewards of the hours in between.  The drift is plausibly what the objective asks for, and the
+launch goes with it.  Continued from the best checkpoint of `sim_fix_s1` (65.5 M, 55 % of its
+training games launching), the latest checkpoint of each arm evaluated with 20 000 decisions:
+
+| change from the control | evaluated at | launches | decisions per game | game hours |
+|---|---|---|---|---|
+| none (`gamma` 0.999) | 104.9 M | 49.6 % | 15 650 | 9.2 |
+| **`gamma` 0.9995** (half-life 3.9 game hours) | 111.4 M | **77.7 %** | 6 010 | 10.0 |
+| `gamma` 0.9997 | 104.9 M | 55.9 % | 5 730 | 10.9 |
+| `gamma` 0.99999 and a cost of 0.004 per game second | 104.9 M | 68.0 % | 5 740 | 10.8 |
+| critic trained to the 0.45 / 0.40 expectile (`value_expectile`) | 111.4 M | 33.6 % / 16.8 % | 16 780 / 18 510 | 8.7 / 9.4 |
+| lower entropy bonus (0.001 to 0.0002) | 104.9 M | 32.0 % | 16 260 | 9.5 |
+| launch reward 500 / 1 000 | 104.9 M | 55.9 % / 0 % | 7 950 / 8 430 | 10.9 / 12.0 |
+| `lambda_tau` 10 | 111.4 M | 38.3 % | 11 220 | 10.9 |
+
+The arms evaluated at 111.4 M had 6.5 M decisions more to drift than the control.  A
+pessimistic critic makes it worse, so the drift is not an optimistic critic charging long
+actions too much for their time; a longer horizon stops it.  A weaker discount also weakens the
+pressure to be fast: with 0.9997 and with an explicit price of time the games take 10.8 - 10.9
+hours, and fewer fit into the 12-hour limit.  From scratch, an explicit price of time with
+`gamma` 0.99999 was worse (`runs/sim_fixg_*`, stopped at 35 M: no game had ended, hand crafts
+55 - 86 % of the decisions): an untrained critic cannot yet tell that a 60-second WAIT and 120
+half-second crafts cost the same time, the long action is charged in full at once, and the
+early policy crafts busily.  Two further variants were tried from scratch and stopped early;
+their options were removed again: the price raised from zero over the first half of training
+(`runs/sim_ramp*`, confounded with the 12-hour limit as a real end, see below) and switched on
+once the policy researched most of the tree (`runs/sim_sw_*`, `runs/sim_rswitch_sw_s2`; stopped
+at 59 - 68 M with mixed results - worse than without the switch for seed 3, better for seed 2
+and for research switching).  Making the 12-hour limit a real end
+(`--env-cfg time_limit_terminal=True`) slowed learning from scratch badly
+(`runs/sim_fixterm_s1`: no launch at 50 M where the same seed launched in half its games at
+46 M); the optimistic value of the cut-off seems to draw the early policy towards the late
+game.  In the continuation its checkpoint was taken before the limit was first reached, so that
+arm measured nothing.  **Change:** `--gamma 0.9995`.
+
+**4. Nothing pushes back against busy play.**  With `gamma` 0.9995 two of four runs still
+drifted (below: 11 100 and 14 500 decisions per game at 200 M, about 70 % launches); continued
+from the best checkpoints of seeds 3 (111.4 M) and 1 (85.2 M) with the same schedule, the
+controls fall to 25.8 % at 150.7 M and 36.7 % at 124.5 M (the checkpoints evaluated).  A
+drifted policy spends 62 - 79 % of its decisions on hand crafts, 38 - 63 % on crafts of items
+the stockpile already holds at or above the cap: in one simulated game of the seed-3 policy
+(thirds of the game) the median stock before a craft was 741 and later 1 534 stone furnaces, 764
+wooden chests, 895 poles, 1 438 iron sticks, 2 912 electronic circuits - machines stop at the
+stock cap (50 for a placeable item), hand crafts do not.  Blocking them together with forced
+launch (`craft_cap` + `force_launch`, `runs/scr_*_cap_launch`, `docs/MACRO_SPEC.md` section 11)
+made the policy busier elsewhere: seed 3 2.3 % at 19 550 decisions per game, research back at
+39 technologies; seed 1 33.2 % against 36.7 % for the control.  The pressure has no counterweight: a
+cost that every decision pays (`decision`) is the same for crafting and for waiting at the
+moment of choice, and the normalisation of the advantages per batch removes it.  A cost that
+only active decisions pay - every action but WAIT and WAIT_LONG (`RewardConfig.action_cost`) -
+separates the two at every step:
+
+| continued from | evaluated at | control | `action_cost` 0.002 | `action_cost` 0.005 |
+|---|---|---|---|---|
+| seed 3, 111.4 M | 150.7 M | 25.8 %, 12 400 decisions | **75.8 %**, 8 200 | 44.9 %, 8 820 |
+| seed 1, 85.2 M | 124.5 M | 36.7 %, 8 370 | **69.9 %**, 7 280 | 69.5 %, 4 750 (at 131.1 M) |
+
+**Changes:** `--reward-cfg action_cost=0.002`, and `--force-launch` (while a rocket is ready,
+LAUNCH is the only valid action, so the eroded LAUNCH of finding 1 cannot keep a rocket waiting;
+`docs/MACRO_SPEC.md` section 11).
+
+Without forced research, from the first seed-2 checkpoint, these collapsed as the control did
+(0 launches at 120 M, 35 - 38 technologies): no stall rule; a cost per decision of 0.003, 0.01
+or 0.03 (with or without the stall rule); a decision limit of 30 000; no bootstrap at any limit;
+`gamma` 0.9999 or 0.99999 with a cost per game second; a warm-up without learning after the
+resume (`--resume-warmup`, section 5).
+
+**The recipe.**  `--force-research --force-launch --max-steps 20000 --gamma 0.9995
+--reward-cfg action_cost=0.002`, no stall rule, the other settings of section 9.  From scratch,
+on a schedule of 200 M decisions (longer than section 9's 120 M), evaluated in 256 games with at
+most 20 000 decisions and 12 game hours (`runs/sim_ac_*`, `runs/sim_rswitch_ac_s2`); for
+comparison the same seeds without the last two changes (`runs/sim_g9995_*`,
+`runs/sim_rswitch_g9995_s2`):
+
+| run | training games launching: first 1 % · 50 % · peak · at 200 M | evaluation at 200 M | decisions per game | game hours | without `action_cost` and `force_launch` |
+|---|---|---|---|---|---|
+| seed 1 | 82 M · 116 M · 93 % (179 M) · 82 % | **91.4 %** | 6 240 | 9.5 | 70.7 %, 11 120 decisions |
+| seed 2 | 89 M · 110 M · 98 % (198 M) · 98 % | **97.7 %** | 4 680 | 7.8 | 95.3 %, 5 920 |
+| seed 3 | 75 M · 101 M · 94 % (197 M) · 90 % | **92.6 %** | 7 380 | 8.2 | 67.6 %, 14 540 |
+| seed 2, research switching | 56 M · 73 M · 96 % (197 M) · 94 % | **96.1 %** | 5 190 | 8.2 | 69.5 %, 9 950 |
+| seed 4 (after the fix below) | 120 M · 138 M · 94 % (199 M) · 93 % | **98.4 %** | 4 890 | 8.4 | - |
+| seed 5 (after the fix below) | 121 M · 139 M · 77 % (155 M) · 42 % | **61.7 %** | 10 580 | 10.9 | - |
+
+Seeds 4 and 5 were trained after LAUNCH was given precedence over forced research (it had lost
+LAUNCH for one decision when both could apply).  **Seed 5 drifted**: its training games
+launching fell from 77 % at 155 M to 42 % at 200 M while its decisions per game rose to 13 900.
+In a simulated game of its last checkpoint (15 140 decisions, launched at 10.8 game hours) 57 -
+74 % of the decisions are hand crafts, above all of inserters (6 200 crafts, always at a stock
+of 0: each goes straight into logistic science packs).  Unlike the crafts of finding 4 every
+one of them is useful at the moment it is made - the policy hand-feeds a chain that assemblers
+should run - so the cost per active decision does not stop it.  The drift is reduced, not
+eliminated: one of six runs of the recipe shows it.
+
+The first four learn to launch and keep it in evaluation.  Their training curves show no dips like
+those of the runs without the active-decision cost (where seed 1 fell to 27 % and seed 3 to
+53 % of the training games after their peaks), except a smaller late one of seed 1 (93 % at
+179 M, 80 - 82 % at 200 M).  No evaluation game ends on the 20 000-decision limit (16 % of
+seed 3's games did without the last two changes); the 2 - 7 % that do not launch run out of
+the 12 game hours, and 90 % of the games take at most 6 400 - 10 900 decisions (a repeat
+evaluation of the four checkpoints, 256 games each).  The first recipe ended at 0 % with the same seed 2 in the
+default MDP.  What remains: the number of decisions per game still creeps up late in training
+(seed 1: 3 900 at 150 M, 5 800 at 200 M, while its training launches fell by 11 points; its
+evaluation at 200 M still gives 91.4 %), the games take 7.8 - 9.5 game hours where
+`sim_slots_v1` took 7.3 under the same limits (`runs/sim_slots_v1_eval20k`), and seeds 1 and 2
+learn the end-game later (50 % of the training games at 116 M and 110 M against 102 M for
+`sim_slots_v1`; seed 3 at 101 M, research switching at 73 M).  In the real game the seed-2 policy launched on 5 of the 8 maps
+under the logistics abstraction (median 6.7 game hours; two maps ended on the 20 000 decisions
+with about 10 500 machines, stalled at rocket-silo after the iron drills of one map ran dry
+and dropped out of the machine count - a gap between simulator and game; DESIGN.md section 7.6).
+
+**5. The critic misjudges actions, and lambda 0.95 lets it decide.**  At its best checkpoint
+(157 M) seed 5 still built 6 - 12 inserter assemblers per game, but they stood idle for two
+game hours for lack of electronic circuits, which hand crafting makes on the way; by 200 M it
+built none.  `scripts/critic_check.py` compares, per action group, the critic's change across a
+decision V(s') - V(s) with the change of the real return: for seed 5 at 200 M the critic
+understates BUILD by 0.104, research starts by 0.148 and MINE by 0.079 and overstates hand
+crafts by 0.068, where the real return changes by at most 0.03; for seed 4 the same errors are
+at most 0.061.  `scripts/advantage_check.py` shows BUILD with the most negative advantage of the
+ordinary actions (-0.071 standard deviations; seed 4: -0.015).  GAE with lambda 0.95 per
+decision looks about 20 decisions ahead - ten game seconds of hand crafts - so the advantage
+is mostly r + V(s') - V(s), and an error of V(s') that depends on the action becomes the
+action's advantage.  With lambda near 1 the advantage is the real return minus V(s), which is
+the same for all actions in a state.  Continued from seed 5's best checkpoint to 200 M:
+
+| lambda | evaluation at 200 M | decisions per game |
+|---|---|---|
+| 0.95 (control) | 18.4 % | 16 590 |
+| **0.99** | **88.3 %** | 4 940 |
+| 0.998 | 48.1 % | 8 680 |
+| 0.95 per 10 game seconds (`--lambda-tau 10`) | 74.2 % | 7 010 |
+
+Four new runs from scratch with the recipe and `--gae-lambda 0.99` (`runs/sim_lam99_s*`, 2.0e8
+steps, 256 evaluation games each) did worse than the recipe: seed 1 48.8 % (recipe 91.4 %),
+seed 3 75.4 % (92.6 %), seed 5 68.0 % (61.7 %), seed 6 4.3 %.  All four peaked at 72 - 95 % of
+the training games between 96 M and 177 M and drifted after it, while their decisions per game
+rose to 9 300 - 16 300.  So lambda 0.99 rescues a drifted policy but does not keep a policy
+from drifting; the recipe keeps lambda 0.95.

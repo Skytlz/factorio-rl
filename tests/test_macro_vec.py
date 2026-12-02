@@ -95,6 +95,45 @@ def test_truncation_and_invalid_actions(codec):
     assert done.all() and info["truncated"].all()
 
 
+def test_time_limit_can_be_a_real_end(codec):
+    """time_limit_terminal: the game-time limit terminates the episode (no bootstrap); the decision limit still
+    truncates."""
+    spec = codec.spec
+    env = MacroVecEnv(FakeBackend(codec, 2), codec, EnvConfig(max_game_seconds=25.0, max_steps=10**9, time_limit_terminal=True))
+    env.reset()
+    for _ in range(2):
+        _, _, _, done, info = env.step(torch.full((2,), spec.A_WAIT))
+        assert not done.any()
+    _, _, _, done, info = env.step(torch.full((2,), spec.A_WAIT))
+    assert done.all() and info["terminated"].all() and not info["truncated"].any()
+    assert not any(e["launched"] for e in info["episodes"])  # an end, not a launch
+    env = MacroVecEnv(FakeBackend(codec, 2), codec, EnvConfig(max_game_seconds=1e9, max_steps=2, time_limit_terminal=True))
+    env.reset()
+    env.step(torch.full((2,), spec.A_WAIT))
+    _, _, _, done, info = env.step(torch.full((2,), spec.A_WAIT))
+    assert done.all() and info["truncated"].all() and not info["terminated"].any()
+
+
+def test_action_cost_is_paid_by_active_decisions_only():
+    """RewardConfig.action_cost: every action but WAIT and WAIT_LONG pays it (term "action"); a cost term, so the
+    stall clock ignores it."""
+    spec = MacroSpec()
+    plain, costly = MacroCodec(spec), MacroCodec(spec, reward=RewardConfig(action_cost=0.01))
+    acts = torch.tensor([spec.A_WAIT, spec.A_WAIT_LONG, spec.mine_slice.start, spec.A_WAIT])
+    r = {}
+    for name, c in (("plain", plain), ("costly", costly)):
+        env = MacroVecEnv(FakeBackend(c, 4), c, EnvConfig(max_game_seconds=1e9, max_steps=10**9))
+        env.reset()
+        _, _, r[name], _, info = env.step(acts)
+        if name == "costly":
+            assert info["terms"]["action"].tolist() == pytest.approx([0.0, 0.0, -0.01, 0.0])
+        else:
+            assert "action" not in info["terms"]
+    assert (r["costly"] - r["plain"]).tolist() == pytest.approx([0.0, 0.0, -0.01, 0.0])
+    from factorio_rl.envs.macro_vec import COST_TERMS
+    assert "action" in COST_TERMS
+
+
 def test_stall_truncation(codec):
     """Episodes without any positive reward term for `stall_seconds` are truncated."""
     spec = codec.spec
