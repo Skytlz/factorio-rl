@@ -5,6 +5,7 @@ cached prototype dump; everything marked ``factorio`` starts headless servers wi
 ``factorio_rl_micro`` mod (instance ids 40-49, which no default of the micro scripts takes: ``--first-id 30`` with 4 instances is 30-33; the whole file takes about 20 seconds).
 """
 import math
+from dataclasses import replace
 import sys
 import time
 from pathlib import Path
@@ -1709,3 +1710,179 @@ def test_planes_lua_checks_valid_before_it_reads_a_property_of_an_entity():
     bad = [ln for ln in text.splitlines() if re.search(r"\be\.type\b.*\band\s+e\.valid\b", ln)]
     assert not bad, bad
     assert "e.valid and e.type == SOURCE" in text and "e.valid and e.type == POLE" in text
+
+
+# ============================================================================== wave 2, slice T: the opt-in engine features (docs/MICRO.md 12.11)
+def test_the_new_task_fields_are_off_by_default_and_validated(no_game):
+    t = TaskSpec(name="plain", inventory=(("wooden-chest", 1),))
+    assert (t.recipes, t.recipe_planes, t.margin, t.n_sinks, t.share_every) == ((), (), 0, 0, 10) and RewardSpec().share == ()
+    assert Placement("iron-chest", 0, 0).recipe is None
+    inv = (("assembling-machine-1", 1), ("wooden-chest", 1))
+    for bad, msg in [(dict(recipes=(("assembling-machine-1", "no-such-recipe"),)), "unknown recipe"),
+                     (dict(recipe_planes=("no-such-recipe",)), "unknown recipe"),
+                     (dict(recipes=(("stone-furnace", "iron-gear-wheel"),)), "not in the vocabulary"),
+                     (dict(recipe_planes=tuple(f"r{i}" for i in range(17))), "at most 16"),
+                     (dict(margin=33), "margin"), (dict(n_sinks=65), "n_sinks"),
+                     (dict(reward=RewardSpec("flow_min", "iron-plate")), "flow_min"),
+                     (dict(reward=RewardSpec("share")), "share"),
+                     (dict(reward=RewardSpec("stored", share=(("stone-furnace", "working"),))), "share"),
+                     (dict(reward=RewardSpec("share", share=(("stone-furnace", "asleep"),))), "condition")]:
+        with pytest.raises(ValueError, match=msg):
+            TaskSpec(name="bad", inventory=inv, **bad)
+
+
+def test_a_task_that_uses_no_new_feature_keeps_its_spec_and_the_new_features_change_it(no_game):
+    base = TaskSpec(name="fp", size=8, inventory=(("assembling-machine-1", 1), ("wooden-chest", 1)), placement_steps=2)
+    fp0 = ArenaSpec(base).fingerprint
+    assert ArenaSpec(base)._extras() == {}
+    for kw in (dict(recipes=(("assembling-machine-1", "iron-gear-wheel"),)), dict(margin=2), dict(n_sinks=2),
+               dict(reward=RewardSpec("share", None, 1.0, share=(("stone-furnace", "working"),)))):
+        assert ArenaSpec(replace(base, **kw)).fingerprint != fp0, kw
+    # recipe planes: one plane per recipe, written by the mod under the code RECIPE + k, cleared when the entity is removed
+    s = ArenaSpec(replace(base, recipe_planes=("iron-gear-wheel", "copper-cable")))
+    assert s.plane("recipe:copper-cable") == s.plane("recipe:iron-gear-wheel") + 1 and s.n_planes == ArenaSpec(base).n_planes + 2
+    assert s.code_to_plane[PLANE_CODE["RECIPE"] + 1] == s.plane("recipe:copper-cable") and s.code_to_plane[PLANE_CODE["RECIPE"] + 2] == -1
+    assert s.plane("recipe:iron-gear-wheel") in s.entity_planes
+
+
+def test_layout_checks_of_the_margin_the_agent_window_and_the_sink_count(offline):
+    task = TaskSpec(name="own2", size=8, margin=3, n_sinks=1, inventory=(("wooden-chest", 1),), layout_entities=("iron-chest",),
+                    reward=RewardSpec("flow_min", "iron-plate"))
+    env = _own_env(task)
+    ore = np.zeros((2, 8, 8), np.uint8)
+    sink = Placement("wooden-chest", 5, 5, role="sink")
+    ok = EpisodeBatch(ore=ore, layout=[[sink, Placement("iron-chest", -3, 0), Placement("iron-chest", 10, 10)], [sink]])
+    assert env._validate(ok) is ok  # scenery may stand anywhere in the arena: the window plus 3 tiles on every side
+    for lay, msg in [([sink, Placement("iron-chest", -4, 0)], "outside the arena"), ([sink, Placement("iron-chest", 8 + 3, 0)], "outside the arena"),
+                     ([sink, Placement("wooden-chest", -1, 0, agent=True)], "outside the window"), ([], "1 sinks per arena"),
+                     ([sink, Placement("wooden-chest", 0, 0, role="sink")], "1 sinks per arena")]:
+        with pytest.raises(ValueError, match=msg):
+            env._validate(EpisodeBatch(ore=ore, layout=[lay, [sink]]))
+
+
+def test_the_lua_plane_codes_include_the_recipe_planes():
+    text = (REPO / "mod" / "factorio_rl_micro" / "scripts" / "planes.lua").read_text(encoding="utf-8")
+    assert re.search(r"RECIPE = (\d+),", text).group(1) == str(PLANE_CODE["RECIPE"]) and PLANE_CODE["RECIPE"] > PLANE_CODE["FLUID"] + 7
+
+
+GEAR = "iron-gear-wheel"
+
+
+def recipe_task():
+    return TaskSpec(name="recipes", size=10, vocabulary=("assembling-machine-1", "wooden-chest"), inventory=(("assembling-machine-1", 1),),
+                    placement_steps=3, final_ticks=60, recipes=(("assembling-machine-1", GEAR),), recipe_planes=(GEAR, "copper-cable"))
+
+
+@factorio
+def test_a_recipe_is_set_by_the_task_and_shown_in_its_plane():
+    """Scenery with an explicit recipe, an agent-placed machine, a reverse-curriculum prefix machine and plain scenery: the game holds the
+    recipe, the recipe plane shows it, and removing the machine clears the plane."""
+    am = "assembling-machine-1"
+    layouts = [lambda: [Placement(am, 4, 4, recipe="copper-cable")], lambda: [], lambda: [Placement(am, 1, 1, agent=True)], lambda: [Placement(am, 6, 6)]]
+    level = FixedLevel(recipe_task(), lambda i: layouts[i]())
+    with ArenaVecEnv(level, ArenaConfig(instance_ids=(47,), arenas_per_instance=4, seed=0)) as env:
+        spec = env.spec
+        g, c = spec.plane(f"recipe:{GEAR}"), spec.plane("recipe:copper-cable")
+        obs, mask = env.reset()
+        pl = spec.unflatten(obs).numpy()
+        assert [int(pl[i, g].sum()) for i in range(4)] == [0, 0, 9, 0] and [int(pl[i, c].sum()) for i in range(4)] == [9, 0, 0, 0]
+        assert pl[2, g, 1:4, 1:4].all() and pl[0, c, 4:7, 4:7].all()
+        truth = {e["env"]: [x.get("recipe") for x in e["entities"] if x["name"] == am] for e in env.ground_truth()}
+        assert truth == {0: ["copper-cable"], 1: [], 2: [GEAR], 3: [None]}  # an explicit recipe wins; a scenery machine without one has none
+        place = spec.encode_action(am, 5, 5)
+        obs, mask, r, done, info = env.step(torch.tensor([spec.A_DONE, place, spec.A_DONE, spec.A_DONE]))
+        pl = spec.unflatten(obs).numpy()
+        assert pl[1, g, 5:8, 5:8].all() and pl[1, g].sum() == 9 and pl[1, c].sum() == 0
+        assert [x.get("recipe") for x in env.ground_truth([1])[0]["entities"] if x["name"] == am] == [GEAR]
+        obs, mask, r, done, info = env.step(torch.tensor([spec.A_DONE, spec.encode_remove(6, 6), spec.A_DONE, spec.A_DONE]))
+        assert spec.unflatten(obs).numpy()[1, g].sum() == 0  # the removal cleared the plane (the machine is the agent's)
+
+
+def sink_split_task(n_sinks=2, source="flow_min"):
+    return TaskSpec(name="split", size=10, vocabulary=("burner-inserter", "wooden-chest"), inventory=(("wooden-chest", 1),), placement_steps=1,
+                    final_ticks=1800, n_sinks=n_sinks, reward=RewardSpec(source, "iron-plate", 1.0), items=("iron-plate",),
+                    layout_entities=("burner-inserter",))
+
+
+@factorio
+def test_per_sink_counters_report_every_sink_and_flow_min_is_the_lowest():
+    """One source chest, two sink chests, one inserter to each (arena 0) or to one only (arena 1).  The sum of the sinks is what ``flow`` would
+    pay; ``flow_min`` pays the lowest, so a layout that serves one sink scores 0."""
+    def lay(i):
+        out = [Placement("wooden-chest", 4, 5, items=(("iron-plate", 400),)), Placement("burner-inserter", 5, 5, 3),
+               Placement("wooden-chest", 6, 5, role="sink")]
+        return out + [Placement("burner-inserter", 3, 5, 1), Placement("wooden-chest", 2, 5, role="sink")] if i == 0 else \
+            out + [Placement("wooden-chest", 2, 5, role="sink")]
+    with ArenaVecEnv(FixedLevel(sink_split_task(), lay), ArenaConfig(instance_ids=(48,), arenas_per_instance=2, seed=0)) as env:
+        env.reset()
+        eps = finish(env)["episodes"]
+        a, b = eps
+        assert a["sinks"][0] > 5 and a["sinks"][1] > 5 and abs(a["sinks"][0] - a["sinks"][1]) <= 1, a  # both served: 1800 ticks = 30 s at 0.79 items/s
+        assert b["sinks"][0] > 5 and b["sinks"][1] == 0, b
+        assert a["sink"] == sum(a["sinks"]) and b["sink"] == sum(b["sinks"])  # the old counter is the sum
+        per_min = 3600 / 1800
+        assert a["value"] == min(a["sinks"]) * per_min and b["value"] == 0.0 and a["flow"] == a["sink"] * per_min
+        assert "sinks" in a and env.spec.task.n_sinks == 2
+
+
+def margin_task(margin=4):
+    return TaskSpec(name="margin", size=8, margin=margin, vocabulary=("burner-inserter", "wooden-chest"),
+                    inventory=(("burner-inserter", 1), ("wooden-chest", 1)), placement_steps=3, final_ticks=1200,
+                    reward=RewardSpec("stored", "iron-plate", 0.1), items=("iron-plate",))
+
+
+@factorio
+def test_an_arena_larger_than_the_window_holds_scenery_outside_it_and_the_mask_stays_exact():
+    """The window is 8 x 8 inside an arena of 16 x 16.  The plate chest stands OUTSIDE the window (x = -1, in the margin): it is in no
+    plane, the agent's inserter on the window edge picks from it and its chest inside the window stores the plates; the mask equals the
+    game's answer for every action (brute force), and the arena pitch is arena side plus gap."""
+    src = lambda i: [Placement("wooden-chest", -1, 3, items=(("iron-plate", 100),)), Placement("wooden-chest", 10, 3)]  # noqa: E731
+    with ArenaVecEnv(FixedLevel(margin_task(), src), ArenaConfig(instance_ids=(49,), arenas_per_instance=4, seed=0)) as env:
+        spec = env.spec
+        obs, mask = env.reset()
+        pl = spec.unflatten(obs).numpy()
+        assert pl[:, spec.plane("fixed")].sum() == 0 and pl[:, spec.plane("occ:wooden-chest")].sum() == 0  # outside the window: not observed
+        assert (env.brute_force_mask() == mask.numpy()).all()
+        truth = env.ground_truth()
+        o = [t["origin"] for t in truth]
+        assert o[1][0] - o[0][0] == 8 + 2 * 4 + env.gap and o[2][1] - o[0][1] == 8 + 2 * 4 + env.gap  # 2 x 2 arenas of side 8 + 2 * margin
+        chests = [x for x in truth[0]["entities"] if x["name"] == "wooden-chest"]
+        assert sorted(round(x["x"], 1) for x in chests) == [-0.5, 10.5]  # positions relative to the window origin: outside it on both sides
+        scripts = [[spec.encode_action("burner-inserter", 0, 3, 3), spec.encode_action("wooden-chest", 1, 3), None]] * 4
+        for t in range(3):
+            obs, mask, r, done, info = env.step(script_actions(spec, scripts, t))
+            if not done.all():
+                assert (env.brute_force_mask() == mask.numpy()).all()
+        assert all(e["stored"] > 5 and e["invalid"] == 0 for e in info["episodes"]), info["episodes"][0]  # 1200 ticks, 0.79 items/s: about 15
+
+
+def share_task():
+    return TaskSpec(name="share", size=8, inventory=(("wooden-chest", 1),), placement_steps=1, final_ticks=3600, free_fuel=False,
+                    reward=RewardSpec("share", None, 1.0, share=(("stone-furnace", "working"),)), items=("coal", "iron-ore"),
+                    layout_entities=("stone-furnace",))
+
+
+@factorio
+def test_the_share_source_counts_the_part_of_the_window_a_machine_was_working():
+    """Four furnaces: coal and ore for the whole window, ore without coal, ore with ONE coal (it burns for fuel value / power of the
+    furnace, from the dump: about 2667 of the 3600 ticks), coal without ore.  The share is working samples over samples."""
+    ore, coal = ("iron-ore", 50), ("coal", 1)
+    lay = lambda i: [Placement("stone-furnace", 2, 2, items=[(ore, ("coal", 20)), (ore,), (ore, coal), (("coal", 20),)][i])]  # noqa: E731
+    with ArenaVecEnv(FixedLevel(share_task(), lay), ArenaConfig(instance_ids=(47,), arenas_per_instance=4, seed=0)) as env:
+        env.reset()
+        eps = finish(env)["episodes"]
+        nums = task_numbers()
+        one_coal = nums["fuel_joules"] / entity_info(["stone-furnace"])["stone-furnace"].burner_w * 60 / 3600  # share of the window one coal lasts
+        sh = [e["share"] for e in eps]
+        assert sh[0] > 0.98 and sh[1] == 0.0 and sh[3] == 0.0, sh
+        assert abs(sh[2] - one_coal) < 0.02, (sh[2], one_coal)
+        assert all(abs(e["share_samples"] - 3600 / 10) <= 1 for e in eps) and [e["value"] for e in eps] == sh
+        assert eps[0]["smelted"] > 15 and eps[1]["smelted"] == 0  # the share agrees with the plates the furnaces made
+
+
+def test_the_collect_reply_has_one_counter_per_sink_and_the_share_pair(offline):
+    """The wire format of arena_collect: 5 counters, then one per sink chest, then (share only) hits and samples, 6 hex digits each."""
+    share = RewardSpec("share", None, 1.0, share=(("boiler", "fuelled"),))
+    for kw, n in [({}, 5), (dict(n_sinks=3), 8), (dict(reward=share), 7), (dict(n_sinks=2, reward=share), 9)]:
+        task = TaskSpec(name="wire", size=6, inventory=(("wooden-chest", 1),), **kw)
+        assert _own_env(task).n_counters == n

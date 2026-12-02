@@ -20,7 +20,7 @@ from factorio_rl.envs import micro_oracles as MO
 from factorio_rl.envs.micro_env import ArenaConfig, ArenaSpec, ArenaVecEnv, make_level
 
 factorio = pytest.mark.factorio
-LEVELS = ("level-3u", "level-4", "level-5", "level-6", "level-7", "level-8a", "level-8b", "level-9")
+LEVELS = ("level-3u", "level-4", "level-5", "level-6", "level-7", "level-8a", "level-8b", "level-9", "level-12a")
 
 
 @pytest.fixture
@@ -184,6 +184,13 @@ def verify(name, spec, pl, plan, b, i):
         furn, boil = set(map(tuple, np.argwhere(pl[spec.plane("goal:1")] > 0)[:, ::-1])), set(map(tuple, np.argwhere(pl[spec.plane("goal:2")] > 0)[:, ::-1]))
         drops = {spec.drop_tile(e[0], *e[1:4]) for e in placed if spec.pickup_tile(e[0], *e[1:4]) == chest}
         assert drops & furn and drops & boil
+    elif name == "level-12a":  # inserter from the plate chest, the machine on its drop tile, inserter out of the machine, chest on its drop tile
+        i1, mach, i2, chest = placed
+        assert [e[0] for e in placed] == ["inserter", "assembling-machine-1", "inserter", "wooden-chest"] and len(tiles(spec, mach)) == 9
+        assert spec.pickup_tile(i1[0], *i1[1:4]) == goal(0) and spec.drop_tile(i1[0], *i1[1:4]) in tiles(spec, mach)
+        assert spec.pickup_tile(i2[0], *i2[1:4]) in tiles(spec, mach) and spec.drop_tile(i2[0], *i2[1:4]) == (chest[1], chest[2])
+        pw = pl[spec.plane("powered")] > 0
+        assert pw[i1[2], i1[1]] and pw[i2[2], i2[1]] and all(pw[y, x] for x, y in tiles(spec, mach))
     elif name == "level-7":
         D = placed[0]
         assert D[0] == "electric-mining-drill" and MO.ore_in_area(b.ore[i].astype(float), D[1], D[2], 3, 3, spec.info[D[0]].radius) > 0
@@ -304,8 +311,8 @@ def test_oracles_read_only_the_observation_and_the_mask(no_game):
     assert list(inspect.signature(MO.Oracle.__init__).parameters)[:2] == ["self", "spec"]
     src = Path(MO.__file__).read_text()
     tree = ast.parse(src)
-    guarded = {"Oracle", "View", "PoleNet", "BeltOracle", "Level3uOracle", "Level4Oracle", "Level5Oracle", "Level6Oracle", "Level7Oracle",
-               "ins_options", "out_options", "furnace_options", "ore_needed", "bfs_field", "bfs_path", "end_heading", "belts_along", "bbox",
+    guarded = {"Oracle", "View", "PoleNet", "BeltOracle", "Level3uOracle", "Level4Oracle", "Level5Oracle", "Level6Oracle", "Level7Oracle", "Level12aOracle",
+               "ins_options", "out_options", "furnace_options", "machine_options", "ore_needed", "bfs_field", "bfs_path", "end_heading", "belts_along", "bbox",
                "ore_in_area", "make_oracle"}
     banned = {"solutions", "history", "prefix_len", "assisted", "layout", "generate", "shortest_runs", "ideal", "inventory", "k"}
     seen = 0
@@ -417,7 +424,8 @@ class Poisoned:
 
 
 @factorio
-@pytest.mark.parametrize("name,iid", [("level-3u", 40), ("level-4", 41), ("level-5", 42), ("level-7", 43), ("level-8a", 44), ("level-8b", 45), ("level-9", 46)])
+@pytest.mark.parametrize("name,iid", [("level-3u", 40), ("level-4", 41), ("level-5", 42), ("level-7", 43), ("level-8a", 44), ("level-8b", 45), ("level-9", 46),
+                                      ("level-12a", 49)])
 def test_oracle_reaches_the_levels_success_in_the_game_with_no_invalid_actions(name, iid):
     with make_env(name, iid, 24) as env:
         oracle = MO.make_oracle(env.spec)
@@ -448,3 +456,36 @@ def test_demonstrations_through_the_env_interface_are_successful_and_valid(tmp_p
         assert rec.steps_written >= 100 and (d["ep_success"] == 1).all() and (d["ep_invalid"] == 0).all()
         assert d["mask"][np.arange(d["action"].size), d["action"]].all()
         assert (d["ep_length"] == 5).all()  # four placements and the done
+
+
+# ============================================================================================ wave 2, slice T
+def test_the_level_12a_oracle_plans_around_a_three_by_three_machine(no_game):
+    level = make_level("level-12a")
+    spec, b, obs, mask, pl = synthetic(level, 64, 9)
+    oracle = MO.make_oracle(spec)
+    assert type(oracle) is MO.Level12aOracle and oracle.optimal
+    oracle.act(obs, mask)
+    assert all(len(p) == 4 for p in oracle._plans) and not any(oracle.reasons) and oracle.invalid_plan_actions == 0
+    # an arena with the plate chest walled in on three sides still gets a plan or an honest reason, never an invalid action
+    m = mask.clone()
+    for c, ch in enumerate(spec.channels):
+        if spec.types[ch.entity] == "assembling-machine-1":
+            m[0, c * spec.cells:(c + 1) * spec.cells] = False  # no machine can be placed in arena 0
+    o2 = MO.make_oracle(spec)
+    o2.act(obs, m)
+    assert "no inserter-machine-inserter-chest" in o2.reasons[0] and o2.reasons[1] == ""
+
+
+@factorio
+def test_level_6_share_measure_is_gate_ready_the_oracle_passes_and_a_random_policy_cannot_score_without_the_boiler():
+    with make_env("level-6", 47, 24, measure="share") as env:
+        oracle = MO.make_oracle(env.spec)
+        res = MO.run_batches(env, Poisoned(env.level, oracle), 24, seed=1)
+        assert (res["invalid"] == 0).all() and res["success"] is not None and res["success"].all(), res["value"]  # gate-ready now
+        assert res["value"].min() >= 0.95 and res["fuel"].all()
+    with make_env("level-6", 48, 256, measure="share") as env:
+        rnd = MO.run_batches(env, MO.RandomPolicy(env.spec, seed=3), 256, seed=2)
+        fuel, v = rnd["fuel"], rnd["value"]
+        assert (v[~fuel[:, 1]] == 0).all()  # a boiler that is never fuelled scores nothing, whatever the furnace does
+        assert (v[v >= 0.95]).size == 0 or fuel[v >= 0.95].all()  # every full score fed both
+        assert rnd["success"] is not None
