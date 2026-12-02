@@ -528,6 +528,8 @@ class FactorySim:
         pcap = torch.minimum(st[:, 3], st[:, 4]) * ((st[:, 5] > 0) & fuel_ok)
         parts = X[:, self.RKT].clone()
         th = self.threat
+        spec = self.spec
+        zeros = lambda *shape: parts.new_zeros(parts.shape[0], *shape)  # (fields of MacroSpec(logistics=...): see below)
         return RawObs(
             t=self._seconds(self.tick),
             stock=self.whole_stock(), produced=self.produced.clone(), consumed=self.consumed.clone(),
@@ -543,6 +545,12 @@ class FactorySim:
             evolution=th.evolution() if th is not None else torch.zeros_like(parts),
             kills=th.kills.clone() if th is not None else torch.zeros_like(parts),
             losses=th.losses.clone() if th is not None else torch.zeros_like(parts),
+            # The measured features of the logistics variant: the simulator has no model of them yet (wave 1 is the variant's
+            # plumbing; the skill-outcome overlay is fitted from job logs in wave 2, docs/LEARNED_LOGISTICS.md section 5), so
+            # they read "not measured" (zero) in every spec, the variants included.
+            idle_cause=zeros(spec.n_kinds, 4), flow_eta=zeros(spec.n_items), site_dist=zeros(spec.n_kinds),
+            ore_dist=zeros(len(RESOURCES)), water_dist=zeros(), base_extent=zeros(2), skill_record=zeros(spec.n_kinds, 4),
+            builder_busy=zeros(), link_tiles=zeros(), entities_per_pack=zeros(),
         )
 
     # ================================================================== step

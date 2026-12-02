@@ -22,7 +22,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv  # noqa: E402
-from factorio_rl.spec import MacroCodec, MacroSpec  # noqa: E402
+from factorio_rl.spec import LOGISTICS_STAGES, MacroCodec, MacroSpec  # noqa: E402
 from factorio_rl.trace import record_episode  # noqa: E402
 
 
@@ -78,6 +78,9 @@ def main() -> int:
     ap.add_argument("--research-switch", action="store_true",
                     help="use the MDP with research switching, MacroSpec(research_switch=True) (needed for policies trained with "
                          "--research-switch; not for --policy scripted, which does not know it)")
+    ap.add_argument("--logistics", choices=LOGISTICS_STAGES, default=None,
+                    help="use the logistics MDP, MacroSpec(logistics=...) (needed for policies trained with --logistics; "
+                         "docs/MACRO_SPEC.md section 10: with the real backend the measured features are all zero for now)")
     ap.add_argument("--enemies", action="store_true", help="real backend: generate the map with biters and leave pollution on")
     ap.add_argument("--render", action="store_true", help="real backend: save a picture of the final factory")
     ap.add_argument("--render-radius", type=int, default=600)
@@ -90,7 +93,7 @@ def main() -> int:
                  "running research at almost every decision.  Its baseline is the game without --research-switch (it "
                  "never switches a research).")
 
-    spec = MacroSpec(defence=a.defence, research_switch=a.research_switch)
+    spec = MacroSpec(defence=a.defence, research_switch=a.research_switch, logistics=a.logistics)
     device = "cpu"
     codec = MacroCodec(spec, device)
     backend = make_backend(a.backend, spec, codec, a)

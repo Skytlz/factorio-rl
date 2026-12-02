@@ -70,6 +70,29 @@ AMMO_PRIORITY = ("piercing-rounds-magazine", "firearm-magazine")  # what gun tur
 TURRET_FLUID_PRIORITY = ("light-oil", "heavy-oil", "crude-oil")  # what flamethrower turrets burn
 REPAIR_ITEM = "repair-pack"
 
+# ---- logistics extension (MacroSpec(logistics="inserters" | "belts" | "robots")): docs/LEARNED_LOGISTICS.md ----------
+# The stages in order; a stage includes everything the earlier ones add.  Only what the rocket's closure does not reach is
+# listed (the default vocabulary already holds the inserter, belt, pipe, chests and small pole): item NAMES chosen by the
+# design, everything else (recipes, ingredients, assembler kinds, unlocking technologies) comes from GameData.
+LOGISTICS_STAGES = ("inserters", "belts", "robots")
+LOGISTICS_ITEMS = {
+    "inserters": ("burner-inserter", "long-handed-inserter", "fast-inserter"),
+    "belts": ("underground-belt", "splitter", "pipe-to-ground"),
+    "robots": ("roboport", "construction-robot", "logistic-robot", "passive-provider-chest", "storage-chest",
+               "requester-chest", "active-provider-chest", "buffer-chest"),
+}
+# Technologies the agent may research for a stage (their prerequisites are added automatically); those already in the
+# default technology list (automation, logistics, steam-power) add nothing and are named for the record.
+LOGISTICS_TECHS = {
+    "inserters": ("automation", "fast-inserter"),
+    "belts": ("logistics", "steam-power"),
+    "robots": ("construction-robotics", "logistic-robotics", "logistic-system"),
+}
+# Measured features of the variant (RawObs, appended to the observation): the causes an idle machine is idle for, and
+# the four numbers of a kind's skill record over its last jobs.
+IDLE_CAUSES = ("no-ingredients", "output-full", "no-power", "no-fuel")
+SKILL_RECORD = ("success", "placements", "items", "ticks")
+
 
 @dataclass(frozen=True)
 class Kind:
@@ -144,6 +167,20 @@ class RawObs:
     evolution: torch.Tensor  # [B] enemy evolution factor, 0..1
     kills: torch.Tensor  # [B] cumulative enemy units and nests destroyed
     losses: torch.Tensor  # [B] cumulative machines (kinds) lost to enemies
+    # Measured features of MacroSpec(logistics=...) (docs/LEARNED_LOGISTICS.md section 3.4).  Both backends carry them in
+    # every variant; ALL ZERO means "not measured": the simulator of wave 1 has no model of them and the real backend has
+    # no executor that reports them yet (docs/MACRO_SPEC.md section 10).  Zero is never a measured value of a field here,
+    # except where said.
+    idle_cause: torch.Tensor  # [B, K, 4] share of the kind's machines that are idle for each of IDLE_CAUSES (0..1)
+    flow_eta: torch.Tensor  # [B, I] measured flow of the item / the flow the machine counts could make (0..1, may exceed 1 a little)
+    site_dist: torch.Tensor  # [B, K] tiles from the centre of the factory to the nearest free window for the kind
+    ore_dist: torch.Tensor  # [B, 5] tiles from the centre of the factory to the nearest ore of each RESOURCES entry
+    water_dist: torch.Tensor  # [B] tiles from the centre of the factory to the nearest water
+    base_extent: torch.Tensor  # [B, 2] bounding box of the factory, tiles (x, y)
+    skill_record: torch.Tensor  # [B, K, 4] per kind over its last jobs: success share, mean placements, mean items spent, mean ticks
+    builder_busy: torch.Tensor  # [B] seconds until the builder (the character) is free again
+    link_tiles: torch.Tensor  # [B] belt and pipe tiles per machine
+    entities_per_pack: torch.Tensor  # [B] entities placed per science pack produced so far
 
     def to(self, device) -> "RawObs":
         return RawObs(**{f.name: getattr(self, f.name).to(device) for f in fields(self)})
@@ -182,7 +219,8 @@ class MacroSpec:
     """Vocabularies + numeric tables of the macro MDP, derived from :class:`GameData`."""
 
     def __init__(self, gd: GameData | None = None, *, goal_tech: str = "rocket-silo",
-                 optional_techs: tuple[str, ...] = OPTIONAL_TECHS, defence: bool = False, research_switch: bool = False):
+                 optional_techs: tuple[str, ...] = OPTIONAL_TECHS, defence: bool = False, research_switch: bool = False,
+                 logistics: str | None = None):
         self.gd = gd or GameData.load()
         gd = self.gd
         self.goal_tech = goal_tech
@@ -196,8 +234,18 @@ class MacroSpec:
         # observation (+ RawObs.tech_progress) differ, so the variant has a fingerprint of its own.
         # The default (False) is the MDP in which a research holds the laboratories until it is done.
         self.research_switch = bool(research_switch)
+        # logistics=None | "inserters" | "belts" | "robots": the MDP of docs/LEARNED_LOGISTICS.md.  It adds to the vocabulary
+        # what the rocket's closure lacks (LOGISTICS_ITEMS up to the stage, with the technologies that unlock them) and the
+        # measured features of RawObs to the observation.  The default (None) is the MDP in which items move by the
+        # executor's daemon; its vocabulary, masks and encoding are unchanged by this argument.
+        if logistics is not None and logistics not in LOGISTICS_STAGES:
+            raise ValueError(f"logistics must be None or one of {LOGISTICS_STAGES}, not {logistics!r}")
+        self.logistics = logistics
+        stages = LOGISTICS_STAGES[:LOGISTICS_STAGES.index(logistics) + 1] if logistics else ()
         if self.defence:
             optional_techs = tuple(optional_techs) + tuple(t for t in DEFENCE_TECHS if t in gd.techs)
+        for stage in stages:
+            optional_techs = tuple(optional_techs) + tuple(t for t in LOGISTICS_TECHS[stage] if t in gd.techs)
 
         # ---- technologies -------------------------------------------------------------
         closure = gd.tech_closure(goal_tech)
@@ -226,6 +274,11 @@ class MacroSpec:
         need_items |= {"boiler", "steam-engine", "offshore-pump"}
         if self.defence:
             need_items |= {i for i in DEFENCE_ITEMS if i in avail}
+        self.logistics_items: tuple[str, ...] = tuple(i for stage in stages for i in LOGISTICS_ITEMS[stage])
+        missing = [i for i in self.logistics_items if i not in avail]
+        if missing:  # the game data has no such recipe or its technology is not in the list: say so instead of dropping it
+            raise ValueError(f"logistics={logistics!r}: items {missing} cannot be made in this game (data version {gd.version})")
+        need_items |= set(self.logistics_items)
         machine_types = _MACHINE_TYPES + (_TURRET_TYPES if self.defence else ())
         need_recipes: set[str] = {"rocket-part"}
         raw_names = {p for r in gd.resources.values() for p in r.products} | {"water", "wood"}
@@ -649,6 +702,7 @@ class MacroSpec:
             "rocket_parts_required": self.rocket_parts_required,
             "defence": self.defence,
             "research_switch": self.research_switch,
+            "logistics": self.logistics,
             "ammo_priority": [a for a in AMMO_PRIORITY if a in self.item_index],
             "turret_fluid_priority": [f for f in TURRET_FLUID_PRIORITY if f in self.item_index],
             "repair_item": REPAIR_ITEM if REPAIR_ITEM in self.item_index else None,
@@ -660,11 +714,14 @@ class MacroSpec:
                  "techs": self.techs, "n_actions": self.n_actions, "version": self.gd.version}
         if self.research_switch:  # same vocabularies, another MDP (only then: the other fingerprints stay what they were)
             parts["research_switch"] = True
+        if self.logistics:  # likewise; the stage's own vocabulary is in the lists above, the variant's semantics only here
+            parts["logistics"] = self.logistics
         blob = json.dumps(parts, sort_keys=True)
         return hashlib.sha1(blob.encode()).hexdigest()[:12]
 
     def summary(self) -> str:
-        variant = (" +defence" if self.defence else "") + (" +research-switch" if self.research_switch else "")
+        variant = (" +defence" if self.defence else "") + (" +research-switch" if self.research_switch else "") \
+            + (f" +logistics-{self.logistics}" if self.logistics else "")
         return (f"MacroSpec[{self.gd.version}{variant}] items={self.n_items} kinds={self.n_kinds} hand={self.n_hand} "
                 f"techs={self.n_techs} (researchable {len(self.research_techs)}) actions={self.n_actions} "
                 f"fingerprint={self.fingerprint}")
@@ -705,6 +762,8 @@ class MacroCodec:
         self.item_time = t(np.array([s.hand_time[ih[i]] if ih[i] >= 0 else 0.0 for i in range(I)], np.float32))
         self.item_ing = t(np.stack([s.hand_in[ih[i]] if ih[i] >= 0 else np.zeros(I, np.float32) for i in range(I)]))
         self.obs_dim = 3 * I + 4 * s.n_kinds + 3 * s.n_techs + 22 + (4 if s.defence else 0) + (s.n_techs if s.research_switch else 0)
+        self.logistics_dim = (4 * s.n_kinds + s.n_items + s.n_kinds + len(RESOURCES) + 1 + 2 + 4 * s.n_kinds + 3) if s.logistics else 0
+        self.obs_dim += self.logistics_dim
 
     def blank_raw(self, batch: int = 1) -> RawObs:
         """A RawObs for the very first tick of an episode (freeplay start inventory, nothing built)."""
@@ -722,6 +781,9 @@ class MacroCodec:
             site_ok=torch.ones(batch, s.n_kinds, dtype=torch.bool, device=d), pole_need=z(s.n_kinds),
             rocket_parts=z(), rocket_ready=zb(), launched=zb(),
             evolution=z(), kills=z(), losses=z(),
+            idle_cause=z(s.n_kinds, len(IDLE_CAUSES)), flow_eta=z(s.n_items), site_dist=z(s.n_kinds), ore_dist=z(len(RESOURCES)),
+            water_dist=z(), base_extent=z(2), skill_record=z(s.n_kinds, len(SKILL_RECORD)), builder_busy=z(), link_tiles=z(),
+            entities_per_pack=z(),
         )
 
     # ------------------------------------------------------------------ unlock state
@@ -912,9 +974,30 @@ class MacroCodec:
         return reward, new, terms
 
     # ------------------------------------------------------------------ observation
+    def _logistics_features(self, raw: RawObs) -> torch.Tensor:
+        """[B, logistics_dim]: idle shares by cause (4K) | flow eta (I) | free-window distance per kind (K) | ore distances (5) |
+        water distance (1) | base extent (2) | skill record per kind (4K) | builder busy, link tiles, entities per pack (3).
+        Shares enter as measured (clamped to 0..1, the eta to 0..2), distances and counts as log1p(x) / c so that one tile and a hundred are both seen."""
+        f = lambda x: x.float()
+        B = raw.t.shape[0]
+        rec = f(raw.skill_record)  # success | placements | items | ticks
+        skill = torch.stack([rec[..., 0].clamp(0.0, 1.0), torch.log1p(rec[..., 1]) / 4.0, torch.log1p(rec[..., 2]) / 6.0, torch.log1p(rec[..., 3]) / 10.0], -1)
+        return torch.cat([
+            f(raw.idle_cause).clamp(0.0, 1.0).reshape(B, -1),
+            f(raw.flow_eta).clamp(0.0, 2.0),
+            torch.log1p(f(raw.site_dist)) / 6.0,
+            torch.log1p(f(raw.ore_dist)) / 6.0,
+            torch.log1p(f(raw.water_dist)).unsqueeze(-1) / 6.0,
+            torch.log1p(f(raw.base_extent)) / 6.0,
+            skill.reshape(B, -1),
+            torch.stack([torch.log1p(f(raw.builder_busy)) / 6.0, torch.log1p(f(raw.link_tiles)) / 4.0,
+                         torch.log1p(f(raw.entities_per_pack)) / 6.0], -1),
+        ], -1)
+
     def encode(self, raw: RawObs, st: ShapingState, max_seconds: float = 36000.0) -> torch.Tensor:
         """[B, obs_dim] float32 observation. Layout: items(3I) | kinds(4K) | techs(3T) | globals(22), then
-        threat(4) with ``spec.defence`` and, last, tech_progress(T) with ``spec.research_switch``."""
+        threat(4) with ``spec.defence``, tech_progress(T) with ``spec.research_switch`` and, last, the measured features of
+        ``spec.logistics`` (:meth:`_logistics_features`)."""
         f = lambda x: x.float()
         n_mach = f(raw.machines)
         cur = torch.zeros_like(f(raw.tech_done))
@@ -959,6 +1042,8 @@ class MacroCodec:
             ], -1))
         if self.spec.research_switch:  # where every technology was left (appended: the features before it are the default layout)
             parts.append(f(raw.tech_progress))
+        if self.spec.logistics:  # measured logistics, appended last for the same reason
+            parts.append(self._logistics_features(raw))
         out = torch.cat(parts, -1)
         assert out.shape[-1] == self.obs_dim, (out.shape, self.obs_dim)
         return out

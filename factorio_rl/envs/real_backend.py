@@ -139,6 +139,18 @@ class RealBackend:
             return torch.as_tensor(np.stack([o[key] for o in obs]), dtype=dtype, device=d)
 
         f32, b = torch.float32, torch.bool
+        sp = self.spec
+        # (RawObs field, shape without the batch dimension) of the measured logistics features
+        logistics_fields = (("idle_cause", (sp.n_kinds, 4)), ("flow_eta", (sp.n_items,)), ("site_dist", (sp.n_kinds,)),
+                            ("ore_dist", (len(RESOURCES),)), ("water_dist", ()), ("base_extent", (2,)),
+                            ("skill_record", (sp.n_kinds, 4)), ("builder_busy", ()), ("link_tiles", ()),
+                            ("entities_per_pack", ()))
+
+        def measured(name: str, shape: tuple[int, ...]) -> torch.Tensor:
+            rows = [np.zeros(shape, np.float32) if not isinstance(o, dict) or o.get(name) is None
+                    else np.asarray(o[name], np.float32).reshape(shape) for o in obs]
+            return torch.as_tensor(np.stack(rows), dtype=f32, device=d)
+
         return RawObs(
             t=col("t", f32), stock=col("stock", f32), produced=col("produced", f32), consumed=col("consumed", f32),
             machines=col("machines", f32), working=col("working", f32), tech_done=col("tech_done", b),
@@ -151,6 +163,9 @@ class RealBackend:
             rocket_parts=col("rocket_parts", f32), rocket_ready=col("rocket_ready", b), launched=col("launched", b),
             # threat fields: filled by the executor's defence layer when the map has enemies
             evolution=self._threat("evolution"), kills=self._threat("kills"), losses=self._threat("losses"),
+            # measured features of MacroSpec(logistics=...): the executor reports none of them yet (slice E), so each reads
+            # "not measured" (zero) in every spec; a value the executor does send under the field's name is taken as it is
+            **{name: measured(name, shape) for name, shape in logistics_fields},
         )
 
     def _threat(self, key: str) -> torch.Tensor:

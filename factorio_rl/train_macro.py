@@ -24,6 +24,7 @@ from pathlib import Path
 import torch
 
 from . import paths
+from .spec import LOGISTICS_STAGES
 from .agent import PPO, Policy, PPOConfig, evaluate, summarize_episodes
 
 TOY_BACKENDS = ("toy-techtree", "toy-sometimes", "toy-rate", "dummy")
@@ -77,6 +78,10 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--research-switch", action=argparse.BooleanOptionalAction, default=S,
                    help="train the MDP with research switching (MacroSpec(research_switch=True): RESEARCH may replace a running "
                         "research, which keeps its progress)")
+    g.add_argument("--logistics", choices=("none",) + LOGISTICS_STAGES, default=S,
+                   help="train the logistics MDP (MacroSpec(logistics=...), docs/MACRO_SPEC.md section 10): the vocabulary of the "
+                        "stage and the measured features; the simulator does not model them yet (wave 1: all zero).  'none' "
+                        "returns a resumed run to the default MDP")
     g.add_argument("--env-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="further EnvConfig fields, e.g. mask_in_obs=False")
     g.add_argument("--sim-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="fields of the simulator's config dataclass")
     g.add_argument("--reward-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="fields of RewardConfig, e.g. decision=0.002")
@@ -139,7 +144,9 @@ def build_env(settings: dict, num_envs: int, device: torch.device, seed: int, *,
         if cfg_cls is None:
             raise SystemExit("--sim-cfg given, but factory_sim defines no config dataclass")
         sim_cfg = _dataclass_from(cfg_cls, sim_kw, cfg_cls.__name__)
-    spec = MacroSpec(defence=bool(settings.get("defence", False)), research_switch=bool(settings.get("research_switch", False)))
+    logistics = settings.get("logistics")
+    spec = MacroSpec(defence=bool(settings.get("defence", False)), research_switch=bool(settings.get("research_switch", False)),
+                     logistics=None if logistics in (None, "none") else logistics)
     reward_kw = dict(settings.get("reward_cfg") or {})
     if evaluation:
         reward_kw.pop("decision", None)  # evaluation returns stay comparable between runs: the documented reward
@@ -198,7 +205,7 @@ def main(argv: list[str] | None = None) -> dict:
     """Entry point; returns a summary dict (also usable from Python: ``main(["--backend", "toy-techtree", ...])``)."""
     given = vars(build_parser().parse_args(argv))
     ppo_fields = {f.name for f in dataclasses.fields(PPOConfig)}
-    run_keys = ("backend", "num_envs", "max_game_hours", "max_steps", "stall_minutes", "defence", "research_switch")
+    run_keys = ("backend", "num_envs", "max_game_hours", "max_steps", "stall_minutes", "defence", "research_switch", "logistics")
 
     ckpt_path, saved = None, {}
     if given["resume"]:

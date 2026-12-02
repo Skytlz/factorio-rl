@@ -1564,3 +1564,30 @@ def test_a_research_about_to_finish_reads_as_complete_and_is_not(switch_game, ss
     assert g["cur"] is False and g["queue"] == [] and set(g["saved"]) == {b}
     assert measure(raw) == m2 and m2 > m1 >= m0  # finishing it adds nothing: it counted in full already
     assert be.info(0)["rejects"] == 0
+
+
+# ----------------------------------------------------------------------------- logistics (MacroSpec(logistics=...))
+def test_the_logistics_variant_plays_in_the_real_game_with_unmeasured_features():
+    """Wave 1: the executor does not report the measured features of the variant yet (slice E), so the backend fills
+    them with the neutral value zero; the variant's own vocabulary is accepted by the mod and played like any other."""
+    lspec = MacroSpec(logistics="inserters", defence=True)
+    be = RealBackend(lspec, 1, instance_ids=[95], seed=SEED, cfg=RealConfig(reseed=False))
+    try:
+        be.reset()
+        codec = MacroCodec(lspec)
+        game = Game(be, codec)
+        raw = game.raw
+        for f in ("idle_cause", "flow_eta", "site_dist", "ore_dist", "water_dist", "base_extent", "skill_record", "builder_busy",
+                  "link_tiles", "entities_per_pack"):
+            x = getattr(raw, f)
+            assert x.shape[0] == 1 and not bool(x.any()), f
+        assert raw.idle_cause.shape == (1, lspec.n_kinds, 4) and raw.skill_record.shape == (1, lspec.n_kinds, 4)
+        assert raw.flow_eta.shape == (1, lspec.n_items) and raw.ore_dist.shape == (1, len(RESOURCES))
+        assert game.stock("iron-plate") == 8
+        game.do("craft", "burner-inserter")  # a recipe of the variant's vocabulary, enabled from the start
+        be.do(0, "wait")
+        assert game.stock("burner-inserter") == 1 and game.consumed("iron-plate") >= 2
+        assert codec.encode(game.raw, codec.init_state(game.raw)).shape == (1, codec.obs_dim) and be.rejected_actions[0] == 0
+        assert be.spec.fingerprint == lspec.fingerprint and be._spec_json["logistics"] == "inserters"
+    finally:
+        be.close()

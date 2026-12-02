@@ -103,6 +103,7 @@ Game time is `t = ticks since episode start / 60`.
 | `site_ok[K]` | a valid position exists for the next machine of this kind | planner |
 | `pole_need[K]` | electric poles the next placement of this kind will consume (0 for non-electric kinds) | planner |
 | `rocket_parts`, `rocket_ready`, `launched` | silo progress / rocket waiting / victory | silo entity, `on_rocket_launched` |
+| `idle_cause`, `flow_eta`, `site_dist`, `ore_dist`, `water_dist`, `base_extent`, `skill_record`, `builder_busy`, `link_tiles`, `entities_per_pack` | measured features of the logistics variants (section 10); both backends carry them in every variant, all zero ("not measured") in wave 1 | none yet (slice E) |
 
 ## 5. Episodes
 
@@ -224,3 +225,111 @@ the same; what differs:
   fingerprints, and `FactorySim` raises for a codec of another spec.
 * How the backends switch: `docs/SIM.md` (sections 1, 2) and `docs/EXECUTOR.md` (section 4a).
   The scripted strategist does not know the variant (`docs/SIM.md` section 10).
+
+## 10. The logistics variants: `MacroSpec(logistics="inserters" | "belts" | "robots")`
+
+Opt-in, combinable with `defence` and `research_switch`.  The default (`None`) is the MDP of
+sections 1-9, unchanged in fingerprint, vocabulary, mask, observation, reward and backend
+behaviour.  This is **wave 1 of `docs/LEARNED_LOGISTICS.md`: the variant's plumbing, not its
+dynamics.**  What the variant is for - items that move between machines only by inserters,
+belts, pipes or robots that the agent placed itself - does not exist yet in either backend.
+
+**Everything that is still virtual stays virtual.**  In a game played under any `--logistics`
+flag in wave 1, *all* item and fluid movement is still done by the executor's daemon
+(`macro_logistics.lua`), a BUILD still takes a flat 120 ticks and places a machine from the
+stockpile, exhausted drills still move for free, trees and rocks are still cleared for free,
+and the character is still the indestructible, never-walking stockpile.  The measured features
+of this section are zero in both backends, so the variant's observation carries no information
+beyond the default's.  Such a game is a launch under virtual logistics and must be reported as
+one (CLAUDE.md); the flag changes the vocabulary and the observation, not what is simulated.
+
+* **Stages.**  A stage includes the earlier ones.  The vocabulary adds only what the rocket's
+  closure does not reach, as a short list of item *names* in `spec.py` (`LOGISTICS_ITEMS`, the
+  way `DEFENCE_ITEMS` is) and everything else from `GameData`: recipes, ingredients, assembler
+  kinds, hand recipes, the technologies that unlock them (`LOGISTICS_TECHS`; a technology
+  already in the default list adds nothing).  Construction raises `ValueError` when a listed
+  item cannot be made in the installed game.
+
+  | `logistics` | adds items (and what they pull in) | adds technologies | items | kinds | techs | hand | actions | obs |
+  |---|---|---|---|---|---|---|---|---|
+  | `None` | - | - | 61 | 116 | 47 | 36 | 203 | 810 |
+  | `"inserters"` | burner-, long-handed, fast inserter | `fast-inserter` (`automation` is in the default list) | 64 | 122 | 48 | 39 | 213 | 2019 |
+  | `"belts"` | + underground belt, splitter, pipe-to-ground | none (`logistics`, `steam-power` are in the default list) | 67 | 128 | 48 | 42 | 222 | 2109 |
+  | `"robots"` | + roboport, construction and logistic robot, passive provider, storage, requester, active provider, buffer chest (and `steel-chest`, an ingredient) | `construction-robotics`, `logistic-robotics`, `logistic-system` | 76 | 146 | 51 | 51 | 252 | 2388 |
+
+  The inserter, belt, pipe, chests, small pole, robot frame and `robotics` are in the default
+  vocabulary already, with assembler kinds on assembling machines 1 and 2 (checked by
+  constructing `MacroSpec()`: 61 items, 116 kinds, 47 technologies, 203 actions).  The new items
+  get assembler kinds and hand recipes the same way, so every entity the agent places can be
+  its own product (the rule of the variants, section 6 of the design document).  **`"belts"` and
+  `"robots"` are vocabulary only**: nothing in wave 1 can place a belt, a pipe or a robot, and
+  the robot kinds (roboport, robots) are *items* without a BUILD kind.  With `defence` the
+  numbers add (`"inserters"` + defence: 72 / 140 / 62 / 253, obs 2331).
+* **Actions.**  No new verb: the action set is WAIT, WAIT_LONG, MINE, CRAFT, BUILD, RESEARCH,
+  LAUNCH over the larger vocabulary.  `REMOVE(kind)` and `CONNECT(item)` of design document
+  section 3.4 are **not** in wave 1 (design choice 1).  **Masks are the default rules** (design
+  choice 2): BUILD does not yet ask for a bill of connection items, and a busy builder masks
+  nothing.
+* **New `RawObs` fields** (shapes with `K` kinds, `I` items; **all zero = "not measured"** in
+  every spec, the default included, in both backends; none is read by a mask, a reward or the
+  default observation):
+
+  | field | meaning | real game source (when slice E reports it) | simulator |
+  |---|---|---|---|
+  | `idle_cause[K, 4]` | share of the kind's machines idle for each of `IDLE_CAUSES` = no ingredients, output full, no power, no fuel | `LuaEntity.status` per machine | zero until the wave 2 overlay |
+  | `flow_eta[I]` | measured flow of the item / what the machine counts could make | production statistics against the flow model | zero |
+  | `site_dist[K]` | tiles from the centre of the factory to the nearest free window for the kind | planner survey | zero |
+  | `ore_dist[5]`, `water_dist`, `base_extent[2]` | tiles to the nearest ore of each `RESOURCES` entry and to water; bounding box (x, y) of the factory | planner survey, entity registry | zero |
+  | `skill_record[K, 4]` | per kind over its last jobs: success share, mean placements, mean items spent, mean ticks (`SKILL_RECORD`) | job log | zero |
+  | `builder_busy` | seconds until the builder (the character) is free | job runner | zero |
+  | `link_tiles`, `entities_per_pack` | belt and pipe tiles per machine; entities placed per science pack so far | registry | zero |
+
+  The feature "item stocks in depots" of design section 3.4 is stage 2 and has no field yet.
+  Zero is also a legitimate measurement of some of these (no machine idle); the field says
+  "not measured" only while no backend reports it - which is the whole of wave 1.
+* **Observation.**  `MacroCodec.encode` appends `logistics_dim` features after everything else
+  (after the threat block with `defence` and `tech_progress` with `research_switch`), so the
+  first features keep the layout of the other variants.  Layout: idle shares by cause (4K,
+  clamped to 0..1) | flow eta (I, clamped to 0..2) | free-window distance (K) | ore distances (5)
+  | water distance | base extent (2) | skill record (4K; the success share clamped to 0..1) |
+  builder busy, link tiles, entities per pack.  Distances and counts enter as `log1p(x) / c`.
+  `logistics_dim` = 1173 for `"inserters"`; the block is 0 for the default.
+* **Fingerprint.**  The hashed blob also contains `"logistics": <stage>` - only when the flag is
+  set, so a spec without it hashes exactly as before: `55897a13be6c` peaceful, `b6eec2a0d3cf`
+  defence, `bd71220efd8c` research switching, `e87ffc8938e4` both, all unchanged.  The vocabulary
+  differs as well, so the variant could not be mixed up even without the key.  Each of the 16
+  combinations of stage, `defence` and `research_switch` has its own fingerprint (`"inserters"`
+  alone `2dc5f664b318`, with defence `beeca884db17`, with research switching `d7f48553064a`,
+  with both `1398659d5f71`; `"belts"` `0412efb49407`; `"robots"` `964d7f74e17e`).
+  `to_json()` passes `logistics` to the bridge mod (`null` by default); `summary()` shows
+  `+logistics-inserters`.
+* **Guards.**  `MacroVecEnv` and `FactorySim` refuse a backend or codec built from a spec with
+  another fingerprint (the guards of section 9, unchanged: they compare fingerprints, so they
+  know the new flag without a line of change).  A checkpoint of one variant cannot load under
+  another (the policy checks the fingerprint).
+* **Backends.**  `FactorySim.raw()` returns the fields as zeros (the skill-outcome overlay of
+  `docs/LEARNED_LOGISTICS.md` section 5 is fitted from job logs in wave 2; wave 1 adds no dynamics).  `RealBackend.raw()` takes each
+  field from the executor's observation under the field's own name when the executor sends it,
+  else zero; the executor sends none yet (slice E), so `_SCALARS` and `_parse` are unchanged -
+  extending `_SCALARS` before the mod emits the values would make `_parse` demand them.  Slice E
+  extends `_SCALARS` only at the end, when it does.  A game test (`tests/test_real_macro.py`,
+  `test_the_logistics_variant_plays_in_the_real_game_with_unmeasured_features`) pins that the
+  fields are zeros there and that the mod accepts the variant's vocabulary.
+* **CLI.**  `--logistics {inserters,belts,robots}` in `train_macro` (also `none`, to return a
+  resumed run to the default), `scripts/play.py` and `scripts/eval_real.py`.  The scripted
+  strategist plays the variant (it ignores the new items and the new features) but the traces it
+  writes are not yet audited for it: `scripts/audit_trace.py` and `trace.py` know only the four
+  default specs (slice G).
+
+**Design choices of this slice** (the document did not decide them; the owner may rule):
+
+1. *No `REMOVE` or `CONNECT` in wave 1.*  The document puts `CONNECT` in wave 2 (open design item
+   1: it has no feature to compute its mask from) and assigns `REMOVE` to no slice; the executor
+   cannot do either.  An action that is always masked would only change the action count twice.
+2. *No mask clause.*  The bill-of-materials condition of BUILD and the busy-builder mask need the
+   executor's job protocol to mean anything (slice E, wave 2).
+3. *`"belts"` and `"robots"` are accepted names with vocabulary only*, as section 6 lists their
+   items; the slice entry of the document names only `"inserters"`.
+4. *Field set and normalisation* are this slice's reading of the table in section 3.4.
+5. *`fast-inserter` is researchable in stage 1* (30 red packs), as slice A measures the fast
+   inserter among the stage 1 entities.
