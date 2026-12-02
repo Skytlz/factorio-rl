@@ -76,6 +76,10 @@ class RealConfig:
     # with_unmeasured_features (slice F's, left unedited) asserts that they read zero; scripts/play.py switches it on under
     # --logistics.  It costs one more bridge call per step.
     measure_logistics: bool = False
+    # The job skill of the logistics variant (docs/EXECUTOR.md 14.3): the arena level whose TaskSpec the jobs follow, and a factory
+    # ``jt -> skill`` (default: the stub oracle, declared oracle_skill_stub; ``CheckpointSkill.load`` wraps an arena checkpoint).
+    job_level: str = "level-4"
+    skill: object = None
 
 
 class RealBackend:
@@ -117,6 +121,14 @@ class RealBackend:
         # the executor switches pollution off unless told otherwise (it only costs time on a peaceful map)
         self._executor_cfg = {**({"disable_pollution": False} if self.cfg.enemies else {}), **self.cfg.executor}
         self._spec_json = spec.to_json()
+        self._drivers: list = [None] * self.num_envs
+        if spec.logistics:  # the job task (vocabulary, bill, window, budget) comes from the arena level: no game knowledge of the mod's
+            from ..skills import OracleSkillStub, SkillDriver, load_task, task_request
+
+            self._jt = load_task(self.cfg.job_level)
+            self._executor_cfg = {**self._executor_cfg, "job_task": task_request(self._jt)}
+            make = self.cfg.skill or OracleSkillStub
+            self._drivers = [SkillDriver(self._jt, make(self._jt)) for _ in range(self.num_envs)]
         self._pool = ThreadPoolExecutor(max_workers=self.num_envs, thread_name_prefix="factorio-env")
         self._obs: list[dict | None] = [None] * self.num_envs
         self._ups = [20000.0] * self.num_envs
@@ -126,6 +138,8 @@ class RealBackend:
         self.last_reject: list[str | None] = [None] * self.num_envs
         self.rejected_actions = [0] * self.num_envs  # actions the executor refused (should stay 0)
         self.blocked_actions = [0] * self.num_envs  # builds that enemy units on the site prevented (enemy mode)
+        self.busy_refusals = [0] * self.num_envs  # BUILDs refused because the builder was busy with a job (kept apart from blocked_actions)
+        self.last_refused: list[str | None] = [None] * self.num_envs  # why the last BUILD step was refused (None: it was not)
         self.env_ticks = [0] * self.num_envs  # game ticks run by step(), per env
         self.env_step_seconds = [0.0] * self.num_envs  # wall-clock time spent in step(), per env
         # sections of the observation string (see _parse); the per-technology progress is the last one
@@ -134,6 +148,11 @@ class RealBackend:
         self.counter_archive: list[list[list[dict]]] = [[] for _ in range(self.num_envs)]  # the finished games' lines, oldest first
         self.job_records: list[list[dict]] = [[] for _ in range(self.num_envs)]  # logi-job/2 lines of the game in progress
         self.job_archive: list[list[list[dict]]] = [[] for _ in range(self.num_envs)]
+        self._job_running = [False] * self.num_envs  # a job was running at the last poll
+        self.job_stats_archive: list[list[dict]] = [[] for _ in range(self.num_envs)]  # the same, of the finished games
+        self.job_stats: list[dict] = [{} for _ in range(self.num_envs)]  # jobs started, BUILDs refused for a busy builder, flat fallbacks (last poll)
+        self._jobs_seen = [0] * self.num_envs  # records of the mod's job log already taken
+        self._builder_busy = [0.0] * self.num_envs  # seconds until the builder is free, as the mod last said
         self._flow_hist = [deque(maxlen=64) for _ in range(self.num_envs)]
         self._flow_cache: list[tuple[float, np.ndarray] | None] = [None] * self.num_envs
         self._sizes = (len(_SCALARS), spec.n_items, spec.n_items, spec.n_items, spec.n_kinds, spec.n_kinds, spec.n_techs,
@@ -300,6 +319,7 @@ class RealBackend:
     def _step_one(self, i: int, action: int) -> None:
         inst = self.instances[i]
         verb, arg = self.spec.decode_action(action)
+        self.last_refused[i] = None
         ticks = self.spec.action_duration(action)
         req = {"v": verb, "arg": arg, "ticks": ticks}
         if verb == "launch":
@@ -310,8 +330,13 @@ class RealBackend:
         t0 = time.perf_counter()
         res = inst.call("macro_step", **req)
         if not res.get("ok"):
-            if str(res.get("err", "")).startswith("blocked:"):
+            err = str(res.get("err", ""))
+            if err.startswith("blocked: builder_busy"):
+                self.busy_refusals[i] += 1  # the one builder is busy with a job: the BUILD did not happen
+                self.last_refused[i] = err
+            elif err.startswith("blocked:"):
                 self.blocked_actions[i] += 1  # enemy units stood where the machine was to go: nothing happened
+                self.last_refused[i] = err
             else:
                 self.rejected_actions[i] += 1
                 self.last_reject[i] = f"{self.spec.describe_action(action)}: {res.get('err')}"
@@ -336,6 +361,8 @@ class RealBackend:
         while True:
             s = inst.call("macro_obs", idle=idle)
             if not s.startswith("busy"):
+                if self.spec.logistics and self._drive_jobs(i):
+                    s = inst.call("macro_obs", idle=idle)  # the skill acted: the observation is of the world after its actions
                 return self._after_obs(i, self._parse(s))
             left = int(s.split(",")[1])
             elapsed = time.perf_counter() - t0
@@ -352,12 +379,25 @@ class RealBackend:
         if self._obs[i] is not None and self._counters[i]:
             try:
                 self.counters_report(i, force=True)
+                if self.spec.logistics:
+                    self._poll_jobs(i, abort=self._job_running[i])  # a job still running when the game ends gets its record (status timeout)
             except Exception:  # the server may be gone already: the reports taken so far stay
                 pass
+        drv = self._drivers[i]
+        if self.job_stats[i] and drv is not None:
+            self.job_stats[i].update(actions=drv.actions, rejected=drv.rejected, masked=drv.masked, driver_calls=drv.calls, why=list(drv.why), **({"evidence": drv.evidence} if drv.evidence else {}))
+            drv.actions = drv.rejected = drv.calls = drv.masked = 0
+            drv.why, drv.evidence = [], None
+        if self.job_stats[i]:
+            self.job_stats_archive[i].append(self.job_stats[i])
+            self.job_stats[i] = {}
         if self._counters[i] or self.job_records[i]:
             self.counter_archive[i].append(self._counters[i])
             self.job_archive[i].append(self.job_records[i])
         self._counters[i], self.job_records[i] = [], []
+        self._jobs_seen[i], self._builder_busy[i], self._job_running[i] = 0, 0.0, False
+        if self._drivers[i] is not None:
+            self._drivers[i].job_id = None
         self._flow_hist[i].clear()
         self._flow_cache[i] = None
 
@@ -365,9 +405,44 @@ class RealBackend:
         """Called with every parsed observation of env ``i``: takes a counters report when one is due and, under a logistics spec,
         adds the measured features (RawObs fields that ``raw()`` takes from the observation dict under their own names)."""
         self.counters_report(i, force=False, obs=obs)
-        if self.spec.logistics and self.cfg.measure_logistics:
-            self._measured_features(i, obs)
+        if self.spec.logistics:
+            self._poll_jobs(i)
+            self._builder_fields(i, obs)
+            if self.cfg.measure_logistics:
+                self._measured_features(i, obs)
         return obs
+
+    def _drive_jobs(self, i: int) -> int:
+        """Run the job skill's loop (macro_job_obs -> policy -> macro_job_step) for as long as the job's clock allows: the actions
+        the game time of the step that has just ended has paid for.  -> actions issued (docs/EXECUTOR.md 14.3)."""
+        drv = self._drivers[i]
+        if drv is None or not self._job_running[i]:
+            return 0
+        inst = self.instances[i]
+        return drv.advance(inst, inst.call("macro_jobs", since=self._jobs_seen[i]))
+
+    def _job_geometry(self) -> tuple[int, int]:
+        """(window, level) of the job task the skill works on: the side of its window and its micro level number."""
+        import re
+
+        jt = self._jt
+        m = re.search(r"(\d+)$", jt.name)
+        return int(jt.task.size), int(m.group(1)) if m else 0
+
+    def _poll_jobs(self, i: int, abort: bool = False) -> None:
+        """Take the jobs the mod has finished since the last call (``macro_jobs``) as logi-job/2 lines, and note how long the builder
+        is busy (what ``RawObs.builder_busy`` reports)."""
+        from ..skills import ORACLE_SKILL_HASH, job_record
+
+        inst = self.instances[i]
+        drv = self._drivers[i]
+        res = inst.call("macro_jobs", since=self._jobs_seen[i], **({"abort": True} if abort else {}))
+        self._job_running[i] = bool(res.get("running"))
+        self.job_stats[i] = {k: int(res.get(k) or 0) for k in ("started", "blocked", "flat", "depots")}
+        self._jobs_seen[i] = int(res["n"])
+        self._builder_busy[i] = float(res.get("busy") or 0.0)
+        for raw in res["new"] if isinstance(res.get("new"), list) else []:
+            self.job_records[i].append(job_record(self.spec, raw, drv.skill_hash if drv is not None else ORACLE_SKILL_HASH, *self._job_geometry()))
 
     def counters_report(self, i: int = 0, force: bool = False, obs: dict | None = None) -> dict | None:
         """Ask the game for its counters and append one logi-counters/3 line to the env's list (always when the list is empty or
@@ -420,9 +495,13 @@ class RealBackend:
             raise FactorioError(f"the game's virtual_scope changed during the game: {first_scope} -> {scope}")
         rec = {"format": COUNTERS_FORMAT, "t": float(res["t"]), "virtual_scope": scope, "moved": moved, "path": path, "entities": ent}
         # script moves that belong to no flow scope (the keys of trace.OTHER_MOVES, all cumulative gross counts), and what was placed and
-        # cleared (docs/EXECUTOR.md section 14).  `real_moves` (optional) is omitted: no real entity is counted yet.
+        # cleared (docs/EXECUTOR.md section 14).  `real_moves` (optional) is emitted only once a cell has stood
+        # (the furnace's ends, exact: docs/EXECUTOR.md 14.3).
         om = res.get("other") if isinstance(res.get("other"), dict) else {}
         rec["other_moves"] = {k: tab(om.get(k)) for k in OTHER_MOVES}
+        rr = res.get("real")  # the cells' endpoint moves, exact from their furnaces (mod: skill.real_moves); only when a cell ever stood
+        if isinstance(rr, dict) and rr:
+            rec["real_moves"] = tab(rr)
         rec["placed"] = float(res.get("placed") or 0)
         cl = res.get("cleared") if isinstance(res.get("cleared"), dict) else {}
         rec["cleared"] = {"trees": float(cl.get("trees", 0)), "rocks": float(cl.get("rocks", 0))}
@@ -449,6 +528,8 @@ class RealBackend:
         from ..trace import sidecar_path
 
         out = {"counters": None, "jobs": None}
+        if self.spec.logistics and self._job_running[env]:  # the game is still on: a running job ends with its record
+            self._poll_jobs(env, abort=True)
         recs = self.episode_counters(env, episode)
         if recs:
             p = sidecar_path(trace_path, ".counters.jsonl")
@@ -468,6 +549,20 @@ class RealBackend:
         for key in ("idle_cause", "site_dist", "ore_dist", "water_dist", "base_extent", "entities_per_pack"):
             obs[key] = np.asarray(res[key], np.float32).reshape(-1)
         obs["flow_eta"] = self._flow_eta(i, obs)
+
+    def _builder_fields(self, i: int, obs: dict) -> None:
+        """The builder and its record (docs/EXECUTOR.md section 14), filled whenever the variant is on: seconds until it is free;
+        per kind over its last jobs."""
+        from ..skills import skill_record_row
+
+        obs["builder_busy"] = np.asarray([self._builder_busy[i]], np.float32)
+        by_kind: dict[str, list[dict]] = {}
+        for j in self.job_records[i]:
+            by_kind.setdefault(j["kind"], []).append(j)
+        rec = np.zeros((self.spec.n_kinds, len(SKILL_RECORD)), np.float32)
+        for kind, jobs in by_kind.items():
+            rec[self.spec.kind_index[kind]] = skill_record_row(jobs)
+        obs["skill_record"] = rec.reshape(-1)
 
     def _flow_eta(self, i: int, obs: dict) -> np.ndarray:
         """Per item: the rate it was made at over the last window against the most the machine counts could make with perfect

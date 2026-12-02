@@ -137,6 +137,8 @@ def main() -> int:
         return _json.loads(backend.instances[0].lua(code, timeout=300))
 
     def on_step(i: int, step: dict) -> None:
+        if step["action"].startswith("build("):
+            step["refused"] = backend.last_refused[0] if a.backend == "real" else None  # null, or why the executor refused this BUILD (builder busy, enemies on the site)
         if a.quiet:
             return
         now = time.time()
@@ -173,9 +175,17 @@ def main() -> int:
                 return _inner(raw, mask, obs)
 
         tr = record_episode(env, policy, backend_name=a.backend, max_steps=a.max_steps,
-                            meta={"policy": a.policy, "seed": a.seed, "max_hours": a.max_hours}, on_step=on_step)
+                            meta={"policy": a.policy, "seed": a.seed, "max_hours": a.max_hours, "enemies": bool(a.enemies),
+                                 "defence": bool(getattr(a, "defence", False)), "logistics": a.logistics}, on_step=on_step)
         if ground:
             tr.meta["ground_ore"] = ground
+        if a.logistics:  # the executor step and its pieces (docs/SCRIPTED_EXECUTOR.md 7.2: R1, slice E); nothing for the default game
+            from factorio_rl.trace import EXECUTOR_PIECES
+
+            tr.meta["executor_step"] = "R1"
+            tr.meta["pieces"] = {p: "scripted" for p in EXECUTOR_PIECES}  # the cell skill is the scripted oracle (oracle_skill_stub)
+        if a.backend == "real" and a.logistics:  # how many furnace BUILDs ran as jobs and how many fell back to the flat build
+            tr.meta["job_stats"] = dict(backend.job_stats_archive[0][-1] if backend.job_stats_archive[0] else backend.job_stats[0])
         tr.save(out)
         if a.backend == "real":  # the counters (and jobs) of the game, beside the trace: docs/LOGI_EVAL.md section 5, scripts/audit_trace.py
             for kind, p in backend.write_sidecars(out).items():
