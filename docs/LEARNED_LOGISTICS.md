@@ -44,16 +44,18 @@ Two decisions of the owner of this branch bind everything below (`docs/LEDGER.md
   has a scripted oracle and a random baseline.  Shaping is replaced by reverse curriculum from
   oracle prefixes, hindsight relabelling of the sink, demonstrations with a KL leash and
   auxiliary predictions (section 4).
-* **A BUILD job costs game time that the strategist's 14-hour cap does not allow.**  About 45 s
-  of game time per job against 2 s today, and learned policies place 1 400 - 3 500 machines
-  (section 3.3).  The owner has decided
-  that the cap is raised (the value is set from the first games with real logistics); whether
-  jobs block the strategist or run beside it (recommended) is still open (section 9.2).
+* **A BUILD job costs game time, and a 20-hour cap has to pay for it.**  About 45 s of game time
+  per job against 2 s today (**[guess]**); at most 1 600 jobs fit in 20 hours even if the builder
+  never rests (**[derived]**: 72 000 s / 45 s), and learned policies placed 1 400 - 3 500 machines
+  under virtual logistics (section 3.3).  Builds run beside the running factory (decided).
 * **Decided by the owner on 2026-12-01** (`docs/LEDGER.md`, section 9.2): a learned `CONNECT` and
-  a learned site choice own global layout; the game-hour cap is raised; the character's inventory
-  is realistic (from stage 1 is a design choice, section 2.3); hand mining becomes real, later; clearing trees and rocks is not
-  free; the character as courier is accepted; the pen is an acceptable fallback; biters are in
-  scope (when they come in is open).
+  a learned site choice own global layout; the cap is 20 game hours (results also reported at the
+  14 h mark); builds run alongside the factory; biters are there from the start, with pollution,
+  evolution and expansion as in the game; free power in the arenas until steam is taught; the
+  agent makes everything it places; the character's inventory is realistic (from stage 1 is a
+  design choice, section 2.3); clearing trees and rocks is not free; hand mining becomes real,
+  later; the character as courier is accepted; the pen is an acceptable fallback.  How and when
+  each is done is **[designed]**.
 * **Wave 1.**  Seven slices; its end-to-end deliverable is a learned skill that builds a powered
   inserter-fed smelting cell, then a belt run, in the real engine from the game's own outcome,
   at least 90 % of the oracle's output for the cell and 80 % of the oracle's flow for the belt run
@@ -136,6 +138,19 @@ that is still virtual after a stage is listed in the "still abstracted" row belo
 printed in the header of every result (CLAUDE.md: a launch under virtual logistics is not an
 unassisted win).
 
+**Everything the agent places is its own product** (owner decision of 2026-12-01).  Belts,
+inserters, assembling machines, poles and every other placed entity come from the agent's own
+production, by hand craft or by an assembler; nothing is granted.  What already holds today: the
+audit of `DESIGN.md` section 7.2 fails a game in which anything was held or placed that was not
+produced (545 poles placed against 584 produced in an audited launch), and assembler kinds for the
+inserter, belt, pipe, both chests and the small and medium pole exist in the default spec
+(section 6).  What the variants must add (**[designed]**): kinds and recipes for the items they
+place that the default closure lacks (underground belt, splitter, pipe-to-ground, long-handed,
+burner and fast inserter, later the robot items).  The micro arenas are the exception, as a
+training rig: a level's inventory hands the skill its entities, as every level does today.  In
+full games the BUILD and CONNECT masks require the bill of materials in stock and the job's
+inventory is taken from stock (sections 3.3 and 3.7); the audit checks full games only.  The reset gives the character `START_ITEMS` (`spec.py`): 8 iron plates, 1 wood, 1 burner mining drill and 1 stone furnace, the game's own freeplay start apart from the pistol and ammunition, so it is not a grant (**[derived]** from the repo's comment on `START_ITEMS`; the freeplay script itself was not read).
+
 ### 2.2 The stages
 
 | | stage 0 (today) | stage 1: inserters and chests | stage 2: belts, splitters, undergrounds, pipes | stage 3: logistic and construction robots |
@@ -144,7 +159,7 @@ unassisted win).
 | real movement | none | machine <-> adjacent chest, machine -> machine by inserter or direct insertion (inserter reach 1 tile, long-handed 2) | everything between machines of one factory, solid and fluid; water to boilers, steam to engines; ore from drills | movement between provider, storage and requester chests; building ghosts; repairs |
 | removed from the abstraction list | - | daemon transfers inside a cell; the free hand-over of drill output; the pole lattice as the only wiring; "exhausted drills move free" | daemon transfers between cells; offshore-pump water credit; steam hand-over; the stockpile as a hub | the character as the only courier and builder; instant repairs and ammunition |
 | still abstracted | everything | movement between cells (daemon, now between depot chests and the stockpile, rate-limited by walking); BUILD and hand craft from the character's real 80-slot inventory and a main store of chests | the character's hands (mining, hand crafting, taking from depots, placing outside robot range) | clearing of trees and rocks; hand mining as bookkeeping |
-| strategist changes | - | extra items in BUILD cost, new vocabulary, measured-flow features, `REMOVE`, `CONNECT` | space features, builder-busy feature (if option (ii)) | robot kinds, roboport coverage features |
+| strategist changes | - | extra items in BUILD cost, new vocabulary, measured-flow features, `REMOVE`, `CONNECT` | space features, builder-busy feature | robot kinds, roboport coverage features |
 
 Why this order, from the game's own data (the dump `data-raw-dump.json`, section 2.6): the
 burner inserter, wooden and iron chests and the transport belt need no research; the inserter
@@ -213,7 +228,7 @@ that throughput is proportional to how full a segment is (https://wiki.factorio.
 flow cannot be modelled by a fixed pipe rate; it is something for the real engine to teach
 (section 5).
 
-### 2.5 Stage 3: robots, and the defence mode
+### 2.5 Stage 3: robots, and the defence mode (biters from the start)
 
 Roboports have `logistics_radius` 25 and `construction_radius` 55 (installed `entities.lua`), a
 50x50 and a 110x110 area (https://wiki.factorio.com/Roboport); a construction robot flies at 0.06
@@ -227,16 +242,47 @@ The abstractions of the defence mode, and where each goes:
 
 | abstraction in `--defence` | removed by | how |
 |---|---|---|
-| the character is indestructible (in every mode, `macro.lua` line 194) and is the stockpile | stage 2 (stockpile), stage 3 (character) | the character is an ordinary entity that can die and respawn, items in the corpse; the stockpile is only depots and mall chests, destroyed with their content (the executor already loses a destroyed chest's items) |
+| the character is indestructible (in every mode, `macro.lua` line 194) and is the stockpile | stage 1 for the stockpile (it becomes storage chests, section 2.3; **[designed]**); for the character, open question 2 of section 9.2 (recommended: killable from stage 2) | the character is an ordinary entity that can die and respawn, items in the corpse; the stockpile is only depots and mall chests, destroyed with their content (the executor already loses a destroyed chest's items) |
 | ammunition reaches every turret at once | stage 2 | turrets are fed by inserters from a belt or chest; in stage 3 by logistic robots, which fill a turret only through requester or buffer chests (`logistic-system`; a rule not verified against the installed game, section 4.1) |
 | repairs reach every damaged building at once at 120 hp/s | stage 3 | construction robots repair with repair packs in the roboport (wiki: they "automatically repair all damaged structures" in range); until then the character repairs in reach at a rate that must be measured (`docs/EXECUTOR.md` 11.6: the manual rate was never measured) |
 | turrets never move and are placed by the scripted battery planner | stage 2 | turret placement is a learned skill like any other; the battery planner becomes an oracle |
 | the pole network is healed from the stockpile | stage 1 | poles are learned placements; a destroyed pole is a hole that a repair job must fix |
 
-If biters come in only after belts work (open question 4 of section 9.2), stages 1 and 2 are run first without enemies, because the launch rate there is the clean
-comparison, and then with `defence`.  The owner has decided that biters are in scope; whether
-they come in from stage 1 or only after belts work is open (section 9.2), and the recommendation
-is after belts work.
+**Biters from the start** (owner decision of 2026-12-01: the biters are there from the start,
+depending on the pollution level, with evolution and migrations, just like in the game).  Every
+full game of every stage therefore runs with enemies on: `RealConfig(enemies=True)` (the map
+generator's default enemy bases, pollution kept on, so that nests are fed, evolve and expand) and
+`MacroSpec(defence=True)` (turret kinds, ammunition, repair packs; `DESIGN.md` section 9,
+`docs/EXECUTOR.md` section 11).  This reverses the sequencing of earlier drafts.  How it is built is
+**[designed]**:
+
+1. *Variant.*  `logistics=...` and `defence=True` are two opt-in flags that must combine from the
+   first stage: `MacroSpec(logistics="inserters", defence=True)` has its own fingerprint (the defence vocabulary changes the hashed blob, and the `logistics` key is added when set),
+   the defence spec's vocabulary (69 items, 134 kinds, 61 technologies, 243 actions, `DESIGN.md`
+   section 9) plus the stage's kinds, and its own checkpoints.  Slice F owns it and writes the
+   combination tests (each flag alone stays bit for bit as it is, including the defence-only spec,
+   which has no pinned trajectory, so a stored-batch test stands in; the vocabulary and the key combine; the observation
+   grows by the defence's four threat features and the stage's features).  Slice E owns the
+   executor side: `macro_defence.lua` and the job protocol share one registry, an entity of a
+   running job may be destroyed, and a site that enemies stand on is skipped as today.
+2. *What stays virtual in stage 1* and is named in `virtual_scope` and the abstraction header:
+   ammunition reaching every turret at once from the main store; repairs reaching every damaged
+   building at once at 120 hp/s; the scripted battery planner that places the turrets; the pole
+   network healed from the main store until a repair job exists; the indestructible character,
+   unless the owner decides otherwise (open question 2 of section 9.2).  When each becomes real is
+   the table above: poles within stage 1 once a repair job exists, ammunition and turret placement in stage 2, repairs and the
+   character in stage 3 or earlier by the open question.
+3. *The record.*  `DESIGN.md` section 9 measured, under virtual logistics, 3 launches in 14 full
+   games of the scripted strategist with defence (1 in 7 with the present executor) and 2 in 48
+   games of learned policies.  Real logistics make the strategist build slower and the factory more
+   fragile, so the **launch rate will be near zero for a long time** (**[guess]**).  LOGI-EVAL
+   therefore cannot rest on launches: section 7.1 adds survival time, machines lost and rebuilt,
+   science per hour and evolution at the end, and section 7.2 reports them beside the launch rate.
+4. *Arenas.*  Whether the small training arenas have enemies is open question 3 of section 9.2;
+   the recommendation is that they stay enemy-free while every full game has biters.  The transfer
+   risk this adds (skills that never saw damaged or contested ground) is risk 13 of section 9.1.
+5. *Simulator.*  The attack model (`factorio_rl/sim/threat.py`, `docs/SIM.md` section 12) is in the
+   loop from stage 1; section 5.1 says what the overlay and its calibration need.
 
 ### 2.6 Game facts the design depends on
 
@@ -326,16 +372,18 @@ itself, and a power line to a far region is a `CONNECT(power)`.
 
 1. The strategist chooses `BUILD(kind)` or `CONNECT(item)`.  The mask is as today plus the stage's
    conditions: the machine item is in stock, enough connection items (inserters, belts, pipes,
-   poles) are in stock for a minimum job (scaffold: the minimum bill of materials is taken from
-   the oracle's layouts, section 3.7), a site exists, and every ingredient of the kind has a
+   poles) are in stock for a minimum job (the minimum bill of materials, a scaffold taken from
+   the oracle's layouts, section 3.7, of items the agent has produced, section 2.2), a site exists, and every ingredient of the kind has a
    port, or a `CONNECT` could create one.
-2. The executor (`macro.lua`, a new module `macro_skill.lua`) asks the site choice for an anchor,
-   freezes the game, and encodes the window.  Python runs the loop `job_obs -> policy -> job_step`
+2. The executor (`macro.lua`, a new module `macro_skill.lua`) asks the site choice for an anchor
+   and encodes the window; the game does not advance while Python computes, and game time passes
+   as in step 3.  Python runs the loop `job_obs -> policy -> job_step`
    over RCON, the same wire format as the micro environment, until `done` or a budget ends it.
 3. Game time passes: the walking to the anchor (charged to the anchor only; the skill's own
    reach inside a 32-tile window is a gap, section 3.8), a cost per placement
    (**[guess]**: 0.5 s; the game itself imposes none beyond reach and walking), and the run
-   windows.
+   windows.  The factory runs during all of it (decided, below): the charged ticks are ticks of the
+   running game, issued as the job proceeds (**[designed]**).
 4. The result goes to the strategist as the next observation and into a job log (kind, anchor
    distance, placements, items spent, ticks, measured flow after the first full window, status
    of every machine).  The log is the data from which the simulator's skill model is fitted.
@@ -345,7 +393,7 @@ placements at 0.5 s plus three 600-tick runs is 15 s + 30 s = about 45 s, plus w
 22 times today's.  Against the numbers of `DESIGN.md`: a scripted game has 500 - 700 machines
 (about 6 - 9 game hours of building at 45 s each), a learned policy 1 400 - 3 500 (18 - 44 hours),
 and real games ran 5 000 - 9 000 decisions with up to 3 500 machines under a cap of 14 game
-hours (section 7.2).  So with jobs of this size a cap of 14 hours binds.  The owner has decided that the cap is raised, so the 6 - 9 h and 18 - 44 h figures are read as the game time that the building alone takes at 45 s a job, not as a verdict against any cap: the first fits in 14 hours, the second does not, and how far the cap rises is for the first games to show (**[guess]**).  The building rate itself is the real game's bottleneck too.  With the real inventory (section 2.3) every job also needs a trip to a store and walking with at most 80 stacks, and on wooded maps real clearing (section 3.7) adds about 1.1 s per tree (**[derived]**), so 45 s per job is a lower bound (**[guess]**) until slice E logs real jobs.  The wall-clock cost per job is small (0.06 ms per RCON call, a 600-tick run 6 - 22 ms at the 27 000 - 100 000 ticks/s that
+hours (section 7.2).  The owner has decided that the cap is 20 game hours (the old runs used 14, which stays as a second reporting mark for comparability with `DESIGN.md` section 7.2).  Read against 20 hours: a builder that never rests and never walks does at most 20 x 3 600 / 45 = 1 600 jobs (**[derived]** from the guess of 45 s), against 1 120 at 14 hours; a scripted game's 500 - 700 machines (6 - 9 h of building) fit with 11 - 14 hours left; a learned policy's 1 400 - 3 500 machines (18 - 44 h) do not, except the lowest, which would leave under 3 hours.  What follows (**[guess]**): once trips, clearing, `CONNECT` jobs and failed jobs take their share, a game can afford about 1 000 - 1 300 BUILD jobs in 20 hours, so a strategist trained under the variants has to launch with fewer machines than the 1 400 - 3 500 that learned policies built under virtual logistics, or its jobs have to be cheaper than 45 s; the first games measure which.  The building rate itself is the real game's bottleneck too.  With the real inventory (section 2.3) every job also needs a trip to a store and walking with at most 80 stacks, and on wooded maps real clearing (section 3.7) adds about 1.1 s per tree (**[derived]**), so 45 s per job is a lower bound (**[guess]**) until slice E logs real jobs.  The wall-clock cost per job is small (0.06 ms per RCON call, a 600-tick run 6 - 22 ms at the 27 000 - 100 000 ticks/s that
 `DESIGN.md` section 7.4 measured), but those speeds were measured on factories of at most 630
 machines and will fall as belts and inserters multiply.
 
@@ -353,17 +401,23 @@ Options, with their consequences:
 
 | option | what it means | MDP | simulator | cap |
 |---|---|---|---|---|
-| (i) jobs block the strategist | the strategist decides again after the job; the factory runs meanwhile | BUILD has a variable duration known after the job: a semi-MDP, which PPO here already is | the duration is drawn from the outcome table | 14 h binds; either fewer, cheaper jobs or a higher cap |
-| (ii) jobs run beside the strategist | one builder (the character); while it is busy BUILD and CONNECT are masked, other actions go on | a "builder busy until t" feature in the observation; BUILD is masked while busy | a per-env busy timer and a queue, still vectorised | the cap binds on the number of jobs the builder can do, which is the honest limit |
+| (i) jobs block the strategist | the strategist decides again after the job; the factory runs meanwhile | BUILD has a variable duration known after the job: a semi-MDP, which PPO here already is | the duration is drawn from the outcome table | the 20 h cap binds on the number of jobs; either fewer, cheaper jobs or a longer cap |
+| (ii) jobs run beside the strategist (**decided**) | one builder (the character); while it is busy BUILD and CONNECT are masked, other actions go on | a "builder busy until t" feature in the observation; BUILD is masked while busy | a per-env busy timer and a queue, still vectorised | the cap binds on the number of jobs the builder can do, which is the honest limit |
 | (iii) jobs overlap | several builders | needs several characters or construction robots | n builders | meaningful from stage 3, where robots build in parallel |
 
-Measurement runs while the job's last window is still being watched in option (ii), so the
-factory is not paused to measure.  Recommended **[designed]**: (ii) for stages 1 and 2, because
-it is the real constraint (a player cannot build two things at once) and keeps the strategist
-deciding; (iii) arrives by itself with construction robots; the 14-hour cap is raised (owner
-decision; the value is not chosen and is set from the first games with real logistics, and LOGI-EVAL
-reports results at the old 14 h mark as well so that the stages stay comparable).  Whether jobs
-block or run beside the strategist is still an open question for the owner (section 9.2).
+**Decided by the owner (2026-12-01): builds run alongside the factory.**  As the bot builds and
+decides, the factory keeps running and producing, so option (ii) holds; the table above is the
+record of what was considered.  What follows from it (**[designed]**): one builder, the character;
+while a job runs BUILD and CONNECT are masked and the other actions go on; the observation carries
+a "builder busy until t" feature; the last window of a job is measured while the factory runs,
+never paused; the MDP is a semi-MDP in which a BUILD or CONNECT returns when it starts and its
+outcome arrives at the job's end, so the value function must see the busy feature; (iii) arrives
+by itself with construction robots in stage 3.  The cap is 20 game hours (above) and LOGI-EVAL also
+reports the 14 h mark.  The scheduler that interleaves a job's placements, its charged ticks and
+the strategist's steps is an open design item for wave 2 (section 8).  The micro arenas still pause
+between placements: that is the training rig only, because the arenas of a server share one clock
+and a pause keeps every placement step independent of the others and training deterministic; it
+is not how a full game runs.
 
 ### 3.4 What the strategist must see and do that it does not today
 
@@ -473,14 +527,15 @@ trained to imitate the planner would lock in its layout template.
 |---|---|---|
 | the lattice planner's site choice (`macro_plan.lua`) | gives the anchor of a job | (owner decision: site choice is learned) a learned anchor head (a coarse-grid policy over buildable cells, trained on the mid-scale environment of wave 3) has equal or better LOGI-EVAL outcomes (real share, `eta`, idle machines, entities per pack, hours to milestones) on the same maps; the planner's anchors are the baseline to beat, not the target to copy |
 | port selection (which source port or starved machine a job takes) | picks the nearest port with measured flow | the port-and-target selection head of wave 3 chooses, judged by outcomes as above |
-| the window re-centring rule of `CONNECT` (the window follows the open end) | a camera rule: it moves the view and decides no placement | **open question of section 9.2**: recommended permanent; a learned "where to look" is not planned |
+| the window re-centring rule of `CONNECT` (the window follows the open end) | a camera rule: it moves the view and decides no placement | **open question 1 of section 9.2**: recommended permanent; a learned "where to look" is not planned |
 | the oracles (BFS belt router, furnace column, battery planner) | baselines and demonstration sources | never removed from the repo, never used as the policy; demonstrations are labelled in every result that uses them |
 | the daemon in the scopes not yet replaced | remaining virtual movement | by stage, section 2.2; the `virtual_scope` flag says which classes still use it and is printed with every result |
 | the oracle skill stub in the job protocol | lets the macro plumbing be tested before a checkpoint exists | the checkpoint passes the wave 1 gate; the acceptance run uses the learned one |
 | pole placement by A* over the lattice | power for the base and trunk lines | poles inside a window are learned from level 5; trunk power is `CONNECT(power)`; the A* stays an oracle |
-| the free `electric-energy-interface` in arenas | power for micro levels | level F1 gate: real power from a learned offshore pump, boiler and engine chain |
-| the environment fuelling burner entities in arenas | levels 1 - 3 and the macro furnaces | level 6 (fuel feed) gate; until then fuel stays in `virtual_scope` |
-| the minimum bill of materials in the BUILD mask, taken from the oracle's layouts | tells the mask a job may start | after wave 2 it becomes a percentile of items spent by successful learned jobs in the job log |
+| the free `electric-energy-interface` in arenas | power for micro levels | owner decision: free power until the agent is taught steam, and from then real power with poles; removed at level F1 (**[designed]**: F1 is extended so that the skill places the offshore pump, boiler, engines, pipes and the poles that carry the power to a consumer, with fuel by inserter as in level 6; connecting poles is learned earlier, at level 5, under the free source) |
+| the environment fuelling burner entities in arenas | levels 1 - 3 and the macro furnaces | level 6 (fuel feed) gate (open question 4 of section 9.2, recommended); until then fuel stays in `virtual_scope` |
+| the minimum bill of materials in the BUILD mask, taken from the oracle's layouts | tells the mask when a job may start; the items still have to be in stock and made by the agent (section 2.2), so it grants nothing | after wave 2 it becomes a percentile of items spent by successful learned jobs in the job log; the skill's own budget is the job inventory taken from stock at the start (**[designed]**: the minimum bill times a slack factor, a guess of 2, capped by what is in stock; unspent items return to stock; the reward's cost term charges what is spent, so the budget is a cap and not a target) |
+| the abstractions of `defence` in stage 1: ammunition and repairs reaching everything at once, the battery planner, pole healing from the store, the indestructible character | the defence mode of `docs/EXECUTOR.md` section 11 | the table of section 2.5, stage by stage; all are named in `virtual_scope` until then |
 | the enlarged character inventory (`inventory_bonus` 20 000 stacks, `macro.lua` line 52) | the stockpile | **stage 1** (**[designed]**; the owner decided only that the inventory is realistic): the inventory is the game's 80 slots from the first stage 1 run, and the stockpile becomes storage chests that the character walks to (section 2.3) |
 | `MINE` as bookkeeping on real entities | hand mining | owner decision: hand mining becomes real, at low priority; removed in wave 3 or later (**[designed]**), after the stage 2 skills exist, by a learned mining skill (walk to a patch, mine by hand, return); the dump gives `mining_speed` 0.5 and `reach_resource_distance` 2.7 (**[measured]**), so that the agent knows what to do in the early game |
 | free clearing of trees and rocks at the moment of a build | site preparation | owner decision: clearing is not free.  Removed in wave 2, when the skill's action set gets a `mine` step and clears what blocks its footprint; until then the free clearing is counted per job in the job log.  What real clearing costs: the character mines the object by hand within 2.7 tiles (`reach_resource_distance`, **[measured]**; that it applies to trees and rocks is **unverified**); time is the base mining time over the mining speed 0.5 (formula from https://wiki.factorio.com/Mining, not checked in the game), **[derived]**: 0.55 / 0.5 = 1.1 s for `tree-01` and `tree-02` (4 wood each), 4 s for `big-rock` (base time 2, 20 stone), 6 s for `huge-rock` (base time 3, 24 - 50 stone and 24 - 50 coal), 4 s for `big-sand-rock` (19 - 25 stone); the yield goes into the 80-slot inventory (wood stacks to 100, stone to 50) and can fill it.  On wooded maps this adds to the time of BUILD and CONNECT sites (**[guess]**: the number of objects per site is not measured).  In stage 3 deconstruction becomes a robot task |
@@ -503,10 +558,12 @@ One line each: how it is caught, or that it is deferred.
   that needs the whole window would need movement.  Caught by a reach mask in the micro env
   (placements beyond 10 tiles from the agent's position are masked once an agent position is
   modelled); deferred to wave 2.
-* *The factory is frozen while a skill places.*  The game is paused during placements and the
-  job's time is charged afterwards, so what happens to the factory during the job is only seen
-  in the run windows.  In option (ii) of section 3.3 the factory runs on; the micro env keeps
-  the pause.  Deferred.
+* *The factory is frozen while a skill places (micro arenas only).*  In the micro arenas the game
+  advances only in the scheduled runs, which is the training rig: the arenas of a server share one
+  clock and a pause between placements keeps training deterministic.  In a full game the factory
+  runs while a job places (section 3.3, decided), so a job's partial layout is seen by the running
+  factory (ore spills, items queue at belt ends), which an arena sees only in its mid-episode run
+  windows.  The scheduler that joins the two is an open design item (section 8).
 * *The enlarged inventory.*  A 20 000-stack stockpile hides every inventory limit; the owner has decided that it goes in stage 1 (section 3.7), and the micro env's job inventory then needs real stack limits (80 slots, stack sizes from the game).
 * *Ticks per second falling as belts and inserters multiply.*  Measured in slice A on a 24x24
   arena with 30 entities and again in macro games by `RealBackend.ups`; if the rate falls an
@@ -542,7 +599,7 @@ eighteen rows.
 | 13 | two-input chain: cable assembler -> circuit assembler with iron and copper belts; window 32 | circuits per minute against the ideal for the machine counts | scripted | to measure | 12 |
 | 14 | furnace column: an ore belt, 4 - 8 furnaces with inserters on both sides, a plate belt; window 32 | plates per minute, share of furnaces working | scripted column (ORACLE ONLY) | to measure | 10, 12, 6 |
 | 15 | red science block: gear assembler, pack assembler, lab(s), fed by belts from plate sources; window 32 | automation packs per minute and lab research units per minute against the ideal | scripted block (ORACLE ONLY) | to measure | 12 - 14 |
-| F1 | pipe run from an offshore pump to a boiler and on to engines; pipe, pipe-to-ground; window 24 | electric energy delivered (kW) to a powered consumer | BFS pipe path (ORACLE ONLY) | to measure | 9 |
+| F1 | steam power: the skill places an offshore pump, a boiler (fuelled by inserter from a chest, as in level 6), engines, the pipes (pipe, pipe-to-ground) and the poles that carry the power to a consumer, with no free power source (**[designed]**: this is where the free source of levels 4 - 5 goes); window 24 | electric energy delivered (kW) to a powered consumer | BFS pipe path and a scripted pole path (ORACLE ONLY) | to measure | 5, 6, 9 |
 | F2 | a refinery or chemical plant with two products and blocking outputs | product flow, no product backing up for 5 minutes | scripted | to measure | F1 |
 
 Level 15 is the top rung asked for.  A powered block fed by belts is not yet a factory: the power
@@ -607,7 +664,8 @@ game), so it needs a *model of their outcomes* and a few physical limits.
 | cost in items and power | per BUILD or CONNECT, a vector of belts, inserters, pipes, poles and chests, drawn from the job log's empirical distribution for the kind and a context bucket (factory size, distance to the nearest source); inserters draw power continuously (prototype energy per movement) | job log |
 | throughput limits | a cluster's flow per item is capped by inserter and belt limits (basic inserter about 0.84 items/s derived from the prototype, belt 15 items/s from the wiki), as extra rows in the flow model: a machine kind has input and output *port capacities*, and an item's trunk has a capacity that grows with the BUILD and CONNECT jobs that extend it | prototype numbers; slice A's measurements in the game |
 | area | machine count and logistics tiles add to a base area; ore patches and water have finite room; a BUILD whose context bucket has no room is masked by `MacroCodec` through `site_ok` | planner survey, job log |
-| time | a job takes the character's walking time (distance / 9 tiles/s) plus the job's placements and runs, with a builder busy timer under option (ii) of section 3.3; a product reaches its consumer after distance / 1.875 tiles/s on a belt; the real inventory adds a carry capacity (80 slots) and trips per job to a store, and real clearing adds mining time per tree or rock on wooded sites, both **[guess]** until fitted | prototypes; job log |
+| time | a job takes the character's walking time (distance / 9 tiles/s) plus the job's placements and runs, with a builder busy timer (section 3.3); a product reaches its consumer after distance / 1.875 tiles/s on a belt; the real inventory adds a carry capacity (80 slots) and trips per job to a store, and real clearing adds mining time per tree or rock on wooded sites, both **[guess]** until fitted | prototypes; job log |
+| attack and defence | the attack model (`sim/threat.py`) is in the loop from stage 1 (section 2.5): pollution from the machines the overlay builds, evolution, expansion, attack groups, turret fire, ammunition and repairs.  It was fitted to games under virtual logistics; the overlay needs (**[designed]**) a re-fit of its pollution, absorption and loss parameters on real games with `logistics`, `defence` and enemies on, a loss channel for cheap logistics entities (poles, belts, inserters) and not only machines, and the character's walking time to a repair or a reload | `docs/SIM.md` section 12; job logs of games with enemies |
 | efficiency and failure | each job draws `eta` in `[0, 1]` and a success flag from the empirical distribution of its kind and bucket; failure leaves a machine counted but idle | job log |
 | idle machines by cause | follows from the above: a machine whose ports are capped or unconnected shows as starved or blocked | flow model |
 
@@ -697,6 +755,15 @@ codec come from different specs.
   chests).  They enter as `GameData`-derived additions from a short list of item *names* chosen
   by the design, the way `DEFENCE_ITEMS` is, and so the action count differs and the checkpoints
   are separate by construction.
+* **Rule of the variants: everything placed is the agent's own product** (owner decision of
+  2026-12-01, section 2.2).  Belts, inserters, assembling machines, poles and every other placed
+  entity come from the agent's production, by hand craft or by an assembler; nothing is granted.
+  Already true today: the audit of `DESIGN.md` section 7.2 fails a game with anything held or
+  placed that was not produced, and assembler kinds for the inserter, belt, pipe, chests and
+  small and medium pole exist in the default spec.  The variants add kinds and recipes for what
+  they place and the closure lacks.  The micro arenas hand their entities to the skill (the
+  training rig); in full games the masks require the bill of materials in stock and the job
+  inventory is taken from stock (section 3.7).
 * **How "the default is unchanged bit for bit" is verified** (the checks to write, copied from
   what the research-switch change did): (1) `MacroSpec().fingerprint` equals its value on the
   commit before the change; (2) with the flag off, `MacroCodec.encode` and `action_mask` give
@@ -737,7 +804,11 @@ a point, not a rate).
 | game hours to milestones | first lab running; first 10 and 60 red packs per minute; `rocket-silo` researched; first rocket part; launch | trace |
 | footprint | bounding box, belt and pipe tiles per machine | registry |
 | skill reliability | share of jobs that end connected with `eta` above 0.8; mean placements; invalid and removed entities; game time per job | job log |
-| launch rate | launches / games, beside all of the above and never alone | trace |
+| launch rate | launches / games, beside all of the above and never alone; expected near zero for a long time with enemies on (section 2.5) | trace |
+| survival time | game hours until the factory has no working lab and no working drill, or the cap | trace, `status` |
+| machines lost and rebuilt | machines, poles, belts and inserters destroyed by enemies and rebuilt, per game hour | registry; the `losses` threat feature |
+| science per hour | packs of each colour produced and research units done per game hour, in 1-hour steps | production statistics |
+| evolution at the end and at each milestone | `evolution_factor` when the game ends and when each milestone of the hours row is reached | threat features |
 | abstraction header | `logistics`, `virtual_scope`, defence on or off, enemies on or off, and the skill checkpoint's hash | run settings |
 
 ### 7.2 The fixed evaluation ("LOGI-EVAL")
@@ -749,12 +820,15 @@ across stages:
    arg-max, as in `docs/PPO.md` section 6), reporting oracle, random, policy and the share of
    episodes with every chain; two training seeds minimum, and the number of episodes to 50, 90
    and 99 % as in `docs/MICRO.md` section 9.
-2. **Real games.**  The eight maps of `DESIGN.md` section 7.2 (seeds 100 - 800), enemies off,
-   at most 9 000 decisions; the game-hour cap is raised from 14 (owner decision: the value is set from the first games with real logistics) and every result is also reported at the old 14 h mark, so that the stages stay comparable (section 9.2; then
-   the same with `defence` and enemies on, reported separately), for (a) the scripted strategist
+2. **Real games.**  The eight maps of `DESIGN.md` section 7.2 (seeds 100 - 800), `defence` and enemies on (owner decision: biters from the start, section 2.5),
+   at most 9 000 decisions and 20 game hours (owner decision), every result also reported at the 14 h
+   mark of `DESIGN.md` section 7.2 for comparability; the launch rate is expected near zero, so
+   survival time, losses, science per hour and evolution (section 7.1) are reported beside it; an
+   enemy-free control on the same maps, reported separately, is the comparison with `DESIGN.md`
+   section 7 (**[designed]**), for (a) the scripted strategist
    with oracle skills, (b) the same with the learned skills, (c) the strategist policy trained in
    the simulator with the skill overlay.  Each cell is one game per map; the table says so and
-   gives no rate from eight games.
+   gives no rate from eight games.  With a 20 hour cap the decision cap (9 000 decisions, `DESIGN.md` section 7.2) may bind before the hour cap, to be checked against the first job logs (**[guess]**).
 3. **Audit.**  `scripts/audit_trace.py` extended: production statistics must cover what was
    placed; no item is moved by the daemon in a scope declared real (the daemon logs moved items
    per scope; the audit fails on a nonzero count); the ground-truth ore check as now.
@@ -765,7 +839,8 @@ across stages:
    run and the stock caps stall machines (`docs/EXECUTOR.md` section 4); idle machines and
    entities per pack come from the traces, hours to milestones from `runs/eval_real_*.json` where
    those files exist on the machine (`runs/` is not under version control and does not exist on
-   this PC; it has to be regenerated).
+   this PC; it has to be regenerated).  The row is given with enemies on and off: the traces of
+   `DESIGN.md` section 7 are on maps without enemies and those of section 9 with them.
 
 ## 8. Wave 1: the first thing that is real and learned end to end
 
@@ -778,7 +853,7 @@ runs; basis in section 4.2; none is measured yet):
    level 8 band A (belt run of 3 to 6 tiles) at least 80 % of the oracle's flow.
 2. The **level 4** checkpoint (chest -> inserter -> furnace -> inserter -> chest, powered)
    builds the smelting cell of one BUILD kind (`stone-furnace:iron-plate`) inside a real macro
-   game under `MacroSpec(logistics="inserters")` on eight maps.  The anchor is the planner's
+   game under `MacroSpec(logistics="inserters", defence=True)` with enemies on (biters from the start, section 2.5; **[designed]**) on eight maps; the deliverable is judged on the jobs (share that end connected, `eta`), not on survival or launch.  It is first run with enemies off as an engineering check and then with enemies on, and only the enemies-on run counts as the deliverable, since full games have biters from the start by the owner's decision (**[designed]**).  The anchor is the planner's
    (supplied tiles, so the electric inserters are powered by the lattice's poles), the depot
    chest is filled and the furnace fuelled by the daemon, so fuel and depot filling are named in
    `virtual_scope`.  Slice G's report shows the virtual share per item, `eta`, idle machines by
@@ -798,7 +873,7 @@ No two slices own the same file.
 
 ### Slice F: the `logistics` variant of `MacroSpec` (owns `spec.py`, `factory_sim.py`)
 
-*Goal.*  `MacroSpec(logistics=None | "inserters")` as an opt-in variant, with `RawObs` fields for
+*Goal.*  `MacroSpec(logistics=None | "inserters")` as an opt-in variant that combines with `defence=True` from the first stage (section 2.5), with `RawObs` fields for
 the measured features of section 3.4, defaulting to zero in both backends.  *Why.*  Every other
 slice needs the flag, the fingerprint and the fields; nothing else in the wave edits `spec.py`.
 *Files owned.*  `factorio_rl/spec.py`, `factorio_rl/sim/factory_sim.py` (the fields as zeros),
@@ -811,7 +886,7 @@ and `action_mask` are identical to the commit before (test with a stored batch);
 and `FactorySim` refuse a mismatched backend (tests copied from the research-switch ones); the
 variant's vocabulary adds only what the closure lacks (section 6); the new `RawObs` fields exist
 in both backends and `_SCALARS` is only appended; CLI flags `--logistics` on the three scripts;
-`PEACEFUL_FINGERPRINT` unchanged; pure tests run, counts before and after reported.
+`MacroSpec(logistics="inserters", defence=True)` has its own fingerprint while each flag alone is unchanged (the defence-only spec has no pinned trajectory, so a stored-batch test stands in); `PEACEFUL_FINGERPRINT` unchanged; pure tests run, counts before and after reported.
 *Out of scope.*  Any behaviour in the simulator or the game.
 
 ### Slice A: micro engine v2 (owns `micro_env.py`, `micro.lua`, the plane encoder)
@@ -896,10 +971,10 @@ checkpoint (or the oracle stub) and drives the loop; the anchor and area reserva
 planner's site (scaffold); game time charged for walking, placements and runs; the job log; the
 daemon's `virtual_scope` flag **and per-scope counters of what the daemon inserts into and
 removes from every consuming and producing entity** (ingredient feeding, fuel, water, steam, lab
-packs, silo parts, ammunition, repairs), which the metric of section 7.1 needs; and the real inventory of section 2.3 (under `logistics="inserters"` `macro.lua` sets no `inventory_bonus`, the stockpile is held in storage chests that the character walks to, and the trips are charged).  *Why.*  It is
+packs, silo parts, ammunition, repairs), which the metric of section 7.1 needs; and the real inventory of section 2.3 (under `logistics="inserters"` `macro.lua` sets no `inventory_bonus`, the stockpile is held in storage chests that the character walks to, and the trips are charged); and the job protocol under `defence=True` with enemies on (section 2.5), where `macro_defence.lua` and the job registry are shared.  *Why.*  It is
 the hand-off of section 3.3 and the source of the data for the simulator's skill model.
 *Files owned.*  `mod/factorio_rl_bridge/scripts/macro_skill.lua` (new), `macro.lua`,
-`macro_logistics.lua`, `macro_plan.lua`, `factorio_rl/skills/` (new), `factorio_rl/envs/real_backend.py`
+`macro_defence.lua`, `macro_logistics.lua`, `macro_plan.lua`, `factorio_rl/skills/` (new), `factorio_rl/envs/real_backend.py`
 except `_SCALARS`, `raw()` and `_parse()` (slice F), `tests/test_skill_job.py` (new, game tests),
 `docs/EXECUTOR.md`.  It only `require`s `planes.lua`, which slice A owns.  *Depends on* slice F's
 flag (read with `getattr(spec, "logistics", None)` until F lands); its plane-equality test waits for slice A's `planes.lua`, and it parses job and counter replies in new functions of its own, not in F's `_parse()`.  *Done means.*  With the flag
@@ -914,7 +989,7 @@ job is logged.  *Out of scope.*  Training; stage 2; the simulator.
 
 *Goal.*  The metrics of section 7.1 computed from traces and the game's counters, the fixed
 evaluation of section 7.2 as a script, the audit extension, and the stage 0 row for the default
-MDP.  *Why.*  Without it nothing later can be compared, and without a baseline "more real" has no
+MDP, with the enemies-on metrics of section 7.1 (survival time, losses, science per hour, evolution).  *Why.*  Without it nothing later can be compared, and without a baseline "more real" has no
 meaning.  *Files owned.*  `scripts/logi_eval.py` (new), `scripts/audit_trace.py`,
 `factorio_rl/trace.py`, `tests/test_trace.py`.  *Done means.*  The script runs on a recorded trace
 and reproduces the numbers of `DESIGN.md` section 7.2 for it (hours to launch, machines), prints
@@ -931,7 +1006,7 @@ stated, and `eta` measured.  *Out of scope.*  Running new training; changing the
 | B | `envs/micro_levels.py`, `tests/test_micro_levels.py`, `docs/MICRO_LEVELS.md` | after A's interface |
 | C | `envs/micro_oracles.py`, `scripts/micro_baselines.py`, `tests/test_micro_oracles.py` | after A's interface |
 | D | `scripts/skill_train.py`, `agent/skill_model.py`, `tests/test_skill_train.py` | control run at once from the unchanged `micro_train.py`, first seed `--first-id 60`, second `--first-id 64`, before A lands or from a separate worktree; the rest after A, B, C |
-| E | `macro_skill.lua`, `macro.lua`, `macro_logistics.lua`, `macro_plan.lua`, `factorio_rl/skills/`, `real_backend.py` (all but F's parts), `tests/test_skill_job.py`, `docs/EXECUTOR.md` | after F; its plane-equality test after A's `planes.lua` |
+| E | `macro_skill.lua`, `macro.lua`, `macro_defence.lua`, `macro_logistics.lua`, `macro_plan.lua`, `factorio_rl/skills/`, `real_backend.py` (all but F's parts), `tests/test_skill_job.py`, `docs/EXECUTOR.md` | after F; its plane-equality test after A's `planes.lua` |
 | G | `scripts/logi_eval.py`, `scripts/audit_trace.py`, `factorio_rl/trace.py`, `tests/test_trace.py` | any time; the stage 0 row needs E's counters for a full virtual-share figure, and says so until then |
 
 ---
@@ -940,16 +1015,16 @@ stated, and `eta` measured.  *Out of scope.*  Running new training; changing the
 measured against their oracles, with the open-end planes in use from level 8 and the pen action
 set tried on level 8 band B only if the trigger of section 3.6 fires; `CONNECT(item)` in the
 variant spec, the job protocol extended to belts and to `CONNECT` with a re-centring window, with
-`eta` and idle-by-cause features, the builder-busy feature if option (ii) of section 3.3 is chosen and the depot logic of
+`eta` and idle-by-cause features, the builder-busy feature (section 3.3) and the depot logic of
 stage 2 (the daemon loses its depot hauling and its water and steam rules); the planner's block
-packing replaced by area reservation; real clearing of trees and rocks (a `mine` step in the skill's action set, so the skill clears what blocks its footprint and the time is charged; **[designed]**); the game-hour cap raised to a value set from the first games with real logistics, results also reported at the 14 h mark; the simulator overlay of section 5 fitted from the job logs
+packing replaced by area reservation; real clearing of trees and rocks (a `mine` step in the skill's action set, so the skill clears what blocks its footprint and the time is charged; **[designed]**); the scheduler that interleaves a job's placements with the running factory (section 3.3); the attack model re-fitted on real games with enemies (section 5.1); the simulator overlay of section 5 fitted from the job logs
 of wave 1 and tested against the real-game comparison of section 5.3; the first strategist trained
 under `logistics="inserters"` and then `"belts"` in the simulator with the overlay, evaluated by
 LOGI-EVAL and then fine-tuned in real games; the learned anchor head on a mid-scale environment
 (64x64 windows with several patches, water and obstacles imported from real map dumps) trained
 against the planner's anchors as the baseline to beat.
 
-**Wave 3** (robots, stamps, defence; **[designed]**).  The robot track R1 - R3 and the
+**Wave 3** (robots, stamps, the remaining defence abstractions; **[designed]**).  The robot track R1 - R3 and the
 `logistics="robots"` variant: roboports and chests as learned placements, ghost mode for the
 existing skills, repair by construction robots in the defence variant, ammunition by inserters (robots fill
 a turret only through requester or buffer chests, which need `logistic-system`; the first slice of the
@@ -977,6 +1052,11 @@ Recorded for the wave 2 brief, not decided:
 4. The re-centring rule is scripted (3.7) and is an open question for the owner (9.2).
 5. The port-and-target selection head is planned only in wave 3; until then the nearest-port rule
    is the scaffold.
+6. The scheduler of section 3.3 (a job's placements and charged ticks interleaved with the
+   strategist's steps and the running factory) is designed in outline only; slice E's first job
+   logs settle the details.
+7. Whether a job's entities destroyed by enemies mid-job end the job or let the skill go on, and
+   how the job log marks it.
 
 ## 9. Risks and open questions, ranked
 
@@ -985,7 +1065,7 @@ Recorded for the wave 2 brief, not decided:
 | # | risk | why it matters | what evidence would settle it |
 |---|---|---|---|
 | 1 | Absolute placement cannot learn runs of 10 - 40 belts or pipes from sparse reward, and the techniques of 4.2 plus open-end planes do not rescue it | the whole of stage 2 rests on it; Factorion lists building from markers alone as open and Factoriax's flat PPO never arranges machines; level 3 was not learned in a 250 k-episode unshaped run, which ended before the shaped run's chain caught on (450 k - 540 k) | the long unshaped control on level 3; level 3u and level 8 curves with and without each technique, two seeds, bands A and B; the pen on the same level |
-| 2 | A BUILD job costs about 45 s of game time (**[guess]**, 22 times today's 2 s) and the learned policy places 1 400 - 3 500 machines, so a 14-hour cap would bind before the factory is built (the owner has decided that the cap is raised; the value is not chosen) | fidelity-first may make the real game's rate of construction the bottleneck, which is true to Factorio and breaks the present reward and cap | slice E's job log: placements and game time per job; whether jobs need three run windows; the three options of 3.3 on the strategist's curve |
+| 2 | A BUILD job costs about 45 s of game time (**[guess]**, 22 times today's 2 s), so a 20-hour cap affords at most 1 600 jobs (**[derived]**) and about 1 000 - 1 300 after walking, trips and clearing (**[guess]**), against the 1 400 - 3 500 machines that learned policies placed under virtual logistics | fidelity-first may make the real game's rate of construction the bottleneck, which is true to Factorio and breaks the present reward; builds run beside the factory (decided), so the one builder is the limit | slice E's job log: placements and game time per job; whether jobs need three run windows; the machine count at which strategist games end under the 20 h cap |
 | 3 | The learned `CONNECT` and site choice (decided, section 9.2) may not manage global layout: local skills cannot route between districts and the planner reserves no room | with BUILD masked unless ports are in reach, growth stops once local sources are used up | level 11 (`CONNECT`); the job log's failures by cause (local, no room, no source); free-room and distance features against failure |
 | 4 | Skills trained in clean arenas fail on real map windows (water, trees, ore, power, other entities) | arenas are 12x12 and isolated; the macro map is none of that | the oracle stub and the learned skill on real windows (slice E): share of jobs that end connected against the arena score of the same checkpoint; arenas fed with windows cut from real map dumps |
 | 5 | The strategist, already unstable across seeds (`DESIGN.md` section 7.5), gets worse when BUILD is stochastic, slow and expensive, and each skill update invalidates it | a 95 % simulated launch rate may fall to nothing, and the owner has accepted a low launch rate but not no learning | strategist runs with the overlay on at least three seeds; one skill version per run; compare the spread to the default MDP's seeds 1 and 2 |
@@ -994,71 +1074,90 @@ Recorded for the wave 2 brief, not decided:
 | 8 | Several numbers are guesses: 0.5 s per placement, belts per machine, 3 000 episodes/s, the gates | game hours and the economy depend on them | sweeps in the simulator; slice A's throughput table; revise the gates after the first runs |
 | 9 | A skill exploits a quirk (items through a chest chain, unlimited power from the interface) | the free power source is a scaffold | the audit; a finite arena power supply; oracles compared |
 | 10 | Real-game speed falls with belts and inserters, measured only to 630 machines | wall-clock for calibration and fine-tuning | ticks/s in slice A's 30-entity arenas and in the first macro games with jobs |
-| 11 | When biters come in (decided: they are in scope): from stage 1, or after belts work | with the character as courier, a stage 1 base under attack mixes two unsolved problems, and the launch-rate comparison is cleanest without enemies | the open question of section 9.2, recommended after belts work; stage 1 without enemies first costs nothing |
-| 12 | The real inventory and real clearing make stage 1 and stage 2 slower than the estimates of 3.3 | trips with at most 80 stacks, mining of trees and rocks and the raised cap interact; a base may grow slower than any strategist trained on a 45 s job expects (**[guess]**) | slice E's job log: trips, stacks per trip, clearing time per site; the overlay fields of 5.1 fitted from it |
+| 11 | Biters from the start (decided) make the launch rate near zero for a long time: `DESIGN.md` section 9 measured 3 launches in 14 scripted games and 2 in 48 games of learned policies under virtual logistics, and real logistics are slower and more fragile (**[guess]**) | with the character as courier and a real inventory, a stage 1 base is attacked while it is still being learned; a metric that waits for launches would see nothing | survival time, machines lost and rebuilt, science per hour and evolution at the end (section 7.1); open questions 2 and 3 of section 9.2 |
+| 12 | The real inventory and real clearing make stage 1 and stage 2 slower than the estimates of 3.3 | trips with at most 80 stacks, mining of trees and rocks and the 20-hour cap interact; a base may grow slower than any strategist trained on a 45 s job expects (**[guess]**) | slice E's job log: trips, stacks per trip, clearing time per site; the overlay fields of 5.1 fitted from it |
+| 13 | Skills trained in enemy-free arenas (the recommendation of open question 3) meet damaged and contested ground in full games: destroyed poles, belts cut in two, biters on the site | the skills never saw it, so a good arena score may not survive the first attack | the share of jobs that end connected in games with enemies against games without, for the same checkpoint; damaged-layout windows cut from real games added to the arenas |
+| 14 | The attack model `sim/threat.py` was fitted to games under virtual logistics and is now in the loop from stage 1 | a strategist trained in the simulator would learn defence against attacks that real logistics change (more fragile entities, repairs by walking); its 2 launches in 48 games were already under a model corrected three times | the re-fit of section 5.1 on real games with enemies; the simulator-to-game comparison of section 5.3 with enemies on |
 
 ### 9.2 Questions for the owner
 
-Five questions are still open, each with options and a recommendation, and then the questions the
-owner has decided (2026-12-01, recorded in `docs/LEDGER.md`), with the options that were considered
-kept short as the record.  The decided answers are carried through sections 3.3, 3.6, 3.7, 5.1, 7.2
-and 8 and through risks 2, 3, 7, 11 and 12.
+One question is waiting for the owner's answer (the camera rule, which he asked about) and three
+more have a recommendation; the rest are decided (2026-12-01, recorded in `docs/LEDGER.md`), with
+the options that were considered kept short as the record.  How and when each decision is carried
+out is **[designed]** and is written in the sections named.
 
 **Open**
 
-1. **Do builds run while the factory and the strategist keep running, or block?**  Options: (i)
-   jobs block the strategist; (ii) jobs run beside the strategist with one builder, BUILD and
-   CONNECT masked while it is busy; (iii) overlapping jobs, which means more builders and so
-   robots; and independently whether placements cost game time at all (recommended: yes).
-   **Recommended: (ii)**, revisited once slice E logs real job times, because it is the real
-   constraint and keeps the strategist deciding.  The cost to accept: a lower launch rate per game
-   hour than today's under any option.
-2. **Free power in the training arenas until the fluid levels, and environment fuelling until
-   level 6?**  The free `electric-energy-interface` and the environment fuelling of burner
-   entities are scaffolds.  **Recommended: yes**, with the free power replaced at level F1 (a
-   learned offshore pump, boiler and engine chain), the fuelling replaced at level 6, a finite
-   arena supply and the audit of risk 9.
-3. **The scripted re-centring rule of `CONNECT`** (the window follows the open end).  Options:
-   permanent as a camera rule that decides no placement, or a learned "where to look".
-   **Recommended: permanent**; it moves the view and chooses no tile.
-4. **When do biters come in?**  They are in scope (decided).  Options: from stage 1, or after
-   belts work.  **Recommended: after belts work**, with stage 1 and the first stage 2 levels run
-   without enemies first, because the launch-rate comparison is cleanest there and a base under
-   attack with the character as courier mixes two unsolved problems.
-5. **Should the strategist be required to build the production of belts and inserters (a
-   mall)** rather than hand-craft them in bulk?  The default vocabulary already holds the
-   inserter, belt, pipe, chests and small pole, and assembler kinds already exist on
-   assembling-machine-1 and -2 for the inserter, belt, pipe, both chests and the small and medium
-   pole; the variants add the underground belt, splitter, pipe-to-ground, long-handed, burner and
-   fast inserter and later the robot items.  **Recommended: yes from stage 2**, because hand
-   crafting thousands of belts is its own abstraction (the hand queue is real, one craft at a
-   time); in stage 1 hand crafting stays.
+1. **The scripted re-centring ("camera") rule of `CONNECT`.**  What it is: the skill sees a window
+   of up to 32 x 32 tiles, but a `CONNECT` line can be 60 tiles long.  As the line grows toward
+   its target the executor moves the window so that its centre follows the open end of the line.
+   It decides no placement and only changes which part of the map the skill looks at; it is a
+   hand-written rule in the executor, which is why it counts as scripted.  Options: (a) keep it as
+   a camera rule, permanent; (b) a learned "where to look" head that picks the next window centre;
+   (c) no re-centring, the strategist calls `CONNECT` again once per window.  **Recommended: (a)**,
+   because it moves the view and chooses no tile; (b) can be tried later at no cost to the design.
+2. **Can the character be killed, and what happens then?**  A real inventory, a courier that walks
+   and biters from the start make it a question the owner has not answered.  Options: (a) the
+   character stays indestructible through stage 1 and is named in `virtual_scope`, killable from
+   stage 2; (b) killable from the first stage 1 run: the game respawns the player, the items stay
+   in the corpse, a running job fails and its unplaced items are lost until recovered; (c) killable
+   with an instant respawn that costs the inventory.  **Recommended: (a)**, so that the first
+   courier and biter results are not dominated by deaths of a character that has no defence of its
+   own, with (b) from stage 2, when depots replace the main store.
+3. **Do the small training arenas have enemies?**  "Biters from the start, as in the game" is
+   about games; the arenas are training rigs.  Options: (a) enemy-free arenas, every full game with
+   biters; (b) biters in some arenas.  **Recommended: (a)**; the cost is the transfer risk of risk
+   13 (skills that never saw damaged or contested ground), measured by comparing the share of jobs
+   that end connected in games with and without enemies.
+4. **Environment fuelling of burner entities until level 6.**  The owner's answer on free power
+   covers power only; the fuelling of burner entities in arenas and of the macro furnaces by the
+   environment and the daemon was bundled with it in an earlier draft.  **Recommended**
+   (**[designed]**): keep it as a scaffold, named in `virtual_scope`, until the level 6 gate
+   removes it.
 
 **Decided** (2026-12-01)
 
 1. **Global layout and routing: a learned `CONNECT` skill called by the strategist, and a learned
    site choice judged on LOGI-EVAL outcomes, not on agreement with the scripted planner.**
-   Considered: (a) the scripted planner keeps layout (violates decision 1 at the layout level);
-   (b) learned `CONNECT` plus an anchor head, with the planner as the baseline; (c) one large
-   spatial policy.  (b) is chosen.  What will show whether it works: level 11 and risk 3's failure
-   causes; if `CONNECT` cannot reach the oracle's flow within 2x the oracle's placements, the
-   decision comes back to the owner (c, for routing only).
-2. **The game-hour cap is raised from 14 hours** because real logistics make the game harder.
-   The new value is not chosen: it is set from the first games with real logistics, and LOGI-EVAL
-   reports results at the old 14 h mark as well so that the stages stay comparable (section 7.2).
-   Considered: keeping 14 h with a lower launch rate.
-3. **The character's inventory is realistic.**  How (**[designed]**): `inventory_bonus` goes in stage 1 (section 3.7);
-   the character carries 80 slots and the stockpile becomes storage chests (section 2.3).
+   Considered: (a) the scripted planner keeps layout; (b) learned `CONNECT` plus an anchor head;
+   (c) one large spatial policy.  (b) is chosen.  What will show whether it works: level 11 and
+   risk 3's failure causes; if `CONNECT` cannot reach the oracle's flow within 2x the oracle's
+   placements, the decision comes back to the owner (c, for routing only).
+2. **The game-hour cap stays at 20 hours.**  LOGI-EVAL also reports every result at the old 14 h
+   mark, for comparability with `DESIGN.md` section 7.2 (section 7.2).  What 20 hours afford is
+   in section 3.3 (**[derived]** and **[guess]**).  Considered: a higher cap, a lower launch rate.
+3. **The character's inventory is realistic.**  How (**[designed]**): `inventory_bonus` goes in
+   stage 1 (section 3.7); the character carries 80 slots and the stockpile becomes storage chests
+   (section 2.3).
 4. **Hand mining becomes real**, so that the agent knows what to do in the early game; low
-   priority, removed in wave 3 or later (**[designed]**, section 3.7).  Considered: permanent bookkeeping.
+   priority, removed in wave 3 or later (**[designed]**, section 3.7).  Considered: permanent
+   bookkeeping.
 5. **Clearing trees and rocks is not free**: the character mines them, with time, reach and yield
-   (section 3.7); how (**[designed]**): the skill's action set gets a `mine` step in wave 2.  Considered: free clearing
-   through stage 2.
-6. **The character as courier in the early stages, with walking and reach enforced, is accepted**,
-   as a human plays the early game (rung 2 of `DESIGN.md`; declared in every abstraction header).
+   (section 3.7); how (**[designed]**): the skill's action set gets a `mine` step in wave 2.
+   Considered: free clearing through stage 2.
+6. **The character as courier in the early stages, with walking and reach enforced, is
+   accepted**, as a human plays the early game (rung 2 of `DESIGN.md`; declared in every
+   abstraction header).
 7. **The pen action set is acceptable as the fallback for belt runs**, still only after the
    open-end planes have been tried (section 3.6).
-8. **Biters are in scope.**  When they come in is open question 4 above.
+8. **Biters are there from the start**, depending on the pollution level, with evolution and
+   migrations (expansion), as in the game.  How (**[designed]**): every full game runs with
+   `defence=True` and enemies on from stage 1; section 2.5 lists what stays virtual and when each
+   thing becomes real.  Considered: biters only after belts work (the earlier recommendation).
+9. **Builds run alongside the factory**: as the bot builds and decides, the factory keeps running
+   and producing.  Option (ii) of section 3.3 (one builder, BUILD and CONNECT masked while it is
+   busy); the scheduler is **[designed]** in outline and open in detail (section 8).  Considered:
+   jobs that block the strategist, and overlapping builders.
+10. **Free power until the agent is taught steam, and from then on real power with connected
+    poles.**  Removal point (**[designed]**): level F1, which places pump, boiler, engines, pipes
+    and poles (section 4.1 and the 3.7 row); poles are learned earlier at level 5 under the free
+    source.  Macro games already pay for real power and poles; only their water and steam are
+    virtual, and those go at stage 2 per the table in section 2.2 (**[designed]**).
+11. **The agent makes everything it places, belts and inserters included.**  It needs the
+    production for green science anyway, and to use belts and inserters, assembling machines and
+    poles in its builds it must make them, by hand craft or with an assembling machine; nothing
+    is granted (sections 2.2 and 6).  Considered: requiring assembler production (a mall); the owner allows
+    either hand crafting or an assembler.
 
 ## Sources
 
@@ -1110,3 +1209,4 @@ noted.
   functions in 11 files (`test_micro.py` 22, `test_real_macro.py` 37, `test_sim.py` 61), before
   and after, since only this file was changed.
 * The mining-time formula (base time over the mining speed) is from https://wiki.factorio.com/Mining and was not checked in the game; whether `reach_resource_distance` applies to trees and rocks was not checked (the dump gives `big-rock` 20 stone).  The real-clearing costs of section 3.7 are derived from these.
+* The figures taken from `DESIGN.md` section 9 (3 of 14, 1 of 7, 2 of 48 games) were read from that file and not recomputed, and the sizes of the defence spec (69 items, 134 kinds, 61 technologies, 243 actions) are quoted from it; the combined spec `MacroSpec(logistics=..., defence=True)` does not exist yet.
