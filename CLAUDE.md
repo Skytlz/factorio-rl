@@ -13,7 +13,7 @@ when semantics change.
 
 ## Commands
 
-Use the project venv explicitly (`.venv/bin/python`). There is no linter or formatter configured.
+Use the project venv explicitly (`.venv/bin/python`; on Windows `.venv\Scripts\python`, see the Windows section of README.md). There is no linter or formatter configured.
 
 ```bash
 # setup

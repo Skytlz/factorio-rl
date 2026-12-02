@@ -14,6 +14,12 @@ def inst():
         yield i
 
 
+def test_instance_directory_has_one_owner(inst):
+    from factorio_rl.instance import FactorioError
+    with pytest.raises(FactorioError, match="already in use"):
+        FactorioInstance(instance_id=90)
+
+
 def test_bridge_ping(inst):
     assert inst.call("ping", echo=[1, "a"]) == {"pong": True, "tick": inst.tick(), "echo": [1, "a"]}
     info = inst.call("info")
