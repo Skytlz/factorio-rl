@@ -1,0 +1,11 @@
+{
+  "_note": "Belt flow numbers used by the CONNECT solver (factorio_rl/solvers/connect.py).  A belt's items per second is the belt prototype's speed (tiles per tick, read from the data dump) times 60 times the items a lane holds per tile.  The speed is never typed in code; only the lane density, which the dump does not hold, lives here with its source.",
+  "belt": {
+    "items_per_lane_per_tile": {
+      "value": 4,
+      "status": "derived",
+      "source": "The yellow belt carries 15.0 items/s in both lanes (docs/MICRO.md section 13.1, measured in the game, slice A; docs/SCRIPTED_EXECUTOR.md section 4.4).  The transport-belt prototype speed is 0.03125 tiles per tick = 1.875 tiles/s, so 15.0 / 1.875 = 8 items per tile = 4 per lane.  tests/test_solvers_connect.py checks that the real dump's belt speed times this value times 2 lanes is 15.0.",
+      "unverified": "the lane an inserter drops onto and the lane a side-loaded run fills are not measured; the solver therefore counts ONE lane by default (lanes=1) and says so in every plan"
+    }
+  }
+}
