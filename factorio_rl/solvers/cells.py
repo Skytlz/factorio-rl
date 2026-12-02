@@ -37,7 +37,7 @@ from typing import Iterable, Mapping
 import numpy as np
 
 from .. import paths
-from ..gamedata.model import ITEM_TYPES, GameData, parse_energy
+from ..gamedata.model import GameData
 from .costs import INF, RAW_BASE, CostModel, Mover, Stock
 from .grid import Own, Terrain, WorldGrid
 from .router import Clearing, NoRoute, Route, find_pole_line
@@ -46,8 +46,6 @@ Tile = tuple  # (x, y) in grid coordinates
 
 DATA_DIR = Path(__file__).with_name("data")
 _BAD = (int(Terrain.WATER), int(Terrain.FOREIGN), int(Terrain.ENEMY), int(Terrain.UNEXPLORED), int(Terrain.CLIFF))
-_MACHINE_TYPES = ("assembling-machine", "furnace", "rocket-silo", "mining-drill", "lab", "boiler", "ammo-turret", "fluid-turret", "electric-turret",
-                  "generator", "offshore-pump")
 _EPS = 1e-9
 
 
@@ -197,78 +195,32 @@ def _vtile_check(x: int, y: int, w: int, h: int, vec, d: int) -> Tile:
     return math.floor(x + w / 2 + round(z.real, 9)), math.floor(y + h / 2 + round(z.imag, 9))
 
 
-def _size(box) -> tuple:
-    (x0, y0), (x1, y1) = box
-    return max(1, math.ceil(x1 - x0 - 1e-6)), max(1, math.ceil(y1 - y0 - 1e-6))
-
-
-def _dir16(v) -> int:
-    if isinstance(v, str):
-        return {"north": 0, "east": 1, "south": 2, "west": 3}.get(v, 0)
-    v = int(v)
-    return v // 4 if v >= 4 else v
-
-
 class CellProtos:
-    """The prototype fields that ``GameData`` does not hold, read from the raw dump: inserter pickup and drop vectors, containers, fuel items and
-    machines' fuel categories, ammunition, turret cooldowns and the fluid connections of crafting machines.  Built from the same dict as ``GameData``."""
+    """The prototype fields that the cell solvers read beyond ``GameData``'s machines: inserter pickup and drop vectors, containers, fuel items and
+    machines' fuel categories, ammunition, turret cooldowns and the fluid connections of crafting machines.  A view of ``GameData``'s prototype fields
+    (``inserter_protos``, ``container_protos``, ``fuel_items``, ``burner_protos``, ``ammo_magazines``, ``ammo_turrets``, ``fluid_boxes``), in the shapes the
+    solvers use; it no longer opens the dump itself."""
 
-    def __init__(self, raw: dict):
-        self.inserters: dict = {}
-        for name, p in (raw.get("inserter") or {}).items():
-            if "pickup_position" in p and "insert_position" in p:
-                es = p.get("energy_source") or {}
-                self.inserters[name] = {"pickup": tuple(p["pickup_position"]), "drop": tuple(p["insert_position"]),
-                                        "electric": es.get("type") == "electric", "burner": es.get("type") == "burner"}
-        self.containers: dict = {}
-        for name, p in (raw.get("container") or {}).items():
-            if "inventory_size" in p and "collision_box" in p:
-                self.containers[name] = _size(p["collision_box"])
+    # the order in which the dump's fluid box keys were read before the fields moved to GameData: the order of ``fluid_ports``
+    _FLUID_KEY_ORDER = ("fluid_boxes", "fluid_boxes_off_when_no_fluid_recipe", "fluid_box", "input_fluid_box", "output_fluid_box")
+
+    def __init__(self, gd: GameData):
+        self.inserters: dict = {name: {"pickup": p["pickup"], "drop": p["drop"], "electric": p["energy_source"] == "electric",
+                                       "burner": p["energy_source"] == "burner"} for name, p in gd.inserter_protos.items()}
+        self.containers: dict = {name: p["size"] for name, p in gd.container_protos.items()}
         self.fuel_items: dict = {}  # fuel category -> {item: joules}
-        for typ in ITEM_TYPES:
-            for name, p in (raw.get(typ) or {}).items():
-                if p.get("fuel_value"):
-                    self.fuel_items.setdefault(p.get("fuel_category") or "chemical", {})[name] = parse_energy(p["fuel_value"])
-        self.burners: dict = {}  # machine -> {"cats": fuel categories, "eff": effectivity}
-        for typ in _MACHINE_TYPES:
-            for name, p in (raw.get(typ) or {}).items():
-                es = p.get("energy_source") or {}
-                if es.get("type") == "burner":
-                    cats = tuple(es.get("fuel_categories") or ([es["fuel_category"]] if es.get("fuel_category") else ["chemical"]))
-                    self.burners[name] = {"cats": cats, "eff": float(es.get("effectivity", 1.0))}
-        self.ammo: dict = {}  # ammo category -> {item: magazine size}
-        for name, p in (raw.get("ammo") or {}).items():
-            at = p.get("ammo_type")
-            at = at[0] if isinstance(at, list) and at else at
-            cat = p.get("ammo_category") or (at or {}).get("category")
-            if cat:
-                self.ammo.setdefault(cat, {})[name] = int(p.get("magazine_size", 1))
-        self.turrets: dict = {}
-        for name, p in (raw.get("ammo-turret") or {}).items():
-            ap = p.get("attack_parameters") or {}
-            cat = ap.get("ammo_category") or next(iter(ap.get("ammo_categories") or []), None)
-            self.turrets[name] = {"cat": cat, "cooldown": float(ap.get("cooldown", 60.0))}
+        for name, p in gd.fuel_items.items():
+            self.fuel_items.setdefault(p["category"], {})[name] = p["joules"]
+        self.burners: dict = {name: {"cats": p["fuel_categories"], "eff": p["effectivity"]}   # machine -> {"cats": fuel categories, "eff": effectivity}
+                              for name, p in gd.burner_protos.items() if name in gd.machines}
+        self.ammo: dict = {cat: dict(mags) for cat, mags in gd.ammo_magazines.items()}  # ammo category -> {item: magazine size}
+        self.turrets: dict = {name: {"cat": p["ammo_category"], "cooldown": p["cooldown"]} for name, p in gd.ammo_turrets.items()}
         self.fluid_ports: dict = {}  # machine -> [(position, heading 0..3)] of its pipe connections, north orientation, relative to the centre
-        for typ in ("assembling-machine", "furnace", "rocket-silo"):
-            for name, p in (raw.get(typ) or {}).items():
-                self.fluid_ports[name] = self._fluid(p)
-
-    @staticmethod
-    def _fluid(p: dict) -> list:
-        boxes = []
-        for key in ("fluid_boxes", "fluid_boxes_off_when_no_fluid_recipe"):
-            if isinstance(p.get(key), list):
-                boxes += [b for b in p[key] if isinstance(b, dict)]
-        for key in ("fluid_box", "input_fluid_box", "output_fluid_box"):
-            if isinstance(p.get(key), dict):
-                boxes.append(p[key])
-        out = []
-        for b in boxes:
-            for c in b.get("pipe_connections") or []:
-                pos = c.get("position") or next(iter(c.get("positions") or []), None)
-                if pos and len(pos) == 2:
-                    out.append(((float(pos[0]), float(pos[1])), _dir16(c.get("direction", 0))))
-        return out
+        for name, m in gd.machines.items():
+            if m.proto_type in ("assembling-machine", "furnace", "rocket-silo"):
+                boxes = sorted(gd.fluid_boxes.get(name, ()), key=lambda b: self._FLUID_KEY_ORDER.index(b.source))  # stable: a key's boxes keep their order
+                self.fluid_ports[name] = [(c.position or (c.positions[0] if c.positions else None), c.direction)
+                                          for b in boxes for c in b.connections if (c.position or (c.positions[0] if c.positions else None))]
 
 
 class CellKit:
@@ -282,7 +234,7 @@ class CellKit:
     @classmethod
     def from_raw(cls, raw: dict, *, rates: Rates | None = None, costs: CostModel | None = None, **cost_kw) -> "CellKit":
         gd = GameData(raw)
-        return cls(gd, CellProtos(raw), rates or Rates.load(), costs or CostModel.from_gamedata(gd, **cost_kw))
+        return cls(gd, CellProtos(gd), rates or Rates.load(), costs or CostModel.from_gamedata(gd, **cost_kw))
 
     @classmethod
     def load(cls, dump: str | Path | None = None, **cost_kw) -> "CellKit":

@@ -31,13 +31,14 @@ lay  = CellLayout(grid, kit, origin=(x, y), axis="x"); lay.plan_next(kind, stock
 * Errors: `NoCell` is a `NoRoute` (one `except` serves the router).  Codes: `unsupported` (fluid-only kinds, with the reason), `no_site`, `no_power`, `no_ports`,
   `stock`.  For `stock`, `needs` is the **whole bill** (item -> count, poles included), so the executor knows what to craft.
 * Coordinates and headings are the arena's: a heading `d` rotates the prototype's pickup and drop vectors clockwise by `d` quarter turns, and the tile is
-  `floor(x + w/2 + vx)` (`micro_env._vec_tile`, read from the dump by `CellProtos`, not imported).
+  `floor(x + w/2 + vx)` (`micro_env._vec_tile`, read from `GameData.inserter_protos`, not imported).
 
 ## 2. What it solves, and from which numbers
 
 **Prototypes.**  Machine sizes, crafting speeds, energy, recipes, drill vectors and radii, lab inputs, pole reach and supply come from `GameData`; inserter
 pickup and drop vectors, containers, fuel items and the fuel categories of burner machines, ammunition and the fluid connections of crafting machines come from
-the same raw dump through `CellProtos` (fields `GameData` does not hold; `model.py` was not edited).  Nothing is typed in the code.
+`GameData`'s prototype fields (`inserter_protos`, `container_protos`, `fuel_items`, `burner_protos`, `ammo_magazines`, `ammo_turrets`, `fluid_boxes`, added in slice H2) through
+`CellProtos`, a view of them in the shapes the solvers use.  Nothing is typed in the code and no solver opens the dump.
 
 **Rates** (`solvers/data/rates.json`, each with its source, **[measured]**): burner inserter 0.790, inserter 0.857, long-handed 1.250, fast 2.500 items/s chest to
 chest (`docs/MICRO.md` section 13.1, three repetitions in the game, slice A); chest to assembling machine 0.86 plates/s for the basic inserter (the level 12a
@@ -163,6 +164,4 @@ full machine speed with an unevenly refilled mixed chest; (iii) burner drill fue
   `kind_rate`.  Twelve of the 130 kinds plan below full speed (section 3) and the simulator assumes full speed.  Poles stay per site.
 * **Poles per cell.**  The layout's pole count was 3.10 per cell on the reviewer's 200-cell run (85 pure relays).  Remedy: one reserved pole tile beside the machine per cell, consecutive cells within wire reach, goal 1 to 1.5 poles per cell.
 * **Chest reach.**  A chest is reachable by the character's reach, not by adjacency: 33 of 1140 chests on that run touched no walkable tile, all within 2 tiles of one.
-* **Raw-dump reader.**  `CellProtos` duplicates slice Q's `FluidProtos`; a planned slice that adds the fields to `GameData` should replace both.  Fields read from the raw dump: inserters (`pickup_position`, `insert_position`,
-  `energy_source.type`), containers (`inventory_size`, `collision_box`), items (`fuel_value`, `fuel_category`), machines (`energy_source` type, `fuel_categories`, `effectivity` for assembling machines, furnaces, drills, labs,
-  silos), ammo (`ammo_type`/`ammo_category`, `magazine_size`), ammo turrets (`attack_parameters.cooldown`, `ammo_category`) and crafting machines' pipe connections (`fluid_boxes`, `fluid_box`, `input_fluid_box`, `output_fluid_box`).
+* **Reader (slice H2).**  `CellProtos` was a private reader of the raw dump (it duplicated slice Q's `FluidProtos`); since slice H2 it is a view of `GameData`'s fields and opens no file.  The fields (all parsed in `GameData._parse_protos` exactly as the reader parsed them): inserters (`pickup`, `drop`, `energy_source`, `rotation_speed`, `extension_speed`), containers (`size`, `inventory_size`), fuel items (`category`, `joules`), burner entities (`fuel_categories`, `effectivity`; the view keeps machines only), ammunition by category (magazine size), ammo turrets (`ammo_category`, `cooldown`) and the fluid boxes of every entity (`FluidBox`, `FluidConn`; the view lists a crafting machine's connections in the old key order).  The field table is in docs/SOLVER_ROUTER.md section 5.  Proof of no change: see there (plans for every kind and the view's dictionaries identical before and after).
