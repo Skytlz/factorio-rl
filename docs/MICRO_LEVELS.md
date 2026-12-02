@@ -20,8 +20,8 @@ env = ArenaVecEnv(make_level("level-8a"), ArenaConfig(instance_ids=(30, 31, 32, 
 | `level-5` | powered cell: drill, furnace, inserter, chest, poles | complete | 3600 / max(192, 120) = 18.75 plates (smelting and mining ticks from the dump) |
 | `level-6` | fuel feed, inserters only; fuel is no longer free | **partial, not gate-ready**: plates smelted only (section 3.4) | 6000 / 192 = 31.25 plates |
 | `level-7` | mining onto a belt | complete | 3600 / 120 = 30 ore per minute (the drill's rate from the dump) |
-| `level-8a`, `level-8b` | belt run, band A (3 - 6 tiles) and band B (7 - 10) | complete | 51.42 items per minute (0.857 items/s, MICRO.md 13.1) |
-| `level-9` | belt run over a barrier of water with an underground hop, bends, walls | complete | 51.42 items per minute |
+| `level-8a`, `level-8b` | belt run, band A (3 - 6 tiles) and band B (7 - 10) | complete | 47.4 items per minute (0.790 items/s, a burner inserter, MICRO.md 13.1; 51.42 before the rig ruling of section 6 item 18) |
+| `level-9` | belt run over a barrier of water with an underground hop, bends, walls | complete | 47.4 items per minute |
 | `level-10` ... `level-15`, `level-F1`, `level-F2` | | **stubs**: `make_level` raises `NotImplementedError` with the reason (section 5) | |
 
 The ladder's gates ("90 % of episodes with the complete chain", "80 % of the oracle's flow") are **success rates over episodes**, computed
@@ -47,8 +47,7 @@ last step happens even if every arena said `done` earlier (MICRO.md 12.10).
 
 **Power and fuel.**  Free power until steam is taught (LEDGER, "free power in the training arenas"): an `electric-energy-interface`
 with `role="source"` (100 MW) and small poles, as scenery.  Levels 4, 6, 7 use a pole lattice that covers the whole arena; level 5 puts the
-source on the arena edge and the agent carries the power with poles; levels 8 and 9 put a pole and a source beside each of the two scenery
-inserters.  Fuel for burner machines is free (`free_fuel=True`: 5 coal in every burner entity) in every level but 6.  Level 6 sets
+source on the arena edge and the agent carries the power with poles; levels 8 and 9 have **no electric network at all**: their two scenery inserters are burner inserters on free fuel (the ruling of section 6 item 18; docs/MICRO.md 13.6).  Fuel for burner machines is free (`free_fuel=True`: 5 coal in every burner entity, sized for the episode by `TaskSpec.fuel_entities`) in every level but 6.  Level 6 sets
 `free_fuel=False`; the furnace's pre-load is a layout item.
 
 **Vocabularies and action layouts.**  `STAGE1` (inserter, stone furnace, wooden chest, electric mining drill, small pole) for levels 4, 5
@@ -58,7 +57,7 @@ as the first three entries, 7 (the belt channels have the same indices in 7, 8 a
 
 **Scenery that is not in a vocabulary.**  Sources and obstacles are `iron-chest` (the agent's chests are `wooden-chest`, so the
 `occ:wooden-chest` plane shows only what the agent built); poles, the free source, inserters of the sink side and the boiler are listed in
-`TaskSpec.layout_entities`, which sets the arena gap (a small pole reaches 7.5 tiles: gap 9 for every level except 3u).  Scenery shows in
+`TaskSpec.layout_entities` (the burner inserters of levels 8 and 9 in `fuel_entities`), which sets the arena gap (a small pole reaches 7.5 tiles: gap 9 for levels 4 to 7; 6 for levels 8 and 9 now that no pole stands there, set by the underground belt's reach; 3u as before).  Scenery shows in
 the `fixed` plane only, so **what the skill must connect to is marked by goal planes** (section 3 lists them per level).
 
 **The generators** build an arena *around* a solution, so every arena is solvable by construction: a canonical layout (source chest,
@@ -85,15 +84,15 @@ depends on (at level 6 the furnace's coal inserter comes last, so a `k = 1` pref
   `RuntimeError` (1) while `k` is set, (2) when handed a `batch` with any arena `prefix_len > 0`, and (3) without a batch, when either of the
   last two generated batches was prefix-assisted (the one just played and the one the automatic reset has already queued).  `success(value,
   batch=None)` and `success_rate(values, batch=None)` call it.  **Prefer `success_rate(values, batch=batch)`**: it checks the episodes actually
-  scored, however old the batch.  The history check is the fallback and does not know which batch the values came from.  **Recipe for slice D after training with `k`:** `level.set_k(None)`, then call `env.reset()` (it replaces the batch the automatic reset queued under the old `k`), and score only episodes that finished after that reset; prefer `success_rate(values, batch=...)` with the batch (or `level.history` record) the values came from.  The history fallback cannot see values pooled from earlier batches.  With `batch=`, `len(values)` must equal the batch's number of arenas.  *Fallback counter:* without `batch=`, once an assisted batch has ever been generated, `success` and `success_rate` also refuse more values than the **clean count**: the arenas generated (the level sees `generate` calls, not episodes) in unassisted batches after the last assisted batch, minus the most recent batch (which may be the one the automatic reset queued, whose episodes cannot have finished).  The episode-level `assisted` flag in `info["episodes"]` (section 6 item 17, slice A's file) is the real fix; until then a caller who passes the wrong clean batch for assisted values cannot be caught.  The prefix is a scaffold: off by default, removed when the schedule reaches the
+  scored, however old the batch.  The history check is the fallback and does not know which batch the values came from.  **Recipe for slice D after training with `k`:** `level.set_k(None)`, then call `env.reset()` (it replaces the batch the automatic reset queued under the old `k`), and score only episodes that finished after that reset; prefer `success_rate(values, batch=...)` with the batch (or `level.history` record) the values came from.  To score ONE arena with `batch=`, pass a record that holds that arena's `prefix_len` (for example `types.SimpleNamespace(prefix_len=batch.prefix_len[i:i+1])`), or call `success(value)` without a batch.  The history fallback cannot see values pooled from earlier batches.  With `batch=`, `len(values)` must equal the batch's number of arenas.  *Fallback counter:* without `batch=`, once an assisted batch has ever been generated, `success` and `success_rate` also refuse more values than the **clean count**: the arenas generated (the level sees `generate` calls, not episodes) in unassisted batches after the last assisted batch, minus the most recent batch (which may be the one the automatic reset queued, whose episodes cannot have finished).  The episode-level `assisted` flag in `info["episodes"]` (section 6 item 17, slice A's file) is the real fix; until then a caller who passes the wrong clean batch for assisted values cannot be caught.  The prefix is a scaffold: off by default, removed when the schedule reaches the
   full task.  It is never the policy and never an evaluation input.  Episodes of a run that had `k` set (any `assisted` batch) are labelled
   prefix-assisted and are not mixed into an evaluation.
 * **Source.**  The generator's own solution (owned by this slice) is the reverse-curriculum source, by the project manager's ruling, instead of
   waiting for slice C's oracle.  Slice C's oracle stays the independent reference that the gates are measured against.
 
 **Success and gates.**  Values are whole items (plates stored or smelted, items counted in a window), so a perfect layout reads 18 of 18.75
-at level 4, 19 at level 5, 31 at level 6, 30 at level 7 and 51 or 52 of 51.42 on the belt levels (one run of 24 to 768 arenas shows exactly
-these).  `level.success(value)` is true at or above **`floor(ideal) - 1`**: 13 (3u), 17 (4), 17 (5), 30 (6), 29 (7), 50 (8a, 8b, 9); one item of slack for the
+at level 4, 19 at level 5, 31 at level 6, 30 at level 7 and 47 or 48 of 47.4 on the belt levels (51 or 52 of 51.42 before the rig ruling) (one run of 24 to 768 arenas shows exactly
+these).  `level.success(value)` is true at or above **`floor(ideal) - 1`**: 13 (3u), 17 (4), 17 (5), 30 (6), 29 (7), 46 (8a, 8b, 9; 50 before the rig ruling); one item of slack for the
 quantisation of the window, so a layout that works always passes and one that loses a third of the window does not.  The wave 1 gates (90 % for 3u, 4, 5;
 80 % for 8 band A) are success **rates** over episodes: `level.success_rate(values)` with `k=None`.  `level.gate_ready` is `False` at level
 6, whose `success_rate` raises (section 3.4).  docs/LEARNED_LOGISTICS.md is not changed here; its sentence on the gate measure (the per-episode "reward >= 0.9 x
@@ -192,37 +191,32 @@ around the generator's route (section 6, item 13).
 *Task.*  A scenery chest with 400 iron plates and a scenery inserter put plates on the belt tile `P` (goal plane 0); a scenery inserter picks
 from the belt tile `T` (goal plane 1) into a sink chest (`role="sink"`).  The agent lays transport belts from `P` to `T`.  *Generation.*  `T` is at
 Manhattan distance 3 - 6 (band A) or 7 - 10 (band B) from `P`, found by a random monotone staircase (so the run has between 0 and `distance - 1`
-bends); the sink inserter stands on any free side of `T`; rotation, mirror and offset are random.  The two inserters are electric, each with a pole
-beside it and a free source in the pole's supply area (scenery, placed without looking at the route; the shortest route needs `distance + 1` belts, or more when the scenery stands in the way).
-**Obstacles: off** (the only scenery is the power rig), in the sense that the shortest run is the Manhattan distance + 1 in most arenas; runs with real
-obstacles belong to level 9.  **The band names the demanded run.**  Definition (code: `Level8._arena`, `shortest_runs`): the *demanded run* of an
-arena is the fewest belts of any route from `P` to `T` around everything that stands, minus 1 (so the Manhattan distance when nothing is in
-the way).  The rigs are placed first, ignoring the sampled staircase; if one stands on it the solution is the shortest route round it; **an arena
-whose demanded run lies outside the band (3 to 6, or 7 to 10) is resampled** (`enforce_band`, on by default).  Measured over 2000 arenas (seed 7):
-band A demanded runs 3: 515, 4: 514, 5: 470, 6: 501; band B 7: 474, 8: 454, 9: 526, 10: 546 (all inside the band).  The share resampled is 10.4 %
-(A) and 5.8 % (B).  Without the rule the demanded run spanned 3 to 11 (A, 8.6 % beyond 6; the longest arenas had zero step slack) and 7 to 14 (B).
-With it: at most 7 belts of 12 steps at band A (step slack at least 5) and at most 11 belts of 20 at band B (slack at least 9).  A remaining
-detour (the demanded run above the Manhattan distance) is 2.9 % (A) and 4.2 % (B) of the arenas, always inside the band.  **Bias of the
-resampling:** it removes the arenas in which the scenery forced a long detour, so scenery near the straight line between the ends is slightly
-rarer: the mean number of rig tiles within 1.5 tiles of the segment `P`-`T` is 3.35 with the rule and 3.68 without it at band A (-9 %), 3.79
-against 3.86 at band B (-2 %).  Inventory (12 or 20 belts) covers the longest run.  Band A: 16 x 16, 12 steps, runs 300 after step 8 and 600 after step 12; band B: 24 x 24,
+bends); the sink inserter stands on any free side of `T`; rotation, mirror and offset are random.  The two inserters are **burner inserters** on free fuel
+(scenery; no pole, no source, no electric network; before the ruling of section 6 item 18 they were electric inserters with a pole and a free source each).
+**Obstacles: off**, and now nothing else stands in the arena either (the only entities are the two burner inserters, the source chest and the sink chest), so the
+shortest run is the Manhattan distance + 1 in **every** arena.  **The band names the demanded run.**  Definition (code: `shortest_runs`): the *demanded run* of an
+arena is the fewest belts of any route from `P` to `T` around everything that stands, minus 1 (the Manhattan distance when nothing is in the way, as here);
+runs with real obstacles belong to level 9.  Measured over 2000 arenas (seed 7): band A demanded runs 3: 490, 4: 545, 5: 447, 6: 518;
+band B 7: 537, 8: 490, 9: 491, 10: 482 (all inside the band; **no arena is resampled**, the rule of the earlier rig-and-detour version is no longer needed and its
+`enforce_band` switch and detour search are removed).  Slack: at most 7 belts of 12 steps at band A (step slack at least 5) and at most 11 belts of 20 at band B (slack at least 9).
+Before the rig ruling (electric rigs placed first, a detour round them, arenas outside the band resampled: 10.4 % at A, 5.8 % at B) the figures were different; they no longer apply.  Band A: 16 x 16, 12 steps, runs 300 after step 8 and 600 after step 12; band B: 24 x 24,
 20 steps, runs 300 after step 13 and 600 after step 20 (the ladder's "8 - 24 placements, window 16 - 24"); inventory: belts equal to the steps;
 undergrounds and splitters are in the vocabulary with inventory 0 (one action layout with level 9); window 3600.  *Measure.*  Plates per
-minute in the sink chest (`flow`), ideal = one inserter: `60 * min(source inserter, sink inserter)` = 60 * 0.857 = **51.42** per minute (MICRO.md
-13.1: 0.857 items/s for the basic inserter; the yellow belt's 15 items/s, 7.5 per lane, is never the bottleneck).  The sink inserter saturates the measure, so it
+minute in the sink chest (`flow`), ideal = one burner inserter: `60 * min(source inserter, sink inserter)` = 60 * 0.790 = **47.4** per minute (MICRO.md
+13.1: 0.790 items/s for the burner inserter, measured equal chest to belt; `ideal_flow("burner-inserter", "burner-inserter")`, the same code path as the old 51.42; the yellow belt's 15 items/s, 7.5 per lane, is never the bottleneck).  The sink inserter saturates the measure, so it
 reads 1 as soon as plates arrive without a gap.  *Builds on* 4; band A is trained without level 7.
 
 ### 3.7 `level-9`: the belt run over a barrier
 
 *Task.*  As level 8, with a strip of water 1 - 4 tiles wide across the whole arena between source and sink (so there is no way around it:
 the only route is one underground pair; the prototype's `max_distance` is 5, so 4 tiles of gap at most, and the generator reads it from the dump),
-bends on both sides, and 0 to 3 scenery walls (lines of 2 - 4 chests).  24 x 24 arena, 32 steps, inventory 32 belts and 4 underground belts
+bends on both sides, and 0 to 3 scenery walls (lines of 2 - 4 chests; the only scenery of the level now, 76 % of the arenas have a wall, 4.6 chest tiles on average).  24 x 24 arena, 32 steps, inventory 32 belts and 4 underground belts
 (entrance and exit are two `underground-belt` placements with variants `input` and `output` and the same direction), runs 300 ticks after step 21
-and 600 after step 32; window 3600; the same source, sink, power rig, goal planes, measure and ideal as level 8.  *Builds on* 8.
+and 600 after step 32; window 3600; the same burner source and sink inserters (no electric network), goal planes, measure and ideal as level 8.  *Builds on* 8.
 *Hop and shortcut check* (1000 arenas, an independent search with hops, hop cost 8 belts): **the hop cannot be avoided** (0 arenas have a route without an
 underground pair: the strip spans the arena in every orientation) and **cannot be shortened** below the strip's width (the pair spans the whole strip; a pair may span up to 4 tiles).
-One pair is enough in 999 of 1000 arenas.  The generator's route is a shortest route in 40 % of the arenas and longer than needed in 60 % (it
-crosses at a random row `ye`, so it may bend away and back; mean 13.4 pieces against 11.5 for the cheapest route; a search that treats a
+One pair is enough in 999 of 1000 arenas.  The generator's route is a shortest route in 22 % of the arenas and longer than needed in 78 % (it
+crosses at a random row `ye`, so it may bend away and back; mean 13.7 pieces against 11.1 for the cheapest route (re-measured after the rig ruling); a search that treats a
 hop as two pieces and lets hops over land save belts finds 8.7 on average).  `level.shortest_runs(batch, hop_cost=8)` returns the cheapest
 route's pieces.  The scenery walls are placed without looking at the route; if a wall stands on it, the solution is the cheapest route round it with the hop.
 ## 4. What slice C (oracles and baselines) must know
@@ -232,7 +226,7 @@ route's pieces.  The scenery walls are placed without looking at the route; if a
   `spec.pickup_tile` / `spec.drop_tile` give both tiles.  A drill's direction is the side it drops on.  A belt's direction is where it moves
   items.  The last belt of a finished run reads *open* in `open_belt` (no belt after it): it is the belt that ends at the sink inserter.
   An underground pair is two placements, `variant="input"` and `"output"`, same direction; the exit pushes straight on.
-* **Goal planes** (what the skill connects to; scenery shows only in `fixed`, with the poles, obstacles and the power rig):
+* **Goal planes** (what the skill connects to; scenery shows only in `fixed`, with the poles, obstacles and the power rig of levels 4 to 7, and the burner inserters of levels 8 and 9):
 
 | level | goal:0 | goal:1 | goal:2 |
 |---|---|---|---|
@@ -286,7 +280,7 @@ Each is the most conservative reading; change them here and in the constructor a
 4. **Mid-episode observation runs** (300 ticks, about two thirds in) exist so that status, fill and content planes show something to learn from;
    levels 3u and 4 have none (3u cannot: `ghost_revive`; level 4's layout is fully visible in the geometry planes).
 5. **Power.**  A pole lattice (spacing 5, random phase) at levels 4, 6 and 7 so that the agent is not asked to power them (poles are learned at
-   level 5); local rigs at levels 8 and 9.  The ladder says only "the arena is covered by a power supply".
+   level 5); none at levels 8 and 9 (burner inserters, item 18).  The ladder says only "the arena is covered by a power supply".
 6. **Scenery chests are `iron-chest`**, the agent's `wooden-chest`, so that the `occ:` plane of the agent's own chest is clean.
 7. **Level 5's ideal** is the slower of furnace and drill, 192 ticks per plate; level 4's is the furnace (same number).  The window holds 18.75
    periods, so a perfect layout stores 18 or 19 plates (checked in the game); the reference's mean is within 5 % of the ideal for that reason.
@@ -295,10 +289,34 @@ Each is the most conservative reading; change them here and in the constructor a
 10. **The cost term is off** (`cost_weight=0`): no raw-material weights are defined here; the ladder's "minus a cost term" can be switched on by
     passing `RewardSpec` weights from `GameData` in a later change.
 11. **The reverse curriculum** puts the solution entities in production order (source side first); `k` counts entities, poles included.
+12. **Success is `floor(ideal) - 1`** (section 2): quantised values make "reward >= 0.9 x ideal" per episode fragile (level 4's perfect layout reads 0.960, so 0.9 passes, but
+    a threshold at 0.97 would fail every perfect episode); the floor is the same rule on every level and is stated per level.
+13. **Hint in the scenery.**  The Opus review found that scenery (power rigs, level 9 walls, obstacles) was never placed on the generator's route, so
+    the route could be partly read from where scenery is not.  Levels 8 and 9 were fixed: the scenery is placed first, without looking at the sampled route, and when it
+    stands on it the solution is a search result (shortest route round it).  After the rig ruling of item 18 level 8 has no scenery at all and level 9 only its walls, so the point is smaller.
+    Levels 4, 5, 6 and 7 are **not** fixed: their solution is a chain of fixed shape (a few tiles) and `_build_powered` draws the scenery (0 to 4 obstacles, ponds) on tiles
+    outside the placed chain; making it independent needs a solvability search per chain, which is left for a later change.  The hint at those levels is small: the chain's
+    tiles are free, and nothing else is.
+14. **The reverse curriculum is the generator's own solution** (project manager's ruling): accepted as the curriculum source instead of waiting for
+    slice C's oracle; scaffolding with the removal condition of section 2.  Slice C's oracle stays the independent reference for gates.
+15. **Level 6 is built but not gate-ready** (project manager's ruling, in the ledger); no reward multiplier is applied.
 16. **Remaining mild hints, documented limits.**  (a) The sink inserter and its chest are still chosen off the sampled route (they sit beside the
     target tile; a weak hint next to `T`).  (b) Levels 4 to 7 still place their obstacles around the placed chain (item 13).
 17. **Requested follow-up for slice A's file:** an episode-level `assisted` flag in `info["episodes"]` (set from the arena's prefix), which would make the
     history guard of section 2 unnecessary; the generator already knows `prefix_len` per arena.
+18. **The fixed rig of levels 8 and 9 is burner** (project manager's ruling, docs/LEDGER.md): the source-side and sink-side inserters are `burner-inserter`
+    on the arena's free fuel (`TaskSpec.fuel_entities=("burner-inserter",)`, the same mechanism as level 3u and the demo belt level), with no pole and no
+    source in the arena, because every arena with a pole is its own electric network and costs game speed (docs/MICRO.md 13.6: 256 powered arenas run at about 7 000
+    ticks/s against about 87 000 with none).  These levels teach laying belts; the inserters are scenery.  **Scaffolding:** the free fuel is allowed by the owner's decision
+    "until the fuel level is trained" (the removal condition, as for 3u).  **Numbers:** the ideal comes from the same code path as before, `ideal_flow` over
+    `MEASURED_ITEMS_PER_S` (MICRO.md 13.1: burner inserter 0.790 items/s, measured equal chest to belt), no new constant: ideal 51.42 -> 47.4 per minute, success
+    threshold floor(ideal) - 1: 50 -> 46, at 8a, 8b and 9.  Arena gap 9 -> 6 (the longest reach is now the underground belt's, `1 + ceil(5)`).  **For the policy:** the vocabulary, the action
+    layout and the inventories are unchanged (belts, undergrounds and splitters; the electric inserter and the pole were only ever *layout* entities here, never in the
+    agent's vocabulary, so the agent loses and gains no placeable entity).  The observation changes only where the rig was: no `electric-energy-interface`, no pole,
+    an empty `powered` plane; the burner inserters are in the `fixed` plane.  The plane count stays 28.  Levels 4, 5, 6, 7 stay electric (level 4's checkpoint is the one the
+    executor runs with electric inserters and `burner-inserter` is a different action channel; level 5 teaches poles; level 7's electric drill differs from a burner drill in
+    footprint and drop).  Level 8 has no scenery left, so its demanded run is the Manhattan distance in every arena and the band rule of the earlier version
+    (resampling, detours) is removed; level 9's walls and water still do their job (the hop cannot be avoided in any of 1000 arenas, 999 use one pair).
 
 ## 7. Measurements and tests
 
@@ -312,18 +330,20 @@ valid in the mask).  Score = mean of 24 arenas (3u: 24) in the game, one run on 
 | `level-5` | 19.0 | 19 | 18.75 | 1.013 |
 | `level-6` | 31.0 | 31 | 31.25 | 0.992 (plates smelted only) |
 | `level-7` | 30.0 | 30 | 30 | 1.000 |
-| `level-8a` | 51.29 | 51 | 51.42 | 0.998 |
-| `level-8b` | 51.42 | 51 | 51.42 | 1.000 |
-| `level-9` | 51.54 | 51 | 51.42 | 1.002 |
+| `level-8a` | 47 to 48 (768 arenas) | 47 | 47.4 | 0.99 to 1.01 (was 51.29 of 51.42 with electric inserters) |
+| `level-8b` | 47 to 48 (768 arenas) | 47 | 47.4 | 0.99 to 1.01 (was 51.42 of 51.42) |
+| `level-9` | 47 to 48 (768 arenas) | 47 | 47.4 | 0.99 to 1.01 (was 51.54 of 51.42) |
 
 Every level also has: do-nothing scores 0; the half-solutions and tricks listed with each level score 0 (ore or belts that stop short,
 a missing sink, ore in the agent's chest); the generator's own solution, as a reverse-curriculum prefix at every `k` tested, is valid under the
 mask and scores like the full solution.
 
-**Reference means** above are from the first measurement run (before the review fixes: scenery independent of the route, level 6 order); the game tests assert the same
-thresholds after it (level 9 reference 51 to 52, every level's do-nothing 0, every level's `k = 1` do-nothing 0).
+**Reference means** for levels 3u to 7 are from the first measurement run; levels 8a, 8b and 9 are re-measured after the rig ruling (768 arenas each, the
+generator's own solution as the policy: 0 invalid actions, min value 47, max 48, never 0).  The game tests assert the same thresholds
+(every level's do-nothing 0, every level's `k = 1` do-nothing 0).
 
-**Speed** (Opus review, 1 x 256 arenas, the PC at about 94 % load, one pass each; episodes per second with the solution policy / with a random policy), well below the 450 to 1100 expected:
+**Speed** (Opus review, 1 x 256 arenas, the PC at about 94 % load, one pass each; episodes per second with the solution policy / with a random policy), well below the 450 to 1100 expected.
+These are the **electric** figures, before the rig ruling of section 6 item 18 (levels 8 and 9 are burner now, see below):
 
 | level | solution policy | random policy |
 |---|---|---|
@@ -332,31 +352,42 @@ thresholds after it (level 9 reference 51 to 52, every level's do-nothing 0, eve
 | 5 | 176 / 183 | 135 |
 | 6 | 122 / 121 | 97 |
 | 7 | 106 / 100 | 74 |
-| 8a | 195 / 149 | 101 |
-| 8b | 108 / 111 | 63 |
-| 9 | 41 / 42 | 29 |
+| 8a (electric) | 195 / 149 | 101 |
+| 8b (electric) | 108 / 111 | 63 |
+| 9 (electric) | 41 / 42 | 29 |
 
-(two numbers = two passes.)  The game run is the cost (level 4 about 4000 game ticks/s against about 20000 for 3u), and every slow level has an electric
-network; the cause is not isolated and is being investigated in slice A's files.
+The cause is the game's own electric-network update, a fixed cost per network per tick, and every powered arena is its own network (docs/MICRO.md 13.6).
+
+**Speed after the rig ruling** (this slice, 3 interleaved repetitions of 3 resets, ids 40 to 43, the game lock held, the generator's solution as the
+policy, episodes per second; "electric" is the previous generator on the same PC in the same session, so its numbers differ from the review's):
+
+| level | arenas | electric (before) | burner (now) | ratio |
+|---|---|---|---|---|
+| 8a | 1 x 256 | 144.0 | 393.9 | 2.73 |
+| 8b | 1 x 256 | 94.2 | 278.0 | 2.95 |
+| 9 | 1 x 256 | 22.5 | 30.1 | 1.34 |
+| 8a | 4 x 256 | 263.7 | 640.4 | 2.43 |
+
+Level 9 gains least: its 24 x 24 arena, 32 placement steps and the water strip cost per step independently of the network.  The earlier `shared_source`
+experiment (one source and two poles instead of two sources and two poles, +11 % at 8a) is superseded and its option removed.
 
 **Electric rig per arena** (400 arenas, entities of the layout plus the solution; "consumers" are electric machines that draw power):
 
-| level | free sources (`electric-energy-interface`) | small poles | powered consumers | could it use fewer without changing the task? |
+| level | free sources (`electric-energy-interface`) | small poles | powered consumers | note |
 |---|---|---|---|---|
-| 3u | 0 | 0 | 0 (burner entities) | nothing to remove |
-| 4 | 1 | 9 (lattice, 12 x 12) | 2 inserters | no: the lattice is the task's "the arena is covered by a power supply"; fewer poles leave tiles unpowered |
-| 5 | 1 | 2.3 on average (1 to 4 placed by the agent plus the source's pole) | drill + inserter | no: the poles are the skill |
+| 3u | 0 | 0 | 0 (burner entities) | |
+| 4 | 1 | 9 (lattice, 12 x 12) | 2 inserters | the lattice is the task's "the arena is covered by a power supply" |
+| 5 | 1 | 2.3 on average (1 to 4 placed by the agent plus the source's pole) | drill + inserter | the poles are the skill |
 | 6 | 1 | 9 (lattice, 12 x 12) | 2 inserters (furnace and boiler feed) | as level 4 |
 | 7 | 1 | 16 (lattice, 16 x 16) | drill + sink inserter | as level 4 |
-| 8a, 8b | 2 | 2 | 2 inserters (scenery) | yes: one source for both inserters (a second pole joins the first's network); or burner inserters in the fixed rig (no source, no poles), which changes the ideal to 47.4 per minute (0.790 items/s) and what the picture shows, so it was not tried |
-| 9 | 2 | 2 | 2 inserters (scenery) | as 8 |
+| 8a, 8b | **0** | **0** | **0** (two burner inserters, free fuel) | was 2 sources, 2 poles, 2 electric inserters |
+| 9 | **0** | **0** | **0** | as 8 |
 
-**Speed experiment** (level 8a, `Level8(shared_source=True)`: one free source and its pole for the source-side inserter, a second pole beside the
-sink inserter within wire reach of the first; the task, ideal, measure and arenas' geometry are otherwise the same; off by default).  1 x 256 arenas, a do-nothing
-episode (4 to 12 steps of `done`, the runs and the window), 3 rounds of 3 resets of 256 interleaved with the unchanged level, the game lock held:
-unchanged 133.7, 131.5, 134.3 (mean 133.2 episodes/s); shared source 150.8, 149.7, 142.6 (mean 147.7).  **A gain of 11 %**, from one source and one
-pole fewer per arena (2 sources and 2 poles became 1 and 2): the electric network is a cost, but not the main one.  The option is not used by default
-because it would change the pictures the networks see (a task detail), and it is left for slice A's investigation to decide.
+**Electric networks per arena** (counted in the game: distinct `electric_network_id` over all poles and sources on the surface, 64 arenas per level, one server):
+level 4: 64 after the reset (the lattice and the source) and 64 with the reference solution placed; level 5: 0 after the reset (a lone source is not a network until
+a pole joins it) and 64 with the reference solution's poles placed; level 6: 64; level 7: 64 after the reset and 64 with the reference solution (drill and belts)
+placed; levels 8 and 9: 0.  **One network per arena at levels 4, 5, 6 and 7**: every pole is joined to the one source, so nothing was changed.
 
-Test counts: pure (`-m "not factorio"`) 186 before, 213 after (27 new); game (`-m factorio`) 86 before, 95 after (9 new tests, all passed in
-one run of the full suite).  Nothing under `-m "not factorio"` constructs a `FactorioInstance`.
+Test counts: pure (`-m "not factorio"`) 215 on origin before this change (the tip I branched from collects 254 including later tests of other slices), 254 after; game (`-m factorio`) 96 on origin before, 96 (this slice's 9 game tests pass; the known flaky attack test in test_real_macro.py failed in the full run and alone, unrelated to this slice) after.
+Nothing under `-m "not factorio"` constructs a `FactorioInstance`.  Levels 3u, 4, 5, 6, 7 generate arenas, ideals, goals, blocked planes and solutions identical to
+the previous generator for the same seed (a scratch comparison of 200 arenas at seeds 0 and 5, the previous module loaded from git; not a committed test).

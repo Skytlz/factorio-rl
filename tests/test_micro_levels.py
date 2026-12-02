@@ -61,7 +61,7 @@ def check_batch(level, n=64, seed=0):
         assert set(np.unique(b.goal)) <= {0.0, 1.0} and (b.goal.reshape(n, task.goal_planes, -1).sum(-1) >= 1).all()
     else:
         assert b.goal is None
-    allowed = set(task.vocab) | set(task.layout_entities)
+    allowed = set(task.vocab) | set(task.layout_entities) | set(task.fuel_entities)
     gap = max(4, spec.min_gap)
     inv = dict(task.inventory)
     for i in range(n):
@@ -258,19 +258,19 @@ def test_level_8_bands_runs_and_ideal(no_game, name, lo, hi):
     level = make_level(name)
     b = check_batch(level, 200, 8)
     S, t = level.task.size, level.task
-    assert math.isclose(level.ideal, 60 * 0.857) and math.isclose(b.ideal[0], 51.42)  # one inserter, MICRO.md 13.1
-    assert t.vocab == ML.BELTS and ArenaSpec(t).min_gap == 9 and t.reward.source == "flow" and t.runs[-1][0] == t.placement_steps
+    assert math.isclose(level.ideal, 60 * 0.790) and math.isclose(b.ideal[0], 47.4)  # one burner inserter, MICRO.md 13.1
+    assert t.vocab == ML.BELTS and ArenaSpec(t).min_gap == 6 and t.fuel_entities == ("burner-inserter",) and t.free_fuel and t.reward.source == "flow" and t.runs[-1][0] == t.placement_steps
     dists, bends, detours = set(), 0, 0
     for i in range(200):
         lay = b.layout[i]
         P = tuple(np.argwhere(b.goal[i, 0])[0][::-1])
         T = tuple(np.argwhere(b.goal[i, 1])[0][::-1])
-        ins = [p for p in lay if p.entity == "inserter"]
-        src = next(p for p in ins if ML.drop_tile("inserter", p.x, p.y, p.direction) == P)
-        snk = next(p for p in ins if ML.pickup_tile("inserter", p.x, p.y, p.direction) == T)
+        ins = [p for p in lay if p.entity == "burner-inserter"]
+        src = next(p for p in ins if ML.drop_tile("burner-inserter", p.x, p.y, p.direction) == P)
+        snk = next(p for p in ins if ML.pickup_tile("burner-inserter", p.x, p.y, p.direction) == T)
         chest = next(p for p in lay if p.role == "sink")
-        assert ML.drop_tile("inserter", snk.x, snk.y, snk.direction) == (chest.x, chest.y)
-        assert ML.pickup_tile("inserter", src.x, src.y, src.direction) in {(p.x, p.y) for p in lay if p.items}
+        assert ML.drop_tile("burner-inserter", snk.x, snk.y, snk.direction) == (chest.x, chest.y)
+        assert ML.pickup_tile("burner-inserter", src.x, src.y, src.direction) in {(p.x, p.y) for p in lay if p.items}
         d = abs(P[0] - T[0]) + abs(P[1] - T[1])
         assert lo <= d <= hi
         dists.add(d)
@@ -283,12 +283,9 @@ def test_level_8_bands_runs_and_ideal(no_game, name, lo, hi):
         detours += shortest > d + 1
         assert_route_connects(sol)
         bends += len({p.direction for p in sol}) > 1
-        pole = [(q.x, q.y) for q in lay if q.entity == ML.POLE]
-        net = power_network(pole, [ML._rect(q) for q in lay if q.role == "source"])
-        for p in ins:  # every electric inserter is in a powered network
-            assert powered(net, (p.x, p.y, p.x, p.y))
+        assert {p.entity for p in lay} == {"iron-chest", "burner-inserter"}  # no pole, no source: no electric network in the arena (MICRO.md 13.6)
     assert dists == set(range(lo, hi + 1)) and bends > 20  # all distances occur, and many runs have bends
-    assert 0 < detours < 70  # the scenery is placed without looking at the route: it sometimes stands in the way (a detour), mostly not
+    assert detours == 0  # no obstacles: the demanded run is the Manhattan distance
     assert (level.shortest_runs(b) == [len(sol) for sol in level.solutions]).all()
 
 
@@ -611,7 +608,7 @@ def test_level_8_reference_flow_and_traps(name, iid):
     with make_env(name, iid, 24) as env:
         eps, r, plans, _ = reference(env, ref_level8)
         v = values(eps)
-        assert set(v) <= {51.0, 52.0}, v  # 60 / 70 ticks per item over a 3600-tick window: 51.4 items per minute
+        assert set(v) <= {47.0, 48.0}, v  # one burner inserter: 0.790 items/s, 47.4 items per minute
         assert np.mean(v) / env.level.ideal >= 0.98 and all(e["invalid"] == 0 for e in eps)
         assert np.allclose(r.numpy(), np.array(v) / env.level.ideal)
         assert values(do_nothing(env)) == [0.0] * 24
@@ -619,7 +616,7 @@ def test_level_8_reference_flow_and_traps(name, iid):
         assert values(reference(env, ref_level8, edit=lambda s, p: p[:1] + p[2:])[0]) == [0.0] * 24  # a gap in the run
         back = lambda s, p: [(e[0], e[1], e[2], (e[3] + 2) % 4) for e in p]  # noqa: E731
         assert values(reference(env, ref_level8, edit=back)[0]) == [0.0] * 24  # every belt turned round
-        assert min(prefix_check(env, (0, 1, 3))) >= 51
+        assert min(prefix_check(env, (0, 1, 3))) >= 46
 
 # ============================================================================================ level 9
 def route_hops(S, wall, P, T, hop_max=4, hop_cost=8):
@@ -696,7 +693,7 @@ def test_level_9_barrier_hop_and_solvability(no_game):
     level = make_level("level-9")
     b = check_batch(level, 200, 9)
     S, t = level.task.size, level.task
-    assert level.max_water == 4 and t.vocab == ML.BELTS and ArenaSpec(t).min_gap == 9
+    assert level.max_water == 4 and t.vocab == ML.BELTS and ArenaSpec(t).min_gap == 6
     assert dict(t.inventory)["underground-belt"] == 4 and t.placement_steps == 32
     widths, hops = set(), 0
     for i in range(200):
@@ -706,12 +703,17 @@ def test_level_9_barrier_hop_and_solvability(no_game):
         sol = level.solutions[i]
         ug = [p for p in sol if p.entity == "underground-belt"]
         assert_route_connects(sol)
-        assert [p.variant for p in ug] == ["input", "output"] and ug[0].direction == ug[1].direction
-        gap = abs(ug[1].x - ug[0].x) + abs(ug[1].y - ug[0].y) - 1
-        assert 1 <= gap <= 4 and gap >= b.blocked[i].sum() // S  # the hop spans the barrier (a detour around a wall may make it longer)
-        widths.add(int(b.blocked[i].sum() // S))
-        between = [(ug[0].x + (k + 1) * ML.DIRV[ug[0].direction][0], ug[0].y + (k + 1) * ML.DIRV[ug[0].direction][1]) for k in range(gap)]
-        assert sum(b.blocked[i, y, x] for x, y in between) == b.blocked[i].sum() // S  # the whole strip lies under the hop
+        assert [p.variant for p in ug] in (["input", "output"], ["input", "output"] * 2)  # one pair, or two where a wall made it cheaper
+        width, covered = int(b.blocked[i].sum() // S), False
+        for j in range(0, len(ug), 2):
+            a_, b_ = ug[j], ug[j + 1]
+            assert a_.direction == b_.direction
+            gap = abs(b_.x - a_.x) + abs(b_.y - a_.y) - 1
+            assert 1 <= gap <= 4
+            between = [(a_.x + (k + 1) * ML.DIRV[a_.direction][0], a_.y + (k + 1) * ML.DIRV[a_.direction][1]) for k in range(gap)]
+            covered |= sum(b.blocked[i, y, x] for x, y in between) == width and gap >= width  # the whole strip lies under this hop
+        assert covered
+        widths.add(width)
         plan = route_hops(S, wall_tiles - {P, T}, P, T)  # an independent search with hops finds a route
         assert plan is not None and any(e[0] == "underground-belt" for e in plan)
         assert route_hops(S, wall_tiles - {P, T}, P, T, hop_max=0) is None  # without a hop there is none: the barrier forces the hop
@@ -724,12 +726,12 @@ def test_level_9_reference_hops_the_barrier():
     with make_env("level-9", 37, 24) as env:
         eps, r, plans, _ = reference(env, ref_level9)
         v = values(eps)
-        assert set(v) <= {51.0, 52.0}, v
+        assert set(v) <= {47.0, 48.0}, v
         assert np.mean(v) / env.level.ideal >= 0.98 and all(e["invalid"] == 0 for e in eps)
         assert all(sum(e[0] == "underground-belt" for e in p) == 2 for p in plans)
         assert values(do_nothing(env)) == [0.0] * 24
         assert values(reference(env, ref_level9, skip_exit=True)[0]) == [0.0] * 24  # an entrance without its exit carries nothing over
-        assert min(prefix_check(env, (0, 1, 3))) >= 51
+        assert min(prefix_check(env, (0, 1, 3))) >= 46
 
 # ============================================================================================ level 7
 def ref_level7(spec, pl, skip_last=False, belts=True, drill=True):
@@ -843,7 +845,7 @@ def test_k_below_one_is_refused_and_prefix_bookkeeping_is_per_batch(no_game):
 
 
 def test_success_is_a_floor_of_the_ideal_and_refuses_assistance(no_game):
-    floors = {"level-3u": 13, "level-4": 17, "level-5": 17, "level-6": 30, "level-7": 29, "level-8a": 50, "level-8b": 50, "level-9": 50}
+    floors = {"level-3u": 13, "level-4": 17, "level-5": 17, "level-6": 30, "level-7": 29, "level-8a": 46, "level-8b": 46, "level-9": 46}
     for name in COMPLETE:
         lv = make_level(name)
         assert lv.success_floor == floors[name] == int(np.floor(lv.ideal)) - 1
@@ -900,18 +902,14 @@ def test_a_k1_prefix_with_a_do_nothing_policy_scores_zero_at_every_level():
             assert env.level.assisted and values(eps) == [0.0] * 16, (name, values(eps))
 
 
-def test_the_belt_bands_resample_arenas_whose_demanded_run_leaves_the_band(no_game):
+def test_the_belt_bands_hold_without_scenery_and_the_slack_is_wide(no_game):
     for name, lo, hi in (("level-8a", 3, 6), ("level-8b", 7, 10)):
         lv = make_level(name)
         b = lv.generate(np.random.default_rng(12), 300)
-        run = lv.shortest_runs(b) - 1
+        run = lv.shortest_runs(b) - 1  # the demanded run: fewest belts - 1
         assert run.min() >= lo and run.max() <= hi and set(run) == set(range(lo, hi + 1))
-        assert 0.01 < lv.band_rejected / lv.band_tried < 0.25  # a minority is resampled
         assert max(len(s) for s in lv.solutions) <= hi + 1 and lv.task.placement_steps - max(len(s) for s in lv.solutions) >= 5  # slack
-        free = make_level(name)
-        free.enforce_band = False
-        run2 = free.shortest_runs(free.generate(np.random.default_rng(12), 300)) - 1
-        assert run2.max() > hi  # without the rule the scenery pushes some arenas beyond the band
+        assert not any(p.entity in (ML.POLE, ML.SOURCE) for lay in b.layout for p in lay)
 
 
 def test_the_evaluation_guard_covers_batches_generated_under_an_old_k(no_game):
