@@ -18,7 +18,8 @@ Reads the trace written by scripts/play.py (and the entity counts next to its pi
 
 The spec is chosen by the fingerprint the trace carries, among every variant (default, defence, research switching and
 ``--logistics inserters``, alone and combined: ``factorio_rl.trace.spec_variants``).  A fingerprint none of them has is
-refused with exit status 2: decoding it under another vocabulary would read the wrong items.
+refused with exit status 2: decoding it under another vocabulary would read the wrong items.  A trace of a job setting of docs/MACRO_SPEC.md
+section 10 carries the spec's flags in its header (``meta["spec_flags"]``): the spec is rebuilt from them, and refused (exit 2) when they do not give the fingerprint.
 
 * (with counters) the minimum ``virtual_scope`` is that of the game's EXECUTOR STEP (R0 to R6, docs/SCRIPTED_EXECUTOR.md section 7.2) when
   its settings (``X.logi.json`` or the trace's ``meta``: ``executor_step``, ``no_repairs`` (an operator label) for R5, ``skill_checkpoint``) say it; a
@@ -44,7 +45,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.spec import START_ITEMS  # noqa: E402
 from factorio_rl.trace import (Trace, UnknownFingerprint, audit_counters, counters_state, describe_variant, load_counters,  # noqa: E402
-                               run_settings, sidecar_path, spec_for_fingerprint, terminal_is_stale)
+                               run_settings, sidecar_path, spec_for_trace, terminal_is_stale)
 
 NON_MACHINE_ENTITIES = ("wooden-chest", "iron-chest", "small-electric-pole", "medium-electric-pole")
 
@@ -60,7 +61,7 @@ def main() -> int:
         path = Path(arg)
         tr = Trace.load(path)
         try:
-            spec = spec_for_fingerprint(tr.spec_fingerprint)  # the variant the trace was recorded with
+            spec = spec_for_trace(tr)  # the variant the trace was recorded with
         except UnknownFingerprint as e:
             print(f"{path.name}: REFUSED: {e}", file=sys.stderr)
             worst = bump(worst, 2)

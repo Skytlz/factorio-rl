@@ -105,8 +105,8 @@ def _short_trace(tmp_path, spec, hours=0.5, name="t.jsonl"):
 
 def test_every_variant_has_its_fingerprint_and_is_found_by_it():
     variants = spec_variants()
-    # 8 (logistics x defence x research_switch) times the 8 combinations of the three mask-only flags of docs/MACRO_SPEC.md section 11
-    assert len(variants) == 64 and set(KNOWN.values()) <= set(variants)
+    # 12 (logistics: default, inserters, belts; x defence x research_switch) times the 8 combinations of the three mask-only flags of docs/MACRO_SPEC.md section 11
+    assert len(variants) == 96 and set(KNOWN.values()) <= set(variants)
     # the owner's branch computes these (default MDP, no defence, no research switch) for force_research / force_launch / craft_cap;
     # compared on a git archive of his commit when the branches were merged
     for (fr, fl, cc), fp in MASK_ONLY_KNOWN.items():
@@ -614,12 +614,14 @@ def test_the_variant_axes_are_one_table_that_drives_the_variants_and_their_names
 
     flags = {a.flag for a in T.VARIANT_AXES}
     ctor = set(inspect.signature(MacroSpec.__init__).parameters) - {"self", "gd", "goal_tech", "optional_techs", "_unlanded"}
+    ctor -= set(T.JOB_SETTING_FLAGS)  # recorded in the header, not enumerated (slice N)
+    assert not flags & set(T.JOB_SETTING_FLAGS)
     # a flag added to MacroSpec (a mask-only one included) without a row of the table would make every trace of it unreadable
     assert flags == ctor, f"MacroSpec flags {sorted(ctor - flags)} are missing from trace.VARIANT_AXES (or the table has extra rows {sorted(flags - ctor)})"
     assert describe_variant(spec_variants()["41ddec34a675"]) == "logistics-inserters+defence+research-switch"
     monkeypatch.setattr(T, "VARIANT_AXES", tuple(a for a in T.VARIANT_AXES if a.flag != "research_switch"))
     fewer = T.spec_variants(copy.copy(spec_variants()["55897a13be6c"].gd))
-    assert len(fewer) == 32 and not any(sp.research_switch for sp in fewer.values())  # the table, and nothing else, decides
+    assert len(fewer) == 48 and not any(sp.research_switch for sp in fewer.values())  # the table, and nothing else, decides
 
 
 # ---------------------------------------------------------------------------------------------- slice P of wave 2 (docs/SCRIPTED_EXECUTOR.md section 8)
@@ -827,3 +829,79 @@ def test_job_records_of_format_3_carry_the_job_type(tmp_path):
         _write(p, [rec])
         with pytest.raises(ValueError, match=why):
             load_jobs(p, ITEMS, names)
+
+
+# ---------------------------------------------------------------------------------------------- the job settings of slice N in a trace header
+def test_a_trace_of_a_job_setting_is_rebuilt_from_its_header_and_checked(tmp_path):
+    from factorio_rl.trace import JOB_SETTING_FLAGS, spec_flags, spec_for_trace
+
+    assert set(JOB_SETTING_FLAGS) == {"remove", "bill", "builder_jobs", "cliffs", "caps_off"}
+    belts = MacroSpec(logistics="belts", defence=True)
+    assert spec_for_fingerprint(belts.fingerprint).logistics == "belts" and belts.fingerprint in spec_variants()  # belts joined the logistics axis
+    sp = MacroSpec(logistics="belts", remove=True, builder_jobs=True, force_research=True)
+    assert sp.fingerprint not in spec_variants() and spec_flags(sp) == {"logistics": "belts", "force_research": True, "remove": True, "builder_jobs": True}
+    assert spec_flags(MacroSpec()) == {} and spec_flags(belts) == {"logistics": "belts", "defence": True}
+    with pytest.raises(UnknownFingerprint):  # not in the product table and no flags: refused
+        spec_for_fingerprint(sp.fingerprint)
+    again = spec_for_fingerprint(sp.fingerprint, flags=spec_flags(sp))
+    assert again.fingerprint == sp.fingerprint and again.remove and again.builder_jobs and not again.bill
+    assert "remove" in describe_variant(again) and "builder-jobs" in describe_variant(again)
+    with pytest.raises(UnknownFingerprint, match="refused"):  # flags that do not give the fingerprint
+        spec_for_fingerprint(sp.fingerprint, flags={**spec_flags(sp), "bill": True})
+    with pytest.raises(UnknownFingerprint, match="does not know"):
+        spec_for_fingerprint(sp.fingerprint, flags={"warp_drive": True})
+    tr, path = _short_trace(tmp_path, sp, hours=0.1)  # recorded: the header carries the flags
+    assert tr.meta["spec_flags"] == spec_flags(sp)
+    assert spec_for_trace(Trace.load(path)).fingerprint == sp.fingerprint
+    plain, _ = _short_trace(tmp_path, MacroSpec(), hours=0.1, name="p.jsonl")
+    assert "spec_flags" not in plain.meta  # a trace of every other spec is what it was
+
+# ---------------------------------------------------------------------------------------------- the scripts read a job-setting trace through spec_for_trace
+def _script(name):
+    sp = importlib.util.spec_from_file_location(name + "_t", Path(__file__).resolve().parent.parent / "scripts" / f"{name}.py")
+    mod = importlib.util.module_from_spec(sp)
+    sys.modules[name + "_t"] = mod
+    sp.loader.exec_module(mod)
+    return mod
+
+
+def _eval_dry(tmp_path, *paths):
+    le = _script("logi_eval")
+    old = sys.argv
+    sys.argv = ["logi_eval.py", "--dry", *map(str, paths), "--out", str(tmp_path / "o.json")]
+    try:
+        return le.main()
+    finally:
+        sys.argv = old
+
+
+@pytest.mark.parametrize("kw", [dict(remove=True), dict(logistics="inserters", builder_jobs=True, bill=True)])
+def test_the_audit_tools_recognise_a_trace_of_a_job_setting_and_refuse_wrong_flags(tmp_path, capsys, kw):
+    sp = MacroSpec(**kw)
+    tr, path = _short_trace(tmp_path, sp, hours=0.1)
+    assert tr.meta["spec_flags"] and tr.spec_fingerprint == sp.fingerprint
+    assert _audit_main(path) in (0, 3)  # 3: UNAUDITED, a logistics trace without counters (the existing rule)
+    assert "REFUSED" not in capsys.readouterr().err
+    assert _eval_dry(tmp_path, path) == 0
+    out = capsys.readouterr()
+    assert "REFUSED" not in out.out + out.err and describe_variant(sp) in out.out
+    lc = _script("logi_compare")
+    assert lc.load_for_compare(path)["spec_flags"] == tr.meta["spec_flags"]
+    # flags that do not reproduce the fingerprint (also the flags of a spec that IS in the table): REFUSED, exit status 2
+    for bad in ({**tr.meta["spec_flags"], "cliffs": True}, {}, {"defence": True}):
+        tr.meta["spec_flags"] = bad
+        tr.save(path)
+        if bad:
+            assert _audit_main(path) == 2 and "REFUSED" in capsys.readouterr().err
+            assert _eval_dry(tmp_path, path) == 2
+            with pytest.raises(UnknownFingerprint):
+                lc.load_for_compare(path)
+        else:  # no flags recorded: the fingerprint is not in the table of variants
+            assert _audit_main(path) == 2
+
+
+def test_logi_compare_requires_the_two_sets_to_share_spec_flags():
+    lc = _script("logi_compare")
+    import inspect
+
+    assert '"spec_flags"' in inspect.getsource(lc)  # the floor compares it with the fingerprint, step and settings

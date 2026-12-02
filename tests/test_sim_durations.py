@@ -54,6 +54,9 @@ def lcodec(lspec):
 
 
 # ============================================================================= the default simulator is unchanged
+ORIGIN_RAW_SKIPPED = ("pending_job", "connect_ok", "connect_need")
+
+
 def digest(sp, seed=31, steps=90, n=16, **sim_kw):
     """sha256 over every observation, mask, reward, done flag and RawObs field of a seeded game (cpu, float32)."""
     sim = FactorySim(sp, n, "cpu", SimConfig(), seed=seed, **sim_kw)
@@ -81,7 +84,8 @@ def digest(sp, seed=31, steps=90, n=16, **sim_kw):
         obs, mask, reward, done, info = env.step(a)
         put(obs), put(mask), put(reward), put(done)
         for f in sorted(vars(env.raw)):
-            put(getattr(env.raw, f))
+            if f not in ORIGIN_RAW_SKIPPED:  # the fields slice N added to RawObs are not in the digests recorded at origin
+                put(getattr(env.raw, f))
     return h.hexdigest()[:16]
 
 

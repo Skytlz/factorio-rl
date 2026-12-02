@@ -76,7 +76,9 @@ the exit status 2: a set with a hole is not a finished set.  `--logistics insert
 know them): they LABEL the run, writing `executor_step`, `pieces` and `no_repairs` into `X.logi.json`, which the header and the audit read back (sections 2 and 6.1).  There is
 no `--caps-off`: the caps-off setting belongs to the spec and is read from it (`spec.caps_off`, once `spec.py` has one; today it has none, so it is always off), never from an
 operator flag.  `no_repairs` is an **operator label** until the executor writes it itself; the header prints it as such whenever it is used, and prints "caps off" whenever the spec has it.
-Exit status of `logi_eval.py`: 0; 2 when any trace was refused (an unknown fingerprint, a malformed trace or sidecar) or any cell is
+Traces are read with `trace.spec_for_trace`: the spec is the variant of the fingerprint or, for a game with a job setting (`remove`, `bill`, `builder_jobs`, `cliffs`, `caps_off`), the spec rebuilt from the flags in the trace header (`meta["spec_flags"]`), which must give the fingerprint.
+
+Exit status of `logi_eval.py`: 0; 2 when any trace was refused (an unknown fingerprint, flags that do not give the fingerprint, a malformed trace or sidecar) or any cell is
 missing (above), which the table lists.  Exit status of `audit_trace.py` (the worst over its traces wins, in the order 2, 1, 3, 0): 1 a finding (an item beyond what was
 produced, a daemon move in a real scope, a missing minimum class, counters that do not cover the game); 2 not auditable (unknown
 fingerprint, unreadable counters); **3 UNAUDITED**: a logistics-variant trace without counters, or a trace of ANY variant whose counters file is empty
@@ -582,7 +584,7 @@ not below the script's by more than 0.1, the virtual share not higher, every gam
 easy kind (set A) and one with job_eta 0.81 against 0.93 and factory_eta 0.09 lower (set B) are `NO WIN`.
 **How it decides.**  `NO VERDICT` first, whatever the numbers say, when the games do not meet the rule's floor: fewer than 200 jobs for an executor, fewer than 8 maps in common,
 fewer than 2 games per map, enemies not on, a strategist not fixed and recorded, a piece table not recorded or not shared within a set, the executors differing in more than the one
-piece, or **the two sets not sharing the spec fingerprint, `executor_step`, `caps_off` and `no_repairs`** (`load_for_compare` carries them from each game's header).  The figures are
+piece, or **the two sets not sharing the spec fingerprint, its `spec_flags` (the job settings of `docs/MACRO_SPEC.md` section 10, from the trace header), `executor_step`, `caps_off` and `no_repairs`** (`load_for_compare` carries them from each game's header).  The figures are
 still printed, labelled as resting on too little.  Otherwise **`WIN`** needs: non-inferior reliability; the upper bound of the paired ticks difference below 20 % of the script's median;
 every guard ok and measured; and superiority on at least one primary measure (the reliability difference lower bound above 0, or the ticks difference upper bound below 0).
 **Rule 5** (`site_choice`, `long_connect`) has no job-level reliability that stands alone: they are judged without it and without the cost test, by the guards plus superiority in
