@@ -1565,7 +1565,9 @@ class ArenaVecEnv:
         self.gap = int(cfg.arena_gap_override) if cfg.arena_gap_override is not None else max(int(cfg.arena_gap), spec.min_gap)
         nums = task_numbers()
         total_ticks = sum(t for _, t in task.runs) + task.final_ticks
-        burners = [spec.info[n].burner_w for n in spec.types] + [entity_info([n])[n].burner_w for n in task.fuel_entities]
+        # burner machines outside the vocabulary are sized too, whether they are listed in ``fuel_entities`` or only in ``layout_entities``
+        outside = [n for n in dict.fromkeys(task.fuel_entities + task.layout_entities) if n not in spec.types]
+        burners = [spec.info[n].burner_w for n in spec.types] + [entity_info([n])[n].burner_w for n in outside]
         power = max(burners + [0.0])
         self.fuel_count = 0
         if task.free_fuel:
@@ -1596,6 +1598,7 @@ class ArenaVecEnv:
         self._inv = np.zeros((N, nt), np.int64)
         self._inv0 = np.ones((N, nt), np.int64)
         self._own = np.zeros((N, H, W), bool)
+        self._prefix = np.zeros((N, H, W), bool)  # tiles of pre-placed (reverse-curriculum) entities still standing: never charged
         self._locked = np.zeros(N, bool)
         self._mask_np = np.zeros((N, spec.n_actions), bool)
         self._ideal = np.ones(N)
@@ -1817,6 +1820,10 @@ class ArenaVecEnv:
             raise ValueError("EpisodeBatch.ore must be [N, H, W] with levels 0..15")
         if len(b.layout) != N:
             raise ValueError("EpisodeBatch.layout needs one list per arena")
+        for lay in b.layout:  # the game records every agent entity as the agent's, so Python must be able to name each one
+            for p in lay:
+                if p.agent and p.entity not in spec.types:
+                    raise ValueError(f"a layout entity placed as the agent's ({p.entity!r}) is not in the vocabulary of {self.task.name!r}")
         if self.cfg.arena_gap_override is None:
             spec.check_layout([p for lay in b.layout for p in lay], self.gap)
         if b.blocked is not None and np.shape(b.blocked) != (N, H, W):
@@ -1844,17 +1851,16 @@ class ArenaVecEnv:
             self._apply_rows(r, off)
             self._apply_sense(s, off)
         inv = (batch.inventory if batch.inventory is not None else np.broadcast_to(spec.counts, (self.num_envs, spec.n_types))).copy()
-        spent = np.zeros(self.num_envs)
         own = np.zeros_like(self._own)
+        prefix = np.zeros_like(self._prefix)  # per tile: a policy entity of the same type elsewhere is still charged and refunded
         for i, lay in enumerate(batch.layout):
             for p in lay:
-                if p.agent:
-                    k = spec.type_index(p.entity) if p.entity in spec.types else None
-                    if k is not None:
-                        spent[i] += self._cost[k]
-                    for (x, y) in spec.tiles(p.entity, p.x, p.y, p.direction) if p.entity in spec.types else []:
+                if p.agent and p.entity in spec.types:  # (_validate refuses agent entities outside the vocabulary)
+                    for (x, y) in spec.tiles(p.entity, p.x, p.y, p.direction):
                         own[i, y, x] = True
+                        prefix[i, y, x] = True
         self._own[:] = own
+        self._prefix[:] = prefix
         # layout entities "placed by the agent" already left the inventory in the mod; mirror it here
         for i, lay in enumerate(batch.layout):
             for p in lay:
@@ -1868,7 +1874,7 @@ class ArenaVecEnv:
         self._t = 0
         for a in (self._ep_return, self._ep_placed, self._ep_removed, self._ep_invalid, self._ep_steps):
             a[:] = 0
-        self._ep_spent[:] = spent
+        self._ep_spent[:] = 0.0  # only what the policy places is charged; the pre-placed prefix is free (no effect at cost_weight 0)
 
     def _build_mask(self) -> None:
         spec, N = self.spec, self.num_envs
@@ -2017,9 +2023,11 @@ class ArenaVecEnv:
                 else:
                     self._inv[i, k] += 1
                     self._ep_removed[i] += 1
-                    self._ep_spent[i] -= self._cost[k]
+                    if not any(self._prefix[i, ty, tx] for tx, ty in tiles):  # a pre-placed entity was never charged: nothing to refund
+                        self._ep_spent[i] -= self._cost[k]
                     for tx, ty in tiles:
                         self._own[i, ty, tx] = False
+                        self._prefix[i, ty, tx] = False
                         planes[i, spec.entity_planes, ty, tx] = 0.0
 
     def pop_stats(self) -> dict[str, float]:

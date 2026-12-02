@@ -311,7 +311,7 @@ end
 function Enc:power(entities, ctx, out)
   local nets = {}
   for _, e in ipairs(entities) do
-    if e.type == SOURCE and e.valid then
+    if e.valid and e.type == SOURCE then
       local id = e.electric_network_id
       if id then nets[id] = true end
     end
@@ -321,7 +321,7 @@ function Enc:power(entities, ctx, out)
   local W, H, ox, oy = ctx.W, ctx.H, ctx.ox, ctx.oy
   for _, e in ipairs(entities) do
     local live = false
-    if e.type == POLE and e.valid then
+    if e.valid and e.type == POLE then
       local id = e.electric_network_id
       live = nets[id]
       if live == nil then

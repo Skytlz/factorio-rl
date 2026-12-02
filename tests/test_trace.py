@@ -173,6 +173,8 @@ def _honest(tr, spec, virtual_scope=VIRTUAL_SCOPE_ALL, moved=None, step=300.0):
     snaps = [tr.start] + [s["after"] for s in tr.steps]
     end = max(s["t"] for s in snaps)
     recs, t = [], step
+    seen: dict[str, float] = {}  # counters are cumulative: hand_and_mined counts the intermediates as if no stock held any (an upper bound), so the
+    #                              difference can dip where the real game crafted fewer; an honest executor's counters never fall
     while True:
         tt = min(t, end)
         s = max((x for x in snaps if x["t"] <= tt), key=lambda x: x["t"])
@@ -185,6 +187,8 @@ def _honest(tr, spec, virtual_scope=VIRTUAL_SCOPE_ALL, moved=None, step=300.0):
         hm = hand_and_mined(spec, [x for x in tr.steps if x["after"]["t"] <= s["t"]])
         path = {it: {"consumed": need.get(it, 0.0), "daemon_inserted": 0.0, "produced": max(0.0, float(v) - hm.get(it, 0.0)), "daemon_removed": 0.0}
                 for it, v in s["produced"].items()}
+        for it, d in path.items():
+            d["produced"] = seen[it] = max(d["produced"], seen.get(it, 0.0))
         ip = path.setdefault("iron-plate", {"consumed": 0.0, "daemon_inserted": 0.0, "produced": 0.0, "daemon_removed": 0.0})
         ip["daemon_inserted"], ip["daemon_removed"] = float(ins), float(rem)
         r["path"] = path
@@ -529,3 +533,64 @@ def test_the_minimum_virtual_scope_per_variant_is_enforced(tmp_path, capsys):
     assert _audit_main(path) == 1
     assert "claims realism the variant does not have" in capsys.readouterr().out
     assert {"planner_site_choice", "port_selection", "oracle_skill_stub", "stockpile_hub", "character_only_courier"} <= set(ABSTRACTIONS)
+
+
+# ---------------------------------------------------------------------------------------------- owner review fixes (2026-12-02)
+def test_an_empty_counters_file_is_unaudited_in_the_default_variant_too(tmp_path, capsys):
+    """One verdict for an empty file in audit_trace.py and in logi_eval.load_game (tests/test_logi_eval.py): UNAUDITED, exit 3."""
+    tr, path = _short_trace(tmp_path, MacroSpec(), hours=0.3)
+    sidecar_path(path, ".counters.jsonl").write_text("\n")
+    assert _audit_main(path) == 3
+    out = capsys.readouterr().out
+    assert "UNAUDITED" in out and "empty" in out
+    sidecar_path(path, ".counters.jsonl").unlink()
+    assert _audit_main(path) == 0  # no file at all: nothing to audit in the default variant
+
+
+def test_a_counters_file_that_is_not_text_is_refused_not_a_crash(tmp_path, capsys):
+    tr, path = _short_trace(tmp_path, MacroSpec(), hours=0.3)
+    sidecar_path(path, ".counters.jsonl").write_bytes(b"\xff\xfe\x00{not utf-8")
+    assert _audit_main(path) == 2
+    assert "REFUSED" in capsys.readouterr().out
+
+
+def test_hand_built_machines_put_their_intermediates_in_the_statistics_and_an_honest_trace_still_passes():
+    """Hundreds of gears and circuits that hand-built drills put into the game's statistics are not the cells' production: the lower bound
+    must take them out (review item 4).  The numbers are counted by hand: one drill = 5 gears, 3 circuits, 10 cables."""
+    spec = MacroSpec()
+    steps = []
+    for k in range(1, 101):
+        produced = {"electric-mining-drill": float(k), "iron-gear-wheel": 5.0 * k, "electronic-circuit": 3.0 * k, "copper-cable": 10.0 * k}
+        steps.append({"i": k, "action": "craft(electric-mining-drill)", "valid": True, "reward": 0.0, "terms": {},
+                      "after": {"t": 6.0 * k, "produced": produced, "techs": [], "stock": {}}})
+    tr = Trace(spec.fingerprint, "sim", {}, {"t": 0.0, "produced": {}, "techs": [], "stock": {}}, steps)
+    honest = [_counters(300.0, {}), _counters(600.0, {})]  # the cells made nothing: only the character crafted
+    assert audit_coverage(spec, tr, honest) == []
+    steps[-1]["after"]["produced"]["iron-gear-wheel"] += 2000.0  # a gear assembler's 2000 gears that the cells do not report: a finding
+    assert any("iron-gear-wheel" in p and "leave to the machines" in p for p in audit_coverage(spec, tr, honest))
+
+
+def test_spec_variants_are_cached_per_game_data_not_globally():
+    import copy
+    base = spec_variants()
+    gd2 = copy.copy(base["55897a13be6c"].gd)  # another GameData object (same content)
+    other = spec_variants(gd2)
+    assert other is not base and set(other) == set(base)
+    assert all(sp.gd is gd2 for sp in other.values()) and spec_variants(gd2) is other  # built once per object
+    assert spec_variants() is base and all(sp.gd is not gd2 for sp in base.values())  # and the default call is not taken over by it
+
+
+def test_the_variant_axes_are_one_table_that_drives_the_variants_and_their_names(monkeypatch):
+    import copy
+    import inspect
+
+    import factorio_rl.trace as T
+
+    flags = {a.flag for a in T.VARIANT_AXES}
+    ctor = set(inspect.signature(MacroSpec.__init__).parameters) - {"self", "gd", "goal_tech", "optional_techs", "_unlanded"}
+    # a flag added to MacroSpec (a mask-only one included) without a row of the table would make every trace of it unreadable
+    assert flags == ctor, f"MacroSpec flags {sorted(ctor - flags)} are missing from trace.VARIANT_AXES (or the table has extra rows {sorted(flags - ctor)})"
+    assert describe_variant(spec_variants()["41ddec34a675"]) == "logistics-inserters+defence+research-switch"
+    monkeypatch.setattr(T, "VARIANT_AXES", tuple(a for a in T.VARIANT_AXES if a.flag != "research_switch"))
+    fewer = T.spec_variants(copy.copy(spec_variants()["55897a13be6c"].gd))
+    assert len(fewer) == 4 and not any(sp.research_switch for sp in fewer.values())  # the table, and nothing else, decides
