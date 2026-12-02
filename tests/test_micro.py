@@ -1448,6 +1448,128 @@ def test_an_explicit_batch_is_checked_like_a_generated_one(no_game):
     assert env._validate(bad) is bad
 
 
+def _spill_level(size=12):
+    task = TaskSpec(name="spill", size=size, vocabulary=("inserter", "wooden-chest", "small-electric-pole"),
+                    inventory=(("inserter", 2), ("wooden-chest", 2), ("small-electric-pole", 1)), placement_steps=3,
+                    runs=((1, 300),), final_ticks=60, items=("iron-plate",), build_check="manual")
+
+    def layout(i):  # an inserter that has nowhere to drop: it puts one plate on the ground at (5, 5)
+        return [Placement("wooden-chest", 3, 5, items=(("iron-plate", 50),)), Placement("inserter", 4, 5, 3),
+                Placement("small-electric-pole", 4, 6), Placement("electric-energy-interface", 6, 7, role="source")]
+    return FixedLevel(task, layout)
+
+
+@factorio
+def test_items_spilled_on_the_ground_do_not_change_the_mask_and_do_not_block_a_build():
+    with ArenaVecEnv(_spill_level(), ArenaConfig(instance_ids=(38,), arenas_per_instance=2, seed=0)) as env:
+        spec = env.spec
+        obs, mask = env.reset()
+        here = spec.encode_action("inserter", 5, 5, 0)
+        assert mask[0, here]
+        mark = spec.encode_action("wooden-chest", 1, 1)
+        obs, mask, r, done, info = env.step(torch.tensor([mark, mark]))   # the run of 300 ticks follows this step
+        gt = env.ground_truth([0])[0]
+        assert [e for e in gt["entities"] if e["type"] == "item-entity"], "the inserter should have put a plate on the ground"
+        assert np.array_equal(mask.numpy(), env.brute_force_mask()), "the mask went stale over an item on the ground"
+        assert mask[0, here], "an item on the ground does not block a build (the player's rule)"
+        obs, mask, r, done, info = env.step(torch.tensor([here, here]))
+        assert env.last_records[0]["s"] == 0, "placing over the item must succeed"
+        assert np.array_equal(mask.numpy(), env.brute_force_mask())
+
+
+@factorio
+def test_the_mask_equals_the_game_after_every_run_of_a_random_episode_with_ore_water_and_spills():
+    names = ("burner-mining-drill", "electric-mining-drill", "inserter", "burner-inserter", "wooden-chest", "transport-belt", "pipe",
+             "small-electric-pole", "stone-furnace", "offshore-pump")
+    steps = 9
+    task = TaskSpec(name="probe14", size=14, inventory=tuple((n, 4) for n in names), placement_steps=steps, runs=((3, 600), (6, 600)),
+                    final_ticks=60, build_check="manual", ore_unit=3)
+
+    def layout(i):
+        return [Placement("wooden-chest", 6, 2, items=(("iron-plate", 100),)), Placement("wooden-chest", 10, 4, items=(("iron-plate", 100),)),
+                Placement("wooden-chest", 5, 11, items=(("iron-plate", 100),)), Placement("electric-energy-interface", 11, 11, role="source")]
+    level = _WaterLevel(task, layout, ore=(5, 11, 4, 11, 4))
+    runs_seen = removed = spilled = 0
+    with ArenaVecEnv(level, ArenaConfig(instance_ids=(37,), arenas_per_instance=8, seed=1)) as env:
+        spec = env.spec
+        for seed in (3, 4):
+            obs, mask = env.reset(seed=seed)
+            gen = torch.Generator().manual_seed(seed)
+            for t in range(steps - 1):
+                act = random_valid_actions(mask, gen)
+                if t in (2, 4, 7):  # take back something that is on the ground where the arena has anything to remove
+                    lo, hi = spec.remove_channel * spec.cells, spec.remove_channel * spec.cells + spec.cells
+                    for i in range(mask.shape[0]):
+                        cand = torch.nonzero(mask[i, lo:hi]).flatten()
+                        if len(cand):
+                            act[i] = lo + int(cand[int(torch.randint(len(cand), (1,), generator=gen))]); removed += 1
+                obs, mask, r, done, info = env.step(act)
+                brute = env.brute_force_mask()
+                assert np.array_equal(mask.numpy(), brute), f"seed {seed} step {t}: {(mask.numpy() != brute).sum()} mask bits differ from the game"
+                if t + 1 in (3, 6):
+                    runs_seen += 1
+                    spilled += sum(1 for g in env.ground_truth() for e in g["entities"] if e["type"] == "item-entity")
+    assert runs_seen == 4 and removed > 0 and spilled > 0, (runs_seen, removed, spilled)
+
+
+@factorio
+def test_manual_allows_nothing_that_would_stack_two_entities_and_ignores_items():
+    """Every pair of ladder entities on one tile: the player's check says yes only where can_fast_replace does too (a rotate, a
+    replace, an upgrade), so `manual and not can_fast_replace` never lets create_entity stack two entities.  Items on the ground never matter."""
+    names = ["transport-belt", "fast-transport-belt", "underground-belt", "fast-underground-belt", "splitter", "fast-splitter", "inserter",
+             "burner-inserter", "long-handed-inserter", "fast-inserter", "pipe", "pipe-to-ground", "storage-tank", "small-electric-pole",
+             "medium-electric-pole", "wooden-chest", "iron-chest", "steel-chest", "stone-furnace", "steel-furnace", "assembling-machine-1",
+             "assembling-machine-2", "electric-mining-drill", "burner-mining-drill", "offshore-pump", "boiler", "steam-engine", "lab"]
+    lst = "{" + ",".join(f'"{n}"' for n in names) + "}"
+    with ArenaVecEnv("demo-belt", ArenaConfig(instance_ids=(36,), arenas_per_instance=1)) as env:
+        inst, surf = env._instances[0], env.server_status()[0]["surface"]
+        mc, fr, gh = ("defines.build_check_type." + k for k in ("manual", "ghost_revive", "ghost_revive"))
+        code = f"""
+local s = game.surfaces['{surf}']
+local names = {lst}
+local out = {{}}
+local function pos(n) local p = prototypes.entity[n]; return {{x = 3 + p.tile_width/2, y = 3 + p.tile_height/2}} end
+for _, a in ipairs(names) do
+  local e = s.create_entity{{name=a, position=pos(a), direction=defines.direction.north, force='player'}}
+  if not e then out[#out+1] = a .. ' could not be created' else
+    for _, b in ipairs(names) do
+      local m = s.can_place_entity{{name=b, position=pos(b), direction=defines.direction.north, force='player', build_check_type=defines.build_check_type.manual}}
+      local f = s.can_fast_replace{{name=b, position=pos(b), direction=defines.direction.north, force='player'}}
+      if m and not f then out[#out+1] = a .. ' -> ' .. b end
+    end
+    e.destroy()
+  end
+end
+for _, n in ipairs({{'inserter','wooden-chest','pipe','small-electric-pole','stone-furnace','assembling-machine-1','transport-belt','splitter','underground-belt'}}) do
+  local p = pos(n)
+  s.create_entity{{name='item-on-ground', position=p, stack={{name='iron-ore', count=1}}}}
+  local m = s.can_place_entity{{name=n, position=p, direction=defines.direction.north, force='player', build_check_type=defines.build_check_type.manual}}
+  local f = s.can_fast_replace{{name=n, position=p, direction=defines.direction.north, force='player'}}
+  if not m or f then out[#out+1] = 'item blocks or is fast-replace: ' .. n end
+  for _, it in pairs(s.find_entities_filtered{{name='item-on-ground'}}) do it.destroy() end
+end
+rcon.print(table.concat(out, ' ; '))
+"""
+        assert inst.lua(code).strip() == ""
+        cases = [("inserter", "inserter"), ("transport-belt", "transport-belt"), ("burner-inserter", "inserter"), ("burner-inserter", "fast-inserter"),
+                 ("wooden-chest", "iron-chest"), ("stone-furnace", "steel-furnace"), ("pipe", "pipe-to-ground"), ("small-electric-pole", "medium-electric-pole")]
+        code2 = f"""
+local s = game.surfaces['{surf}']
+local out = {{}}
+local function pos(n) local p = prototypes.entity[n]; return {{x = 3 + p.tile_width/2, y = 3 + p.tile_height/2}} end
+local cases = {{{",".join('{"%s","%s"}' % c for c in cases)}}}
+for _, c in ipairs(cases) do
+  local e = s.create_entity{{name=c[1], position=pos(c[1]), direction=defines.direction.north, force='player'}}
+  local m = s.can_place_entity{{name=c[2], position=pos(c[2]), direction=defines.direction.east, force='player', build_check_type=defines.build_check_type.manual}}
+  local f = s.can_fast_replace{{name=c[2], position=pos(c[2]), direction=defines.direction.east, force='player'}}
+  if not (m and f) then out[#out+1] = c[1] .. '->' .. c[2] end
+  e.destroy()
+end
+rcon.print(table.concat(out, ' ; '))
+"""
+        assert inst.lua(code2).strip() == ""
+
+
 @factorio
 def test_a_saved_and_reloaded_server_continues_the_episode():
     level = power_level()
@@ -1485,3 +1607,10 @@ def test_the_fused_mark_and_the_skipped_final_sense_change_no_result():
     r2, d2, has2, sense2 = episode(37, final_obs=False)
     assert r1 == r2 and d1 == d2 and d1[0] > 0
     assert has1 and not has2 and sense2 < sense1
+
+
+def test_a_ghost_revive_task_cannot_have_scheduled_runs(no_game):
+    with pytest.raises(ValueError, match="ghost_revive"):
+        TaskSpec(name="x", size=8, inventory=(("wooden-chest", 1),), runs=((1, 100),), build_check="ghost_revive")
+    TaskSpec(name="x", size=8, inventory=(("wooden-chest", 1),), runs=((1, 100),), build_check="manual")
+    TaskSpec(name="x", size=8, inventory=(("wooden-chest", 1),), build_check="ghost_revive")

@@ -1264,6 +1264,10 @@ class TaskSpec:
             raise ValueError("placement_steps and final_ticks must be positive")
         if self.build_check not in ("manual", "ghost_revive"):
             raise ValueError(f"build_check must be 'manual' or 'ghost_revive', not {self.build_check!r}")
+        if self.build_check == "ghost_revive" and self.runs:
+            raise ValueError("build_check='ghost_revive' cannot have scheduled runs: items that drills and inserters drop on the ground "
+                             "block placement under that check and nothing re-asks the anchors, so the mask would go stale; "
+                             "use build_check='manual' (only the old level 3 needs ghost_revive and it has no mid-runs)")
         if self.reward.source not in ("stored", "smelted", "produced", "flow"):
             raise ValueError(f"unknown reward source {self.reward.source!r}")
         vocab = self.vocab

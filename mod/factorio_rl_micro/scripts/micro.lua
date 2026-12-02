@@ -556,6 +556,7 @@ end
 --- [x0..x1] x [y0..y1]; `both`: also anchors that are not free now (an entity was removed)
 local function a_refresh(A, ar, x0, x1, y0, y1, both, dep_only)
   local cp = A.surface.can_place_entity
+  local cfr = A.surface.can_fast_replace
   local manual = A.manual
   local W, H = A.W, A.H
   local m2 = 2 * (A.margin or 0)   -- the box of the changed entity and the box of the anchor may each stick out
@@ -579,7 +580,7 @@ local function a_refresh(A, ar, x0, x1, y0, y1, both, dep_only)
           local ok
           if manual then   -- the player's rules (resources under a drill, the shore for a pump) and no collision
             gpos[1], gpos[2] = pos[1], pos[2]
-            ok = cp(C.gr_arg) and cp(arg)
+            ok = cp(arg) and not cfr(C.gr_arg)
           else
             ok = cp(arg)
           end
@@ -678,8 +679,9 @@ local function arena_setup(req)
     resets = 0, steps = 0, rig = {},
   }
   -- build check: "manual" asks the game with the player's rules (prototype tile rules: a pump on the shore facing water,
-  -- resources under a drill) and, to exclude the rotate/replace answers of a click on an existing entity, the collision-only
-  -- ghost_revive check as well; "ghost_revive" is the check of the old levels (collisions with tiles and entities only)
+  -- resources under a drill; items lying on the ground do not block, as for a player) and excludes the answers a click would
+  -- turn into a rotate, a replace or an upgrade of an existing entity (can_fast_replace), because create_entity would stack the
+  -- new entity on the old one; "ghost_revive" is the check of the old levels (collisions with tiles and entities only)
   A.manual = (req.build_check ~= "ghost_revive")
   A.check_type = A.manual and defines.build_check_type.manual or defines.build_check_type.ghost_revive
   A.ore_arg = { name = A.ore_name, position = { 0, 0 }, amount = 1, enable_tree_removal = false, enable_cliff_removal = false, snap_to_tile_center = true }
@@ -711,8 +713,8 @@ local function arena_setup(req)
             cp_arg = { name = spec.name, position = { 0, 0 }, direction = DIRS[dn + 1], force = "player", build_check_type = A.check_type },
           }
           if A.manual then
-            A.cls[cl].gr_arg = { name = spec.name, position = { 0, 0 }, direction = DIRS[dn + 1], force = "player",
-                                 build_check_type = defines.build_check_type.ghost_revive }
+            -- argument of can_fast_replace: true over every entity that a click would rotate, replace or upgrade in place
+            A.cls[cl].gr_arg = { name = spec.name, position = { 0, 0 }, direction = DIRS[dn + 1], force = "player" }
           end
         end
         A.chan_t[#A.chan_t + 1] = t
@@ -755,6 +757,7 @@ local function arena_setup(req)
 
   -- base rows: the empty arena's real can_place_entity results (identical in every arena)
   local cp = surface.can_place_entity
+  local cfr = surface.can_fast_replace
   local base = {}
   for cl = 1, A.ncls do
     local C = A.cls[cl]
@@ -767,7 +770,7 @@ local function arena_setup(req)
       for x = 0, W - 1 do
         pos[1] = x + C.hw
         local ok = cp(arg)
-        if ok and gr then gr.position[1], gr.position[2] = pos[1], pos[2]; ok = cp(gr) end
+        if ok and gr then gr.position[1], gr.position[2] = pos[1], pos[2]; ok = not cfr(gr) end
         if ok then row = row + POW[x] end
       end
       rows[y + 1] = row
@@ -912,6 +915,7 @@ end
 local function dep_ore_refresh(A, ar, cells)
   local W, H = A.W, A.H
   local cp = A.surface.can_place_entity
+  local cfr = A.surface.can_fast_replace
   for cl = 1, A.ncls do
     local C = A.cls[cl]
     if C.dep then
@@ -942,7 +946,7 @@ local function dep_ore_refresh(A, ar, cells)
             local free = row % (bit + bit) >= bit
             arg.position[1] = ar.ox + x + C.hw
             gr.position[1], gr.position[2] = arg.position[1], arg.position[2]
-            local ok = cp(gr) and cp(arg)
+            local ok = cp(arg) and not cfr(gr)
             if ok and not free then new = new + bit elseif (not ok) and free then new = new - bit end
           end
         end
@@ -1395,6 +1399,7 @@ local function arena_mask_check(req)
   local A = astate()
   local W, H = A.W, A.H
   local cp = A.surface.can_place_entity
+  local cfr = A.surface.can_fast_replace
   local out = {}
   local ids = req.ids
   if not ids then
@@ -1409,14 +1414,13 @@ local function arena_mask_check(req)
       local g = geo(A, T.name)
       local w, h = dims(g, A.chan_d[c])
       local arg = { name = T.name, position = { 0, 0 }, direction = DIRS[A.chan_d[c] + 1], force = "player", build_check_type = A.check_type }
-      local gr = A.manual and { name = T.name, position = { 0, 0 }, direction = DIRS[A.chan_d[c] + 1], force = "player",
-                                build_check_type = defines.build_check_type.ghost_revive } or nil
+      local gr = A.manual and { name = T.name, position = { 0, 0 }, direction = DIRS[A.chan_d[c] + 1], force = "player" } or nil
       for y = 0, H - 1 do
         for x = 0, W - 1 do
           arg.position[1] = ar.ox + x + w / 2
           arg.position[2] = ar.oy + y + h / 2
           local ok = cp(arg)
-          if ok and gr then gr.position[1], gr.position[2] = arg.position[1], arg.position[2]; ok = cp(gr) end
+          if ok and gr then gr.position[1], gr.position[2] = arg.position[1], arg.position[2]; ok = not cfr(gr) end
           bits[#bits + 1] = ok and "1" or "0"
         end
       end

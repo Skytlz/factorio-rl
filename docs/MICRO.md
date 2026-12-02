@@ -551,11 +551,34 @@ so the working-status plane is misleading for it; a pump on the shore fills its 
 
 What the mod passes: `can_place_entity{name, position, direction, force = "player", build_check_type = manual}`.  `forced` is only read for the ghost
 check types and `inner_name` only for ghosts, so no other argument is needed and no character or player is involved; nothing in `manual` demands
-anything a script cannot supply.  One thing it does that a click would do, and a mask must not copy: `manual` answers "placeable" for an
-entity on top of an identical one with another direction (a click rotates it), and `create_entity` would stack the two.  Under `manual` the
-mod therefore requires **both** answers: legal = `manual` and `ghost_revive`.  That is the same as `manual` for the pump and the drills (the
-`ghost_revive` answer is weaker there) and removes the rotate answer for all others.  The brute-force mask (`arena_mask_check`) asks the same two
-questions, and `create_entity` is only reached through the mask.
+anything a script cannot supply.  The rule is now: **legal = `manual` and not `surface.can_fast_replace{name, position, direction, force = "player"}`**
+(`can_fast_replace` takes no `build_check_type`; confirmed with `tools/apidoc.py`).  The reason is that `manual` answers "placeable" for every
+click that would not build a new entity but change an old one: an inserter or belt on an identical one with another direction (rotate), a wooden chest
+over nothing but an iron chest (replace), a burner inserter, stone furnace or small pole by a better one (upgrade), a pipe by a pipe-to-ground.  `create_entity`
+does not do that; it stacks a second entity on the first.  `can_fast_replace` is true in exactly those cases (checked in the real game for inserter on inserter,
+belt on belt, burner inserter to inserter and to fast inserter, wooden chest to iron chest, stone furnace to steel furnace, pipe to pipe-to-ground, small pole
+to medium pole; `test_manual_allows_nothing_that_would_stack_two_entities_and_ignores_items` also runs all 28 x 28 pairs of ladder entities on one tile and
+finds no pair that `manual` allows and `can_fast_replace` does not).  An earlier version of the rule asked `ghost_revive` as well, which also removed these cases, but
+`ghost_revive` refuses a tile with an item on the ground, so the mask went stale whenever a drill or inserter spilled items during a run (found by
+the third review; `test_items_spilled_on_the_ground_do_not_change_the_mask_and_do_not_block_a_build` and
+`test_the_mask_equals_the_game_after_every_run_of_a_random_episode_with_ore_water_and_spills` fail on that rule and pass on this one).
+The brute-force mask (`arena_mask_check`) asks the same questions, and `create_entity` is only reached through the mask.
+
+**A placement action means "build on free ground".**  Fast-replace, rotate-in-place and upgrade-in-place are not placement actions here.  They are done as
+remove plus place, which the action space has (the remove channel, 12.2) and which an executor that calls `create_entity` can do; the cases above are credited to the review.
+This is deliberate: a replace action would need its own channel and its own semantics for the items in the old entity, and the executor stacks, not replaces.
+**Items on the ground do not block a build under `manual`**, as for a player (the item is picked up or sits under the entity); `ghost_revive` refuses them for the
+inserter, chest, pipe, pole, furnace and assembler.  Belts, splitters and undergrounds are allowed by both.
+
+**`ghost_revive` tasks may not have scheduled runs.**  `TaskSpec` raises when `build_check == "ghost_revive"` and `runs` is non-empty.  Items that drills and
+inserters drop during a run block placement under that check and nothing re-asks the anchors, so the mask would go stale.  Only the old level 3 and the
+kitchen tests use `ghost_revive`; none has a mid-run (`test_a_ghost_revive_task_cannot_have_scheduled_runs`).
+
+What else can change the game's answer over ticks under `manual`, as examined for the third review: ore depletion (handled, below); entities that die or are created
+by the game (nothing in the arena takes damage, no enemies, no spawners, no entity is created except by the mod and by drills and inserters dropping *items*, which `manual`
+ignores; boilers and engines that run out of fuel stay); items inside the collision box of a big entity not yet placed (a 3 x 3 assembler and furnace over an item
+read legal in the real game, as for the 1 x 1 entities); resource entities (they only shrink and vanish, never appear; handled); tiles (the mod changes them only at reset,
+and `arena_reset` destroys everything in the arena, items included, before it builds).  Not examined: a mod or script outside this one that adds entities.
 
 The legality of drills and pumps depends on resources and water, which are placed at reset: the base rows (computed on an empty arena) are
 re-asked in both directions after water is set, and for drills only at the anchors whose mining area can reach an ore tile (the
@@ -710,7 +733,9 @@ The document was not specific on the following points, and the most conservative
 - **Mask classes.**  Channels of one entity whose rotated footprints are equal share mask rows.  The offshore pump is the exception, because the
   legality of a pump under the `manual` check depends on the direction (it must face the water).
 - **Build check.**  The arena defaults to the player's rules (`manual`, 12.3b).  The old levels 1 to 3 and `MicroVecEnv` use `ghost_revive`, so their
-  random baselines ("drills on ore 14 %") reflect a check that lets a drill stand anywhere; the oracle scores do not change.
+  random baselines ("drills on ore 14 %") reflect a check that lets a drill stand anywhere; the oracle scores do not change.  The legal set is `manual` and not
+  `can_fast_replace`; placement means "build on free ground", rotate, replace and upgrade are remove plus place, and items on the ground do not block under
+  `manual`.  A `ghost_revive` task cannot have scheduled runs (12.3b).
 - **Open ends.**  "Open" means *no belt or pipe after*, not "unfinished": the last belt that feeds a sink inserter reads open, and a finished
   line is open at its terminus.  A belt, splitter tile or underground exit is open when no belt stands in front of it
   (`belt_neighbours.outputs`).  An underground entrance is open only until it has its exit (`underground_belt_neighbour`).  A pipe is open when
@@ -872,9 +897,10 @@ No limit on arenas per surface was met (256 arenas with a gap of 11 were built).
 Level 3 through the arena (4 actions, 14 plates, 0 invalid), 1 server x 256 arenas, 3 repetitions per pass, three interleaved passes
 (`python scripts/micro_bench.py --speed --speed-rows 2 --reps 3 --first-id 36 --check manual|ghost_revive`):
 `ghost_revive` 828, 863 and 737 episodes/s (mean 809), `manual` 648, 606 and 627 (mean 627): **manual is 22 % slower** on a level with a drill
-(game ticks/s 19 600, 20 000, 17 600 against 17 900, 17 500, 18 300).  The cost sits in the mask: every free anchor is asked twice
-(`manual` and `ghost_revive`), and the drill anchors near the ore are asked again at every reset.  Levels without drill, pump or water pay only the second
-question at placements; they were not timed separately.  The machine was loaded (the pass-to-pass spread is 10 to 15 %).
+(game ticks/s 19 600, 20 000, 17 600 against 17 900, 17 500, 18 300).  The cost is not "two asks per free anchor": the drill rows are re-asked at each reset (85 to 92 ms per batch against 11 to 16 ms at 1 x 256), and only a
+level with a drill pays it.  The reviewer measured the same on the second pass: level 3 at 1 x 256, 675 and 618 episodes/s against 760 and 808 (20 to 25 %); at 4 x 256,
+1 838 and 2 052 against 2 520 and 2 510; a belt level without drill or pump, 547 and 540 against 506 and 554, so nothing.  A resource-count prefilter (skip anchors whose
+mining area holds no ore) or caching the drill rows per ore patch would recover most of it and is left for later.  The machine was loaded (the pass-to-pass spread is 10 to 15 %).
 
 ### 13.5 Speed-ups (each measured)
 
