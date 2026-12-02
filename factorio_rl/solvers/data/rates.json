@@ -1,0 +1,38 @@
+{
+  "_note": "Measured inserter throughputs used by the cell solvers (factorio_rl/solvers/cells.py).  Nothing here is a constant of the code: a solver reads this file.  Every entry names what was measured, on what, and where it is recorded.  items_per_s is items per second of one inserter moving one item type.",
+  "inserter_items_per_s": {
+    "burner-inserter": {
+      "value": 0.790,
+      "path": "chest to chest",
+      "source": "docs/MICRO.md section 13.1, table 'Throughput of the logistics pieces' (python scripts/micro_bench.py --measure --reps 3 --first-id 36, 3 repetitions in the game, slice A, wave 1); also factorio_rl/envs/micro_levels.py MEASURED_ITEMS_PER_S",
+      "measured_in": "the game (arena engine), chest to chest, an empty drain"
+    },
+    "inserter": {
+      "value": 0.857,
+      "path": "chest to chest",
+      "source": "docs/MICRO.md section 13.1, same table and run as above; the fit of the cycle (70 ticks) is in the paragraph 'Inserter cycle time'",
+      "measured_in": "the game (arena engine), chest to chest, an empty drain"
+    },
+    "long-handed-inserter": {
+      "value": 1.250,
+      "path": "chest to chest",
+      "source": "docs/MICRO.md section 13.1, same table and run as above",
+      "measured_in": "the game (arena engine), chest to chest, an empty drain"
+    },
+    "fast-inserter": {
+      "value": 2.500,
+      "path": "chest to chest",
+      "source": "docs/MICRO.md section 13.1, same table and run as above",
+      "measured_in": "the game (arena engine), chest to chest, an empty drain"
+    }
+  },
+  "inserter_to_machine_items_per_s": {
+    "inserter": {
+      "value": 0.86,
+      "path": "chest to assembling machine (level 12a, iron plates into a gear assembler)",
+      "source": "a reviewer's 12000-tick run on level 12a (branch wave2-slice-T, docs/MICRO_ORACLES.md section 4 'Slice T additions' and docs/MICRO_LEVELS.md level 12a): 86 gear wheels against an ideal of 85.7 in every arena, i.e. 0.43 gears/s = 0.86 plates/s through the input inserter",
+      "measured_in": "the game (arena engine), one run on a loaded PC: a point result, not a rate over runs"
+    }
+  },
+  "rule": "The cell solvers size inserter counts with the LOWER of the recorded values of an inserter type (for the basic inserter 0.857, which equals the 0.86 within the precision of the second measurement).  A type with no entry here cannot be used by a cell solver."
+}
