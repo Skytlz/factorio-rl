@@ -717,6 +717,35 @@ def test_the_stored_batch_check_is_strong_enough(spec, monkeypatch):
                 check_stats(codec_stats(spec), STORED_BATCH_STATS["peaceful"])
 
 
+
+
+def logistics_stats(spec):
+    """float64 sums of the variant's feature block for a seeded random batch with NON-ZERO values in every measured field:
+    plain, and weighted by (1 + position) / width so that a swap of two blocks, however far apart, changes it."""
+    codec = MacroCodec(spec)
+    g = torch.Generator().manual_seed(7)
+    raw = codec.blank_raw(16)
+    u = lambda *shape: torch.rand(16, *shape, generator=g)
+    raw.idle_cause, raw.flow_eta = u(spec.n_kinds, 4), 0.2 + 1.3 * u(spec.n_items)
+    raw.site_dist, raw.ore_dist, raw.water_dist = 1.0 + 200.0 * u(spec.n_kinds), 1.0 + 300.0 * u(5), 1.0 + 500.0 * u()
+    raw.base_extent = 1.0 + 400.0 * u(2)
+    raw.skill_record = torch.stack([u(spec.n_kinds), 30.0 * u(spec.n_kinds), 100.0 * u(spec.n_kinds), 5000.0 * u(spec.n_kinds),
+                                    1.0 + 50.0 * u(spec.n_kinds)], -1)
+    raw.builder_busy, raw.link_tiles, raw.entities_per_pack = 1.0 + 300.0 * u(), 20.0 * u(), 100.0 * u()
+    f = codec._logistics_features(raw).double()
+    assert f.shape == (16, codec.logistics_dim)
+    w = (1.0 + torch.arange(f.shape[-1], dtype=torch.float64)) / f.shape[-1]
+    return {"plain": float(f.sum()), "weighted": float((f * w).sum())}
+
+
+# What _logistics_features makes of that batch, recorded from the code at LOGISTICS_LAYOUT 1.  A change of a constant, of a
+# clamp, of the order of the blocks: this pin fails, and the change means BUMPING LOGISTICS_LAYOUT and re-recording these.
+LOGISTICS_FEATURE_STATS = {
+    "inserters": {"plain": 12676.211361784488, "weighted": 6706.915070835747},
+    "inserters_defence": {"plain": 14520.988293514587, "weighted": 7680.972912516689},
+}
+
+
 def test_the_logistics_layout_is_versioned_with_its_fields(lspec):
     """Change the fields or their encoding => bump LOGISTICS_LAYOUT (it is in the fingerprint), and this pin with it.  A
     change of the same size would otherwise load an old checkpoint silently."""
@@ -728,6 +757,11 @@ def test_the_logistics_layout_is_versioned_with_its_fields(lspec):
         ("no-ingredients", "output-full", "no-power", "no-fuel"), ("success", "placements", "items", "ticks", "jobs"))
     assert tuple(f.name for f in dc_fields(RawObs))[-len(LOGISTICS_FIELDS):] == LOGISTICS_FIELDS == _LOGISTICS_FIELDS
     assert f"inserters/{LOGISTICS_LAYOUT}" in json.dumps({"logistics": f"inserters/{LOGISTICS_LAYOUT}"})
+    # the encoding of the features, not only their names, is pinned with the version
+    for name, kw in (("inserters", {}), ("inserters_defence", {"defence": True})):
+        got = logistics_stats(MacroSpec(lspec.gd, logistics="inserters", **kw))
+        for k in ("plain", "weighted"):
+            assert got[k] == pytest.approx(LOGISTICS_FEATURE_STATS[name][k], rel=2e-7, abs=0), (name, k)
     # the job count tells "no jobs yet" from a success share of 0
     codec = MacroCodec(lspec)
     raw = codec.blank_raw(1)
@@ -742,25 +776,24 @@ def test_a_wrongly_sized_measured_field_is_a_bridge_error(lspec):
     import numpy as np
     from factorio_rl.envs.real_backend import RealBackend
     from factorio_rl.instance import BridgeError
-    be = RealBackend(lspec, 1, instance_ids=[95], seed=1)  # (no game is started before reset)
-    try:
-        raw = MacroCodec(lspec).blank_raw(1)
-        obs = {}
-        for f in dc_fields_of(raw):
-            v = getattr(raw, f)[0].numpy()
-            obs[f] = v
-        be._obs = [dict(obs)]
-        assert not be.raw().idle_cause.any()  # a well-sized value is taken
-        obs["skill_record"] = np.ones((lspec.n_kinds, 4), np.float32)  # the layout before the job count
-        be._obs = [obs]
-        with pytest.raises(BridgeError, match=r"skill_record.*%d values, expected %d" % (lspec.n_kinds * 4, lspec.n_kinds * 5)):
-            be.raw()
-        obs["skill_record"] = np.zeros((lspec.n_kinds, 5), np.float32)
-        obs["idle_cause"] = np.full((lspec.n_kinds, 4), 0.25, np.float32)
-        be._obs = [obs]
-        assert float(be.raw().idle_cause.mean()) == pytest.approx(0.25)
-    finally:
-        be.close()
+    # No game, no install, no instance directory: raw() reads only spec, device and _obs (and _threat only _obs and device).
+    be = object.__new__(RealBackend)
+    be.spec, be.device = lspec, torch.device("cpu")
+    raw = MacroCodec(lspec).blank_raw(1)
+    obs = {}
+    for f in dc_fields_of(raw):
+        v = getattr(raw, f)[0].numpy()
+        obs[f] = v
+    be._obs = [dict(obs)]
+    assert not be.raw().idle_cause.any()  # a well-sized value is taken
+    obs["skill_record"] = np.ones((lspec.n_kinds, 4), np.float32)  # the layout before the job count
+    be._obs = [obs]
+    with pytest.raises(BridgeError, match=r"skill_record.*%d values, expected %d" % (lspec.n_kinds * 4, lspec.n_kinds * 5)):
+        be.raw()
+    obs["skill_record"] = np.zeros((lspec.n_kinds, 5), np.float32)
+    obs["idle_cause"] = np.full((lspec.n_kinds, 4), 0.25, np.float32)
+    be._obs = [obs]
+    assert float(be.raw().idle_cause.mean()) == pytest.approx(0.25)
 
 
 def dc_fields_of(raw):

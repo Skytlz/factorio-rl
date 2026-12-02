@@ -273,7 +273,9 @@ what is simulated.
   kind.  With `defence` the numbers add (`"inserters"` + defence: 72 / 140 / 62 / 253, obs 2471).
 * **Actions.**  No new verb: the action set is WAIT, WAIT_LONG, MINE, CRAFT, BUILD, RESEARCH,
   LAUNCH over the larger vocabulary.  `REMOVE(kind)` and `CONNECT(item)` of design document
-  section 3.4 are **not** in this slice (they are assigned to later slices).  **Masks are the
+  section 3.4 are **not** in this commit: `CONNECT` is wave 2 (`docs/LEARNED_LOGISTICS.md`); `REMOVE` and
+  the bill-of-materials clause of the BUILD mask are assigned by the project manager to a follow-up
+  change of slice F's files that goes with the executor slice (slice E), recorded in `docs/LEDGER.md`.  **Masks are the
   default rules**: BUILD does not yet ask for a bill of connection items, and a busy builder
   masks nothing.
 * **Reward.**  The reward function is the default's, but the vocabulary is larger, so the
@@ -282,7 +284,7 @@ what is simulated.
   groups (an assembler built on the recipe) and 1 technology, at most 2.5 per game.  The
   research term is `research_total x tech_value / total_research_value`, so every added
   technology raises `total_research_value` and scales the research term of every default
-  technology down: 466 637.5 (default) -> 466 750.2 (`"inserters"`, +0.02 %) -> 558 828.3
+  technology down: 466 637.53 (default) -> 466 750.19 (`"inserters"`, +0.02 %) -> 558 828.25
   (`"robots"`, +19.8 %).  **Returns under `--logistics` are not comparable with default
   returns.**  Because the new kinds make items that nothing places or consumes yet, their only
   effect today is these bonuses.  No reward exclusion for the new items is added.
@@ -341,8 +343,8 @@ what is simulated.
 
 **Design choices of this slice**, with the rulings recorded:
 
-1. *No `REMOVE` or `CONNECT`, and no mask clauses, in this slice* (accepted; `REMOVE` and the
-   bill-of-materials mask are assigned to a later slice).
+1. *No `REMOVE` or `CONNECT`, and no mask clauses, in this slice* (accepted; `CONNECT` is wave 2,
+   `REMOVE` and the bill-of-materials mask follow with slice E, see the Actions bullet).
 2. *Only `"inserters"` is selectable* (ruling of the project manager): `"belts"` and `"robots"`
    would invite misreading.
 3. *Field set and normalisation* are this slice's reading of design section 3.4.
