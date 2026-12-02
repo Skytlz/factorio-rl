@@ -447,6 +447,7 @@ class TaskSpec:
     fuel_count: int = 0                     # at least this much fuel in every burner entity (long windows, burner inserters)
     layout_entities: tuple[str, ...] = ()   # scenery and rig entities the layout places outside the vocabulary; with the
                                             # vocabulary and fuel_entities they set the arena gap (12.2)
+    build_check: str = "manual"             # "manual" (the player's build rules) or "ghost_revive" (collisions only, 12.3b)
 
 @dataclass
 class EpisodeBatch:              # what a level's generator returns for n arenas; build it with KEYWORDS
@@ -530,9 +531,38 @@ spec.fingerprint ; spec.summary()
 ```
 
 `mask[n, a]` is true iff: (placement) the game's `can_place_entity` allows that entity, direction and
-anchor now, the arena's inventory holds one of that entity, and the arena is not finished; (remove) the
+anchor now (under the task's build check, 12.3b), the arena's inventory holds one of that entity, and the arena is not finished; (remove) the
 tile is covered by an entity the agent itself placed (`Placement.agent` included); `done` is always
 true.  Invalid actions never reach the game: they count as `done` (`invalid` in the episode summary).
+
+### 12.3b The build check (`TaskSpec.build_check`)
+
+`can_place_entity` takes a `build_check_type`, and the two that matter differ.  **`"ghost_revive"`** (the call's default) asks about
+collisions with tiles and entities only; it skips the prototype's `tile_buildability_rules` and does not look for resources.  It is
+the check of `MicroVecEnv` and levels 1 to 3, which stay exactly as they were; their random baselines ("drills on ore 14 %") reflect it,
+and a level that must stay comparable with the old level 3 (the same level through the arena) asks for `build_check="ghost_revive"` explicitly.
+**`"manual"`** is the player's check and the **default of the arena** (ruling of the project manager under the owner's decision "fidelity before win rate").
+It differs from `ghost_revive` for three of the 25 entities that were compared on an empty 16 x 16 arena with a water strip, as measured by the reviewer of this
+slice: the offshore pump (14 anchor-directions against 652: only on the shore facing the water), the electric mining drill (196 against 560) and
+the burner mining drill (100 against 660): a drill needs resources in its mining area.  The other 22 (every belt, pipe and pole type included)
+are identical, and `test_masks_of_the_other_entities_are_identical_under_both_check_types` checks that on random states.  A pump placed on
+land under `ghost_revive` reads "working" in the status planes but pumps nothing (fluid 0, `test_a_pump_on_the_shore_pumps_water_and_a_pump_on_land_does_not`),
+so the working-status plane is misleading for it; a pump on the shore fills its pipe (100 water).
+
+What the mod passes: `can_place_entity{name, position, direction, force = "player", build_check_type = manual}`.  `forced` is only read for the ghost
+check types and `inner_name` only for ghosts, so no other argument is needed and no character or player is involved; nothing in `manual` demands
+anything a script cannot supply.  One thing it does that a click would do, and a mask must not copy: `manual` answers "placeable" for an
+entity on top of an identical one with another direction (a click rotates it), and `create_entity` would stack the two.  Under `manual` the
+mod therefore requires **both** answers: legal = `manual` and `ghost_revive`.  That is the same as `manual` for the pump and the drills (the
+`ghost_revive` answer is weaker there) and removes the rotate answer for all others.  The brute-force mask (`arena_mask_check`) asks the same two
+questions, and `create_entity` is only reached through the mask.
+
+The legality of drills and pumps depends on resources and water, which are placed at reset: the base rows (computed on an empty arena) are
+re-asked in both directions after water is set, and for drills only at the anchors whose mining area can reach an ore tile (the
+radius from the prototype).  Ore can run out during a scheduled run, which turns drill anchors from legal to illegal (it never turns one legal): every
+`arena_sense` after a run therefore re-asks the free drill anchors and returns the changed rows with the sense records (`m`), so mask deltas stay exact
+(`test_ore_that_runs_out_changes_the_drill_mask_and_the_mask_follows`, `test_mask_deltas_stay_exact_under_manual_with_ore_and_water`).  Water
+never changes during an episode.
 
 ### 12.4 Observation (`obs` is `[N, C*H*W]`, `spec.unflatten` gives `[N, C, H, W]`)
 
@@ -651,7 +681,10 @@ After the first review (all of them measured, section 13):
   The mod reads the collision box of every entity it places and widens the re-asking of `can_place_entity` by the number of tiles
   by which a box sticks out of its footprint (`A.margin`; 1 for the pump, 0 for the rest of the ladder), because a pump placed
   beside an anchor changes the legality of anchors that its footprint does not touch.  After the water tiles of an
-  episode are set, the mask rows are re-asked in both directions (the base rows are computed on dry land).
+  episode are set, the mask rows are re-asked in both directions (the base rows are computed on dry land).  (The first
+  version of this item concluded that the game lets a pump stand anywhere on land.  That was wrong: it was the `ghost_revive` check, see 12.3b.)
+- **Build check.**  `TaskSpec.build_check`, default `"manual"` (12.3b); `"ghost_revive"` reproduces the old levels.  `reset(batch=...)` now
+  validates an explicit batch exactly like a generated one (`ArenaVecEnv._validate`: shapes and the layout reach check).
 - **Splitter.**  Each of the two output tiles of a splitter has its own open flag in `open_belt` (the tile is open when no belt stands in
   front of it); `Enc:open_flags(e, ctx)` returns a third value, the per-tile table.
 - **Save and load.**  The list of dynamic plane codes lives in `storage.arena` (it is plain data); the encoder object is rebuilt on
@@ -675,7 +708,9 @@ The document was not specific on the following points, and the most conservative
   footprint, or has fluid-box connections on fewer than four sides.  A new vocabulary entity that this rule gets wrong is caught by the
   setup comparison in one direction only; every entity of the ladder was checked by `test_every_channel_places_removes_and_shows_in_its_plane`.
 - **Mask classes.**  Channels of one entity whose rotated footprints are equal share mask rows.  The offshore pump is the exception, because the
-  game's legality of a pump depends on the direction (at a shore it differs by side).
+  legality of a pump under the `manual` check depends on the direction (it must face the water).
+- **Build check.**  The arena defaults to the player's rules (`manual`, 12.3b).  The old levels 1 to 3 and `MicroVecEnv` use `ghost_revive`, so their
+  random baselines ("drills on ore 14 %") reflect a check that lets a drill stand anywhere; the oracle scores do not change.
 - **Open ends.**  "Open" means *no belt or pipe after*, not "unfinished": the last belt that feeds a sink inserter reads open, and a finished
   line is open at its terminus.  A belt, splitter tile or underground exit is open when no belt stands in front of it
   (`belt_neighbours.outputs`).  An underground entrance is open only until it has its exit (`underground_belt_neighbour`).  A pipe is open when
@@ -831,6 +866,15 @@ Cost, level 3 at 1 x 256 arenas, 3 repetitions each, two interleaved passes: gap
 server including the first reset 2.4 against 2.0 s and 2.8 against 2.9 s: within the noise of the machine.  The surface is larger by (W + gap)^2 / (W + 4)^2 (1.4 x
 for 12-tile arenas and a gap of 11); `arena_setup` sets one tile per tile of the surface, which is cheap next to the reset of 256 arenas.
 No limit on arenas per surface was met (256 arenas with a gap of 11 were built).
+
+### 13.4b What the `manual` check costs
+
+Level 3 through the arena (4 actions, 14 plates, 0 invalid), 1 server x 256 arenas, 3 repetitions per pass, three interleaved passes
+(`python scripts/micro_bench.py --speed --speed-rows 2 --reps 3 --first-id 36 --check manual|ghost_revive`):
+`ghost_revive` 828, 863 and 737 episodes/s (mean 809), `manual` 648, 606 and 627 (mean 627): **manual is 22 % slower** on a level with a drill
+(game ticks/s 19 600, 20 000, 17 600 against 17 900, 17 500, 18 300).  The cost sits in the mask: every free anchor is asked twice
+(`manual` and `ghost_revive`), and the drill anchors near the ore are asked again at every reset.  Levels without drill, pump or water pay only the second
+question at placements; they were not timed separately.  The machine was loaded (the pass-to-pass spread is 10 to 15 %).
 
 ### 13.5 Speed-ups (each measured)
 

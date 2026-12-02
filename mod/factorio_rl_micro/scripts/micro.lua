@@ -499,6 +499,8 @@ bridge.register("status", status)
 -- directions, variants, footprints and the observation planes (scripts/planes.lua) come from the
 -- request and from the game's own prototypes.  Everything is stored in storage.arena; the ops above
 -- (storage.micro, levels 1 to 3) are untouched.
+-- Unlike the old ops, the arena ops offer the build check "manual" (the player's rules, the default of the arena; see
+-- docs/MICRO.md 12.3b): the old comment above about "manual" being deliberately not offered applies to levels 1 to 3 only.
 local planes = require("scripts.planes")
 local CODE = planes.CODE
 
@@ -552,15 +554,18 @@ end
 
 --- re-ask the game about the anchors of every mask class whose footprint touches tiles
 --- [x0..x1] x [y0..y1]; `both`: also anchors that are not free now (an entity was removed)
-local function a_refresh(A, ar, x0, x1, y0, y1, both)
+local function a_refresh(A, ar, x0, x1, y0, y1, both, dep_only)
   local cp = A.surface.can_place_entity
+  local manual = A.manual
   local W, H = A.W, A.H
   local m2 = 2 * (A.margin or 0)   -- the box of the changed entity and the box of the anchor may each stick out
   for cl = 1, A.ncls do
     local C = A.cls[cl]
+    if dep_only and not C.dep then goto next_class end
     local rows = ar.rows[cl]
     local arg = C.cp_arg
     local pos = arg.position
+    local gpos = C.gr_arg and C.gr_arg.position
     local ax0, ax1 = max(0, x0 - m2 - C.w + 1), min(W - C.w, x1 + m2)
     for y = max(0, y0 - m2 - C.h + 1), min(H - C.h, y1 + m2) do
       local row = rows[y + 1]
@@ -571,7 +576,13 @@ local function a_refresh(A, ar, x0, x1, y0, y1, both)
         local free = row % (bit + bit) >= bit
         if free or both then
           pos[1] = ar.ox + x + C.hw
-          local ok = cp(arg)
+          local ok
+          if manual then   -- the player's rules (resources under a drill, the shore for a pump) and no collision
+            gpos[1], gpos[2] = pos[1], pos[2]
+            ok = cp(C.gr_arg) and cp(arg)
+          else
+            ok = cp(arg)
+          end
           if ok and not free then new = new + bit
           elseif (not ok) and free then new = new - bit end
         end
@@ -581,6 +592,7 @@ local function a_refresh(A, ar, x0, x1, y0, y1, both)
         mark_dirty(ar, cl, y)
       end
     end
+    ::next_class::
   end
 end
 
@@ -665,6 +677,11 @@ local function arena_setup(req)
     types = {}, geo = {}, chan_t = {}, chan_d = {}, chan_v = {}, chan_cls = {}, cls = {}, arenas = {},
     resets = 0, steps = 0, rig = {},
   }
+  -- build check: "manual" asks the game with the player's rules (prototype tile rules: a pump on the shore facing water,
+  -- resources under a drill) and, to exclude the rotate/replace answers of a click on an existing entity, the collision-only
+  -- ghost_revive check as well; "ghost_revive" is the check of the old levels (collisions with tiles and entities only)
+  A.manual = (req.build_check ~= "ghost_revive")
+  A.check_type = A.manual and defines.build_check_type.manual or defines.build_check_type.ghost_revive
   A.ore_arg = { name = A.ore_name, position = { 0, 0 }, amount = 1, enable_tree_removal = false, enable_cliff_removal = false, snap_to_tile_center = true }
   A.count_arg = { area = { { 0, 0 }, { 0, 0 } }, type = "resource" }
 
@@ -690,9 +707,13 @@ local function arena_setup(req)
           cl = #A.cls + 1
           cls_key[key] = cl
           A.cls[cl] = {
-            t = t, w = w, h = h, hw = w / 2, hh = h / 2,
-            cp_arg = { name = spec.name, position = { 0, 0 }, direction = DIRS[dn + 1], force = "player", build_check_type = CHECK },
+            t = t, w = w, h = h, hw = w / 2, hh = h / 2, dep = (g.kind == "mining-drill"), radius = g.radius,
+            cp_arg = { name = spec.name, position = { 0, 0 }, direction = DIRS[dn + 1], force = "player", build_check_type = A.check_type },
           }
+          if A.manual then
+            A.cls[cl].gr_arg = { name = spec.name, position = { 0, 0 }, direction = DIRS[dn + 1], force = "player",
+                                 build_check_type = defines.build_check_type.ghost_revive }
+          end
         end
         A.chan_t[#A.chan_t + 1] = t
         A.chan_d[#A.chan_d + 1] = dn
@@ -702,6 +723,10 @@ local function arena_setup(req)
     end
   end
   A.nt, A.n_chan, A.ncls = #A.types, #A.chan_t, #A.cls
+  A.ndep = 0
+  for cl = 1, A.ncls do
+    if A.cls[cl].dep then A.ndep = A.ndep + 1 end
+  end
   if A.ncls > 255 then error("arena: more than 255 mask classes") end
   A.remove_chan = req.remove and A.n_chan or nil   -- 0-based channel index of `remove`
   A.n_chan_total = A.n_chan + (req.remove and 1 or 0)
@@ -734,13 +759,16 @@ local function arena_setup(req)
   for cl = 1, A.ncls do
     local C = A.cls[cl]
     local arg, pos = C.cp_arg, C.cp_arg.position
+    local gr = C.gr_arg
     local rows = {}
     for y = 0, H - 1 do
       local row = 0
       pos[2] = y + C.hh
       for x = 0, W - 1 do
         pos[1] = x + C.hw
-        if cp(arg) then row = row + POW[x] end
+        local ok = cp(arg)
+        if ok and gr then gr.position[1], gr.position[2] = pos[1], pos[2]; ok = cp(gr) end
+        if ok then row = row + POW[x] end
       end
       rows[y + 1] = row
     end
@@ -770,7 +798,7 @@ local function arena_setup(req)
   return {
     surface = surface.name, n = n, size = W, gap = gap, types = types, n_actions = A.n_actions, n_chan = A.n_chan_total,
     n_classes = A.ncls, base = concat(hexrows), tick = game.tick, version = script.active_mods["base"],
-    code = CODE, chan_cls = A.chan_cls, lane_capacity = A.lane_capacity,
+    code = CODE, chan_cls = A.chan_cls, lane_capacity = A.lane_capacity, build_check = A.manual and "manual" or "ghost_revive",
   }
 end
 
@@ -879,6 +907,54 @@ local function item_list(e, items)
   end
 end
 
+--- Under the player's rules a drill needs resources in its mining area.  The base rows were computed on an arena without ore:
+--- re-ask only the drill anchors whose mining area can reach an ore tile.  `cells`: the arena's ore characters.
+local function dep_ore_refresh(A, ar, cells)
+  local W, H = A.W, A.H
+  local cp = A.surface.can_place_entity
+  for cl = 1, A.ncls do
+    local C = A.cls[cl]
+    if C.dep then
+      local r = ceil(C.radius or 1)
+      local cand = {}
+      for k = 1, W * H do
+        if cells[k] ~= 48 then
+          local tx, ty = (k - 1) % W, floor((k - 1) / W)
+          for y = max(0, ty - r - C.h), min(H - C.h, ty + r + C.h) do
+            local bits = cand[y] or 0
+            for x = max(0, tx - r - C.w), min(W - C.w, tx + r + C.w) do
+              local bit = POW[x]
+              if bits % (bit + bit) < bit then bits = bits + bit end
+            end
+            cand[y] = bits
+          end
+        end
+      end
+      local rows = ar.rows[cl]
+      local arg, gr = C.cp_arg, C.gr_arg
+      for y, bits in pairs(cand) do
+        local row = rows[y + 1]
+        local new = row
+        arg.position[2] = ar.oy + y + C.hh
+        for x = 0, W - C.w do
+          local bit = POW[x]
+          if bits % (bit + bit) >= bit then
+            local free = row % (bit + bit) >= bit
+            arg.position[1] = ar.ox + x + C.hw
+            gr.position[1], gr.position[2] = arg.position[1], arg.position[2]
+            local ok = cp(gr) and cp(arg)
+            if ok and not free then new = new + bit elseif (not ok) and free then new = new - bit end
+          end
+        end
+        if new ~= row then
+          rows[y + 1] = new
+          mark_dirty(ar, cl, y)
+        end
+      end
+    end
+  end
+end
+
 local function reset_arena(A, ar, ore, base_i, blocked, lay, inv, out)
   local surface = A.surface
   local found = surface.find_entities_filtered(ar.find_arg)
@@ -921,7 +997,11 @@ local function reset_arena(A, ar, ore, base_i, blocked, lay, inv, out)
     for y = 1, H do rows[y] = base[y] end
   end
   -- the base rows were computed on dry land: tiles that became water change in both directions (an offshore pump needs the shore)
-  if #ar.water > 0 then a_refresh(A, ar, 0, W - 1, 0, H - 1, true) end
+  if #ar.water > 0 then
+    a_refresh(A, ar, 0, W - 1, 0, H - 1, true)
+  elseif A.manual and A.ndep > 0 then
+    dep_ore_refresh(A, ar, cells)
+  end
   for t = 1, A.nt do ar.inv[t] = inv and inv[t] or A.types[t].count end
   ar.ents, ar.owner, ar.sinks, ar.feeders, ar.drains = {}, {}, {}, {}, {}
   ar.drained, ar.locked, ar.steps = 0, false, 0
@@ -1133,13 +1213,22 @@ end
 --- the dynamic planes of every arena, re-read from the game (after a run)
 local function arena_sense(req)
   local A = astate()
-  local out = {}
+  local out, mout = {}, {}
   for i = 1, A.n do a_sense(A, A.arenas[i], out) end
+  if A.manual and A.ndep > 0 then
+    -- ore under a drill can run out during a run, which changes the player's answer for the drill anchors that are
+    -- still free: re-ask exactly those (resources never come back, so no anchor turns valid)
+    for i = 1, A.n do
+      local ar = A.arenas[i]
+      a_refresh(A, ar, 0, A.W - 1, 0, A.H - 1, false, true)
+      emit_rows(A, ar, req and req.full, mout)
+    end
+  end
   if req and req.mark then
     A.item = req.item
     for i = 1, A.n do A.arenas[i].base_counts = measure(A, A.arenas[i], A.item) end
   end
-  return { s = concat(out) }
+  return { s = concat(out), m = concat(mout) }
 end
 
 function measure(A, ar, item)
@@ -1319,12 +1408,16 @@ local function arena_mask_check(req)
       local T = A.types[A.chan_t[c]]
       local g = geo(A, T.name)
       local w, h = dims(g, A.chan_d[c])
-      local arg = { name = T.name, position = { 0, 0 }, direction = DIRS[A.chan_d[c] + 1], force = "player", build_check_type = CHECK }
+      local arg = { name = T.name, position = { 0, 0 }, direction = DIRS[A.chan_d[c] + 1], force = "player", build_check_type = A.check_type }
+      local gr = A.manual and { name = T.name, position = { 0, 0 }, direction = DIRS[A.chan_d[c] + 1], force = "player",
+                                build_check_type = defines.build_check_type.ghost_revive } or nil
       for y = 0, H - 1 do
         for x = 0, W - 1 do
           arg.position[1] = ar.ox + x + w / 2
           arg.position[2] = ar.oy + y + h / 2
-          bits[#bits + 1] = cp(arg) and "1" or "0"
+          local ok = cp(arg)
+          if ok and gr then gr.position[1], gr.position[2] = arg.position[1], arg.position[2]; ok = cp(gr) end
+          bits[#bits + 1] = ok and "1" or "0"
         end
       end
     end

@@ -381,13 +381,14 @@ def wire_main(args) -> None:
 
 
 # ---------------------------------------------------------------------------------------------- matched layouts
-def _l3_level(size: int = 12):
+def _l3_level(size: int = 12, check: str = "manual"):
     """Level 3 (a burner drill on a 2 x 2 ore patch, a furnace on its drop tile, a burner inserter, a chest) through the
     arena path; the same 4 entities, the same patch and the same 3600-tick window as ``MicroVecEnv`` level 3."""
     from factorio_rl.envs.micro_env import EpisodeBatch, RewardSpec, TaskSpec
 
     task = TaskSpec(name="l3-new", size=size, inventory=(("burner-mining-drill", 1), ("stone-furnace", 1), ("burner-inserter", 1), ("wooden-chest", 1)),
-                    placement_steps=4, final_ticks=3600, reward=RewardSpec("stored", "iron-plate", 0.1), items=("iron-plate",))
+                    placement_steps=4, final_ticks=3600, reward=RewardSpec("stored", "iron-plate", 0.1), items=("iron-plate",),
+                    build_check=check)
 
     class L3:
         def __init__(self):
@@ -517,7 +518,7 @@ def speed_main(args) -> None:
             if kind == "old":
                 r = _speed_old_l3(servers, n, batches, rep, args.first_id)
             elif kind == "l3":
-                lvl = _l3_level()
+                lvl = _l3_level(check=args.check)
                 r = _speed_arena(lvl, servers, n, batches, rep, args.first_id, _l3_actions, rig_every=args.rig_every, **_variant(args))
             else:
                 lvl, _ = _l8_level()
@@ -558,6 +559,7 @@ def main() -> None:
     p.add_argument("--no-final-obs", action="store_true", help="--speed: ArenaConfig(final_obs=False)")
     p.add_argument("--no-fuse", action="store_true", help="--speed: ArenaConfig(fuse_calls=False): the separate mark / collect / sense calls")
     p.add_argument("--gap", type=int, default=0, help="--speed: ArenaConfig(arena_gap=...) (at least; the real gap is max with the prototype reach)")
+    p.add_argument("--check", choices=("manual", "ghost_revive"), default="manual", help="--speed: build check of the level-3 layout through the arena")
     args = p.parse_args()
     if args.speed:
         exit_on_sigterm()

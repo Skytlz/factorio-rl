@@ -627,6 +627,7 @@ KITCHEN = ("transport-belt", "underground-belt", "splitter", "inserter", "long-h
 
 
 def kitchen_task(size=24, steps=3, **kw):
+    kw.setdefault("build_check", "ghost_revive")  # these tests exercise mechanics on empty ground; drills need no ore under ghost_revive
     return TaskSpec(name=f"kitchen-{size}", size=size, inventory=tuple((n, 3) for n in KITCHEN), placement_steps=steps,
                     final_ticks=kw.pop("final_ticks", 60), **kw)
 
@@ -829,7 +830,8 @@ def test_every_channel_places_removes_and_shows_in_its_plane(kitchen24):
 
 
 def _kitchen8(steps):
-    return TaskSpec(name="kitchen-8", size=8, inventory=tuple((n, 4) for n in KITCHEN), placement_steps=steps, final_ticks=60)
+    return TaskSpec(name="kitchen-8", size=8, inventory=tuple((n, 4) for n in KITCHEN), placement_steps=steps, final_ticks=60,
+                    build_check="ghost_revive")
 
 
 @factorio
@@ -1247,7 +1249,11 @@ def test_the_powered_plane_counts_a_real_generator_not_only_the_rig_source():
 
 
 class _WaterLevel(FixedLevel):
-    """Water on the two westmost columns of every arena."""
+    """Water on the two westmost columns of every arena, an ore patch on land (optional)."""
+
+    def __init__(self, task, layout=None, ore=None, **kw):
+        super().__init__(task, layout, **kw)
+        self.patch = ore
 
     def generate(self, rng, n):
         b = super().generate(rng, n)
@@ -1255,30 +1261,191 @@ class _WaterLevel(FixedLevel):
         wet = np.zeros((n, S, S), bool)
         wet[:, :, :2] = True
         b.blocked = wet
+        if self.patch is not None:
+            (y0, y1, x0, x1, lvl) = self.patch
+            b.ore[:, y0:y1, x0:x1] = lvl
         return b
 
 
+def shore_task(check, **kw):
+    return TaskSpec(name="shore", size=12, vocabulary=("offshore-pump", "burner-mining-drill", "electric-mining-drill", "pipe", "wooden-chest"),
+                    inventory=(("offshore-pump", 2), ("burner-mining-drill", 2), ("electric-mining-drill", 2), ("pipe", 3), ("wooden-chest", 2)),
+                    placement_steps=kw.pop("steps", 4), final_ticks=kw.pop("final_ticks", 300), fluids=("water",), build_check=check, **kw)
+
+
+_UNIT = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+
+
+def _valid_anchors(spec, m, name):
+    """{(direction, x, y)} of the placement channels of ``name`` that arena row ``m`` allows."""
+    out = set()
+    for c, ch in enumerate(spec.channels):
+        if spec.types[ch.entity] == name:
+            for a in np.nonzero(m[c * spec.cells:(c + 1) * spec.cells])[0]:
+                out.add((ch.direction, int(a) % spec.W, int(a) // spec.W))
+    return out
+
+
 @factorio
-def test_the_offshore_pump_mask_follows_the_shore_and_matches_the_game():
-    task = TaskSpec(name="shore", size=12, vocabulary=("offshore-pump", "pipe", "wooden-chest"),
-                    inventory=(("offshore-pump", 2), ("pipe", 2), ("wooden-chest", 2)), placement_steps=2, final_ticks=60)
-    with ArenaVecEnv(_WaterLevel(task), ArenaConfig(instance_ids=(39,), arenas_per_instance=2, seed=0)) as env:
+def test_the_manual_check_allows_the_pump_only_on_the_shore_and_drills_only_over_ore():
+    """Under the player's rules the pump needs the shore facing the water and a drill needs resources in its mining area;
+    under ghost_revive (the old levels) both go anywhere on land.  Every mask equals the fresh game answer."""
+    patch = (6, 10, 5, 9, 5)  # rows 6..9, columns 5..8
+    with ArenaVecEnv(_WaterLevel(shore_task("manual"), ore=patch), ArenaConfig(instance_ids=(39,), arenas_per_instance=2, seed=0)) as env:
         spec = env.spec
         obs, mask = env.reset()
-        assert (spec.unflatten(obs).numpy()[:, spec.plane("blocked"), :, :2] == 1).all()
-        assert np.array_equal(mask.numpy(), env.brute_force_mask())
         m = mask.numpy()
-        pump = [i for i, c in enumerate(spec.channels) if spec.types[c.entity] == "offshore-pump"]
-        valid = [(c, a) for c in pump for a in np.nonzero(m[0, c * spec.cells:(c + 1) * spec.cells])[0]]
-        assert valid, "no pump anchor is valid on a shore: the mask was computed on dry land"
-        xs = {int(a) % spec.W for _, a in valid}
-        assert min(xs) >= 2, xs  # never on the water itself (columns 0 and 1)
-        c, a = valid[0]
-        chest = spec.channel_index("wooden-chest") * spec.cells
-        assert not m[0, chest + 5 * spec.W + 0] and m[0, chest + 5 * spec.W + 5]  # no chest in the water, one on land
-        obs, mask, r, done, info = env.step(torch.tensor([c * spec.cells + int(a)] * 2))
-        assert info["episodes"] == [] and env.last_records[0]["s"] == 0
+        assert np.array_equal(m, env.brute_force_mask())
+        wet = spec.unflatten(obs).numpy()[0, spec.plane("blocked")] > 0.5
+        pumps = _valid_anchors(spec, m[0], "offshore-pump")
+        assert pumps and len(pumps) < 20, pumps
+        for d, x, y in pumps:  # on land, on the shore: water on the tile it faces (or next to it)
+            assert not wet[y, x] and any(wet[y + dy, x + dx] for dx, dy in _UNIT if 0 <= y + dy < 12 and 0 <= x + dx < 12), (d, x, y)
+        info = entity_info(["electric-mining-drill", "burner-mining-drill"])
+        for name in ("electric-mining-drill", "burner-mining-drill"):
+            inf = info[name]
+            valid = {(x, y) for _, x, y in _valid_anchors(spec, m[0], name)}
+            assert valid, name
+            for x, y in valid:  # the mining area (centre +- radius) overlaps an ore tile
+                cx, cy = x + inf.w / 2, y + inf.h / 2
+                assert any(patch[0] <= ty < patch[1] and patch[2] <= tx < patch[3] and cx - inf.radius < tx + 1 and tx < cx + inf.radius
+                           and cy - inf.radius < ty + 1 and ty < cy + inf.radius for tx in range(12) for ty in range(12)), (name, x, y)
+            for ty in range(patch[0], patch[1]):  # a drill whose footprint centre is over an ore tile is valid
+                for tx in range(patch[2], patch[3]):
+                    x, y = tx - inf.w // 2, ty - inf.h // 2
+                    if x >= 2 and y >= 0 and x + inf.w <= 12 and y + inf.h <= 12:
+                        assert (x, y) in valid, (name, x, y)
+            assert (2, 1) not in valid  # nowhere near the ore
+    with ArenaVecEnv(_WaterLevel(shore_task("ghost_revive"), ore=patch), ArenaConfig(instance_ids=(39,), arenas_per_instance=2, seed=0)) as env:
+        spec = env.spec
+        obs, mask = env.reset()
+        m = mask.numpy()
+        assert np.array_equal(m, env.brute_force_mask())
+        assert len(_valid_anchors(spec, m[0], "offshore-pump")) > 100  # anywhere on land
+        assert (2, 1) in {(x, y) for _, x, y in _valid_anchors(spec, m[0], "electric-mining-drill")}  # a drill without ore
+
+
+@factorio
+def test_a_pump_on_the_shore_pumps_water_and_a_pump_on_land_does_not():
+    def run(check, anchor_of):
+        with ArenaVecEnv(_WaterLevel(shore_task(check, steps=4)), ArenaConfig(instance_ids=(38,), arenas_per_instance=2, seed=0)) as env:
+            spec = env.spec
+            obs, mask = env.reset()
+            d, x, y = anchor_of(spec, mask.numpy()[0])
+            ux, uy = _UNIT[d]
+            acts = [spec.encode_action("offshore-pump", x, y, d)]
+            for px, py in ((x - ux, y - uy), (x + uy, y - ux), (x - uy, y + ux)):  # the tile behind the pump and the two beside it
+                if 0 <= px < 12 and 0 <= py < 12 and not (px < 2):
+                    acts.append(spec.encode_action("pipe", px, py))
+            acts += [None] * (4 - len(acts))
+            for t in range(4):
+                obs, mask, r, done, info = env.step(script_actions(spec, [acts, acts], t))
+            fo = spec.unflatten(info["final_obs"]).numpy()
+            return float(fo[0, spec.plane("fluid:water")].max()), float(fo[0, spec.plane("st:working")].max())
+    shore = lambda spec, m: sorted(_valid_anchors(spec, m, "offshore-pump"))[0]  # noqa: E731
+    water, _ = run("manual", shore)
+    assert water > 0, "a pump on the shore must fill its pipe"
+    # ghost_revive allows a pump on land: the game calls it "working" but it pumps nothing
+    land = lambda spec, m: (3, 8, 5)  # noqa: E731  (facing west, nowhere near the water)
+    water, working = run("ghost_revive", land)
+    assert water == 0 and working == 1
+
+
+@factorio
+def test_ore_that_runs_out_changes_the_drill_mask_and_the_mask_follows():
+    task = TaskSpec(name="depletion", size=12, vocabulary=("burner-mining-drill", "electric-mining-drill", "wooden-chest"),
+                    inventory=(("burner-mining-drill", 1), ("electric-mining-drill", 1), ("wooden-chest", 1)), placement_steps=3,
+                    runs=((2, 3600),), final_ticks=60, ore_unit=1, build_check="manual")
+    level = _WaterLevel(task, ore=(6, 8, 6, 8, 1))   # four tiles with one ore each
+    with ArenaVecEnv(level, ArenaConfig(instance_ids=(37,), arenas_per_instance=2, seed=0)) as env:
+        spec = env.spec
+        obs, mask = env.reset()
+        east = spec.channel_index("electric-mining-drill")
+        a_el = spec.encode_action("electric-mining-drill", 3, 6)
+        assert mask[0, a_el]  # its mining area reaches the patch
+        burner = spec.encode_action("burner-mining-drill", 6, 6, 1)
+        dx, dy = spec.drop_tile("burner-mining-drill", 6, 6, 1)   # a chest where the drill drops, or it stops after one ore
+        chest = spec.encode_action("wooden-chest", dx, dy)
+        obs, mask, r, done, info = env.step(torch.tensor([burner, burner]))
+        obs, mask, r, done, info = env.step(torch.tensor([chest, chest]))
+        assert env.server_status()[0]["tick"] >= 3600
+        gt = env.ground_truth([0])[0]
+        assert not [e for e in gt["entities"] if e["type"] == "resource"], "the patch should be mined out after the run"
+        assert not mask[0, a_el], "the drill mask must follow the game when the ore is gone"
         assert np.array_equal(mask.numpy(), env.brute_force_mask())
+
+
+@factorio
+def test_masks_of_the_other_entities_are_identical_under_both_check_types():
+    names = tuple(n for n in KITCHEN if n != "electric-mining-drill") + ("iron-chest", "storage-tank", "boiler", "steam-engine", "lab",
+                                                                         "fast-transport-belt", "medium-electric-pole", "fast-underground-belt", "assembling-machine-2", "steel-chest")
+    steps = 8
+
+    def task(check):
+        return TaskSpec(name="other", size=12, inventory=tuple((n, 3) for n in names), placement_steps=steps, final_ticks=60, build_check=check)
+    runs = {}
+    for check, iid in (("ghost_revive", 36), ("manual", 37)):
+        with ArenaVecEnv(FixedLevel(task(check)), ArenaConfig(instance_ids=(iid,), arenas_per_instance=6, seed=1)) as env:
+            obs, mask = env.reset(seed=3)
+            gen = torch.Generator().manual_seed(11)
+            masks = [mask.clone()]
+            for t in range(steps - 1):
+                obs, mask, r, done, info = env.step(random_valid_actions(mask, gen))
+                masks.append(mask.clone())
+            runs[check] = masks
+    assert len(names) >= 22
+    for t, (a, b) in enumerate(zip(runs["ghost_revive"], runs["manual"])):
+        assert torch.equal(a, b), f"step {t}: {(a != b).sum()} bits differ between the check types"
+
+
+@factorio
+def test_mask_deltas_stay_exact_under_manual_with_ore_and_water():
+    steps = 8
+    names = ("offshore-pump", "burner-mining-drill", "electric-mining-drill", "transport-belt", "pipe", "wooden-chest", "stone-furnace",
+             "small-electric-pole")
+
+    def level():
+        task = TaskSpec(name="mixed", size=12, inventory=tuple((n, 3) for n in names), placement_steps=steps, final_ticks=60,
+                        build_check="manual")
+        return _WaterLevel(task, ore=(5, 10, 4, 10, 6))
+    cfg = dict(arenas_per_instance=6, seed=3)
+    with ArenaVecEnv(level(), ArenaConfig(instance_ids=(36,), mask_deltas=True, **cfg)) as a, \
+            ArenaVecEnv(level(), ArenaConfig(instance_ids=(37,), mask_deltas=False, **cfg)) as b:
+        oa, ma = a.reset(seed=5)
+        ob, mb = b.reset(seed=5)
+        assert torch.equal(oa, ob) and torch.equal(ma, mb) and np.array_equal(ma.numpy(), a.brute_force_mask())
+        gen = torch.Generator().manual_seed(2)
+        placed_drill = False
+        for t in range(steps - 1):
+            act = random_valid_actions(ma, gen)
+            oa, ma, ra, da, _ = a.step(act)
+            ob, mb, rb, db, _ = b.step(act)
+            assert torch.equal(ma, mb) and torch.equal(oa, ob) and torch.equal(ra, rb), f"step {t}"
+            assert np.array_equal(ma.numpy(), a.brute_force_mask()), f"step {t}: the delta mask differs from the game"
+            placed_drill |= any(a.spec.types[r["t"]] in ("burner-mining-drill", "electric-mining-drill") for r in a.last_records if r["s"] == 0)
+        assert a.wire_bytes["mask"] * 3 < b.wire_bytes["mask"]
+
+
+def test_an_explicit_batch_is_checked_like_a_generated_one(no_game):
+    """reset(batch=...) used to skip the layout check: an entity that reaches across the gap could bridge two arenas."""
+    task = TaskSpec(name="v", size=8, inventory=(("wooden-chest", 1),))
+    spec = ArenaSpec(task)
+    env = ArenaVecEnv.__new__(ArenaVecEnv)   # no servers: only the checks are under test
+    env.spec, env.task, env.cfg, env.num_envs, env.gap, env._started = spec, task, ArenaConfig(), 2, spec.min_gap, True
+    ore = np.zeros((2, 8, 8), np.uint8)
+    good = EpisodeBatch(ore=ore, layout=[[Placement("wooden-chest", 1, 1)], []])
+    assert env._validate(good) is good
+    bad = EpisodeBatch(ore=ore, layout=[[Placement("wooden-chest", 1, 1)], [Placement("small-electric-pole", 7, 7)]])
+    with pytest.raises(ValueError, match="small-electric-pole"):
+        env._validate(bad)
+    with pytest.raises(ValueError, match="small-electric-pole"):
+        env.reset(batch=bad)                      # the explicit-batch path of reset
+    with pytest.raises(ValueError, match="ore"):
+        env.reset(batch=EpisodeBatch(ore=ore[:1], layout=[[], []]))
+    with pytest.raises(ValueError, match="blocked"):
+        env._validate(EpisodeBatch(ore=ore, layout=[[], []], blocked=np.zeros((2, 4, 4), bool)))
+    env.cfg = ArenaConfig(arena_gap_override=4)   # the test-only override skips the reach check
+    assert env._validate(bad) is bad
 
 
 @factorio
