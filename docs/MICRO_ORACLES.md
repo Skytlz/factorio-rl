@@ -44,7 +44,8 @@ would catch an accidental use of the names above, but they would miss a level re
 | `level-3u` | burner drill on the richest ore it can stand on (ore summed over the drill's mining area from the `ore` plane), furnace on the drop tile, burner inserter that takes from the furnace, chest on the inserter's drop tile | 4 | yes: all four are needed |
 | `level-4` | from the ore chest (goal 0): inserter taking from it, furnace on its drop tile, inserter taking from the furnace, chest on its drop tile; inserter tiles must be powered where the observation shows power | 4 | yes |
 | `level-5` | over every legal drill site and direction, furnace on the drop tile, inserter and chest on the furnace, and the fewest small poles that join the free source (goal 0) to the drill and the inserter (`PoleNet`: exact three-terminal search over the prototype's supply area and wire reach), best first by a lower bound on the poles; drill sites with ore for the whole episode (prototype mining time, scheduled runs plus window) come first; poles, chest, inserter, furnace, drill | 4 + poles | yes, among drill sites with enough ore |
-| `level-6` | the whole task: one inserter from the coal chest into the furnace and one into the boiler (furnace first); `notes` says so when the boiler cannot be fed by a second inserter | 2 | yes |
+| `level-6` | the whole task: one inserter from the coal chest into the furnace and one into the boiler (furnace first); `notes` says so when the boiler cannot be fed by a second inserter.  Unchanged by slice T: under `measure='share'` the same plan scores 1.0 | 2 | yes |
+| `level-12a` | from the plate chest (goal 0): an inserter taking from it, the assembling machine on its drop tile (the machine placement that keeps a free side for the output is searched with `machine_options`, over the mask and the `fixed`/`occ` planes), an inserter taking from the machine, a chest on its drop tile; inserter tiles powered where the observation shows power.  Reads the planes and the mask only: not `level.solutions`, not the recipe (the task sets it; the `recipe:iron-gear-wheel` plane shows it) | 4 | yes: all four are needed |
 | `level-7` | over every legal drill site and direction in the mask, the shortest belt run from the drop tile to the sink's pickup tile around everything and around the drill; fewest belts, then most ore; drill, then belts from the drop tile to the sink | 1 + belts | yes, among sites with enough ore |
 | `level-8a`, `-8b` | Dijkstra over (tile, heading) from `P` to `T`; the last belt's heading is the arrival heading unless that feeds the run into itself | belts | yes |
 | `level-9` | the same search with underground pairs as a move of 2 to `max_distance` tiles (from the prototype), at most `inventory // 2` pairs; `hop_cost=1` (default) minimises placements and so also hops over land where that saves belts, `hop_cost=8` mimics `Level.shortest_runs` (hops only where they save a detour); the run is checked not to stand on one tile twice and no underground may run under another of the same axis | pieces | yes for `hop_cost=1` |
@@ -95,6 +96,19 @@ the furnace-fed and boiler-fed sets never overlapped.  So the `fuel_report` rate
 **Invalid actions: 0 in every episode of every run, oracle and random** (the random policy samples from the mask).  **Oracle failures: none** in 2 048 arenas at any level (no
 arena was unsolvable, no oracle limitation met, no arena planned with a reason).  Level 9 speed: oracle planning is about 23 s of 53 s (Python Dijkstra over hop states; 11 ms an arena).  Every random policy episode places until the inventory or the steps end (level 7: 15 of 16 steps, 14 belts and the drill).
 
+**Slice T additions (ORACLE ONLY, unassisted, `k=None`, arena seed 1, 2048 oracle episodes and 16384 random episodes per row, one run each on a loaded PC, instance ids 40 to 43, the `meas_new` scratch run: a point result, not a rate over runs).**
+
+| level | ideal | oracle value | oracle success (floor) | random success | random values | do nothing | oracle placements |
+|---|---|---|---|---|---|---|---|
+| `level-6` default measure (unchanged) | 31.25 | 31.000 (31 in all) | not computed (not gate-ready) | not computed; 103 of 16384 (0.629 %) score 31, all 103 fed the furnace only | 0: 16281, 31: 103 | 0 in 1024 | 2.00 |
+| `level-6` `measure='share'` | 1.0 | 1.000 (1.0 in all) | 2048 / 2048 (0.95) | 0 / 16384 | 0 in all | 0 in 1024 | 2.00 |
+| `level-12a` | 25.71 | 26.000 (26 in all) | 2048 / 2048 (24) | 0 / 16384 | 0 in all | 0 in 1024 | 4.00 |
+
+Level 6 under the share measure is gate-ready: the random policy that scored full 103 times by feeding the furnace alone scores 0 in all 16384, because
+the boiler's fuel is in the product of the sampled conditions (MICRO.md 12.11).  Level 12a's oracle is 26 gears against an ideal of 25.71 (whole items; the one above is a constant offset from items already buffered at the mark, not a rounding effect: the reviewer's 12000-tick run, a point
+result, gave 86 against 85.7 in every arena, 0.43 gears/s = 0.86 plates/s).  Invalid actions 0 in every run.  `micro_baselines.py` was not changed (not an owned file); these rows come from a
+scratch driver that uses `Level12aOracle`, `Level6Oracle` and `RandomPolicy` as the runner does.
+
 ## 5. Findings
 
 **Pending re-measurement (level 9).**  The level 9 generator is being fixed on another branch (its reference solutions could contain a belt loop).  The generator-side numbers (level 9's 14.02 placements, `shortest_runs` 11.31) and the level 9 row should be re-measured after that merges; the oracle-side numbers (values, success, placements, invalid actions) depend only on the goal planes and the mask.
@@ -106,9 +120,9 @@ arena was unsolvable, no oracle limitation met, no arena planned with a reason).
 3. **At levels 8a and 8b the generator's route is already a shortest route** (5.50 and 9.45 placements after the rig change, equal to the oracle's and `shortest_runs`): the arenas leave no shorter solution.
 4. **Level 9**: the oracle needs 9.09 pieces, the generator's solution 14.02 and the `hop_cost=8` search 11.31; the fewest-placement route also hops over land where an underground saves belts (inventory: two pairs).  Use `--hop-cost 8` for demonstrations that hop only where a barrier forces it.
 5. **Level 5**: the oracle uses fewer poles than the generator's solution (placements 5.34 against 6.33).
-6. **Random policy at level 6** scores full in 0.63 % of arenas (103 of 16 384) by feeding the furnace; the measure cannot see the boiler (section 4).
+6. **Random policy at level 6** scores full in 0.63 % of arenas (103 of 16 384) by feeding the furnace under the default measure, which cannot see the boiler (section 4); under `measure='share'` (slice T) it scores 0 in all 16 384.
 7. **Level 5's ideal 18.75 against whole items**: a perfect layout stores 19 in every episode (success floor 17); level 4's reads 18 (floor 17), as the document says.
-8. **Level 6**: no `success` is computed anywhere (`success_rate` would raise; the runner leaves `success` empty), only values and `fuel_report`.
+8. **Level 6**: with the default measure no `success` is computed anywhere (`success_rate` would raise; the runner leaves `success` empty), only values and `fuel_report`; with `measure='share'` success is computed (floor 0.95) and the oracle passes 2048 of 2048.
 
 ## 6. Demonstrations (for slice D)
 
@@ -146,3 +160,5 @@ planned actions the mask forbids; belt oracles against `level.shortest_runs`; th
 actions while the level's hidden attributes are traps; a do-nothing policy on the same arenas scores 0; level 6 fed furnace and boiler; demonstrations valid and successful).  Suite counts on this branch (the whole repo): pure `-m "not factorio"` 254 on origin/Yunushans_Branch 334cb25 (the brief's 215 was an older count) and 277 with this slice (23 new); game `-m factorio` 96 before and 105 with this slice (9 new),
 one run each; in the game run before the merge 104 passed and `test_an_attack_on_a_defended_factory_is_repelled_from_the_stockpile` failed, and alone it failed once and passed twice in three reruns (the known flaky test, unrelated).  Counts after the merge of 41d7d9d
 are in the final report.
+
+**Slice T:** `tests/test_micro_oracles.py` gains 1 pure test (the 12a oracle plans around a 3 x 3 machine; `Level12aOracle` and `machine_options` are also added to the AST guard that bans reading `level.solutions` and the hidden attributes, and 12a to the verifier and the pure level list) and 2 game tests (12a joins the parametrized every-oracle-reaches-success test, id 49; level 6 share measure: the oracle passes, a random policy cannot score without the boiler, ids 47 and 48).  Suite counts for the whole slice: MICRO_LEVELS.md section 7.

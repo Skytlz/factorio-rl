@@ -294,7 +294,7 @@ class _Ladder:
         Recipe after training with ``k``: ``level.set_k(None)``, then call ``env.reset()`` (it replaces the batch the automatic reset queued
         under the old ``k``), and score only episodes that finished after that reset; prefer ``success_rate(values, batch=...)`` with the
         batch (or ``level.history`` record) the values came from.  The history fallback cannot see values pooled from earlier batches.
-        (An episode-level ``assisted`` flag in ``info["episodes"]``, slice A's file, would be the real fix.)"""
+        (Every episode dict of ``info["episodes"]`` carries ``assisted`` and ``prefix`` now: ``success_rate_of_episodes`` filters on them.)"""
         if self.k is not None:
             raise RuntimeError(f"{self.task.name}: k={self.k} is set, so episodes may be prefix-assisted; success measures and gates "
                                "are computed only with k=None (set_k(None) and a fresh reset)")
@@ -327,6 +327,15 @@ class _Ladder:
         if not self.gate_ready:
             raise RuntimeError(f"{self.task.name} is not gate-ready: its measure does not cover its new skill (see docs/MICRO_LEVELS.md)")
         return float(np.mean(self.success(values, batch)))
+
+    def success_rate_of_episodes(self, episodes) -> float:
+        """The gate quantity from the episode dicts of ``info["episodes"]`` themselves (``value`` and the episode-level ``assisted`` flag):
+        refuses any episode that was prefix-assisted, so no batch bookkeeping is needed."""
+        if any(e["assisted"] for e in episodes):
+            raise RuntimeError(f"{self.task.name}: the episodes include prefix-assisted ones (assisted=True); success measures are for k=None")
+        if not self.gate_ready:
+            raise RuntimeError(f"{self.task.name} is not gate-ready: its measure does not cover its new skill (see docs/MICRO_LEVELS.md)")
+        return float(np.mean([e["value"] >= self.success_floor for e in episodes]))
 
     hop_max = 0  # belt levels: the longest underground hop a route may use
 
@@ -717,7 +726,12 @@ class Level6(_Ladder):
     inserters that carry coal into the furnace and into the boiler.  Power for the inserters: the pole lattice and the free source.
     Goal planes: 0 the coal chest, 1 the furnace, 2 the boiler.
 
-    WHAT IS MEASURED: plates smelted in the final window (``smelted``) against the furnace's ideal, window / smelting ticks.  The
+    ``measure="share"`` (opt-in; the default ``"smelted"`` is the original level, unchanged): the reward source is ``share``, the share of
+    the final window (sampled every ``TaskSpec.share_every`` ticks) in which the stone furnace is working AND the boiler's fuel inventory is
+    not empty (the ladder's measure), ideal 1.0, ``gate_ready`` and success at or above ``SHARE_FLOOR`` of the window.  A layout that feeds
+    only the furnace scores about 0 there (the boiler is never fuelled), so the measure now sees the new skill.
+
+    WHAT IS MEASURED (default ``measure="smelted"``): plates smelted in the final window (``smelted``) against the furnace's ideal, window / smelting ticks.  The
     scheduled runs before the window (300 + 3000 ticks) outlast the pre-loaded coal, so an episode without a fuel feed scores 0.
     WHAT IS NOT: the boiler's fuel and the share of the window in which the furnace works and the boiler is fuelled (the interface has
     no reward source for them): a layout that feeds only the furnace scores the same as one that feeds both.  ``fuel_report`` reads the
@@ -725,13 +739,19 @@ class Level6(_Ladder):
 
     name = "level-6"
     gate_ready = False  # the measured part is one coal inserter into the furnace (as level 4's first inserter); the boiler feed is not measured
+    SHARE_FLOOR = 0.95  # measure="share": an episode succeeds when the furnace works and the boiler is fuelled in at least this share of the window
 
     def __init__(self, size: int = 12, placement_steps: int = 8, final_ticks: int = 6000, mid_ticks: int = 300, warm_ticks: int = 3000,
                  inserters: int = 3, obstacles: tuple[int, int] = (0, 3), water_prob: float = 0.2, k: int | None = None,
-                 full_fraction: float = 0.5):
+                 full_fraction: float = 0.5, measure: str = "smelted"):
         super().__init__(k, full_fraction)
+        if measure not in ("smelted", "share"):
+            raise ValueError(f"measure must be 'smelted' or 'share', not {measure!r}")
+        self.measure = measure
         self.obstacles, self.water_prob = tuple(obstacles), water_prob
-        self.ideal = final_ticks / smelting_ticks()
+        self.ideal = 1.0 if measure == "share" else final_ticks / smelting_ticks()
+        if measure == "share":
+            self.gate_ready = True
         # the furnace holds one stack of ore: it must last the pre-window runs and the window
         need = (mid_ticks + warm_ticks + final_ticks) / smelting_ticks()
         if need > item_stack("iron-ore"):
@@ -742,8 +762,9 @@ class Level6(_Ladder):
         self.task = TaskSpec(
             name=self.name, size=size, vocabulary=STAGE1, placement_steps=placement_steps, final_ticks=final_ticks, free_fuel=False,
             inventory=(("inserter", inserters),), runs=_runs(placement_steps, mid_ticks, warm_ticks, max(1, placement_steps // 2)),
-            reward=RewardSpec("smelted", None, 1.0), items=("coal", "iron-ore", "iron-plate"), goal_planes=3,
-            layout_entities=(SCENERY_CHEST, "boiler", POLE, SOURCE))
+            reward=(RewardSpec("share", None, 1.0, share=(("stone-furnace", "working"), ("boiler", "fuelled"))) if measure == "share"
+                    else RewardSpec("smelted", None, 1.0)),
+            items=("coal", "iron-ore", "iron-plate"), goal_planes=3, layout_entities=(SCENERY_CHEST, "boiler", POLE, SOURCE))
 
     def _arena(self, rng):
         S = self.task.size
@@ -772,6 +793,11 @@ class Level6(_Ladder):
         layout, solution, blocked, goal = built
         return Arena(np.zeros((S, S), np.uint8), layout, solution, self.ideal, blocked, goal)
 
+    @property
+    def success_floor(self):
+        """``measure="share"``: ``SHARE_FLOOR`` (a share of the window, 0..1); otherwise ``floor(ideal) - 1`` as everywhere."""
+        return self.SHARE_FLOOR if self.measure == "share" else super().success_floor
+
     def fuel_report(self, spec, obs) -> np.ndarray:
         """DIAGNOSTIC, not part of the reward: ``[N, 2]`` bool, whether the furnace and the boiler are fuelled at the time of the
         observation ``obs`` (``[N, C*H*W]`` or ``[N, C, H, W]``, taken after the final window).  The furnace: coal in its inventory
@@ -786,8 +812,8 @@ class Level6(_Ladder):
 
     @staticmethod
     def share_of_window(*args, **kwargs):
-        raise NotImplementedError("share of the reward window in which the furnace is working and the boiler's fuel inventory is not empty: "
-                                  "RewardSpec.source has no such source (docs/MICRO.md 'Left for later'); the reward is plates smelted")
+        raise NotImplementedError("the default level-6 reward is plates smelted; the share of the window in which the furnace is working and "
+                                  "the boiler is fuelled is the reward of make_level('level-6', measure='share') (RewardSpec source 'share')")
 
 # ------------------------------------------------------------------------------------------------ level 8
 class Level8(_Ladder):
@@ -1064,25 +1090,104 @@ class Level7(_Ladder):
         return Arena(ore, layout, solution, self.ideal, blocked, goal)
 
 
+# ------------------------------------------------------------------------------------------------ level 12a
+ASSEMBLER = "assembling-machine-1"
+GEAR = "iron-gear-wheel"
+
+
+def recipe_numbers(recipe: str, machine: str = ASSEMBLER) -> dict:
+    """From the data dump: ticks the machine needs per craft (energy_required, the prototype default 0.5 s when the recipe has none, over
+    the machine's crafting speed), the ingredients (name -> amount) and the products (name -> amount)."""
+    from .micro_env import _raw_dump
+    raw = _raw_dump()
+    r, m = raw["recipe"][recipe], raw["assembling-machine"][machine]
+    return {"ticks": 60.0 * float(r.get("energy_required", 0.5)) / float(m["crafting_speed"]),
+            "ingredients": {i["name"]: int(i["amount"]) for i in r["ingredients"] if i.get("type", "item") == "item"},
+            "products": {i["name"]: int(i["amount"]) for i in r["results"] if i.get("type", "item") == "item"}}
+
+
+def assembler_ideal(recipe: str, final_ticks: int, machine: str = ASSEMBLER, inserter: str = "inserter") -> float:
+    """Products in the window of one machine that one input inserter feeds and one output inserter empties: the slowest of the machine
+    (60 ticks per craft over its ticks), the input inserter (its measured items per second over the ingredient amount) and the output
+    inserter (measured items per second over the product amount).  Measured inserter rate: MICRO.md 13.1."""
+    n = recipe_numbers(recipe, machine)
+    (ing,), (prod,) = n["ingredients"], n["products"]
+    per_s = min(60.0 / n["ticks"] * n["products"][prod], MEASURED_ITEMS_PER_S[inserter] / n["ingredients"][ing] * n["products"][prod],
+                MEASURED_ITEMS_PER_S[inserter])
+    return final_ticks / 60.0 * per_s
+
+
+class Level12a(_Ladder):
+    """Insert into an assembler (docs/SCRIPTED_EXECUTOR.md 9.1: "insert into an assembler or furnace"): a chest of iron plates (scenery) ->
+    inserter -> assembling machine making iron gear wheels -> inserter -> chest, in a powered arena (the level 4 geometry with a 3 x 3
+    machine).  The recipe is set by the TASK (``TaskSpec.recipes``): the agent places the machine and it starts as a gear assembler; the
+    ``recipe:iron-gear-wheel`` plane shows it.  Inventory: 2 inserters, 1 machine, 1 chest.  Measure: gear wheels stored in the agent's chest in
+    the 3600-tick window, ideal = ``assembler_ideal`` (the slowest of machine, input inserter and output inserter, from the dump and the
+    measured inserter rate); with one inserter in and one out, a layout cannot beat it.  Goal plane 0: the plate chest."""
+
+    name = "level-12a"
+    PLATES_IN_CHEST = 200
+
+    def __init__(self, size: int = 12, placement_steps: int = 8, final_ticks: int = 3600, warm_ticks: int = 300,
+                 obstacles: tuple[int, int] = (0, 4), water_prob: float = 0.25, k: int | None = None, full_fraction: float = 0.5,
+                 machine: str = ASSEMBLER, recipe: str = GEAR):
+        super().__init__(k, full_fraction)
+        n = recipe_numbers(recipe, machine)
+        if len(n["ingredients"]) != 1 or len(n["products"]) != 1:
+            raise ValueError(f"{recipe}: level 12a is a one-ingredient, one-product recipe (several ingredients are not built)")
+        (self.ingredient,), (self.product,) = n["ingredients"], n["products"]
+        self.machine, self.recipe = machine, recipe
+        self.obstacles, self.water_prob = tuple(obstacles), water_prob
+        self.ideal = assembler_ideal(recipe, final_ticks, machine)
+        # the chest must outlast the episode: ingredients the input inserter can carry in all the runs and the window
+        need = (warm_ticks + final_ticks) / 60.0 * MEASURED_ITEMS_PER_S["inserter"] + 2 * n["ingredients"][self.ingredient]
+        if need > self.PLATES_IN_CHEST:
+            raise ValueError(f"the episode can move {need:.0f} {self.ingredient}, more than the chest's {self.PLATES_IN_CHEST}")
+        self.task = TaskSpec(
+            name=self.name, size=size, vocabulary=("inserter", machine, "wooden-chest"), placement_steps=placement_steps,
+            final_ticks=final_ticks, inventory=(("inserter", 2), (machine, 1), ("wooden-chest", 1)),
+            runs=_runs(placement_steps, 0, warm_ticks), reward=RewardSpec("stored", self.product, 1.0),
+            items=(self.ingredient, self.product), goal_planes=1, layout_entities=(SCENERY_CHEST, POLE, SOURCE),
+            recipes=((machine, recipe),), recipe_planes=(recipe,))
+
+    def _arena(self, rng):
+        S = self.task.size
+        w, h = entity_info([self.machine])[self.machine].footprint(0)
+        fy = int(rng.integers(1 - h, 1))  # the machine's top row: the first inserter's drop tile (2, 0) lies on one of its rows
+        src = Placement(SCENERY_CHEST, 0, 0, items=((self.ingredient, self.PLATES_IN_CHEST),))
+        i1, mach = Placement("inserter", 1, 0, ins_dir(1)), Placement(self.machine, 2, fy)
+        used = {(0, 0), (1, 0)} | set(_tiles(mach))
+        opts = _out_options((2, fy, 1 + w, fy + h - 1), used)
+        if not opts:
+            return None
+        ix, iy, f, cx, cy = opts[int(rng.integers(len(opts)))]
+        sol = [i1, mach, Placement("inserter", ix, iy, ins_dir(f)), Placement("wooden-chest", cx, cy)]
+        built = _build_powered(rng, S, [src], sol, [[(0, 0)]], self.obstacles, self.water_prob)
+        if built is None:
+            return None
+        layout, solution, blocked, goal = built
+        return Arena(np.zeros((S, S), np.uint8), layout, solution, self.ideal, blocked, goal)
+
+
 # ------------------------------------------------------------------------------------------------ levels the interface cannot express yet
-NEEDS_RECIPES = ("Placement has no recipe, no action carries one and there is no recipe plane: an assembling machine cannot be told what to "
-                 "make or be observed making it (docs/MICRO.md 12.10, 'Left for later')")
+NEEDS_RECIPES = ("the recipe interface exists now (TaskSpec.recipes, Placement.recipe, the recipe planes; level-12a uses it) but this level is not "
+                 "designed in docs/SCRIPTED_EXECUTOR.md section 9: it needs several ingredients or a belt feed, which docs/MICRO_LEVELS.md section 5 lists")
 STUBS: dict[str, str] = {
-    "level-10": "the measure is the lower of the two flows (merge: two sources to one sink; split: one source to two sinks) but RewardSpec 'flow' "
-                "sums all sink chests, so one sink or one source alone would score the same as the pair; per-sink counters are missing.  "
-                "The merge also needs per-source attribution (two sources carry the same item into one sink), and one sink inserter caps the "
-                "flow at about 51 per minute, so the merge's ideal needs a faster sink or two sink inserters",
-    "level-11": "CONNECT / EXTEND needs an arena of up to 64 x 64 seen through a re-centring 32 x 32 window, and the arena engine has arena size = "
-                "window size (<= 32); arenas larger than the window are 'Left for later' in docs/MICRO.md 12.10",
+    "level-10": "the split (one source, two sinks, measure = the lower flow) is expressible now (TaskSpec.n_sinks and RewardSpec 'flow_min'), but the "
+                "level is not designed in docs/SCRIPTED_EXECUTOR.md section 9.  The merge also needs per-source attribution (two sources carry the "
+                "same item into one sink), and one sink inserter caps the flow at about 51 per minute, so the merge's ideal needs a faster sink or "
+                "two sink inserters",
+    "level-11": "CONNECT / EXTEND needs an arena of up to 64 x 64 seen through a re-centring 32 x 32 window; the engine now has an arena larger than "
+                "the window (TaskSpec.margin: scenery ground around a fixed window) but no action that moves the window (docs/MICRO.md 12.11)",
     "level-12": NEEDS_RECIPES,
     "level-13": NEEDS_RECIPES,
-    "level-14": "a furnace column is expressible, but it builds on levels 10 and 12 (stubs) and its second measure, the share of furnaces working, "
-                "has no reward source (docs/MICRO.md 'Left for later'); it also lacks a training-level belt source: the feeder rig is excluded from "
+    "level-14": "a furnace column is expressible, but it builds on levels 10 and 12 (stubs); its second measure, the share of furnaces working, "
+                "is a RewardSpec 'share' source now; it also lacks a training-level belt source: the feeder rig is excluded from "
                 "training by design, and one chest inserter at 0.857/s cannot feed 4 to 8 furnaces that need 1.25 to 2.5 ore/s",
     "level-15": NEEDS_RECIPES,
     "level-F1": "the measure is electric energy delivered (kW) to a consumer and RewardSpec has no such source; the engine can place the pump, "
                 "boiler, engines and pipes (and the `powered` plane reads real generators), but nothing counts delivered energy",
-    "level-F2": NEEDS_RECIPES + "; the 'no product backing up for 5 minutes' measure needs a share-of-window reward source as well",
+    "level-F2": NEEDS_RECIPES + "; a refinery also needs fluid recipes and ports, and the 'no product backing up' measure is a share-of-window reward",
 }
 
 
@@ -1100,5 +1205,6 @@ register_level("level-7", Level7)
 register_level("level-8a", lambda **kw: Level8("a", **kw))
 register_level("level-8b", lambda **kw: Level8("b", **kw))
 register_level("level-9", Level9)
+register_level("level-12a", Level12a)
 for _n in STUBS:
     register_level(_n, _stub(_n))
