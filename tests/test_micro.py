@@ -1614,3 +1614,24 @@ def test_a_ghost_revive_task_cannot_have_scheduled_runs(no_game):
         TaskSpec(name="x", size=8, inventory=(("wooden-chest", 1),), runs=((1, 100),), build_check="ghost_revive")
     TaskSpec(name="x", size=8, inventory=(("wooden-chest", 1),), runs=((1, 100),), build_check="manual")
     TaskSpec(name="x", size=8, inventory=(("wooden-chest", 1),), build_check="ghost_revive")
+
+
+@factorio
+def test_the_powered_plane_of_a_pole_lattice_is_the_union_of_the_supply_areas():
+    """The plane is written from cached per-tile strings (the powered records were the cost of a reset with many poles);
+    a lattice of nine small poles on a powered network must give exactly the 5 x 5 squares around the poles, clipped, in every arena."""
+    task = TaskSpec(name="lattice", size=12, inventory=(("wooden-chest", 1),), placement_steps=1, final_ticks=60, build_check="manual",
+                    layout_entities=("small-electric-pole", "electric-energy-interface"))
+    poles = [(x, y) for x in (2, 5, 8) for y in (2, 5, 8)]
+    layout = [Placement("electric-energy-interface", 10, 10, role="source")] + [Placement("small-electric-pole", x, y) for x, y in poles]
+    expect = np.zeros((12, 12), np.float32)
+    for x, y in poles:
+        expect[max(0, y - 2):y + 3, max(0, x - 2):x + 3] = 1
+    with ArenaVecEnv(FixedLevel(task, lambda i: layout), ArenaConfig(instance_ids=(47,), arenas_per_instance=4, seed=0)) as env:
+        obs, mask = env.reset()
+        pw = env.spec.unflatten(obs).numpy()[:, env.spec.plane("powered")]
+        for i in range(4):
+            assert np.array_equal(pw[i], expect), f"arena {i}: the powered plane differs from the union of the supply squares"
+        obs, mask, r, done, info = env.step(torch.full((4,), int(env.spec.A_DONE)))
+        pw = env.spec.unflatten(info["final_obs"]).numpy()[:, env.spec.plane("powered")]
+        assert all(np.array_equal(pw[i], expect) for i in range(4))

@@ -842,6 +842,10 @@ arenas and is about 25 % slower at 4 x 256 (per-step Lua and RCON calls, the end
 at about 1100 episodes/s per server and 3400 on four, a 10-entity belt level at about 450 and 1480; 20 M episodes cost about 1.6 h per seed at the
 level-3 rate and 3.8 h at the belt-level rate.
 
+*Correction (13.6).* These rates hold for levels without an electric network.  An arena with a pole costs the game about 0.22 microseconds per tick for its network
+(`electricNetworkUpdate`), so a level with one network per arena runs at 5 000 to 10 000 game ticks/s at 256 arenas instead of 20 000 to 60 000, and its training rate is
+three to ten times lower than the figures above; 13.6 has the measurements and the levels' side of the remedy.
+
 **My reruns** (command `python scripts/micro_bench.py --speed --reps 3 --first-id 36`, 3 repetitions, 6 episode batches per repetition, 3 at 4 x 256; the
 default is the code after the speed-ups of 13.5; the PC was loaded by other work, so only the ratios inside one pass mean something):
 
@@ -901,6 +905,108 @@ Level 3 through the arena (4 actions, 14 plates, 0 invalid), 1 server x 256 aren
 level with a drill pays it.  The reviewer measured the same on the second pass: level 3 at 1 x 256, 675 and 618 episodes/s against 760 and 808 (20 to 25 %); at 4 x 256,
 1 838 and 2 052 against 2 520 and 2 510; a belt level without drill or pump, 547 and 540 against 506 and 554, so nothing.  A resource-count prefilter (skip anchors whose
 mining area holds no ore) or caching the drill rows per ore patch would recover most of it and is left for later.  The machine was loaded (the pass-to-pass spread is 10 to 15 %).
+
+### 13.6 Why arenas with an electric network are slow per tick (follow-up of the review of the curriculum levels)
+
+The reviewer of the curriculum levels saw 4 000 game ticks/s on the powered levels (4 to 9) against 20 000 to 31 000 on levels with burner machines, at 1 x 256.  This
+section finds the cause.  All figures are game ticks per second of one server during the run phase (`env.timing["run"]`), size 12 arenas, one placement step and a
+3600-tick window, ids 30 to 49, 3 repetitions each, interleaved by scenario, on the loaded PC (spread given as min..max; the spread between passes is 10 to 30 %,
+so only large ratios mean anything).  The script is a scratch file (`.instances/exp.py`, not shipped); the layouts are listed in the table.
+
+**Measurements (ticks/s, mean of 3, min..max).**
+
+| Layout of every arena | 1 x 64 | 1 x 256 |
+|---|---|---|
+| nothing (gap 4, no poles) | 77 500 (70 600..86 400) | 58 800 (54 000..67 400) |
+| nothing, gap 9 (the gap that poles need) | 83 900 (65 700..94 100) | 66 900 (58 000..73 100) |
+| one electric-energy-interface (100 MW) and nothing else | 64 000 (46 000..77 800) | 60 600 (54 200..70 400) |
+| interface and one pole | 27 000 (22 900..33 300) | 8 950 (8 600..9 200) |
+| interface and 3 poles in a chain | 31 400 (29 400..33 900) | 10 200 (8 100..11 500) |
+| interface and a lattice of 9 poles | 28 000 (17 200..34 000) | 8 900 (8 000..9 900) |
+| interface and a lattice of 16 poles | 26 500 (22 500..29 500) | 7 400 (7 100..7 800) |
+| a lattice of 16 poles and **no** source | 23 300 (20 600..25 100) | 9 750 (8 850..10 450) |
+| interface, 3 poles, a working electric inserter between two chests | 22 800 (19 100..25 300) | 6 060 (5 840..6 390) |
+| interface, 2 poles, an electric mining drill on ore | 19 900 (17 200..23 000) | 5 900 (5 770..6 060) |
+| a working burner inserter between two chests, no network | 35 600 (28 500..45 200) | 28 500 (25 700..32 400) |
+| interface and the same burner inserter | 51 800 (43 000..65 900) | 23 200 (20 900..26 000) |
+| interface buffer 100 kW instead of 100 MW (no pole) | 60 600 | 56 400 |
+| interface 10 GW (no pole) | 41 700 (39 700..45 300) | 52 900 (36 500..74 600) |
+| solar panel and one pole as the only source | 23 800 (20 200..27 700) | 10 600 (10 200..10 900) |
+| interface, lattice of 9, buffer 100 kW | 25 300 | 8 200 (7 600..8 600) |
+
+An interface alone costs nothing (it is not a network until a pole joins it); the first pole costs 85 % of the speed, and the cost does not depend on how many poles
+there are (1, 3, 9 or 16), on whether the network has a source at all (16 poles without one: the same), on the interface's buffer or power setting, or on a solar
+panel replacing the interface.  A working inserter or drill adds a smaller step (the 6 000 and 5 900 rows), and an inserter that needs no network is cheap
+(28 500 at 256 arenas).  The gap of 9 against 4 changed nothing measurable.  What the cost does depend on is the number of networks:
+
+| Arenas with an interface and a pole (of 256; the others empty) | networks | ticks/s (mean of 3) | microseconds per tick |
+|---|---|---|---|
+| 256 | 256 | 10 150 (8 100..11 900) | 98.6 |
+| 64 | 64 | 26 600 (19 200..32 100) | 37.6 |
+| 16 | 16 | 38 500 (33 600..44 300) | 26.0 |
+| 4 | 4 | 60 800 (29 100..83 900) | 16.4 |
+| 1 | 1 | 50 500 (45 800..55 800) | 19.8 |
+
+The line is 15 microseconds plus about 0.33 per network.  The direct test: after the 256 arenas of "interface and pole" (and of "interface and 3 poles") were built, all the
+poles were joined into **one** network with long wires (scratch code, `connect_to` without reach check; not shipped, and not allowed: arenas must stay isolated).  Ticks/s
+went from 8 900 to 46 800 (23 100..62 100) for one pole and from 8 800 to 45 500 (31 400..56 100) for the chain, 3 repetitions of 3 runs each.
+
+**Where the time is (the game's own timings).**  Section 2 of the task asked whether the cost is in the game or in our Lua.  `LuaProfiler` measures script time only, so
+the game's systems were read from the headless binary's `--benchmark` with `--benchmark-verbose all` on a saved state of 256 arenas
+(`factorio --benchmark micro.zip --benchmark-ticks 1500 --benchmark-verbose all`, one run per layout, the first 100 ticks dropped, milliseconds per tick):
+
+| Layout (256 arenas) | whole tick | `electricNetworkUpdate` | `entityUpdate` | our script (`scriptUpdate` + `luaGarbageIncremental`) |
+|---|---|---|---|---|
+| interface only | 0.017 | 0 | 0.0035 | 0.010 |
+| interface and one pole | 0.083 | 0.056 | 0.0059 | 0.010 |
+| interface and 3 poles | 0.100 | 0.067 | 0.0071 | 0.013 |
+| interface, 3 poles, electric inserter | 0.141 | 0.103 | 0.0155 (inserter 0.009) | 0.010 |
+| interface, 2 poles, electric drill | 0.152 | 0.107 | 0.0205 (drill 0.0135) | 0.011 |
+| burner inserter between chests, no network | 0.030 | 0 | 0.0193 (inserter 0.0145) | 0.008 |
+
+So the cost is the game's electric network update, 0.22 microseconds per network per tick with nothing in it, and 0.14 more per working consumer (the inserter row against the
+3-pole row).  Our Lua per tick is 0.010 to 0.013 ms in every layout, with and without a network (the rig `on_tick` returns at once when there are no feeders or drains),
+and the arenas' reply size is not in the run phase.  The 256 networks cost 0.056 ms per tick, which is 5 times the tick of an empty arena set.
+
+**Threads (`update-runner-threads-count`, ticks/s at 1 x 256, mean of 3, min..max).**  The repository's setting of 1 is right for 256 arenas with 256 networks too:
+
+| Layout | 1 thread (ours) | 2 | 4 | 8 | game default (one per core, 16) |
+|---|---|---|---|---|---|
+| nothing, gap 9 | 64 000 | 14 300 | 12 300 | 6 900 | 5 750 |
+| burner inserter between chests | 31 300 | 12 200 | 8 500 | 6 100 | 4 800 |
+| interface and 3 poles | 8 500 | 5 200 | 4 400 | 3 500 | 3 050 |
+| interface, 2 poles, electric drill | 5 800 | 3 800 | 3 300 | 2 570 | 2 450 |
+
+More threads are slower on every layout, electric or not, so the default of `single_thread_update` stays.  This was measured on the arena path only.  The old `MicroVecEnv` uses the
+same setting and the same kind of tiny map, and DESIGN.md 7.4 has its own measurement (8 000 to 10 000 against 170 000 ticks/s on a fresh map); the macro backend was not
+re-measured here and is not changed.
+
+**Our Lua at reset.**  A powered level also pays at each reset: 0.9 ms per arena for the lattice of 9 against 0.1 for the interface alone (`helpers.create_profiler` around the
+phases of `reset_arena`, in the log, per arena in ms; 1024 resets each).  For the lattice of 9: `a_sense` 0.50 (of which the powered plane 0.44 and the dynamic planes 0.06),
+`create_entity` 0.10, `a_register` 0.09, the mask refresh of the layout 0.06, clearing the previous episode 0.06, the ore 0.05.  The powered plane formatted a 14-character record
+for every covered tile of every pole with `string.format`.  It now writes each record as a prefix per arena and a cached suffix per tile (`TILE_SUFFIX` in `planes.lua`; the
+records are the same strings in the same order, `test_the_powered_plane_of_a_pole_lattice_is_the_union_of_the_supply_areas` and the existing powered-plane tests check the content):
+the plane costs 0.25 ms instead of 0.44 for the lattice, 0.04 instead of 0.07 for one pole.
+
+| Layout, 256 arenas per server | servers | before: episodes/s (min..max) | after | reset ms per batch before / after |
+|---|---|---|---|---|
+| interface and lattice of 9 | 1 | 317 (312..322) | 386 (307..465) | 239 / 212 |
+| interface and lattice of 9 | 4 | 1089 (1086..1095) | 1228 (1207..1269) | 285 / 217 |
+| interface, 3 poles, electric inserter | 1 | 301 (287..315) | 332 (321..348) | 154 / 131 |
+| interface, 3 poles, electric inserter | 4 | 1117 (1115..1119) | 1168 (1136..1199) | 173 / 163 |
+| interface, 2 poles, electric drill | 1 | 366 (306..447) | 352 (333..370) | 119 / 112 |
+| interface, 2 poles, electric drill | 4 | 1091 (1028..1128) | 1198 (1163..1234) | 186 / 137 |
+
+(3 repetitions, old and new planes file swapped between server starts, the same machine state.)  The gain is 5 to 20 % on the powered layouts and inside the noise for the
+drill at 1 x 256, so it is a small improvement and not the remedy: the run phase (380 to 630 ms per batch of 256 episodes) is 70 to 85 % of the time of a powered level.
+
+**What cannot be fixed on our side, and what the levels can do.**  No server or mod setting changes the per-network cost (interface settings, source type, pole count and thread
+count were all measured above), and joining arenas into shared networks would end the isolation, so the cost stays.  The recommendation for the builder of the levels: use
+**one network per arena**, not two (every extra rig with its own pole group adds 0.22 microseconds per tick per arena, about 20 % of a powered level at 256 arenas), join all poles of an arena to the one source,
+and keep consumers few; a lattice of poles costs nothing per pole at run time but about 0.05 ms per pole per arena at reset, so use the fewest poles that reach the machines.  A
+level that does not teach electricity should use burner machines (3 to 5 times the speed).  Wave 2 can decide whether one shared network over groups of arenas is acceptable
+for a level whose total demand is far below the sources' (it is the only measured way to get the speed back: 5 times); it would need its own isolation test, since a pole in one arena would
+then share satisfaction with the others.
 
 ### 13.5 Speed-ups (each measured)
 
