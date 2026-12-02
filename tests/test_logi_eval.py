@@ -664,6 +664,48 @@ def test_a_hand_craft_counts_the_intermediates_the_planner_crafts_for_it():
             assert p.get(item, 0.0) - i.get(item, 0.0) == pytest.approx(float(net[k]), abs=1e-4), (recipe, item)
 
 
+def test_free_supply_uses_the_stock_the_craft_was_queued_on():
+    """The trace carries the stock before every decision: intermediates that came out of it are not supply (review of fe9aee1, fix 1)."""
+    drill = {"action": "craft(electric-mining-drill)", "valid": True}
+    before = {"iron-gear-wheel": 5.0, "electronic-circuit": 3.0, "iron-plate": 10.0}
+    a0 = {"stock": dict(before)}
+    a1 = {"stock": {"electric-mining-drill": 1.0}}  # the drill took all of it; nothing was crafted
+    f = flow.free_supply(SPEC, [drill], a0, a1, 600.0, [before])
+    assert f["iron-gear-wheel"] == 0.0 and f["electronic-circuit"] == 0.0 and f["copper-cable"] == 0.0 and f["iron-plate"] == 0.0
+    assert f["electric-mining-drill"] == 0.0  # the drill is in the stock, which rose by one, and the craft made it: the two cancel
+    # the stock-free count crafts the intermediates and so sees a surplus cable that no craft made
+    assert flow.free_supply(SPEC, [drill], a0, a1, 600.0)["copper-cable"] > 0.0
+    # half in stock: gears in stock, circuits crafted from plates and copper (the surplus cable is the only thing left over)
+    half = {"iron-gear-wheel": 5.0, "iron-plate": 13.0, "copper-plate": 5.0}
+    net = flow.hand_net(SPEC, [drill], [half])
+    assert net["iron-gear-wheel"] == -5.0 and net["iron-plate"] == -13.0 and net["copper-plate"] == -5.0
+    assert net["copper-cable"] == 1.0 and net["electric-mining-drill"] == 1.0 and net.get("electronic-circuit", 0.0) == 0.0
+    # exact against the planner for every recipe on a partly stocked inventory
+    for recipe in SPEC.hand[:40]:
+        stock = {it: (3.0 if k % 3 == 0 else 0.0) + 50.0 * (SPEC.item_hand[k] < 0) for k, it in enumerate(SPEC.items)}
+        got = flow.hand_net(SPEC, [{"action": f"craft({recipe})", "valid": True}], [stock])
+        codec = MacroCodec(SPEC)
+        st = torch.tensor([[float(stock[it]) for it in SPEC.items]], dtype=torch.float32)
+        _, consume, gain, _ = codec.craft_execute(st, torch.ones(1, SPEC.n_techs, dtype=torch.bool), torch.tensor([SPEC.hand.index(recipe)]))
+        for k, it in enumerate(SPEC.items):
+            assert got.get(it, 0.0) == pytest.approx(float(gain[0, k] - consume[0, k]), abs=1e-4), (recipe, it)
+
+
+def test_dry_mode_flags_a_trace_without_run_settings_or_with_a_bad_exit(game, tmp_path, capsys):
+    plain = tmp_path / "a.jsonl"
+    game.save(plain)
+    assert "no a.logi.json" in " ".join(le.load_game(plain)["warnings"])
+    bad = tmp_path / "b.jsonl"
+    game.save(bad)
+    (tmp_path / "b.logi.json").write_text(json.dumps({"exit": "wall limit", "enemies": False}))
+    assert any("wall limit" in w for w in le.load_game(bad)["warnings"])
+    good = tmp_path / "c.jsonl"
+    game.save(good)
+    (tmp_path / "c.logi.json").write_text(json.dumps({"exit": 0, "enemies": False}))
+    assert not any("logi.json" in w for w in le.load_game(good)["warnings"])
+    assert "WARNING [a.jsonl]: no a.logi.json" in le.format_results([le.load_game(plain)])
+
+
 def test_free_supply_does_not_count_intermediates_a_hand_craft_made_and_used():
     drill = {"action": "craft(electric-mining-drill)", "valid": True}
     a0 = {"stock": {"iron-plate": 100.0}}

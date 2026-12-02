@@ -109,7 +109,12 @@ def main() -> int:
             print("  ground truth: " + "; ".join(rows) + ("   MORE MINED THAN REMOVED" if bad_ground else ""))
         scope_problems: list[str] = []
         counters_path = sidecar_path(path, ".counters.jsonl")
-        state = counters_state(counters_path)
+        try:
+            state = counters_state(counters_path)
+        except UnicodeDecodeError as e:  # bytes that are not UTF-8: unreadable, like a malformed line (not a crash)
+            print(f"  daemon scopes: REFUSED: {counters_path.name} is not UTF-8 text ({e})")
+            worst = bump(worst, 2)
+            continue
         if state == "present":
             try:
                 counters = load_counters(counters_path, spec.gd.items)

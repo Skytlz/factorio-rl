@@ -161,7 +161,7 @@ def _craft_totals(spec: MacroSpec, recipe: str) -> tuple[dict[str, float], dict[
     rec = spec.gd.recipes[recipe]
     prod, ing = dict(rec.products), {}
     if recipe in spec.hand:
-        codec = spec.__dict__.get("_flow_codec") or spec.__dict__.setdefault("_flow_codec", MacroCodec(spec))
+        codec = _codec_of(spec)
         n, h = spec.n_items, spec.hand.index(recipe)
         stock = torch.zeros(n + 1, n)  # row 0: empty inventory; row 1 + b: plenty of item b only
         stock[1 + torch.arange(n), torch.arange(n)] = 1e9
@@ -207,6 +207,49 @@ def hand_flows(spec: MacroSpec, steps: list[dict]) -> tuple[dict[str, float], di
     return prod, ing
 
 
+def _codec_of(spec: MacroSpec) -> MacroCodec:
+    return spec.__dict__.get("_flow_codec") or spec.__dict__.setdefault("_flow_codec", MacroCodec(spec))
+
+
+def hand_net(spec: MacroSpec, steps: list[dict], stocks_before: list[dict]) -> dict[str, float]:
+    """EXACT net change of the stock that the valid hand crafts in ``steps`` and their MINE yields made: per craft the planner's own
+    answer on the stock the character held when it queued the craft (``MacroCodec.hand_plan``: the inventory is used first, only what
+    is missing is crafted), ``products + surplus intermediates - what left the stock``.  ``stocks_before[k]`` is the stock before
+    ``steps[k]``: the ``after["stock"]`` of the step before it (``Trace.start`` for the first), so the figure is exact up to the timing
+    of the snapshots (machines and the daemon add to the stock between two decisions, which the planner then does not see).  An
+    intermediate that came out of the stock nets to zero; one that was crafted and used nets to zero as well, and only its surplus
+    (the 4th copper cable of two crafts) is left."""
+    net: dict[str, float] = {}
+    recipes = spec.gd.recipes
+    crafts: list[tuple[str, dict]] = []
+    for st, before in zip(steps, stocks_before):
+        act, valid = st["action"], st.get("valid", True)
+        if valid and act.startswith("craft(") and act[6:-1] in recipes:
+            crafts.append((act[6:-1], before))
+        elif valid and act.startswith("mine(") and act[5:-1] in MINE_TARGETS:
+            it = act[5:-1]
+            net[it] = net.get(it, 0.0) + float(spec.mine_yield[MINE_TARGETS.index(it)])
+    planned = [(r, b) for r, b in crafts if r in spec.hand]
+    for r, _ in crafts:
+        if r not in spec.hand:  # not a hand recipe of the spec: the recipe alone
+            rec = recipes[r]
+            for it, amt in rec.products.items():
+                net[it] = net.get(it, 0.0) + amt
+            for it, amt in rec.ingredients.items():
+                net[it] = net.get(it, 0.0) - amt
+    if planned:
+        codec = _codec_of(spec)
+        stock = torch.tensor([[float(b.get(it, 0.0)) for it in spec.items] for _, b in planned])
+        h = torch.tensor([spec.hand.index(r) for r, _ in planned])
+        ok = torch.ones(len(planned), spec.n_hand, dtype=torch.bool)
+        _, consume, extra, _ = codec.hand_plan(stock, codec.hand_in[h].unsqueeze(1), ok)
+        tot = (codec.hand_out[h] + extra[:, 0] - consume[:, 0]).sum(0).numpy()
+        for i, it in enumerate(spec.items):
+            if abs(tot[i]) > 1e-6:
+                net[it] = net.get(it, 0.0) + round(float(tot[i]), 4)
+    return net
+
+
 def hand_and_mined(spec: MacroSpec, steps: list[dict]) -> dict[str, float]:
     """Items the character made or mined in ``steps`` (decisions of a trace: ``{"action": ..., "valid": ...}``): the products of its
     valid hand crafts, intermediates included (:func:`hand_flows`), and the yield of its MINE actions, gross (no machine made them,
@@ -214,14 +257,24 @@ def hand_and_mined(spec: MacroSpec, steps: list[dict]) -> dict[str, float]:
     return hand_flows(spec, steps)[0]
 
 
-def free_supply(spec: MacroSpec, steps: list[dict], a0: dict, a1: dict, window_s: float) -> dict[str, float]:
+def free_supply(spec: MacroSpec, steps: list[dict], a0: dict, a1: dict, window_s: float,
+                stocks_before: list[dict] | None = None) -> dict[str, float]:
     """Items per game second the machines did not make but could use, over one window (snapshots ``a0`` at its start and ``a1`` at
     its end, the decisions ``steps`` taken inside it): per item what left the stock (signed), plus the products of the window's hand
     crafts NET of their ingredients (the plates a hand craft takes out of the stock are in the drawdown but are not supply for the
     machines, so they are subtracted), plus the yield of its MINE actions; negative totals count as zero.  The one implementation
-    behind LOGI-EVAL's ``factory_eta`` and the audit's coverage check (``factorio_rl.trace.audit_coverage``)."""
-    prod, ing = hand_flows(spec, steps)
+    behind LOGI-EVAL's ``factory_eta``.
+
+    With ``stocks_before`` (the stock before each of ``steps``: the trace carries it in every snapshot) the hand crafts are the planner's
+    exact net on the stock the character really held (:func:`hand_net`): an intermediate taken from the stock is not supply, and
+    neither is one that was crafted and used.  Without it the crafts are counted stock-free (:func:`hand_flows`, an upper bound on the
+    intermediates)."""
     sig = {it: a0["stock"].get(it, 0.0) - a1["stock"].get(it, 0.0) for it in spec.items}
+    if stocks_before is not None:
+        for it, v in hand_net(spec, steps, stocks_before).items():
+            sig[it] = sig.get(it, 0.0) + v
+        return {it: max(0.0, v) / window_s for it, v in sig.items()}
+    prod, ing = hand_flows(spec, steps)
     for it, v in prod.items():
         sig[it] = sig.get(it, 0.0) + v
     for it, v in ing.items():

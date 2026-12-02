@@ -45,9 +45,10 @@ the staleness limit), and **the process tree of `play.py` is killed before the l
 of play.py's session is **not enough**: `FactorioInstance.start` starts the server with `start_new_session=True`, so the server is in
 a session of its own and survives it (found in review, 2026-12-02), and a SIGKILL of play.py skips its own cleanup.  So POSIX
 `kill_tree` (1) lists the descendants of play.py through the parent links with `ps` while play.py is alive, whatever their session,
-(2) sends SIGTERM to play.py's session and waits `KILL_GRACE_S` (10 s) so that play.py can close its instance if it handles the
-signal, then (3) SIGKILLs what is left: play.py's session and the process group of every listed descendant that still has the group it
-had when listed (a vanished or reused pid is skipped).  No change to `instance.py` is needed.  **The POSIX path was written on Windows and
+(2) sends SIGTERM to play.py's session and waits `KILL_GRACE_S` (10 s), then (3) SIGKILLs what is left: play.py's session and the process group of every listed descendant that still has the group it
+had when listed (a vanished or reused pid is skipped).  **`play.py` has no SIGTERM handler today**, so it dies at once without closing
+its instance, the grace period is unused and the server is always SIGKILLed; the grace only helps if `play.py` later handles the signal and
+closes its instance.  No change to `instance.py` is needed.  **The POSIX path was written on Windows and
 has not been run**; `tests/test_logi_eval.py` starts the test's grandchild in its own session on POSIX, as the server is, and
 checks that it dies, but that test only runs on a POSIX machine (the process-table walk is tested from a canned `ps` listing on every
 platform).  The Windows kill cannot hit a process we did not start: `/T` follows parent links from our own live child only
@@ -56,6 +57,9 @@ been reused (the earlier objection to `taskkill /T` in the launcher was about a 
 image name, so another agent's `factorio.exe` is never touched; `tests/test_logi_eval.py` checks this with a real process tree and an
 unrelated process that must keep running.  The method is recorded as `tree_kill` in `X.logi.json`.  A holder that cannot refresh the lock (a shell running the game suite, say) must keep each locked command
 under 45 minutes.
+
+`--dry` flags (a `WARNING` line under the table) a trace that has no `X.logi.json` (how the game was run is not recorded) or whose
+`X.logi.json` records a `play.py` exit other than 0 (the trace may not be of a finished game).
 
 Run mode starts `scripts/play.py --backend real` for each cell, writes `X.logi.json` (settings: commit, command, enemies, caps,
 wall time) and `X.audit.txt` (the output of `audit_trace.py`) next to each trace `X.jsonl`, then prints the table and writes
@@ -69,7 +73,7 @@ missing (above), which the table lists.  Exit status of `audit_trace.py` (the wo
 produced, a daemon move in a real scope, a missing minimum class, counters that do not cover the game); 2 not auditable (unknown
 fingerprint, unreadable counters); **3 UNAUDITED**: a logistics-variant trace without counters, or a trace of ANY variant whose counters file is empty
 (no line but blanks), which is not a pass.  `logi_eval.py` gives an empty file the same verdict (`unaudited` in the table's header, not a
-refusal; one shared reader, `factorio_rl.trace.counters_state`); a file with unreadable lines is refused (2) by both.
+refusal; one shared reader, `factorio_rl.trace.counters_state`); a file with unreadable lines, or bytes that are not UTF-8, is refused (2) by both.
 
 **The fixed set** (`DESIGN.md` 7.2): map seeds 100 - 800; at most 20 game hours (owner decision), every result also read at the
 14 h mark; at most 9 000 decisions (`DESIGN.md` 7.2) or 20 000 (`DESIGN.md` 9), both options, and each row prints its caps and
@@ -155,17 +159,22 @@ are flagged, never capped.
    enumeration in `tests/test_logi_eval.py` (40 random cases).  scipy was used only in a scratch directory; the code does not depend on it.
 3. *Free supply.*  What the machines did not make is added to the supply so hand-made packs, hand-crafted intermediates and mined ore
    do not read as production above the machine model.  Hand crafts count net of their ingredients (the ingredients are already in the
-   stock drawdown; adding the products alone double counted them and lowered eta).  **A craft counts the intermediates too**
-   (`flow.hand_flows`): the game's production statistics count the gears, circuits and cables the executor crafts for a hand-built drill
-   (`docs/MACRO_SPEC.md` section 7), so one `craft(electric-mining-drill)` is the drill plus 5 gears, 3 circuits and 10 cables in the products and
-   the same gears and circuits (and 9 cables, 23 iron plates, 5 copper plates) in the ingredients; the intermediates cancel in the net and only the
-   plates they cost leave the free supply.  The amounts come from `MacroCodec.hand_plan`, the one hand-crafting planner (called, not copied).
-   **The trace does not carry the stock at the moment of each craft**, and the planner uses the inventory first, so the exact intermediates
-   cannot be known; they are counted as if the inventory held none, an **upper bound** on what was crafted.  That is the sound side for
-   the audit (section 5.3: the lower bound `(S - H) * 0.5 - 100` only gets weaker, so an honest trace cannot fail on it; the upper bound
-   `path.produced <= 1.1 S + 100` does not use `H`).  Where the executor had the intermediates in stock the figures read slightly
-   conservative: `free_supply` subtracts plates that were not spent (the ideal is a little lower, `factory_eta` a little higher), and
-   the `hand` share of the item movement is a little high (the `unattributed` share, an upper bound on real movement, a little lower).  The cost: a factory starved by its own stock
+   stock drawdown; adding the products alone double counted them and lowered eta).  **The intermediates a craft makes are counted, and
+   they come from the stock first.**  The game's production statistics count the gears, circuits and cables the executor crafts for a
+   hand-built drill (`docs/MACRO_SPEC.md` section 7), and the executor crafts only what the inventory lacks.  Two figures follow from the one
+   hand-crafting planner (`MacroCodec.hand_plan`, called and not copied):
+   * **Net flows (`flow.hand_net`, used by `free_supply`): exact up to snapshot timing.**  Every snapshot of the trace carries the stock, so
+     each craft is planned on the stock before its decision (the `after` stock of the step before it, `start` for the first) and its net is
+     products + surplus intermediates - what left the stock.  Intermediates taken from the stock, and intermediates crafted and used, net
+     to zero; only the plates they cost and the surplus (the 4th cable of two crafts) remain.  A drill built from 5 gears, 3 circuits and
+     10 plates in stock leaves no free gears, circuits or cables (`tests/test_logi_eval.py`).  The timing: machines and the daemon add to the
+     stock between two decisions, which the planner does not see.
+   * **Gross `H` (`flow.hand_flows`, used by the audit's lower bound and the `hand` share): an upper bound.**  The audit needs what
+     was made, not what changed in the stock, and its sound side is the large one, so every intermediate is counted as if the inventory held
+     none (one `craft(electric-mining-drill)` = the drill plus 5 gears, 3 circuits and 10 cables made, and 5 gears, 3 circuits, 9 cables, 23
+     iron plates and 5 copper plates consumed).  The lower bound `(S - H) * 0.5 - 100` only gets weaker, so an honest trace cannot
+     fail on it; the upper bound `path.produced <= 1.1 S + 100` does not use `H`.  The `hand` share of the item movement is, for the same
+     reason, a little high where stock supplied intermediates (the `unattributed` share, an upper bound on real movement, a little low).  The cost: a factory starved by its own stock
    draw-down looks well.  The reviewer's check (free supply removed: 1.03 and 1.12; free supply raises the ideal by a median of 1 to 9 %)
    says the measure is not circular.
 3b. *The lab bonus* is the sum of the `laboratory-speed` modifiers of the finished technologies (`spec.tech_lab_speed`), added as
@@ -423,6 +432,10 @@ skipped; ideal 0, dropped).
 | seed 200, enemies on | 0.871 (28; 2; 2; 1) | 0.937 | 0.576 (9) | not reached | 0.533 |
 | seed 100, enemies off | 0.936 (37; 0; 5; 0) | 0.867 | 0.780 (19) | 0.799 | 0.701 |
 | seed 200, enemies off | 0.927 (63; 0; 16; 0) | 0.915 | 0.895 (5) | 0.820 | 0.571 |
+
+*Re-run, 2026-12-02* (`--dry` on the four traces, after `free_supply` was changed to plan each hand craft on the stock the trace carries and the
+intermediates of hand crafts were counted): every figure of the table above is reproduced to the digits printed (windows, lab-bound,
+skipped and dropped counts included).  The stock-free count of the first version of that change had moved some by up to 0.001.
 
 Before the bonus the research figures were 1.047 / 0.957 / 0.988 / 0.959 (10 min) and 1.062 / 1.017 / 0.888 / 0.928 (1 h), in the same
 order, with the labs binding in 5 to 11 windows per game.  With the bonus the labs bind in 0 to 2 windows per game, the few windows

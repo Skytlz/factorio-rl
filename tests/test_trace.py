@@ -547,6 +547,13 @@ def test_an_empty_counters_file_is_unaudited_in_the_default_variant_too(tmp_path
     assert _audit_main(path) == 0  # no file at all: nothing to audit in the default variant
 
 
+def test_a_counters_file_that_is_not_text_is_refused_not_a_crash(tmp_path, capsys):
+    tr, path = _short_trace(tmp_path, MacroSpec(), hours=0.3)
+    sidecar_path(path, ".counters.jsonl").write_bytes(b"\xff\xfe\x00{not utf-8")
+    assert _audit_main(path) == 2
+    assert "REFUSED" in capsys.readouterr().out
+
+
 def test_hand_built_machines_put_their_intermediates_in_the_statistics_and_an_honest_trace_still_passes():
     """Hundreds of gears and circuits that hand-built drills put into the game's statistics are not the cells' production: the lower bound
     must take them out (review item 4).  The numbers are counted by hand: one drill = 5 gears, 3 circuits, 10 cables."""

@@ -236,7 +236,8 @@ def factory_eta(spec: MacroSpec, tr: Trace, full: list[dict], T: np.ndarray, win
         bonus /= wt  # the labs' research-speed bonus, time-weighted over the window (additive, as FactorySim)
         i0, i1 = _at(T, lo), _at(T, hi)
         a0, a1 = (full[i0] if i0 >= 0 else tr.start), full[i1]
-        free = free_supply(spec, [tr.steps[i] for i in inside], a0, a1, window_s)
+        before = [(tr.steps[i - 1]["after"] if i > 0 else tr.start).get("stock", {}) for i in inside]  # the stock each craft was queued on
+        free = free_supply(spec, [tr.steps[i] for i in inside], a0, a1, window_s, before)
         researching = last_research_t is None or hi <= last_research_t + window_s
         if sum(tw.values()) >= 0.5 * window_s and researching:
             tot = sum(tw.values())
@@ -564,12 +565,17 @@ def load_game(path: Path) -> dict:
     """A trace and every sidecar that is next to it, evaluated."""
     tr = Trace.load(path)
     spec = spec_for_fingerprint(tr.spec_fingerprint)
-    settings = json.loads(sidecar_path(path, ".logi.json").read_text()) if sidecar_path(path, ".logi.json").exists() else {}
+    lpath = sidecar_path(path, ".logi.json")
+    settings = json.loads(lpath.read_text()) if lpath.exists() else {}
     cpath, jpath, kpath = (sidecar_path(path, s) for s in (".counters.jsonl", ".jobs.jsonl", ".counts.json"))
     state = counters_state(cpath)  # an EMPTY file is not unreadable: it is unaudited, as in audit_trace.py (load_counters would raise)
     res = evaluate_trace(tr, spec, settings=settings, counters=load_counters(cpath, spec.gd.items) if state == "present" else None, counters_file=state,
                          jobs=load_jobs(jpath, spec.items, spec.kind_index) if jpath.exists() else None, counts=json.loads(kpath.read_text()) if kpath.exists() else None)
     res["trace"] = str(path)
+    if not lpath.exists():
+        res["warnings"].append(f"no {lpath.name}: how the game was run (enemies, caps, exit status) is not recorded, so a game that did not finish cannot be told from one that did")
+    elif settings.get("exit", 0) != 0:
+        res["warnings"].append(f"{lpath.name} records exit {settings['exit']!r} for play.py: this trace may not be of a finished game (run mode scores only exit 0)")
     return res
 
 
@@ -783,7 +789,9 @@ def _kill_posix(proc: subprocess.Popen, grace_s: float) -> str:
     """The POSIX half of :func:`kill_tree`.  NOT EXERCISED ON WINDOWS (the test of it runs on POSIX only).
 
     1. Snapshot the descendants of play.py while it is alive (afterwards they are re-parented to init and cannot be found).
-    2. SIGTERM to play.py's session: play.py may close its instance (and so the server) before it goes; wait ``grace_s``.
+    2. SIGTERM to play.py's session, then wait ``grace_s``.  play.py has NO SIGTERM handler today, so it dies at once, closes nothing, and
+       the grace period is unused: the server is always SIGKILLed in step 3.  The grace only helps if play.py later handles the
+       signal and closes its instance.
     3. SIGKILL what is left: play.py's session, and every snapshot process (its whole process group when that is not ours, else the
        process alone) that is still in the group it had at the snapshot, which also covers the server's own session.  A pid that
        has gone, or whose group changed (a reused pid), is skipped."""
@@ -831,7 +839,8 @@ def kill_tree(proc: subprocess.Popen, grace_s: float = KILL_GRACE_S) -> str:
     POSIX (:func:`_kill_posix`, not run on Windows): ``play.py`` is started in a session of its own, but the Factorio server it
     starts is in ANOTHER session (``start_new_session=True`` in ``FactorioInstance.start``), so a killpg of play.py's session leaves
     the server running.  So the descendants are listed through the parent links first, ``play.py`` gets SIGTERM and ``grace_s`` seconds
-    to close its instance, and what is still alive is then killed, each descendant's own process group included."""
+    (unused today: play.py has no SIGTERM handler, so the server is SIGKILLed), and what is still alive is then killed, each
+    descendant's own process group included."""
     if proc.poll() is not None:
         return "already exited"
     if os.name == "nt":
