@@ -134,6 +134,11 @@ class GameData:
         self.containers: dict[str, int] = {}
         self.tree_mining_time: float = 0.5
         self.tree_wood: float = 4.0
+        # logistics prototypes read by the router (factorio_rl/solvers); additive, nothing above reads them
+        self.undergrounds: dict[str, dict] = {}   # name -> {"kind": "belt" | "pipe", "reach": int}
+        self.clearables: dict[str, dict] = {}     # name -> {"kind": "tree" | "rock", "mining_time": s, "yields": {item: n}}
+        self.cliff: dict | None = None            # {"explosive": item, "radius": tiles, "range": tiles, "cooldown_ticks": ticks}
+        self.footprints: dict[str, tuple[int, int]] = {}  # belts, pipes, undergrounds, poles: (w, h) tiles
         self._parse(raw)
 
     # ------------------------------------------------------------------ loading
@@ -301,6 +306,7 @@ class GameData:
         for name, p in raw.get("container", {}).items():
             if "inventory_size" in p:
                 self.containers[name] = int(p["inventory_size"])
+        self._parse_logistics(raw)
         self.threat = self._parse_threat(raw)
         trees = [p for p in raw.get("tree", {}).values() if (p.get("minable") or {}).get("result") == "wood" or any(
             r.get("name") == "wood" for r in (p.get("minable") or {}).get("results", []))]
@@ -312,6 +318,44 @@ class GameData:
                 m = p["minable"]
                 counts.append(float(m.get("count", 1)) if "result" in m else sum(_amount(r) for r in m["results"] if r["name"] == "wood"))
             self.tree_wood = sorted(counts)[len(counts) // 2]
+
+    def _parse_logistics(self, raw: dict) -> None:
+        """Underground reach, clearable obstacles (trees, rocks), the cliff and its explosive, footprints of the movers."""
+        for name, p in raw.get("underground-belt", {}).items():
+            if "max_distance" in p:
+                self.undergrounds[name] = {"kind": "belt", "reach": int(p["max_distance"])}
+        for name, p in raw.get("pipe-to-ground", {}).items():
+            reach = 0
+            for c in (p.get("fluid_box") or {}).get("pipe_connections", []):
+                if c.get("connection_type") == "underground":
+                    reach = max(reach, int(c.get("max_underground_distance", 0)))
+            self.undergrounds[name] = {"kind": "pipe", "reach": reach}
+        for typ in ("transport-belt", "underground-belt", "pipe", "pipe-to-ground", "electric-pole"):
+            for name, p in raw.get(typ, {}).items():
+                if "collision_box" in p:
+                    self.footprints[name] = _tile_size(p["collision_box"][:2])
+
+        def yields(m: dict) -> dict:
+            if "results" in m:
+                return {e["name"]: _amount(e) for e in m["results"]}
+            if "result" in m:
+                return {m["result"]: float(m.get("count", 1))}
+            return {}
+        for name, p in raw.get("tree", {}).items():
+            m = p.get("minable")
+            if m:
+                self.clearables[name] = {"kind": "tree", "mining_time": float(m.get("mining_time", 1.0)), "yields": yields(m)}
+        for name, p in raw.get("simple-entity", {}).items():
+            m = p.get("minable")
+            if m and p.get("count_as_rock_for_filtered_deconstruction"):
+                self.clearables[name] = {"kind": "rock", "mining_time": float(m.get("mining_time", 1.0)), "yields": yields(m)}
+        cl = (raw.get("cliff") or {}).get("cliff")
+        if cl and cl.get("cliff_explosive"):
+            ex = cl["cliff_explosive"]
+            act = ((raw.get("capsule") or {}).get(ex) or {}).get("capsule_action") or {}
+            atk = act.get("attack_parameters") or {}
+            self.cliff = {"explosive": ex, "radius": float(act.get("radius", 0.0)), "range": float(atk.get("range", 0.0)),
+                          "cooldown_ticks": float(atk.get("cooldown", 0.0))}
 
     @staticmethod
     def _parse_threat(raw: dict) -> dict:

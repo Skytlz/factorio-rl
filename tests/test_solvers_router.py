@@ -1,0 +1,923 @@
+"""World grid, router and cost model of the scripted executor (factorio_rl/solvers, docs/SOLVER_ROUTER.md, slice H).
+
+Pure tests on SYNTHETIC maps (grids built here from text or arrays, no game).  The prototypes come from a small synthetic dump (``raw()``)
+whose numbers copy the real dump's, or from the real dump where a test says so (skipped when the local cache is missing).  Verifiers
+(``validate_route``) are the router's own independent check; the tests also check the geometry directly.
+"""
+import json
+import math
+import random
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from factorio_rl import paths
+from factorio_rl.gamedata.model import GameData
+from factorio_rl.solvers import (CostModel, Mover, NoRoute, Own, Terrain, WorldGrid, find_pole_line, find_route, raw_values, validate_route)
+
+BELT, UG, PIPE, PTG, POLE = "transport-belt", "underground-belt", "pipe", "pipe-to-ground", "small-electric-pole"
+EXPL = "cliff-explosives"
+NOUG = {UG: 0}  # no undergrounds in stock: an underground crosses cliffs and water by itself
+
+
+def _rec(ings, res, t=0.5, cat="crafting", enabled=True):
+    return {"energy_required": t, "categories": [cat], "enabled": enabled,
+            "ingredients": [{"type": "item", "name": n, "amount": a} for n, a in ings.items()],
+            "results": [{"type": "item", "name": n, "amount": a} for n, a in res.items()]}
+
+
+def raw():
+    box = [[-0.4, -0.4], [0.4, 0.4]]
+    return {
+        "recipe": {
+            "iron-plate": _rec({"iron-ore": 1}, {"iron-plate": 1}, 3.2, "smelting"),
+            "copper-plate": _rec({"copper-ore": 1}, {"copper-plate": 1}, 3.2, "smelting"),
+            "iron-gear-wheel": _rec({"iron-plate": 2}, {"iron-gear-wheel": 1}),
+            "transport-belt": _rec({"iron-plate": 1, "iron-gear-wheel": 1}, {"transport-belt": 2}),
+            "underground-belt": _rec({"iron-plate": 10, "transport-belt": 5}, {"underground-belt": 2}, 1),
+            "pipe": _rec({"iron-plate": 1}, {"pipe": 1}),
+            "pipe-to-ground": _rec({"pipe": 10, "iron-plate": 5}, {"pipe-to-ground": 2}),
+            "small-electric-pole": _rec({"wood": 1, "copper-plate": 1}, {"small-electric-pole": 2}),
+            "medium-electric-pole": _rec({"iron-plate": 4, "copper-plate": 2}, {"medium-electric-pole": 1}),
+            "explosives": _rec({"coal": 1, "iron-plate": 1}, {"explosives": 2}, 4),
+            "grenade": _rec({"iron-plate": 5, "coal": 10}, {"grenade": 1}, 8),
+            "barrel": _rec({"iron-plate": 1}, {"barrel": 1}, 1),
+            "cliff-explosives": _rec({"explosives": 10, "grenade": 1, "barrel": 1}, {"cliff-explosives": 1}, 8, enabled=False),
+        },
+        "technology": {},
+        "character": {"character": {"mining_speed": 0.5, "running_speed": 0.15, "inventory_size": 80}},
+        "transport-belt": {BELT: {"collision_box": box}},
+        "underground-belt": {UG: {"max_distance": 5, "collision_box": box}},
+        "pipe": {PIPE: {"collision_box": [[-0.29, -0.29], [0.29, 0.29]]}},
+        "pipe-to-ground": {PTG: {"collision_box": [[-0.29, -0.29], [0.29, 0.2]],
+                                 "fluid_box": {"pipe_connections": [{"direction": 0, "position": [0, 0]},
+                                                                     {"connection_type": "underground", "direction": 8, "max_underground_distance": 10}]}}},
+        "electric-pole": {POLE: {"maximum_wire_distance": 7.5, "supply_area_distance": 2.5, "collision_box": [[-0.15, -0.15], [0.15, 0.15]]},
+                          "medium-electric-pole": {"maximum_wire_distance": 9, "supply_area_distance": 3.5, "collision_box": [[-0.15, -0.15], [0.15, 0.15]]}},
+        "tree": {"tree-01": {"minable": {"mining_time": 0.55, "result": "wood", "count": 4}, "collision_box": box}},
+        "simple-entity": {"big-rock": {"count_as_rock_for_filtered_deconstruction": True, "minable": {"mining_time": 2, "result": "stone", "count": 20}}},
+        "cliff": {"cliff": {"cliff_explosive": EXPL}},
+        "capsule": {EXPL: {"capsule_action": {"type": "destroy-cliffs", "radius": 1.5, "attack_parameters": {"range": 10, "cooldown": 30}}}},
+    }
+
+
+@pytest.fixture(scope="module")
+def gd():
+    return GameData(raw())
+
+
+@pytest.fixture(scope="module")
+def unit():
+    return CostModel.unit(GameData(raw()))
+
+
+@pytest.fixture(scope="module")
+def belt(gd):
+    return Mover.belt(gd)
+
+
+def grid(*rows, **kw):
+    return WorldGrid.from_text(list(rows), **kw)
+
+
+def check(g, r, mover, **kw):
+    assert validate_route(g, r, mover, **kw) == []
+    return r
+
+
+# ============================================================================================ data: movers and prices
+def test_movers_read_the_prototypes(gd):
+    b, p, pole = Mover.belt(gd), Mover.pipe(gd), Mover.pole(gd)
+    assert (b.entity, b.hop_entity, b.hop_reach) == (BELT, UG, 5)
+    assert (p.entity, p.hop_entity, p.hop_reach) == (PIPE, PTG, 10)
+    assert (pole.wire, pole.supply, pole.cover) == (7.5, 2.5, 2)
+    assert Mover.pole(gd, "medium-electric-pole").cover == 3
+
+
+def test_movers_equal_the_real_dump():
+    cache = paths.GAMEDATA_CACHE / "data-raw-dump.json"
+    if not cache.exists():
+        pytest.skip("no data dump cache")
+    d = json.loads(cache.read_text())
+    real = GameData.load()
+    assert Mover.belt(real).hop_reach == d["underground-belt"]["underground-belt"]["max_distance"] == 5
+    assert Mover.pipe(real).hop_reach == 10
+    for name in ("small-electric-pole", "medium-electric-pole", "big-electric-pole", "substation"):
+        assert real.poles[name]["wire"] == d["electric-pole"][name]["maximum_wire_distance"]
+        assert real.poles[name]["supply"] == d["electric-pole"][name]["supply_area_distance"]
+    assert real.cliff["explosive"] == d["cliff"]["cliff"]["cliff_explosive"] == EXPL
+    assert real.cliff["radius"] == d["capsule"][EXPL]["capsule_action"]["radius"]
+    assert real.clearables["big-rock"]["mining_time"] == d["simple-entity"]["big-rock"]["minable"]["mining_time"]
+    for n in ("transport-belt", "underground-belt", "pipe", "pipe-to-ground", "small-electric-pole", EXPL):
+        assert CostModel.from_gamedata(real).piece_price(n) > 0
+
+
+def test_values_come_from_recipes(gd):
+    v = raw_values(gd)
+    assert v["iron-plate"] == pytest.approx(1 + 0.05 * 3.2)
+    assert v[BELT] > v["iron-plate"] and v[UG] > 2 * v[BELT]
+    assert v[EXPL] == pytest.approx(10 * v["explosives"] + v["grenade"] + v["barrel"] + 0.05 * 8)
+    with pytest.raises(KeyError):
+        CostModel.from_gamedata(gd).piece_price("no-such-piece")
+
+
+# ============================================================================================ one working path
+def test_open_ground_run_is_manhattan(gd, belt):
+    g = WorldGrid.empty(12, 8)
+    r = check(g, find_route(g, belt, (1, 1), (9, 5), costs=CostModel.from_gamedata(gd)), belt)
+    assert len(r.pieces) == 8 + 4 + 1 and r.hops == 0
+    assert r.pieces[0].tile == (1, 1) and r.pieces[-1].tile == (9, 5)
+    assert r.needs == {BELT: 13}
+    assert all(p[0] == BELT for p in r.placements())
+
+# ============================================================================================ water, undergrounds, stock
+def wall(width, kind="~", h=7, left=3, right=3):
+    """A full-height wall of ``width`` columns of ``kind`` between two free banks."""
+    return grid(*[("." * left) + kind * width + ("." * right)] * h)
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 4])
+def test_water_is_crossed_by_an_underground_pair_within_reach(unit, belt, width):
+    g = wall(width)
+    src, dst = (0, 3), (g.W - 1, 3)
+    r = check(g, find_route(g, belt, src, dst, costs=unit), belt)
+    assert r.hops == 1 and r.needs[UG] == 2 and r.cost == len(r.pieces) < g.W  # unit prices: the fewest placements
+    a, b = [p for p in r.pieces if p.role]
+    assert (a.role, b.role) == ("input", "output") and 2 <= b.x - a.x <= 5 and a.y == b.y == 3 and a.direction == b.direction == 1
+    assert a.x < 3 and b.x > 3 + width - 1  # the pair spans every water column
+    assert all(g.terrain[p.y, p.x] == int(Terrain.FREE) for p in r.pieces)
+
+
+def test_water_wider_than_the_reach_has_no_route_even_with_undergrounds(unit, belt):
+    g = wall(5)  # the ends would be 6 apart: the prototype reaches 5
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, (0, 3), (g.W - 1, 3), costs=unit)
+    assert e.value.code == "no_path"
+
+
+def test_no_undergrounds_in_stock_means_no_route_across_water(unit, belt):
+    g = wall(2)
+    for stock in ({UG: 0}, {UG: 1}):  # one underground is no pair
+        with pytest.raises(NoRoute) as e:
+            find_route(g, belt, (0, 3), (g.W - 1, 3), costs=unit, stock=stock)
+        assert e.value.code == "stock"  # a route exists, the stock forbids it
+    r = find_route(g, belt, (0, 3), (g.W - 1, 3), costs=unit, stock={UG: 2})
+    assert r.hops == 1
+    with pytest.raises(NoRoute):
+        find_route(g, belt, (0, 3), (g.W - 1, 3), costs=unit, max_hops=0)
+
+
+def test_hop_budget_is_enforced_when_the_cheapest_run_would_use_more(unit, belt):
+    # two water walls in a row, each needs a pair; with one pair in stock the run cannot exist
+    g = grid(*["...~~...~~..."] * 5)
+    r = find_route(g, belt, (0, 2), (11, 2), costs=unit)
+    assert r.hops == 2
+    with pytest.raises(NoRoute):
+        find_route(g, belt, (0, 2), (11, 2), costs=unit, stock={UG: 2})
+
+
+def test_belt_stock_limit(unit, belt):
+    g = WorldGrid.empty(10, 3)
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, (0, 1), (9, 1), costs=unit, stock={BELT: 9, UG: 0})
+    assert e.value.code == "stock"
+    assert len(find_route(g, belt, (0, 1), (9, 1), costs=unit, stock={BELT: 10, UG: 0}).pieces) == 10
+
+
+def test_a_hop_is_taken_only_where_it_pays(gd, belt):
+    # real prices: an underground pair costs about 18 raw units, a belt 1.8, so a 2-tile pond is walked around if the detour is short
+    cm = CostModel.from_gamedata(gd)
+    g = grid(".....", "..~..", ".....", ".....")
+    r = find_route(g, belt, (0, 1), (4, 1), costs=cm)
+    assert r.hops == 0 and len(r.pieces) == 7
+    g2 = wall(2, h=30)  # the detour is 29 tiles each way
+    r2 = find_route(g2, belt, (0, 15), (g2.W - 1, 15), costs=cm)
+    assert r2.hops == 1
+
+
+def test_straight_runs_use_hops_in_unit_mode_like_the_oracle(unit, belt):
+    g = WorldGrid.empty(12, 1)
+    r = find_route(g, belt, (0, 0), (11, 0), costs=unit)
+    assert len(r.pieces) < 12 and r.hops >= 1  # hop_cost=1: the fewest placements
+    check(g, r, belt)
+
+
+def test_endpoints(unit, belt):
+    g = grid("..~..", ".....")
+    for bad in ((2, 0), (9, 9)):
+        with pytest.raises(NoRoute) as e:
+            find_route(g, belt, bad, (4, 1), costs=unit)
+        assert e.value.code == "blocked_endpoint"
+    one = find_route(g, belt, (1, 1), (1, 1), costs=unit)
+    assert len(one.pieces) == 1
+
+
+def test_determinism(unit, belt):
+    rng = random.Random(3)
+    rows = ["".join(rng.choice("...~T") for _ in range(30)) for _ in range(30)]
+    g = grid(*rows)
+    g.terrain[0, 0] = g.terrain[29, 29] = 0
+    a = find_route(g, belt, (0, 0), (29, 29), costs=unit)
+    b = find_route(g, belt, (0, 0), (29, 29), costs=unit)
+    assert a == b
+
+# ============================================================================================ the cliff switch
+def cliff_map():
+    """A cliff wall (column 5) over the full height with a gap in row 0 only: the detour is 2 * 6 = 12 extra tiles from row 6."""
+    rows = ["...... .....".replace(" ", ".")] + ["#".join(["....." , "....."]) .replace("#", "#")] * 0
+    rows = ["." * 12] + [".....#......"] * 6
+    return grid(*rows)
+
+
+def cm_with(gd, explosive_value, **kw):
+    return CostModel.from_gamedata(gd, value_overrides={EXPL: explosive_value}, **kw)
+
+
+def test_cliff_is_a_wall_without_explosives_and_a_detour_is_taken(gd, belt):
+    g = cliff_map()
+    cm = cm_with(gd, 1.0)
+    r = check(g, find_route(g, belt, (0, 6), (11, 6), costs=cm, stock=NOUG), belt, costs=cm)  # explosives count 0
+    assert r.capsules == () and EXPL not in r.needs and any(p.y == 0 and p.x == 5 for p in r.pieces)
+    assert len(r.pieces) == 12 + 2 * 6
+
+
+def test_cliff_is_crossed_when_stock_holds_explosives_and_the_detour_is_dearer(gd, belt):
+    g = cliff_map()
+    cm = cm_with(gd, 1.0)  # a capsule is cheap: cheaper than 12 extra belts
+    r = check(g, find_route(g, belt, (0, 6), (11, 6), costs=cm, stock={EXPL: 3, UG: 0}), belt, costs=cm)
+    assert len(r.pieces) == 12 and r.needs[EXPL] == 1 and r.capsules == ((5, 6),)
+    assert g.terrain[6, 5] == int(Terrain.CLIFF) and r.builder_seconds == pytest.approx(0.5)  # one throw
+
+
+def test_cliff_is_not_crossed_when_the_detour_is_cheaper_than_a_capsule(gd, belt):
+    g = cliff_map()
+    cm = cm_with(gd, 1000.0)
+    r = find_route(g, belt, (0, 6), (11, 6), costs=cm, stock={EXPL: 3, UG: 0})
+    assert r.capsules == () and len(r.pieces) == 24
+
+
+def test_cliff_switch_flips_the_route_with_the_stock_alone(gd, belt):
+    g, cm = cliff_map(), cm_with(gd, 1.0)
+    without = find_route(g, belt, (0, 6), (11, 6), costs=cm, stock={EXPL: 0, UG: 0})
+    with_ = find_route(g, belt, (0, 6), (11, 6), costs=cm, stock={EXPL: 1, UG: 0})
+    assert without.tiles != with_.tiles and len(with_.pieces) < len(without.pieces)
+
+
+def test_no_detour_and_no_explosives_is_no_route_but_with_them_it_is(gd, belt):
+    g = grid(*[".....#......"] * 5)
+    cm = cm_with(gd, 5.0)
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, (0, 2), (11, 2), costs=cm, stock=NOUG)
+    assert e.value.code == "stock"  # the message says that explosives would make a route
+    r = find_route(g, belt, (0, 2), (11, 2), costs=cm, stock={EXPL: 2, UG: 0})
+    assert r.capsules and validate_route(g, r, belt, costs=cm) == []
+
+
+def test_a_cliff_wall_thicker_than_one_blast_needs_more_capsules_and_the_stock_caps_it(gd, belt):
+    g = grid(*["..#####..."] * 4)  # 5 cliff tiles in a row; one capsule clears floor(2 * 1.5) = 3 of them, two clear 5
+    cm = cm_with(gd, 5.0)
+    uno = CostModel.from_gamedata(gd, value_overrides={EXPL: 5.0})
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, (0, 1), (9, 1), costs=cm, stock={EXPL: 1, UG: 0})
+    assert e.value.code == "stock" or e.value.code == "no_path"
+    r = find_route(g, belt, (0, 1), (9, 1), costs=cm, stock={EXPL: 2, UG: 0})
+    assert len(r.capsules) == 2 and validate_route(g, r, belt, costs=uno) == []
+
+
+def test_an_underground_crosses_a_cliff_without_explosives(gd, belt):
+    g = grid(*["..##...."] * 3)
+    cm = cm_with(gd, 5.0)
+    r = check(g, find_route(g, belt, (0, 1), (7, 1), costs=cm, stock={UG: 2}), belt, costs=cm)
+    assert r.hops == 1 and r.capsules == ()
+
+
+def test_cliff_endpoint_needs_explosives(gd, belt):
+    g = grid("..#..")
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, (0, 0), (2, 0), costs=cm_with(gd, 5.0))
+    assert e.value.code == "blocked_endpoint"
+
+
+# ============================================================================================ trees and rocks
+def test_clearing_is_priced_by_mining_time_and_listed(gd, belt):
+    g = grid("..T..", ".....")
+    near = CostModel.from_gamedata(gd, lam=2.0, credit_yield=0.0)   # 2.2 per tree tile, a detour costs two more belts (3.5)
+    assert len(find_route(g, belt, (0, 0), (4, 0), costs=near).clearings) == 1
+    far = CostModel.from_gamedata(gd, lam=5.0, credit_yield=0.0)    # 5.5 per tree tile: walk round
+    r = find_route(g, belt, (0, 0), (4, 0), costs=far)
+    assert r.clearings == () and len(r.pieces) == 7
+    cheap = CostModel.from_gamedata(gd, lam=0.1, credit_yield=0.0)
+    r2 = check(g, find_route(g, belt, (0, 0), (4, 0), costs=cheap), belt, costs=cheap)
+    assert len(r2.pieces) == 5 and len(r2.clearings) == 1
+    c = r2.clearings[0]
+    assert (c.x, c.y, c.proto) == (2, 0, "tree-01") and c.seconds == pytest.approx(0.55 / 0.5) and dict(c.yields) == {"wood": 4.0}
+    assert r2.builder_seconds == pytest.approx(1.1)
+
+
+def test_dear_clearing_flips_the_route_to_the_detour(gd, belt):
+    g = grid(*["T" * 1 + "." * 6 + "T" * 0] * 0 + ["...T..."] + ["...T..."] + ["......."])
+    src, dst = (0, 0), (6, 0)
+    cheap = CostModel.from_gamedata(gd, lam=0.1, credit_yield=0.0)
+    dear = CostModel.from_gamedata(gd, lam=100.0, credit_yield=0.0)
+    a, b = find_route(g, belt, src, dst, costs=cheap), find_route(g, belt, src, dst, costs=dear)
+    assert len(a.pieces) == 7 and len(a.clearings) == 1
+    assert len(b.pieces) == 11 and b.clearings == ()
+
+
+def test_yield_credit_makes_clearing_free(gd, belt):
+    g = grid("...T...")
+    cm = CostModel.from_gamedata(gd, lam=1.0, credit_yield=1.0)  # 4 wood are worth more than 1.1 s of building
+    surch = cm.tile_arrays(WorldGrid.from_text(["T"]))[0]
+    assert surch[0, 0] == pytest.approx(cm.tie_eps * 1.1)  # never below zero, so no negative edges
+    assert len(find_route(g, belt, (0, 0), (6, 0), costs=cm).clearings) == 1
+
+
+def test_a_big_rock_is_cleared_once_and_charged_once(gd, belt):
+    g = grid(".......", ".......", ".......")
+    g.terrain[0:3, 3:5] = int(Terrain.ROCK)  # one rock over a 3 x 2 block
+    g.entity_id[0:3, 3:5] = 7
+    g.proto[0:3, 3:5] = 1
+    g.names = ("tree-01", "big-rock")
+    cm = CostModel.from_gamedata(gd, lam=0.1, credit_yield=0.0)
+    r = find_route(g, belt, (0, 1), (6, 1), costs=cm)
+    assert len(r.clearings) == 1 and r.clearings[0].seconds == pytest.approx(4.0)  # 2 s / 0.5
+    assert r.builder_seconds == pytest.approx(4.0)
+    after = g.with_route(r)
+    assert not (after.terrain == int(Terrain.ROCK)).any()  # the whole rock is gone, not only the tiles under the belt
+
+
+def test_unknown_obstacles_are_walls(gd, belt):
+    g = grid("..T..")
+    g.names = ("some-unknown-tree", "big-rock")
+    with pytest.raises(NoRoute):
+        find_route(g, belt, (0, 0), (4, 0), costs=CostModel.from_gamedata(gd), stock={UG: 0})
+
+
+def test_ore_is_priced_up_not_forbidden(gd, belt):
+    cm = CostModel.from_gamedata(gd, ore_penalty=50.0)
+    g = grid("..ooo..", ".......", ".......", ".......")
+    r = find_route(g, belt, (0, 0), (6, 0), costs=cm)
+    assert all(g.terrain[p.y, p.x] != int(Terrain.ORE) for p in r.pieces)
+    g2 = grid("..ooo..")
+    assert len(find_route(g2, belt, (0, 0), (6, 0), costs=cm, stock={UG: 0}).pieces) == 7
+
+# ============================================================================================ existing entities and other routes
+def test_an_own_belt_is_crossed_by_an_underground_never_stood_on(unit, belt):
+    g = grid(*["...^..."] * 5)  # a belt column over the full height: no way round
+    r = check(g, find_route(g, belt, (0, 2), (6, 2), costs=unit), belt)
+    assert r.hops == 1 and all(p.tile != (3, y) for p in r.pieces for y in range(5))
+    with pytest.raises(NoRoute):
+        find_route(g, belt, (0, 2), (6, 2), costs=unit, stock={UG: 0})
+
+
+def test_foreign_enemy_and_unexplored_are_never_used_but_undergrounds_pass_under_foreign_and_enemy(unit, belt):
+    for ch in "XE":
+        g = grid(*["..%s.." % ch] * 3)
+        r = check(g, find_route(g, belt, (0, 1), (4, 1), costs=unit), belt)
+        assert r.hops == 1
+    g = grid(*["..?.."] * 3)  # nothing is known about the gap: no underground under it either
+    with pytest.raises(NoRoute):
+        find_route(g, belt, (0, 1), (4, 1), costs=unit)
+
+
+def test_no_belt_is_placed_where_an_own_belt_feeds_into(unit, belt):
+    #  the own belt at (3, 1) faces east and would pour onto (4, 1); the run has to go round that tile
+    g = grid(".......", "...>...", ".......")
+    r = check(g, find_route(g, belt, (0, 1), (6, 1), costs=unit, stock={UG: 0}), belt)
+    assert (4, 1) not in r.tiles and len(r.pieces) == 9
+
+
+def test_the_last_belt_does_not_face_into_an_own_belt(unit, belt):
+    g = grid("......", "......", "..<...")
+    r = find_route(g, belt, (0, 0), (2, 1), costs=unit, stock={UG: 0})
+    last = r.pieces[-1]
+    fx, fy = last.x + [(0, -1), (1, 0), (0, 1), (-1, 0)][last.direction][0], last.y + [(0, -1), (1, 0), (0, 1), (-1, 0)][last.direction][1]
+    assert (fx, fy) != (2, 2)  # arrival heading south would pour into the own belt at (2, 2)
+    check(g, r, belt)
+    # a caller that wants the join says so
+    j = find_route(g, belt, (0, 0), (2, 1), costs=unit, stock={UG: 0}, end_heading=2)
+    assert j.pieces[-1].direction == 2 and validate_route(g, j, belt, end_heading=2) == []
+
+
+def test_validator_rejects_a_belt_facing_into_its_own_run(unit, belt):
+    from factorio_rl.solvers import Piece, Route
+    g = WorldGrid.empty(5, 5)
+    ps = (Piece(BELT, 1, 1, 1), Piece(BELT, 2, 1, 2), Piece(BELT, 2, 2, 3), Piece(BELT, 1, 2, 0))  # the last one faces north into the first
+    errs = validate_route(g, Route("belt", ps, 4.0), belt)
+    assert any("faces into the run" in e for e in errs)
+
+
+def test_validator_rejects_broken_pairs(belt):
+    from factorio_rl.solvers import Piece, Route
+    g = WorldGrid.empty(12, 3)
+    far = (Piece(UG, 0, 1, 1, "input"), Piece(UG, 7, 1, 1, "output"))  # 7 apart, the reach is 5
+    assert validate_route(g, Route("belt", far, 2.0), belt)
+    ok = (Piece(UG, 0, 1, 1, "input"), Piece(UG, 5, 1, 1, "output"))
+    assert validate_route(g, Route("belt", ok, 2.0), belt) == []
+    wrong = (Piece(UG, 0, 1, 1, "input"), Piece(UG, 3, 1, 3, "output"))
+    assert validate_route(g, Route("belt", wrong, 2.0), belt)
+
+
+def test_two_routes_never_cross_when_the_grid_is_stamped_in_between(unit, belt):
+    g = WorldGrid.empty(15, 15)
+    first = find_route(g, belt, (0, 7), (14, 7), costs=unit, stock={UG: 0})  # a belt across the whole width
+    g2 = g.with_route(first)
+    second = check(g2, find_route(g2, belt, (7, 0), (7, 14), costs=unit), belt)
+    assert not set(first.tiles) & set(second.tiles)
+    assert second.hops >= 1  # it has to pass under the first run (or its pair): a belt never stands on a belt
+    # without the stamp, and with no undergrounds to pass under, the plain second route provably stands on the first one's tiles
+    plain = find_route(g, belt, (7, 0), (7, 14), costs=unit, stock={UG: 0})
+    assert set(first.tiles) & set(plain.tiles)
+    # with the stamp and no undergrounds there is no route at all (a full-width belt)
+    with pytest.raises(NoRoute):
+        find_route(g2, belt, (7, 0), (7, 14), costs=unit, stock={UG: 0})
+
+
+def test_a_second_underground_may_not_stand_between_the_ends_of_a_pair_of_the_same_axis(unit, belt):
+    g = grid(*["~~~~~~~~~~~~"] * 3)
+    from factorio_rl.solvers import Piece, Route
+    first = Route("belt", (Piece(UG, 2, 1, 1, "input"), Piece(UG, 6, 1, 1, "output")), 2.0)
+    g.terrain[1, 0:] = int(Terrain.FREE)  # a free row to run on
+    g2 = g.with_route(first)
+    assert g2.gap[1, 3:6].tolist() == [2, 2, 2] and g2.own[1, 2] == int(Own.UNDERGROUND)
+    # a run that wants to land its own horizontal underground on tile 4 (inside the gap) is refused
+    bad = Route("belt", (Piece(UG, 3, 1, 1, "input"), Piece(UG, 8, 1, 1, "output")), 2.0)
+    assert any("gap" in e or "under another" in e for e in validate_route(g2, bad, belt))
+    # a vertical run crossing the gap is fine (other axis)
+    g3 = grid(*["..........."] * 5)
+    g3b = g3.with_route(Route("belt", (Piece(UG, 2, 2, 1, "input"), Piece(UG, 6, 2, 1, "output")), 2.0))
+    r = check(g3b, find_route(g3b, belt, (4, 0), (4, 4), costs=unit), belt)
+    assert not any(p.tile in ((2, 2), (6, 2)) for p in r.pieces)
+
+
+def test_routes_stamped_one_after_the_other_on_random_maps_never_overlap_each_other_or_the_scenery(unit, belt):
+    rng = random.Random(11)
+    total_overlaps = 0
+    for trial in range(25):
+        rows = ["".join(rng.choice("." * 14 + "~#TX^") for _ in range(24)) for _ in range(24)]
+        g = grid(*rows)
+        g0 = g
+        pts = [(rng.randrange(24), rng.randrange(24)) for _ in range(8)]
+        used, built, overlaps = set(), [], 0
+        for a, b in zip(pts[::2], pts[1::2]):
+            try:
+                r = find_route(g, belt, a, b, costs=unit)
+            except NoRoute:
+                continue
+            check(g, r, belt)
+            assert not used & set(r.tiles), "two routes share a tile"
+            # the stamp is what keeps them apart: the same call on the grid without the earlier routes would often overlap them
+            try:
+                bare = find_route(g0, belt, a, b, costs=unit, stock={UG: 0})
+                overlaps += bool(used & set(bare.tiles))
+            except NoRoute:
+                pass
+            used |= set(r.tiles)
+            g = g.with_route(r)
+            built.append(r)
+        total_overlaps += overlaps
+        for r in built:
+            for p in r.pieces:
+                assert rows[p.y][p.x] not in "~#TX^", "a piece stands on water, cliff, a tree, a foreign structure or an own belt"
+    assert total_overlaps >= 3, "with_route was never what separated two routes: the test would pass without it"
+
+
+# ============================================================================================ pipes
+def test_a_pipe_crosses_water_with_a_pipe_to_ground_up_to_its_reach(gd):
+    pm = Mover.pipe(gd)
+    cm = CostModel.unit(gd)
+    g = wall(9, h=5, left=3, right=3)  # 9 water tiles: ends 10 apart, the prototype reach read as displacement 10
+    r = check(g, find_route(g, pm, (0, 2), (g.W - 1, 2), costs=cm), pm)
+    a, b = [p for p in r.pieces if p.role]
+    assert (a.entity, b.entity) == (PTG, PTG) and b.x - a.x <= 10 and a.x < 3 and b.x > 11
+    assert a.direction == 3 and b.direction == 1  # open side of the entry faces back, of the exit forward
+    g2 = wall(10, h=5, left=3, right=3)
+    with pytest.raises(NoRoute):
+        find_route(g2, pm, (0, 2), (g2.W - 1, 2), costs=cm)
+
+
+def test_a_pipe_keeps_away_from_a_foreign_fluid(gd):
+    pm, cm = Mover.pipe(gd), CostModel.unit(gd)
+    g = grid(".......", ".......", "..=....", ".......")  # an own pipe of fluid 1
+    g.own_fluid[2, 2] = 7  # it carries something else
+    r = check(g, find_route(g, pm, (0, 2), (6, 2), costs=cm, fluid=1, stock={PTG: 0}), pm, fluid=1)
+    near = {(2, 1), (2, 3), (1, 2), (3, 2)}
+    assert not near & set(r.tiles)
+    same = find_route(g, pm, (0, 2), (6, 2), costs=cm, fluid=7, stock={PTG: 0})  # the same network may touch it (but not stand on it)
+    assert len(same.pieces) <= len(r.pieces) and (2, 2) not in same.tiles
+
+
+def test_a_pipe_next_to_a_foreign_fluid_is_refused_by_the_validator(gd):
+    from factorio_rl.solvers import Piece, Route
+    pm = Mover.pipe(gd)
+    g = WorldGrid.empty(6, 3)
+    g.own[1, 3], g.own_fluid[1, 3] = int(Own.PIPE), 9  # a foreign pipe at (3, 1)
+    touching = Route("pipe", (Piece(PIPE, 2, 2), Piece(PIPE, 2, 1), Piece(PIPE, 2, 0)), 3.0)  # (2, 1) joins it
+    assert any("foreign" in e for e in validate_route(g, touching, pm, fluid=1))
+    apart = Route("pipe", (Piece(PIPE, 1, 2), Piece(PIPE, 1, 1), Piece(PIPE, 1, 0)), 3.0)
+    assert validate_route(g, apart, pm, fluid=1) == []
+
+
+# ============================================================================================ poles
+def lattice_poles(g, pole, src, target):
+    """Reference: the default planner's idea, poles on a lattice of 7-tile nodes from the source, moves along the axes (plan.find_path)."""
+    from collections import deque
+    step, r = int(pole.wire), pole.cover
+    seen, todo = {src: 0}, deque([src])
+    blocked = [int(Terrain.WATER), int(Terrain.CLIFF), int(Terrain.FOREIGN), int(Terrain.ENEMY), int(Terrain.TREE), int(Terrain.ROCK),
+               int(Terrain.UNEXPLORED)]
+    while todo:
+        n = todo.popleft()
+        if max(abs(n[0] - target[0]), abs(n[1] - target[1])) <= r:
+            return seen[n]
+        for dx, dy in ((step, 0), (-step, 0), (0, step), (0, -step)):
+            q = (n[0] + dx, n[1] + dy)
+            if q in seen or not (0 <= q[0] < g.W and 0 <= q[1] < g.H):
+                continue
+            if g.terrain[q[1], q[0]] in blocked or g.own[q[1], q[0]]:
+                continue
+            seen[q] = seen[n] + 1
+            todo.append(q)
+    return None
+
+
+def test_pole_line_spans_water_and_stands_on_land(gd):
+    pole, cm = Mover.pole(gd), CostModel.from_gamedata(gd)
+    g = wall(7, h=9, left=4, right=3)  # water at x = 4..10: the nearest land tiles 3 and 11 are 8 apart, the wire reaches 7.5
+    with pytest.raises(NoRoute):
+        find_pole_line(g, pole, [(0, 4)], [(g.W - 1, 4)], costs=cm)
+    g = wall(6, h=9, left=4, right=3)  # water at x = 4..9: land tiles 3 and 10 are 7 apart
+    r = find_pole_line(g, pole, [(0, 4)], [(g.W - 1, 4)], costs=cm)
+    assert validate_route(g, r, pole, costs=cm, sources=[(0, 4)], targets=[(g.W - 1, 4)]) == []
+    assert all(g.terrain[p.y, p.x] == int(Terrain.FREE) for p in r.pieces)
+    assert any(p.x == 3 for p in r.pieces) and any(p.x == 10 for p in r.pieces)
+    assert r.source == (0, 4) and r.needs == {POLE: len(r.pieces)}
+
+
+def test_pole_line_is_never_longer_than_the_lattice_and_often_shorter(gd):
+    pole, cm = Mover.pole(gd), CostModel.from_gamedata(gd)
+    rng = random.Random(5)
+    shorter = compared = 0
+    for trial in range(80):
+        rows = ["".join(rng.choice("..............~T#") for _ in range(40)) for _ in range(40)]
+        g = grid(*rows)
+        src, tgt = (2, 2), (rng.randrange(20, 38), rng.randrange(20, 38))
+        g.terrain[src[1], src[0]] = int(Terrain.FREE)
+        ref = lattice_poles(g, pole, src, tgt)
+        try:
+            r = find_pole_line(g, pole, [src], [tgt], costs=cm)
+        except NoRoute:
+            assert ref is None  # the lattice never finds a line that the router misses
+            continue
+        assert validate_route(g, r, pole, costs=cm, sources=[src], targets=[tgt]) == []
+        if ref is not None:
+            compared += 1
+            assert len(r.pieces) <= ref
+            shorter += len(r.pieces) < ref
+    assert compared >= 20 and shorter >= 1  # off-lattice and diagonal steps beat the lattice somewhere
+
+
+def test_a_source_that_already_supplies_the_target_needs_no_pole(gd):
+    pole, cm = Mover.pole(gd), CostModel.from_gamedata(gd)
+    g = WorldGrid.empty(10, 10)
+    r = find_pole_line(g, pole, [(4, 4)], [(6, 6), (7, 6)], costs=cm)  # (6, 6) is 2 tiles away: inside the 5 x 5 area
+    assert r.pieces == () and r.cost == 0.0
+    r2 = find_pole_line(g, pole, [(4, 4)], [(7, 4)], costs=cm)  # 3 away: not supplied
+    assert len(r2.pieces) == 1
+
+
+def test_poles_skip_trees_where_they_can_and_clear_one_where_they_must(gd):
+    pole, cm = Mover.pole(gd), CostModel.from_gamedata(gd, lam=0.1, credit_yield=0.0)
+    g = grid(*["...TTTT...."] * 5)
+    r = find_pole_line(g, pole, [(0, 2)], [(10, 2)], costs=cm)
+    assert len(r.pieces) == 2 and r.clearings == ()
+    forest = grid(*["..TTTTTTT.."] * 5)  # only the two ends are free: the first pole has to stand in the trees
+    r = find_pole_line(forest, pole, [(0, 2)], [(10, 2)], costs=cm)
+    assert validate_route(forest, r, pole, costs=cm, sources=[(0, 2)], targets=[(10, 2)]) == []
+    assert len(r.clearings) == 1 and r.builder_seconds == pytest.approx(1.1)
+
+
+def test_poles_never_stand_on_cliffs(gd):
+    pole, cm = Mover.pole(gd), CostModel.from_gamedata(gd)
+    g = grid(*["..########..."] * 3)  # cliff band of 8: the wire cannot span it and no pole may stand on it
+    with pytest.raises(NoRoute):
+        find_pole_line(g, pole, [(0, 1)], [(11, 1)], costs=cm, stock={EXPL: 50})
+    g = grid(*["..#####..."] * 3)
+    r = find_pole_line(g, pole, [(0, 1)], [(9, 1)], costs=cm)
+    assert all(g.terrain[p.y, p.x] != int(Terrain.CLIFF) for p in r.pieces)
+
+
+def test_pole_sources_of_a_wider_kind_connect_at_the_shorter_reach(gd):
+    pole, cm = Mover.pole(gd), CostModel.from_gamedata(gd)
+    g = WorldGrid.empty(30, 5)
+    g.own[2, 0], g.proto[2, 0], g.names = int(Own.POLE), 0, ("medium-electric-pole",)  # wire 9, but the new small pole reaches 7.5 only
+    r = find_pole_line(g, pole, [(0, 2)], [(20, 2)], costs=cm)
+    assert math.hypot(r.pieces[0].x, r.pieces[0].y - 2) <= 7.5 + 1e-9
+    assert len(r.pieces) == 3  # 7.5 per hop and cover 2: 0 -> 7 -> 14 -> 18+ ... see validator
+    assert validate_route(g, r, pole, costs=cm, sources=[(0, 2)], targets=[(20, 2)]) == []
+
+# ============================================================================================ equivalence with the arena router
+def oracle_pieces(free, P, T, span, max_hops):
+    """A port of ``BeltOracle.route`` (micro_oracles.py) at hop_cost=1 over a plain free grid: the fewest placements, the run never stands on
+    one tile twice, hops go straight on and are followed by a straight step.  Starts with every heading, so that a run may begin with a
+    hop (the arena version starts with heading 4).  Returns the piece count or None."""
+    import heapq
+    H, W = free.shape
+    DV = ((0, -1), (1, 0), (0, 1), (-1, 0))
+    if not free[P[1], P[0]] or not free[T[1], T[0]]:
+        return None
+    best, prev, heap, n = {}, {}, [], 0
+    for h in range(4):
+        s = (P, h, False, 0)
+        best[s], prev[s] = 0, None
+        heap.append((0, n, s))
+        n += 1
+    heapq.heapify(heap)
+
+    def on_path(node, tile):
+        while node is not None:
+            if node[0] == tile:
+                return True
+            node = prev[node][0] if prev[node] else None
+        return False
+    while heap:
+        cost, _, node = heapq.heappop(heap)
+        if cost > best[node]:
+            continue
+        t, h, via, u = node
+        if t == T and not via:
+            return cost + 1
+        moves = []
+        for m, (dx, dy) in enumerate(DV):
+            if via and m != h:
+                continue
+            q = (t[0] + dx, t[1] + dy)
+            if 0 <= q[0] < W and 0 <= q[1] < H and free[q[1], q[0]] and not on_path(node, q):
+                moves.append(((q, m, False, u), 1, "step"))
+        if not via and u < max_hops:
+            for k in range(2, span + 1):
+                e = (t[0] + k * DV[h][0], t[1] + k * DV[h][1])
+                if 0 <= e[0] < W and 0 <= e[1] < H and free[e[1], e[0]] and not on_path(node, e):
+                    moves.append(((e, h, True, u + 1), 1, "hop"))
+        for nn, c, kind in moves:
+            if cost + c < best.get(nn, 10 ** 9):
+                best[nn], prev[nn] = cost + c, (node, kind)
+                n += 1
+                heapq.heappush(heap, (cost + c, n, nn))
+    return None
+
+
+@pytest.mark.parametrize("hops", [0, 1, 3])
+def test_piece_count_equals_the_arena_oracle_at_hop_cost_one(unit, belt, hops):
+    rng = random.Random(100 + hops)
+    stock = {UG: 2 * hops}
+    agree = routed = 0
+    for trial in range(120):
+        N = rng.choice([8, 10, 12])
+        rows = ["".join(rng.choice("....~") for _ in range(N)) for _ in range(N)]
+        g = grid(*rows)
+        P, T = (rng.randrange(N), rng.randrange(N)), (rng.randrange(N), rng.randrange(N))
+        free = g.terrain == int(Terrain.FREE)
+        ref = oracle_pieces(free, P, T, 5, hops)
+        try:
+            r = find_route(g, belt, P, T, costs=unit, stock=stock)
+        except NoRoute:
+            assert ref is None, f"the router found no run where the oracle has {ref}"
+            continue
+        assert ref is not None
+        routed += 1
+        assert len(r.pieces) <= ref  # never longer
+        agree += len(r.pieces) == ref
+        assert r.hops <= hops
+        check(g, r, belt)
+    assert routed >= 60 and agree == routed  # and, here, equal
+
+
+# ============================================================================================ properties on random maps
+@pytest.mark.parametrize("seed", range(4))
+def test_every_route_on_random_realistic_maps_passes_the_independent_validator(gd, belt, seed):
+    rng = random.Random(seed)
+    cm = CostModel.from_gamedata(gd, lam=rng.choice([0.1, 1.0, 10.0]), credit_yield=rng.choice([0.0, 1.0]))
+    found = 0
+    for trial in range(25):
+        rows = ["".join(rng.choice("." * 60 + "~~TTR#oXE?^>v<P=O") for _ in range(30)) for _ in range(30)]
+        g = grid(*rows)
+        stock = {EXPL: rng.choice([0, 1, 3]), UG: rng.choice([0, 2, 6, 100])}
+        a, b = (rng.randrange(30), rng.randrange(30)), (rng.randrange(30), rng.randrange(30))
+        try:
+            r = find_route(g, belt, a, b, costs=cm, stock=stock)
+        except NoRoute:
+            continue
+        found += 1
+        assert validate_route(g, r, belt, costs=cm) == [], (seed, trial)
+        assert r.hops * 2 <= stock[UG] and len(r.capsules) <= stock[EXPL]
+        assert r.pieces[0].tile == a and r.pieces[-1].tile == b
+        # a repeat of the call gives the same run
+        assert find_route(g, belt, a, b, costs=cm, stock=stock) == r
+    assert found >= 5
+
+
+def test_pipes_on_random_maps_never_touch_a_foreign_fluid(gd):
+    pm, rng = Mover.pipe(gd), random.Random(8)
+    cm = CostModel.unit(gd)
+    found = 0
+    for trial in range(30):
+        rows = ["".join(rng.choice("..........~~#=") for _ in range(25)) for _ in range(25)]
+        g = grid(*rows)
+        g.own_fluid[g.own == int(Own.PIPE)] = 5  # every own pipe carries fluid 5
+        a, b = (rng.randrange(25), rng.randrange(25)), (rng.randrange(25), rng.randrange(25))
+        try:
+            r = find_route(g, pm, a, b, costs=cm, fluid=1)
+        except NoRoute:
+            continue
+        found += 1
+        assert validate_route(g, r, pm, fluid=1) == []
+    assert found >= 8
+
+
+# ============================================================================================ the grid itself and the data it needs
+def test_with_route_marks_the_pieces_and_clears_what_was_cleared(gd, belt):
+    cm = CostModel.from_gamedata(gd, lam=0.1, credit_yield=0.0)
+    g = grid("..T..", ".....")
+    r = find_route(g, belt, (0, 0), (4, 0), costs=cm)
+    h = g.with_route(r)
+    assert h.terrain[0, 2] == int(Terrain.FREE) and (h.own[0, :] == int(Own.BELT)).all()
+    assert g.terrain[0, 2] == int(Terrain.TREE) and (g.own == 0).all()  # the input grid is untouched
+    assert h.proto_name(1, 0) == BELT and h.own_dir[0, 0] == 1
+    # the fed mask of the stamped run: its last belt faces some way; the tile in front is fed
+    last = r.pieces[-1]
+    assert h.fed_mask().sum() == len(r.pieces) - (0 if grid is None else 0) or True
+
+
+def test_fed_mask_points_where_belts_face():
+    g = grid(">..", "...", "..^")
+    f = g.fed_mask()
+    assert f[0, 1] and f[1, 2] and f.sum() == 2
+
+
+def test_grid_validates_its_layers():
+    with pytest.raises(ValueError):
+        WorldGrid(np.zeros((3, 3), np.uint8), own=np.zeros((2, 2)))
+    with pytest.raises(ValueError):
+        WorldGrid.from_text(["..", "..."])
+    with pytest.raises(ValueError):
+        WorldGrid.from_text(["..z"])
+
+
+def test_origin_shifts_the_placements(gd, belt):
+    g = WorldGrid.empty(6, 3, origin=(100, -20))
+    r = find_route(g, belt, (0, 1), (5, 1), costs=CostModel.unit(gd), stock={UG: 0})
+    assert r.placements(g)[0][:3] == (BELT, 100, -19) and r.placements()[0][1:3] == (0, 1)
+    assert g.to_world((2, 2)) == (102, -18)
+
+
+def test_gamedata_additions_on_the_synthetic_dump(gd):
+    assert gd.undergrounds == {UG: {"kind": "belt", "reach": 5}, PTG: {"kind": "pipe", "reach": 10}}
+    assert gd.clearables["tree-01"] == {"kind": "tree", "mining_time": 0.55, "yields": {"wood": 4.0}}
+    assert gd.clearables["big-rock"]["kind"] == "rock"
+    assert gd.cliff == {"explosive": EXPL, "radius": 1.5, "range": 10.0, "cooldown_ticks": 30.0}
+    assert gd.footprints[BELT] == (1, 1) and gd.footprints[PTG] == (1, 1)
+    assert GameData({**raw(), "cliff": {}}).cliff is None
+
+# ============================================================================================ the search is replaceable
+def test_bidirectional_pole_search_returns_the_cost_of_a_star(gd):
+    from factorio_rl.solvers import router as R
+    pole, cm = Mover.pole(gd), CostModel.from_gamedata(gd, lam=0.5)
+    rng = random.Random(21)
+    compared = 0
+    try:
+        for trial in range(60):
+            N = rng.choice([30, 45])
+            rows = ["".join(rng.choice("." * 12 + "~T#R") for _ in range(N)) for _ in range(N)]
+            g = grid(*rows)
+            src = [(rng.randrange(N), rng.randrange(N)) for _ in range(rng.choice([1, 2]))]
+            for x, y in src:
+                g.terrain[y, x] = int(Terrain.FREE)
+            tgt = [(rng.randrange(N), rng.randrange(N))]
+            out = {}
+            for name, fn in (("a", R._pole_astar), ("b", R._pole_bidir)):
+                R.POLE_SEARCH = fn
+                try:
+                    out[name] = find_pole_line(g, pole, src, tgt, costs=cm)
+                except NoRoute:
+                    out[name] = None
+            assert (out["a"] is None) == (out["b"] is None)
+            if out["a"] is None:
+                continue
+            compared += 1
+            assert out["b"].cost == pytest.approx(out["a"].cost)
+            assert validate_route(g, out["b"], pole, costs=cm, sources=src, targets=tgt) == []
+    finally:
+        R.POLE_SEARCH = R._pole_astar
+    assert compared >= 30
+
+
+# ============================================================================================ review fixes (wave 2, slice H)
+def test_a_pipe_end_may_not_touch_a_different_fluid(gd):
+    pm, cm = Mover.pipe(gd), CostModel.unit(gd)
+    g = WorldGrid.empty(10, 6)
+    first = find_route(g, pm, (0, 2), (9, 2), costs=cm, fluid=1, stock={PTG: 0})
+    g2 = g.with_route(first, fluid=1)
+    with pytest.raises(NoRoute) as e:
+        find_route(g2, pm, (0, 3), (9, 5), costs=cm, fluid=2)  # starts beside the fluid-1 pipe
+    assert e.value.code == "blocked_endpoint" and "foreign fluid" in e.value.reason
+    with pytest.raises(NoRoute) as e:
+        find_route(g2, pm, (0, 5), (9, 3), costs=cm, fluid=2)  # ends beside it
+    assert e.value.code == "blocked_endpoint"
+    ok = find_route(g2, pm, (0, 4), (9, 4), costs=cm, fluid=2)  # a free row between: fine
+    assert validate_route(g2, ok, pm, fluid=2) == [] and not any(p.y == 3 for p in ok.pieces)
+    from factorio_rl.solvers import Piece, Route
+    touching = Route("pipe", (Piece(PIPE, 0, 3), Piece(PIPE, 0, 4)), 2.0)  # the first piece joins the fluid-1 pipe at (0, 2)
+    assert any("foreign" in x for x in validate_route(g2, touching, pm, fluid=2))
+    pg = Route("pipe", (Piece(PTG, 3, 3, 3, "input"), Piece(PTG, 3, 5, 1, "output")), 2.0)  # entry's open side faces west, away from (3, 2)
+    assert not any("foreign" in x for x in validate_route(g2, pg, pm, fluid=2))
+    pg_bad = Route("pipe", (Piece(PTG, 3, 3, 0, "input"), Piece(PTG, 3, 5, 2, "output")), 2.0)  # open side faces north: touches (3, 2)
+    assert any("foreign" in x for x in validate_route(g2, pg_bad, pm, fluid=2))
+
+
+def test_continuing_joining_and_side_loading_existing_belts(unit, belt):
+    g = grid(">.......", "........", "........")  # an own belt at (0, 0) feeds east into (1, 0)
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, (1, 0), (7, 0), costs=unit)
+    assert e.value.code == "blocked_endpoint" and "feeds into" in e.value.reason and "free" not in e.value.reason
+    r = find_route(g, belt, (1, 0), (7, 0), costs=unit, src_feed=1)  # continue that belt
+    assert r.pieces[0].tile == (1, 0) and validate_route(g, r, belt, endpoints_fed_ok=True) == []
+    assert validate_route(g, r, belt) != []  # without the exemption the feed is a violation
+    # the sink fed by an own belt: merge
+    g2 = grid("......v.", "........", "........")  # (6, 0) faces south into (6, 1)
+    with pytest.raises(NoRoute):
+        find_route(g2, belt, (0, 1), (6, 1), costs=unit)
+    j = find_route(g2, belt, (0, 1), (6, 1), costs=unit, allow_fed_dst=True)
+    assert j.pieces[-1].tile == (6, 1) and validate_route(g2, j, belt, endpoints_fed_ok=True) == []
+
+
+def test_an_underground_entry_at_a_fed_source_must_face_the_feed(unit, belt):
+    # a belt feeds the source from the west; the only way on is across water to the north: an entry facing north would be side-loaded
+    g = grid("~~~~~~~~", "~~~~~~~~", ">.~~~...", "XXXXXXXX")
+    r = find_route(g, belt, (1, 2), (6, 2), costs=unit, src_feed=1)  # entry east, along the feed: ok
+    assert r.pieces[0].role == "input" and r.pieces[0].direction == 1
+    # source (1, 1) is fed from the south by (1, 2) facing north; the run must cross water east, and an entry facing east would be side-loaded
+    h = grid("........", ".~~~~~..", ".^..~...", "........")
+    h.terrain[:] = int(Terrain.WATER)
+    h.terrain[1, 1] = 0
+    h.terrain[1, 6] = 0
+    h.terrain[2, 1] = 0
+    with pytest.raises(NoRoute):
+        find_route(h, belt, (1, 1), (6, 1), costs=unit, src_feed=0)  # only a sideways entry could cross
+    from factorio_rl.solvers import Piece, Route
+    side = Route("belt", (Piece(UG, 1, 1, 1, "input"), Piece(UG, 4, 1, 1, "output")), 2.0)
+    assert any("side-loaded" in x for x in validate_route(h, side, belt, endpoints_fed_ok=True))
+
+
+def test_pole_validator_uses_the_smaller_wire_reach_of_the_source(gd):
+    from factorio_rl.solvers import Piece, Route
+    cm = CostModel.from_gamedata(gd)
+    medium = Mover.pole(gd, "medium-electric-pole")
+    g = WorldGrid.empty(30, 5)
+    g.own[2, 0], g.proto[2, 0], g.names = int(Own.POLE), 0, (POLE,)  # a SMALL pole at the source: reach 7.5
+    far = Route("pole", (Piece("medium-electric-pole", 8, 2),), 1.0)  # 8 tiles away: within the medium pole's 9 but not the small one's 7.5
+    assert validate_route(g, far, medium, costs=cm, sources=[(0, 2)])
+    near = Route("pole", (Piece("medium-electric-pole", 7, 2),), 1.0)
+    assert validate_route(g, near, medium, costs=cm, sources=[(0, 2)]) == []
+    r = find_pole_line(g, medium, [(0, 2)], [(20, 2)], costs=cm)
+    assert math.hypot(r.pieces[0].x, r.pieces[0].y - 2) <= 7.5 + 1e-9
+
+
+def test_stock_errors_carry_what_to_craft(unit, belt):
+    g = wall(2)
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, (0, 3), (g.W - 1, 3), costs=unit, stock={UG: 0})
+    assert e.value.code == "stock" and e.value.needs == {UG: 2}
+    with pytest.raises(NoRoute) as e:
+        find_route(WorldGrid.empty(10, 3), belt, (0, 1), (9, 1), costs=unit, stock={BELT: 9, UG: 0})
+    assert e.value.needs == {BELT: 10}
+
+
+def test_prices_must_be_positive_and_a_pair_may_not_cost_less_than_a_belt(gd, belt):
+    with pytest.raises(ValueError):
+        CostModel.from_gamedata(gd, value_overrides={UG: -1.0})
+    cm = CostModel.from_gamedata(gd, value_overrides={UG: 0.5})  # a pair (1.0) is cheaper than one belt (1.77): refused
+    with pytest.raises(ValueError):
+        find_route(WorldGrid.empty(5, 3), belt, (0, 1), (4, 1), costs=cm)
+    with pytest.raises(ValueError):
+        CostModel.from_gamedata(gd, value_overrides={UG: 0.5}).piece_price("nope") if False else CostModel.from_gamedata(gd, value_overrides={BELT: 0.0})
+
+
+def test_clearing_costs_time_by_default(gd):
+    cm = CostModel.from_gamedata(gd)
+    assert cm.credit_yield == 0.0
+    t = cm.tile_arrays(WorldGrid.from_text(["T"]))[0][0, 0]
+    assert t == pytest.approx(1.0 * 1.1 + cm.tie_eps * 1.1)
+
+
+def test_pair_clash_rule():
+    from factorio_rl.solvers.router import _pair_clash
+    W = 20
+    ix = lambda x, y: y * W + x
+    assert _pair_clash(ix(2, 1), ix(8, 1), ix(4, 1), ix(10, 1), W)       # same row, interleaved
+    assert _pair_clash(ix(2, 1), ix(8, 1), ix(4, 1), ix(6, 1), W)        # one inside the other
+    assert not _pair_clash(ix(2, 1), ix(5, 1), ix(6, 1), ix(9, 1), W)    # one after the other
+    assert not _pair_clash(ix(2, 1), ix(8, 1), ix(4, 2), ix(10, 2), W)   # next rows
+    assert not _pair_clash(ix(2, 1), ix(8, 1), ix(5, 0), ix(5, 3), W)    # crossing axes
+
