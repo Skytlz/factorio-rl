@@ -785,6 +785,26 @@ local function neighbours_open(A, ar, rec, out)
   end
 end
 
+--- entities connected to `e` over a distance (an underground belt's pair, the other end of a pipe-to-ground)
+local function partners(e)
+  local list = {}
+  if e.type == "underground-belt" then
+    local p = e.underground_belt_neighbour
+    if p then list[1] = p end
+  elseif e.type == "pipe-to-ground" then
+    for _, group in pairs(e.fluidbox_neighbours) do
+      for _, p in ipairs(group) do list[#list + 1] = p end
+    end
+  end
+  return list
+end
+
+local function refresh_partners(A, ar, list, out)
+  for i = 1, #list do
+    if list[i].valid then E(A):open(list[i], ar.ctx, out) end
+  end
+end
+
 local function power_refresh(A, ar, out)
   out[#out + 1] = fmt("%04x%02x%02x%02x%02x", ar.ctx.ai, CODE.CLEAR, 0, 0, CODE.POWERED)
   local list = {}
@@ -867,7 +887,7 @@ local function reset_arena(A, ar, ore, base_i, blocked, lay, inv, out)
   -- the episode's layout: fixed scenery, or entities placed "by the agent" (reverse-curriculum prefix)
   for _, p in ipairs(lay or {}) do
     -- p = {name, x, y, dir, variant, role, agent, items, watts}
-    local name, x, y, d, variant, role, agent, items, watts = p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]
+    local name, x, y, d, variant, role, agent, items, watts, lanes = p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10]
     if variant == "" then variant = nil end
     if items and #items == 0 then items = nil end
     local e = a_create(A, ar, name, x, y, d, variant)
@@ -882,7 +902,7 @@ local function reset_arena(A, ar, ore, base_i, blocked, lay, inv, out)
     if role == "sink" then
       ar.sinks[#ar.sinks + 1] = e
       rec.sink = true
-    elseif role == "feeder" then ar.feeders[#ar.feeders + 1] = { e = e, item = items and items[1][1] or A.ore_name }
+    elseif role == "feeder" then ar.feeders[#ar.feeders + 1] = { e = e, item = items and items[1][1] or A.ore_name, lanes = lanes or 2 }
     elseif role == "drain" then ar.drains[#ar.drains + 1] = e
     elseif role == "source" then
       e.electric_buffer_size = watts
@@ -999,6 +1019,7 @@ local function arena_step(req)
           local t = r.t
           local rx, ry, rw, rh, rd = r.x, r.y, r.w, r.h, r.d
           local kind = r.e.type
+          local far = partners(r.e)
           r.e.destroy()
           for j = 1, #ar.ents do
             if ar.ents[j] == r then table.remove(ar.ents, j) break end
@@ -1009,6 +1030,7 @@ local function arena_step(req)
           if t then ar.inv[t + 1] = ar.inv[t + 1] + 1 end
           a_refresh(A, ar, rx, rx + rw - 1, ry, ry + rh - 1, true)
           neighbours_open(A, ar, r, sout)
+          refresh_partners(A, ar, far, sout)
           if kind == "electric-pole" or kind == "electric-energy-interface" then power_refresh(A, ar, sout) end
           rec = fmt(R_FMT, 3, t or NONE, rx, ry, rd or NONE, 0)
           ar.steps = ar.steps + 1
@@ -1043,6 +1065,7 @@ local function arena_step(req)
             a_refresh(A, ar, r.x, r.x + r.w - 1, r.y, r.y + r.h - 1, false)
             enc:open(e, ar.ctx, sout)
             neighbours_open(A, ar, r, sout)
+            refresh_partners(A, ar, partners(e), sout)
             local kind = e.type
             if kind == "electric-pole" or kind == "electric-energy-interface" then power_refresh(A, ar, sout) end
             rec = fmt(R_FMT, 0, t - 1, r.x, r.y, r.d or NONE, ores)
@@ -1124,7 +1147,7 @@ local function on_tick_rig()
     for i = 1, #ar.feeders do
       local f = ar.feeders[i]
       if f.e.valid then
-        for li = 1, 2 do
+        for li = 1, f.lanes do
           local line = f.e.get_transport_line(li)
           if line.can_insert_at_back() then line.insert_at_back({ name = f.item, count = 1 }) end
         end
@@ -1183,7 +1206,10 @@ local function arena_dump(req)
           local pp = e.pickup_position
           d.pickup = { pp.x - ar.ox, pp.y - ar.oy }
         end
-        if e.type == "underground-belt" then d.variant = e.belt_to_ground_type end
+        if e.type == "underground-belt" then
+          d.variant = e.belt_to_ground_type
+          d.paired = e.underground_belt_neighbour ~= nil
+        end
         local ok, nb = pcall(function() return e.belt_neighbours end)
         if ok and nb then
           d.belt_in, d.belt_out = #nb.inputs, #nb.outputs

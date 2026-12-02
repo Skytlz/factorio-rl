@@ -19,7 +19,7 @@
 --   ctx = { ai = arena index, ox = origin tile x, oy = origin tile y, W = width, H = height }
 --
 -- "Open end": a belt-like entity whose output has no belt to go to (LuaEntity.belt_neighbours.outputs
--- is empty), a pipe with fewer than two neighbours (fluidbox_neighbours), a pipe-to-ground connection
+-- is empty; for an underground entrance: no paired exit, LuaEntity.underground_belt_neighbour is nil), a pipe with fewer than two neighbours (fluidbox_neighbours), a pipe-to-ground connection
 -- with no target (get_fluid_box_pipe_connections).  Both are read from the game, not from geometry.
 local planes = {}
 
@@ -162,7 +162,10 @@ end
 --- open-end flags of one belt-like or pipe-like entity -> boolean or nil (not applicable)
 function Enc:open_flags(e)
   local kind = e.type
-  if BELT_LIKE[kind] then
+  if kind == "underground-belt" and e.belt_to_ground_type == "input" then
+    -- an entrance is open until it has its exit (the pair is not a belt neighbour in the game's data)
+    return "belt", e.underground_belt_neighbour == nil
+  elseif BELT_LIKE[kind] then
     return "belt", #e.belt_neighbours.outputs == 0
   elseif kind == "pipe" then
     local n = 0

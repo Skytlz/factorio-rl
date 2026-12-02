@@ -1211,6 +1211,7 @@ class TaskSpec:
     free_fuel: bool = True
     remove: bool = True
     fuel_entities: tuple[str, ...] = ()  # burner entities outside the vocabulary (layout) that need fuel sized
+    fuel_count: int = 0  # at least this much fuel in every burner entity (raise it for long windows with burner inserters)
 
     def __post_init__(self):
         if not 4 <= self.size <= 32:
@@ -1366,8 +1367,16 @@ class ArenaSpec:
                 return i
         raise ValueError(f"no channel for {self.types[k]} direction={direction} variant={variant}")
 
+    def _entity_info(self, entity) -> EntityInfo:
+        """Registry entry of a vocabulary index or of any placeable entity name (scenery, rigs)."""
+        if isinstance(entity, str):
+            if entity not in self.info:
+                self.info[entity] = entity_info([entity])[entity]
+            return self.info[entity]
+        return self.info[self.types[int(entity)]]
+
     def footprint(self, entity, direction: int = 0) -> tuple[int, int]:
-        return self.info[self.types[self.type_index(entity)]].footprint(direction)
+        return self._entity_info(entity).footprint(direction)
 
     def encode_action(self, entity, x: int, y: int, direction: int = 0, variant: str | None = None) -> int:
         c = self.channel_index(entity, direction, variant)
@@ -1413,7 +1422,7 @@ class ArenaSpec:
         return [(x + i, y + j) for j in range(h) for i in range(w)]
 
     def _vec_tile(self, entity, x, y, direction, key):
-        inf = self.info[self.types[self.type_index(entity)]]
+        inf = self._entity_info(entity)
         vec = getattr(inf, key)
         if vec is None:
             return None
@@ -1491,7 +1500,7 @@ class ArenaVecEnv:
         power = max(burners + [0.0])
         self.fuel_count = 0
         if task.free_fuel:
-            self.fuel_count = max(5, math.ceil(total_ticks / 60.0 * power / nums["fuel_joules"]) + 1)
+            self.fuel_count = max(5, task.fuel_count, math.ceil(total_ticks / 60.0 * power / nums["fuel_joules"]) + 1)
             if self.fuel_count > nums["fuel_stack"]:
                 raise ValueError(f"{total_ticks} ticks need {self.fuel_count} fuel items, more than one stack")
         self.device = torch.device(cfg.device)
@@ -1637,9 +1646,9 @@ class ArenaVecEnv:
     def _layout_request(self, placements: list) -> list:
         out = []
         for p in placements:
-            watts = dict(p.params).get("watts", 1e8)
+            prm = dict(p.params)
             out.append([p.entity, int(p.x), int(p.y), int(p.direction), p.variant or "", p.role or "", 1 if p.agent else 0,
-                        [[n, int(c)] for n, c in p.items], float(watts)])
+                        [[n, int(c)] for n, c in p.items], float(prm.get("watts", 1e8)), int(prm.get("lanes", 2))])
         return out
 
     def _inst_reset(self, k: int, batch: EpisodeBatch, sl: slice) -> tuple[np.ndarray, np.ndarray]:

@@ -917,7 +917,9 @@ def test_open_end_planes_match_what_the_game_reports(kitchen24):
                 d = e.get("direction") or 0
                 w, h = spec.footprint(e["name"], d)
                 x0, y0 = round(e["x"] - w / 2), round(e["y"] - h / 2)
-                if "belt_out" in e and e["type"] in ("transport-belt", "underground-belt", "splitter"):
+                if e["type"] == "underground-belt" and e["variant"] == "input":
+                    exp_b[y0, x0] = not e["paired"]
+                elif "belt_out" in e and e["type"] in ("transport-belt", "underground-belt", "splitter"):
                     exp_b[y0:y0 + h, x0:x0 + w] = e["belt_out"] == 0
                 if e["type"] == "pipe":
                     exp_p[y0, x0] = e["fluid_neighbours"] < 2
@@ -928,6 +930,12 @@ def test_open_end_planes_match_what_the_game_reports(kitchen24):
         if t < 3:  # the hand-checked cases: the belt line is open at its last tile only
             ys, xs = np.nonzero(planes[0, spec.plane("open_belt")])
             assert xs.tolist() == [3 + t] and ys.tolist() == [3]
+        if t == 1:  # the underground pair: the entrance has its exit and is closed, the exit has no belt behind it yet
+            ob4 = planes[4, spec.plane("open_belt")]
+            assert ob4[4, 3] == 0 and ob4[4, 7] == 1
+        if t == 2:  # a belt behind the exit closes it; the belt itself is the open end
+            ob4 = planes[4, spec.plane("open_belt")]
+            assert ob4[4, 7] == 0 and ob4[4, 8] == 1 and ob4[4, 3] == 0
         if t == 1:  # two lone pipes: both open
             assert planes[1, spec.plane("open_pipe"), 5, 3] == planes[1, spec.plane("open_pipe"), 5, 5] == 1
         if t == 2:  # the joining pipe has two neighbours: closed, the ends stay open
