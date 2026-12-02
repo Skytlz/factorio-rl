@@ -38,10 +38,10 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from factorio_rl.flow import free_supply, ideal_rates, lab_bonus_of, rocket_part_rate, research_rate  # noqa: E402
+from factorio_rl.flow import free_supply, hand_flows, ideal_rates, lab_bonus_of, rocket_part_rate, research_rate  # noqa: E402
 from factorio_rl.spec import MINE_TARGETS, MacroSpec  # noqa: E402
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
-from factorio_rl.trace import (VIRTUAL_SCOPE_ALL, Trace, UnknownFingerprint, audit_coverage, audit_scopes, audit_virtual_scope,  # noqa: E402
+from factorio_rl.trace import (VIRTUAL_SCOPE_ALL, Trace, UnknownFingerprint, audit_counters,  # noqa: E402
                                describe_variant, load_counters, load_jobs, sidecar_path, spec_for_fingerprint)
 
 STANDARD_SEEDS = tuple(range(100, 900, 100))  # the eight maps of DESIGN.md section 7.2
@@ -262,36 +262,65 @@ def factory_eta(spec: MacroSpec, tr: Trace, full: list[dict], T: np.ndarray, win
     return out
 
 
-def virtual_share(spec: MacroSpec, counters: list[dict], t_max: float | None = None) -> dict:
-    """Section 7.1, first row, from the daemon's counters (the last report with t <= t_max): per item the share of what was
-    consumed that the daemon inserted, of what was produced that the daemon removed, and both pooled; one figure weighted by
-    raw-material value.  ``real`` is one minus the pooled share.  Shares are capped at 1 (a daemon that fills depot chests
-    ahead of use inserts more than was consumed so far); ``over`` lists the items where the raw ratio exceeded 1.05."""
+def virtual_share(spec: MacroSpec, counters: list[dict], t_max: float | None = None, tr: Trace | None = None) -> dict:
+    """Section 7.1, first row, from the daemon's counters (the last report with t <= t_max).  Per item the through-flow ``T`` =
+    consumed + produced (the game's statistics) is split into three parts that sum to ``T``:
+
+    * ``virtual``: moved by the daemon, ``min(T, daemon_inserted + daemon_removed)`` (also the pooled consumer-and-producer share of
+      the first version: a depot filled ahead of use is capped at 1 and the item listed in ``over``);
+    * ``hand``: made or used by the character outside every machine and daemon move - the products and ingredients of its hand crafts
+      and its MINE yields up to the report, from the trace (``factorio_rl.flow.hand_flows``, the accounting ``factory_eta`` uses);
+      it is the abstractions hand_craft_from_stockpile and hand_mining_bookkeeping, not logistics;
+    * ``unattributed``: the rest (buffer timing, clearing wood, anything the counters do not explain).  It is an UPPER BOUND on real
+      movement and is never called real.
+
+    ``real`` needs positive evidence: only the optional ``real_moves`` of the counters (items a real entity moved: an inserter, a belt, a
+    pipe) can give it; without that key it is None ("not measured").  With it, ``unattributed`` is what is left after taking the real
+    moves out too.  Shares are value weighted (raw-material value times through-flow) over the spec's items; names the spec has no item
+    for (steam) are not in the figure."""
     recs = [r for r in counters if t_max is None or r["t"] <= t_max]
     if not recs:
         return {"value": None, "reason": "no counter report before the mark"}
     rec = recs[-1]
+    hp, hc = hand_flows(spec, [s for s in tr.steps if s["after"]["t"] <= rec["t"]]) if tr is not None else ({}, {})
+    has_real = "real_moves" in rec
     items: dict = {}
     over = []
     for it, d in rec["path"].items():
         cons, ins, prod, rem = (float(d[k]) for k in ("consumed", "daemon_inserted", "produced", "daemon_removed"))
         ratio_in = ins / cons if cons > 0 else None
         ratio_out = rem / prod if prod > 0 else None
-        pooled = (ins + rem) / (cons + prod) if cons + prod > 0 else None
+        thru = cons + prod
+        pooled = (ins + rem) / thru if thru > 0 else None
         if any(x is not None and x > 1.05 for x in (ratio_in, ratio_out, pooled)):
             over.append(it)
-        items[it] = {"consumed": cons, "produced": prod, "inserted_share": None if ratio_in is None else min(1.0, ratio_in),
-                     "removed_share": None if ratio_out is None else min(1.0, ratio_out),
-                     "virtual": None if pooled is None else min(1.0, pooled), "real": None if pooled is None else 1.0 - min(1.0, pooled)}
-    num = den = 0.0
-    for it, d in items.items():
-        if d["virtual"] is None or it not in spec.item_index:
+        row = {"consumed": cons, "produced": prod, "inserted_share": None if ratio_in is None else min(1.0, ratio_in),
+               "removed_share": None if ratio_out is None else min(1.0, ratio_out)}
+        if thru > 0:
+            dmn = min(thru, ins + rem)
+            hnd = min(thru - dmn, hp.get(it, 0.0) + hc.get(it, 0.0))
+            rl = min(thru - dmn - hnd, float(rec["real_moves"].get(it, 0.0))) if has_real else None
+            un = thru - dmn - hnd - (rl or 0.0)
+            row.update({"virtual": dmn / thru, "hand": hnd / thru, "unattributed": un / thru, "real": None if rl is None else rl / thru})
+        else:
+            row.update({"virtual": None, "hand": None, "unattributed": None, "real": None})
+        items[it] = row
+    tot = {k: 0.0 for k in ("virtual", "hand", "unattributed", "real")}
+    den = 0.0
+    for it, r in items.items():
+        if r["virtual"] is None or it not in spec.item_index:
             continue
-        w = float(spec.item_value[spec.item_index[it]]) * (d["consumed"] + d["produced"])
-        num, den = num + w * d["virtual"], den + w
-    virt = num / den if den > 0 else None
-    return {"t": rec["t"], "items": items, "virtual": virt, "real": None if virt is None else 1.0 - virt, "over": over,
-            "virtual_scope": rec["virtual_scope"]}
+        w = float(spec.item_value[spec.item_index[it]]) * (r["consumed"] + r["produced"])
+        den += w
+        for k in tot:
+            tot[k] += w * (r[k] or 0.0)
+    agg = {k: (tot[k] / den if den > 0 else None) for k in tot}
+    if not has_real:
+        agg["real"] = None
+    return {"t": rec["t"], "items": items, **agg, "over": over, "virtual_scope": rec["virtual_scope"],
+            "real_evidence": "real_moves of the counters" if has_real else NOT_MEASURED,
+            "basis": "share of through-flow (consumed + produced): moved by the daemon / hand-crafted or mined (trace) / unattributed (an upper bound on "
+                     "real movement); 'real' only from the counters' real_moves, else not measured"}
 
 
 def skill_reliability(jobs: list[dict]) -> dict:
@@ -314,7 +343,7 @@ def audit_status(spec: MacroSpec, tr: Trace, counters: list[dict] | None) -> dic
     quoted as audited) or ``not applicable`` (the default variant, which has no counters to check).  ``refused`` (unreadable
     records) is a ValueError at load time and puts the trace in the REFUSED list instead."""
     if counters:
-        problems = audit_scopes(counters) + audit_virtual_scope(spec, counters[-1]["virtual_scope"]) + audit_coverage(spec, tr, counters)
+        problems = audit_counters(spec, tr, counters)
         return {"status": "failed" if problems else "audited", "problems": problems}
     if spec.logistics:
         return {"status": "unaudited", "problems": ["no counters file (or an empty one)"]}
@@ -337,13 +366,15 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
     last = full[-1]
 
     # ---- header
-    seen_enemy = any(a.get("evolution", 0) > 0 or a.get("kills", 0) > 0 or a.get("losses", 0) > 0 for a in full)
+    # enemies are READ, never inferred: evolution rises with time alone, so it says nothing about whether biters were on
     if "enemies" in settings:
-        enemies, enemies_src = ("on" if settings["enemies"] else "off"), "run settings"
+        enemies, enemies_src = ("on" if settings["enemies"] else "off"), "run settings (X.logi.json)"
     elif tr.backend == "sim":
         enemies, enemies_src = "simulator", "backend"
+    elif "enemies" in tr.meta:
+        enemies, enemies_src = ("on" if tr.meta["enemies"] else "off"), "trace meta"
     else:
-        enemies, enemies_src = ("on" if seen_enemy else "unknown (none seen)"), "inferred from evolution, kills, losses"
+        enemies, enemies_src = "unknown", "not recorded: neither X.logi.json nor the trace says"
     if counters:
         scope, scope_src = list(counters[-1]["virtual_scope"]), "executor counters"
     else:
@@ -355,6 +386,9 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         "skill_checkpoint": settings.get("skill_checkpoint", "none"),
         "caps": {"hours": settings.get("max_hours") or tr.meta.get("max_hours"), "decisions": settings.get("max_steps")},
         "ended_by": ended_by(tr, settings), "decisions": len(steps), "game_hours": _hours(end_t),
+        "logistics_features": ("its measured features are in the trace (a logistics block in %d snapshots)" % sum(1 for a in full if a.get("logistics"))
+                               if any(a.get("logistics") for a in full) else
+                               "the trace has no logistics block: its features were not measured (the executor fills them when RealConfig.measure_logistics is on)"),
         "point_result": "one game; not a rate", "audit": audit_status(spec, tr, counters),
     }
 
@@ -427,6 +461,19 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
                  "standing_with_chests_poles (from .counts.json, when play.py --render wrote it); per science pack of every colour; electricity is the demand",
     }
 
+    # ---- builds refused, by reason: read from the optional ``refused`` key of a BUILD step (null when accepted, else the reason: builder busy,
+    # bill short, enemies on the site ...).  The key is present on EVERY build step once the executor writes it, so zero refusals are
+    # distinguishable from "not recorded"; until then the figure is not measured, never zero.
+    builds = [s for s in steps if s["action"].startswith("build(")]
+    if builds and any("refused" in s for s in builds):
+        by: dict[str, int] = {}
+        for s in builds:
+            if s.get("refused"):
+                by[str(s["refused"])] = by.get(str(s["refused"]), 0) + 1
+        refused_builds = {"builds": len(builds), "refused": sum(by.values()), "by_reason": by}
+    else:
+        refused_builds = NOT_MEASURED
+
     # ---- working share (measured today) and idle causes (executor)
     work_kinds = _roles(spec, "crafter", "miner", "pumpjack", "lab", "silo")
     num = den = 0.0
@@ -467,8 +514,8 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         mix = mix_eta(spec, full, T, last_research_t)
     else:
         factory = mix = NOT_MEASURED
-    share = virtual_share(spec, counters, None) if counters else NOT_MEASURED
-    share_marks = {k: virtual_share(spec, counters, h * 3600.0) for k, h in (("14h", MARK_HOURS), ("20h", CAP_HOURS))} if counters else NOT_MEASURED
+    share = virtual_share(spec, counters, None, tr) if counters else NOT_MEASURED
+    share_marks = {k: virtual_share(spec, counters, h * 3600.0, tr) for k, h in (("14h", MARK_HOURS), ("20h", CAP_HOURS))} if counters else NOT_MEASURED
     evo_at = {name: _hours(t) for name, t in ms.items()}
     evolution = {"end": last.get("evolution", 0.0)}
     for name, t in ms.items():
@@ -486,7 +533,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
                    "note": "the trace counts machines lost (RawObs.losses); poles, belts, inserters, turrets and rebuilds are in the executor's counters"},
         "science_per_hour": {"per_pack": per_hour, "total": total_per_hour, "research_units": units_per_hour},
         "evolution": evolution, "entities_and_power": entities, "idle_machines": idle, "footprint": footprint,
-        "factory_eta": factory, "mix_eta": mix, "virtual_share": share, "virtual_share_at_marks": share_marks,
+        "builds_refused": refused_builds, "factory_eta": factory, "mix_eta": mix, "virtual_share": share, "virtual_share_at_marks": share_marks,
         "skill_reliability": skill_reliability(jobs) if jobs else {"value": NOT_MEASURED, "reason": "no job log (slice E)"},
         "return": {"value": tr.total_reward(), "note": "comparable only inside one variant: MACRO_SPEC section 10"},
         "wall_s": settings.get("wall_s"),
@@ -500,7 +547,7 @@ def load_game(path: Path) -> dict:
     spec = spec_for_fingerprint(tr.spec_fingerprint)
     settings = json.loads(sidecar_path(path, ".logi.json").read_text()) if sidecar_path(path, ".logi.json").exists() else {}
     cpath, jpath, kpath = (sidecar_path(path, s) for s in (".counters.jsonl", ".jobs.jsonl", ".counts.json"))
-    res = evaluate_trace(tr, spec, settings=settings, counters=load_counters(cpath, spec.items) if cpath.exists() else None,
+    res = evaluate_trace(tr, spec, settings=settings, counters=load_counters(cpath, spec.gd.items) if cpath.exists() else None,
                          jobs=load_jobs(jpath, spec.items, spec.kind_index) if jpath.exists() else None, counts=json.loads(kpath.read_text()) if kpath.exists() else None)
     res["trace"] = str(path)
     return res
@@ -540,7 +587,7 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
                      f"policy {h0['policy']}, skill checkpoint {h0['skill_checkpoint']}, AUDIT {h0['audit']['status'].upper()}"
                      + (f" ({'; '.join(h0['audit']['problems'])})" if h0["audit"]["problems"] else ""))
         lines.append(f"{'seed':>5} {'launch':>6} {'h end':>6} {'ended by':<26} {'@14h tech/mach/parts':>21} {'end tech/mach':>14} {'surv h':>7} "
-                     f"{'lost':>5} {'sci/h pk':>8} {'evol':>5} {'f_eta 10min':>12} {'f_eta 1h':>12} {'virt share':>12} {'return':>8}")
+                     f"{'lost':>5} {'sci/h pk':>8} {'evol':>5} {'f_eta 10min':>12} {'f_eta 1h':>12} {'virt share':>12} {'builds refused':>14} {'return':>8}")
         for r in rows:
             h, m = r["header"], r["marks"]
             m14 = m["14h"]
@@ -549,10 +596,12 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
             vs = r["virtual_share"]
             vs_s = NOT_MEASURED if isinstance(vs, str) or vs.get("virtual") is None else f"{vs['virtual']:.2f}"
             fe = r["factory_eta"]
+            br = r["builds_refused"]
+            br_s = NOT_MEASURED if isinstance(br, str) else f"{br['refused']}/{br['builds']}"
             e10, e1h = (NOT_MEASURED, NOT_MEASURED) if isinstance(fe, str) else (_eta_cell(fe["w600"]["research"]), _eta_cell(fe["w3600"]["research"]))
             lines.append(f"{_f(h['seed'], '{}'):>5} {'yes' if r['launch_rate']['launched'] else 'no':>6} {h['game_hours']:6.2f} {h['ended_by'][:26]:<26} {at14:>21} "
                          f"{m['end']['techs']:>7}/{m['end']['machines']:<6} {_f(r['survival']['hours']):>6}{'+' if r['survival']['censored_at_end'] else ' '} "
-                         f"{r['losses']['machines_lost']:5.0f} {sci:8.0f} {r['evolution']['end']:5.2f} {e10:>12} {e1h:>12} {vs_s:>12} {r['return']['value']:8.1f}")
+                         f"{r['losses']['machines_lost']:5.0f} {sci:8.0f} {r['evolution']['end']:5.2f} {e10:>12} {e1h:>12} {vs_s:>12} {br_s:>14} {r['return']['value']:8.1f}")
         n = len(rows)
         lines.append(f"   launched {sum(r['launch_rate']['launched'] for r in rows)} of {n} game(s) (n={n}, one game per map: a count, not a rate); "
                      f"'*' = the game ended before the 14 h mark; 'surv h +' = alive at the end; sci/h pk = best hour, packs of every colour; "
@@ -569,7 +618,7 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
         lines.append(f"\n[{Path(r['trace']).name}] seed {h['seed']} {h['variant']} (spec {h['fingerprint']}) enemies={h['enemies']} ({h['enemies_source']}) "
                      f"backend={h['backend']} policy={h['policy']}  caps {_caps_text(h)}  decisions {h['decisions']}  game {h['game_hours']} h  ended by: {h['ended_by']}")
         lines.append(f"  abstraction: virtual_scope {len(h['virtual_scope'])}/{len(VIRTUAL_SCOPE_ALL)} classes [{h['virtual_scope_source']}]; audit {h['audit']['status']}; "
-                     "a launch here is NOT an unassisted win" + ("" if h["logistics"] is None else f"; variant logistics={h['logistics']}, whose features read zero until the executor reports them"))
+                     "a launch here is NOT an unassisted win" + ("" if h["logistics"] is None else f"; variant logistics={h['logistics']}, {h['logistics_features']}"))
         ms = r["milestones_h"]
         lines.append("  hours to: " + ", ".join(f"{k.replace('_', ' ')} {_f(v, none='not reached')}" for k, v in ms.items()))
         for k in ("14h", "20h", "end"):
@@ -601,11 +650,17 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
             lines.append("  mix_eta (machine mix against use, each pack maximised on its own, 1 h windows; one game's per-pack values are noise): overall "
                          + _f(mx["overall"]) + "; per pack " + ", ".join(f"{p.replace('-science-pack', '')} {_f(v, none='not measured')}" + ("^ above ideal: supply outside the machine model, or packs already loaded into the labs from the previous window" if v is not None and v > ABOVE_IDEAL else "")
                                                                          for p, v in mx["per_pack"].items()))
+        br = r["builds_refused"]
+        lines.append("  builds refused, by reason: " + (f"{NOT_MEASURED} (no `refused` field on the BUILD steps of the trace: the executor writes it)" if isinstance(br, str) else
+                                                          f"{br['refused']} of {br['builds']}" + (f" {br['by_reason']}" if br["by_reason"] else "")))
         vs = r["virtual_share"]
         if isinstance(vs, str):
-            lines.append(f"  virtual share of item movement: {vs} (needs the executor's counters, slice E); real share: {NOT_MEASURED}")
+            lines.append(f"  share of item movement by the daemon / by hand / unattributed: {vs} (needs the executor's counters, slice E); real share: {NOT_MEASURED}")
         else:
-            lines.append(f"  virtual share (value weighted) {_f(vs['virtual'])}, real {_f(vs['real'])}" + (f"; counters above 1.05 for {vs['over']}" if vs["over"] else ""))
+            lines.append(f"  share of item through-flow (value weighted): moved by the daemon {_f(vs['virtual'])}; hand-crafted or mined {_f(vs['hand'])} "
+                         f"(abstractions, not logistics); unattributed {_f(vs['unattributed'])} (an upper bound on real movement, never called real); "
+                         f"real {_f(vs['real'])}" + (" (no per-entity move counts in the counters: real_moves)" if vs["real"] is None else "")
+                         + (f"; counters above 1.05 for {vs['over']}" if vs["over"] else ""))
         sk = r["skill_reliability"]
         lines.append("  skill reliability: " + (f"{sk.get('reason', NOT_MEASURED)}" if "value" in sk else
                                               f"{sk['jobs']} jobs, {sk['reliable_share']:.2f} connected with job_eta > {ETA_OK}, mean placements {sk['mean_placements']:.1f}, "

@@ -140,8 +140,9 @@ def rocket_part_rate(spec: MacroSpec, machines: np.ndarray, free: dict[str, floa
     return max(0.0, lp_max(c, -A, _free_vector(spec, free), ub[ks])[0])
 
 
-def _hand_flows(spec: MacroSpec, steps: list[dict]) -> tuple[dict[str, float], dict[str, float]]:
-    """(products, ingredients) of the valid hand crafts in ``steps`` plus, added to the products, the yield of its MINE actions."""
+def hand_flows(spec: MacroSpec, steps: list[dict]) -> tuple[dict[str, float], dict[str, float]]:
+    """(products, ingredients) of the valid hand crafts in ``steps`` plus, added to the products, the yield of its MINE actions: what
+    the character produced and consumed outside every machine and every daemon move."""
     prod: dict[str, float] = {}
     ing: dict[str, float] = {}
     recipes = spec.gd.recipes
@@ -162,7 +163,7 @@ def _hand_flows(spec: MacroSpec, steps: list[dict]) -> tuple[dict[str, float], d
 def hand_and_mined(spec: MacroSpec, steps: list[dict]) -> dict[str, float]:
     """Items the character made or mined in ``steps`` (decisions of a trace: ``{"action": ..., "valid": ...}``): the products of its
     valid hand crafts and the yield of its MINE actions, gross (no machine made them, but the game's production statistics count them)."""
-    return _hand_flows(spec, steps)[0]
+    return hand_flows(spec, steps)[0]
 
 
 def free_supply(spec: MacroSpec, steps: list[dict], a0: dict, a1: dict, window_s: float) -> dict[str, float]:
@@ -171,7 +172,7 @@ def free_supply(spec: MacroSpec, steps: list[dict], a0: dict, a1: dict, window_s
     crafts NET of their ingredients (the plates a hand craft takes out of the stock are in the drawdown but are not supply for the
     machines, so they are subtracted), plus the yield of its MINE actions; negative totals count as zero.  The one implementation
     behind LOGI-EVAL's ``factory_eta`` and the audit's coverage check (``factorio_rl.trace.audit_coverage``)."""
-    prod, ing = _hand_flows(spec, steps)
+    prod, ing = hand_flows(spec, steps)
     sig = {it: a0["stock"].get(it, 0.0) - a1["stock"].get(it, 0.0) for it in spec.items}
     for it, v in prod.items():
         sig[it] = sig.get(it, 0.0) + v
