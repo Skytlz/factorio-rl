@@ -34,13 +34,23 @@ python scripts/logi_eval.py --policy scripted --seeds 100 200 --enemies both --t
 ```
 
 **The game lock.**  Several agents share one game install; `../.factorio_game.lock` (next to the worktrees) is the cooperative
-lock.  Run mode takes it **per game**, not for the whole set, so other agents can interleave: it creates the file exclusively
+lock.  **It is outside the repository on purpose**: the one game install of this machine is shared by every worktree and every agent,
+so they must all find the same file, which a path inside one checkout could not give.  `--lock-file PATH` moves it and
+`--lock-file ''` runs without one (a lone checkout on its own machine); the option's help text says the same.  Run mode takes it **per game**, not for the whole set, so other agents can interleave: it creates the file exclusively
 (`os.O_EXCL`), waits and retries every 30 s while someone else holds it, and **refreshes the file's modification time every
 5 minutes while the game runs** (a thread; released in a `finally`).  Convention for every holder: a lock whose modification
 time is older than 45 minutes is stale and may be taken.  A game is killed after `--wall-limit-min` minutes (default 40, below
 the staleness limit), and **the process tree of `play.py` is killed before the lock is released**, so no `factorio.exe` outlives the lock
-(`kill_tree`).  Method: the exact `Popen` handle of `play.py`; on Windows `taskkill /PID <that pid> /T /F`, on POSIX `killpg` of the
-session `play.py` was started in.  It cannot hit a process we did not start: `/T` follows parent links from our own live child only
+(`kill_tree`).  Method: the exact `Popen` handle of `play.py`; on Windows `taskkill /PID <that pid> /T /F`.  On POSIX a `killpg`
+of play.py's session is **not enough**: `FactorioInstance.start` starts the server with `start_new_session=True`, so the server is in
+a session of its own and survives it (found in review, 2026-12-02), and a SIGKILL of play.py skips its own cleanup.  So POSIX
+`kill_tree` (1) lists the descendants of play.py through the parent links with `ps` while play.py is alive, whatever their session,
+(2) sends SIGTERM to play.py's session and waits `KILL_GRACE_S` (10 s) so that play.py can close its instance if it handles the
+signal, then (3) SIGKILLs what is left: play.py's session and the process group of every listed descendant that still has the group it
+had when listed (a vanished or reused pid is skipped).  No change to `instance.py` is needed.  **The POSIX path was written on Windows and
+has not been run**; `tests/test_logi_eval.py` starts the test's grandchild in its own session on POSIX, as the server is, and
+checks that it dies, but that test only runs on a POSIX machine (the process-table walk is tested from a canned `ps` listing on every
+platform).  The Windows kill cannot hit a process we did not start: `/T` follows parent links from our own live child only
 (the game server is `play.py`'s child, `factorio_rl/instance.py`), and the parent is alive when we call it, so its PID cannot have
 been reused (the earlier objection to `taskkill /T` in the launcher was about a parent that had already gone).  There is no kill by
 image name, so another agent's `factorio.exe` is never touched; `tests/test_logi_eval.py` checks this with a real process tree and an
@@ -49,11 +59,17 @@ under 45 minutes.
 
 Run mode starts `scripts/play.py --backend real` for each cell, writes `X.logi.json` (settings: commit, command, enemies, caps,
 wall time) and `X.audit.txt` (the output of `audit_trace.py`) next to each trace `X.jsonl`, then prints the table and writes
-`runs/logi_eval_<tag>.json`.  `--logistics inserters` plays the variant; `--max-steps 20000` selects the other decision cap.
-Exit status of `logi_eval.py`: 0; 2 when any trace was refused (an unknown fingerprint, a malformed trace or sidecar), which the table
-lists.  Exit status of `audit_trace.py` (the worst over its traces wins, in the order 2, 1, 3, 0): 1 a finding (an item beyond what was
+`runs/logi_eval_<tag>.json`.  `play.py` writes its trace only when the episode ends, so a file at the trace path proves nothing about
+this game.  **Before each game the trace and its sidecars (`.logi.json`, `.audit.txt`, `.counters.jsonl`, `.jobs.jsonl`, `.counts.json`)
+of an earlier run with the same tag are deleted, and only a game that exited 0 and wrote a trace is scored.**  Every other cell
+(a crash, the wall limit, exit 0 without a trace) is printed as `missing cell: <name> (<why>)`, listed again under the table, and makes
+the exit status 2: a set with a hole is not a finished set.  `--logistics inserters` plays the variant; `--max-steps 20000` selects the other decision cap.
+Exit status of `logi_eval.py`: 0; 2 when any trace was refused (an unknown fingerprint, a malformed trace or sidecar) or any cell is
+missing (above), which the table lists.  Exit status of `audit_trace.py` (the worst over its traces wins, in the order 2, 1, 3, 0): 1 a finding (an item beyond what was
 produced, a daemon move in a real scope, a missing minimum class, counters that do not cover the game); 2 not auditable (unknown
-fingerprint, unreadable counters); **3 UNAUDITED**: a logistics-variant trace without counters (or with an empty file), which is not a pass.
+fingerprint, unreadable counters); **3 UNAUDITED**: a logistics-variant trace without counters, or a trace of ANY variant whose counters file is empty
+(no line but blanks), which is not a pass.  `logi_eval.py` gives an empty file the same verdict (`unaudited` in the table's header, not a
+refusal; one shared reader, `factorio_rl.trace.counters_state`); a file with unreadable lines is refused (2) by both.
 
 **The fixed set** (`DESIGN.md` 7.2): map seeds 100 - 800; at most 20 game hours (owner decision), every result also read at the
 14 h mark; at most 9 000 decisions (`DESIGN.md` 7.2) or 20 000 (`DESIGN.md` 9), both options, and each row prints its caps and
@@ -70,7 +86,7 @@ checkpoint; games that differ in any of these are in different blocks), one row 
 the detail per game, per-pack values labelled as per-pack.
 
 * **Every group header ends with `AUDIT <status>`**: `AUDITED` (counters present and every audit passed: `audit_trace.py`), `FAILED`
-  (problems listed in the header), `UNAUDITED` (a logistics variant with no counters: nothing was checked, so an unaudited result cannot
+  (problems listed in the header), `UNAUDITED` (a logistics variant with no counters, or any variant with an empty counters file: nothing was checked, so an unaudited result cannot
   be quoted as audited), `NOT APPLICABLE` (the default variant has no counters to check).  Unreadable records put the trace in the
   REFUSED list instead.  The status is part of the grouping key.
 * **Returns of different variants are not comparable** (`docs/MACRO_SPEC.md` section 10); the table notes it.
@@ -98,7 +114,7 @@ and **1 hour** as the second; `mix_eta`, science per hour and the hourly lists u
 | metric | definition used here | source | today |
 |---|---|---|---|
 | share of item movement: **daemon / hand / unattributed / real** | per item the through-flow `T` = consumed + produced (the game's statistics) is split in three parts that sum to `T`: **daemon-moved** `min(T, daemon_inserted + daemon_removed)` (capped at 1; ratios above 1.05 are listed); **hand-crafted or mined** (the character's craft products and ingredients and MINE yields up to the report, from the trace, `flow.hand_flows`: the abstractions hand_craft_from_stockpile and hand_mining_bookkeeping, not logistics); **unattributed** (the rest: buffer timing, clearing wood, whatever the counters do not explain; **an upper bound on real movement, never printed as "real"**).  **Real** is printed only from positive evidence: the optional `real_moves` of the counters (items a real inserter, belt or pipe moved); without it real is "not measured".  One figure per part weighted by raw-material value times through-flow | `X.counters.jsonl`, `path` block (5.1) | waits for slice E ("not measured") |
-| `factory_eta` | per window: research units made over units the machine counts could do with perfect movement.  Reference (`flow.research_rate`): maximise the research rate of the technologies that ran in the window (their pack ratios and unit times, time-weighted), each kind at most at full speed, no item consumed faster than it is made plus the **free supply** (stock drawn down over the window, products of the window's hand crafts **net of their ingredients**, yield of its MINE actions); labs (`lab_speed`, count, times `1 +` the **research-speed bonus** of the finished technologies, time-weighted over the window, additive as in `FactorySim`) are the other limit.  No stock cap, no daemon service period, no fuel or electricity.  Windows with research running less than half the time are skipped (counted).  Once the last technology is done, windows with a silo are scored on **rocket parts** (a separate figure).  Summed over windows: measured / ideal.  `lab_bound` counts windows where the labs, not the pack supply, set the reference; windows whose ideal is 0 are counted (`dropped: ideal 0`) and printed | trace: `machines`, `stock`, actions, `research`, `research_frac`, `rocket_parts`; the spec | **measured** |
+| `factory_eta` | per window: research units made over units the machine counts could do with perfect movement.  Reference (`flow.research_rate`): maximise the research rate of the technologies that ran in the window (their pack ratios and unit times, time-weighted), each kind at most at full speed, no item consumed faster than it is made plus the **free supply** (stock drawn down over the window, products of the window's hand crafts **net of their ingredients**, yield of its MINE actions); labs (`lab_speed`, count, times `1 +` the **research-speed bonus** of the finished technologies, time-weighted over the window, additive as in `FactorySim`) are the other limit.  No stock cap, no daemon service period, no fuel or electricity.  Windows with research running less than half the time are skipped (counted).  Once the last technology is done, windows with a silo are scored on **rocket parts** (a separate figure).  Summed over windows: measured / ideal.  `lab_bound` counts windows where the labs, not the pack supply, set the reference; windows whose ideal is 0 are counted (`dropped: ideal 0`) and printed | trace: `machines`, `stock`, actions, `research`, `research_frac` (and `tech_progress` of a research-switch trace: every unfinished technology counts with its own progress), `rocket_parts`; the spec | **measured** |
 | `mix_eta` | section 0; 1-hour windows in which the running research needs the pack, up to the last research completed; weighted by raw-material value | trace | measured; per-pack values from one game are noise |
 | idle machines by cause | time-weighted share of all machines idle for each cause (working, no ingredients, output full, no power, no fuel) | `RawObs.idle_cause`, `logistics` block | by cause: waits for slice E.  Measured: the time-weighted working share |
 | entities and power per science pack | raw-material value of the machines standing at the end and of every valid BUILD, over packs made; kWh = integral of electric demand, over packs | trace; `X.counts.json` when `play.py --render` wrote it | measured for machines |
@@ -139,7 +155,17 @@ are flagged, never capped.
    enumeration in `tests/test_logi_eval.py` (40 random cases).  scipy was used only in a scratch directory; the code does not depend on it.
 3. *Free supply.*  What the machines did not make is added to the supply so hand-made packs, hand-crafted intermediates and mined ore
    do not read as production above the machine model.  Hand crafts count net of their ingredients (the ingredients are already in the
-   stock drawdown; adding the products alone double counted them and lowered eta).  The cost: a factory starved by its own stock
+   stock drawdown; adding the products alone double counted them and lowered eta).  **A craft counts the intermediates too**
+   (`flow.hand_flows`): the game's production statistics count the gears, circuits and cables the executor crafts for a hand-built drill
+   (`docs/MACRO_SPEC.md` section 7), so one `craft(electric-mining-drill)` is the drill plus 5 gears, 3 circuits and 10 cables in the products and
+   the same gears and circuits (and 9 cables, 23 iron plates, 5 copper plates) in the ingredients; the intermediates cancel in the net and only the
+   plates they cost leave the free supply.  The amounts come from `MacroCodec.hand_plan`, the one hand-crafting planner (called, not copied).
+   **The trace does not carry the stock at the moment of each craft**, and the planner uses the inventory first, so the exact intermediates
+   cannot be known; they are counted as if the inventory held none, an **upper bound** on what was crafted.  That is the sound side for
+   the audit (section 5.3: the lower bound `(S - H) * 0.5 - 100` only gets weaker, so an honest trace cannot fail on it; the upper bound
+   `path.produced <= 1.1 S + 100` does not use `H`).  Where the executor had the intermediates in stock the figures read slightly
+   conservative: `free_supply` subtracts plates that were not spent (the ideal is a little lower, `factory_eta` a little higher), and
+   the `hand` share of the item movement is a little high (the `unattributed` share, an upper bound on real movement, a little lower).  The cost: a factory starved by its own stock
    draw-down looks well.  The reviewer's check (free supply removed: 1.03 and 1.12; free supply raises the ideal by a median of 1 to 9 %)
    says the measure is not circular.
 3b. *The lab bonus* is the sum of the `laboratory-speed` modifiers of the finished technologies (`spec.tech_lab_speed`), added as
@@ -157,7 +183,7 @@ are flagged, never capped.
 10. *Record formats* (section 5) are this slice's reading of "job log" and "per-scope counters"; slice E may add optional fields,
     not rename or drop required ones.
 11. *The audit refuses* an unknown fingerprint (exit 2) instead of falling back to a default spec, and refuses unreadable counters
-    (exit 2); a missing or empty counters file of a logistics trace is printed as **unaudited**, not as a pass.
+    (exit 2); a missing counters file of a logistics trace and an empty counters file of any trace are printed as **unaudited**, not as a pass.
 
 ## 5. Records slice E must emit (counters version 3, jobs version 2; earlier counters versions have no reader)
 
@@ -244,7 +270,9 @@ out of the spec-based figures (the statistics cover the spec's items only).
 * **Agreement with the trace's own production statistics, checked per report and per item** against the snapshots on both sides of the
   report's `t` (the statistics are sampled at decision boundaries).  The game's statistic counts everything made anywhere, **including
   what the character hand crafted and mined, and items no machine makes** (wood from clearing), so the rule takes those out first.
-  Let `S` be the statistic, `H` the character's hand-crafted products and MINE yields in the trace's decisions up to the report (gross,
+  Let `S` be the statistic, `H` the character's hand-crafted products, **the intermediates crafted for them included** (hand-built
+  drills and assemblers put hundreds of gears and circuits into `S` before any gear assembler exists; counted as if no stock held them, an
+  upper bound, so `H` is never too small: section 4, item 3), and MINE yields in the trace's decisions up to the report (gross,
   the accounting of `factorio_rl.flow.free_supply`, one implementation shared with `factory_eta`).  Tolerance:
   `path.produced` at most **10 %** (+100 items) above `S`; at least **50 %** (-100 items) of **`S - H`**, and this lower bound is **not applied
   to items no machine kind produces** (wood and other clearing yields); `path.consumed` at most start inventory + `S` + 10 % (+100); for
@@ -437,8 +465,8 @@ is noise**; differences between rows, and between these rows and `DESIGN.md`, ar
 * The wall-clock start tick (ledger follow-up) decides whether a row of this table can be reproduced; until fixed every row is one draw.
 * Relax `lab_packs` and `silo_parts` in the stage 1 minimum `virtual_scope` once the executor makes lab and silo feeding real (they are
   required virtual today because stage 2 is where the design removes them).
-* `kill_tree` cannot reach the orphaned server of a `play.py` that has already died; record the server's PID in `X.logi.json` if that
-  becomes a problem.
+* `kill_tree` cannot reach the orphaned server of a `play.py` that has already died (the descendants are listed while it is alive);
+  record the server's PID in `X.logi.json` if that becomes a problem.  Its POSIX path has not been run (section 1).
 * The executor slice's game test on a known layout is the only defence against mislabelled scopes (an ingredient feed counted as
   `depot_hauling` passes the audit).
 * The audit's tolerances (section 5.1) are loose by design; tighten them when real counters exist.

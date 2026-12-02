@@ -203,11 +203,14 @@ def test_the_table_header_says_whether_the_counters_were_audited(game, tmp_path)
 
 def test_the_wall_limit_kills_the_whole_process_tree_and_nothing_else(tmp_path):
     import subprocess
-    code = ("import subprocess, sys, time\n"
+    # the grandchild is the "factorio server": on POSIX FactorioInstance.start puts it in its OWN session (start_new_session=True), so
+    # a killpg of play.py's session cannot reach it (review of 2026-12-02, bug 1); the stand-in must do the same or the test proves nothing
+    code = ("import os, subprocess, sys, time\n"
             "child = ('import sys, time, pathlib\\n'\n"
             "         'p = pathlib.Path(sys.argv[1])\\n'\n"
             "         'while True:\\n    p.write_text(str(time.time()))\\n    time.sleep(0.1)')\n"
-            "subprocess.Popen([sys.executable, '-c', child, sys.argv[1]])\n"
+            "kw = {} if os.name == 'nt' else {'start_new_session': True}\n"
+            "subprocess.Popen([sys.executable, '-c', child, sys.argv[1]], **kw)\n"
             "time.sleep(600)\n")
     mine, grandchild, other = tmp_path / "mine.txt", tmp_path / "grand.txt", tmp_path / "other.txt"
     unrelated_code = ("import sys, time, pathlib\n"
@@ -224,6 +227,8 @@ def test_the_wall_limit_kills_the_whole_process_tree_and_nothing_else(tmp_path):
         assert grandchild.exists() and other.exists()
         method = le.kill_tree(parent)
         assert parent.poll() is not None and ("taskkill" in method or "killpg" in method)
+        if os.name != "nt":
+            assert "SIGTERM" in method  # play.py gets the chance to close its instance first
         time.sleep(0.6)
         g1, o1 = grandchild.read_text(), other.read_text()
         time.sleep(0.6)
@@ -518,3 +523,151 @@ def test_the_lock_is_kept_fresh_while_a_game_runs(tmp_path):
         time.sleep(0.4)
         assert time.time() - lock.stat().st_mtime < 5  # touched by the refresher: nobody will call it stale
     assert not lock.exists() and le.WALL_LIMIT_MIN < le.LOCK_STALE_MIN
+
+
+# ---------------------------------------------------------------------------------------------- owner review fixes (2026-12-02)
+def test_the_descendants_of_play_py_are_found_through_the_process_table_whatever_their_session():
+    """POSIX kill_tree snapshots the tree below play.py with ``ps`` BEFORE it signals anything: the server is in another session, so only
+    the parent links reach it.  Parsed here from a canned table, so the walk is checked on any platform (the kill itself is POSIX only)."""
+    table = """
+        1     0     1
+      100     1   100
+      200   100   200
+      210   200   200
+      300   210   300
+      400     1   400
+      500   100   100
+    """
+    assert le._posix_descendants(200, table) == {210: 200, 300: 300}  # grandchild in a session of its own, child in play.py's group
+    assert le._posix_descendants(100, table) == {200: 200, 210: 200, 300: 300, 500: 100}
+    assert 400 not in le._posix_descendants(100, table) and le._posix_descendants(999, table) == {}
+
+
+def _flat_game(path, spec, counters_text=None):
+    tr = _game(spec, 0.3)
+    tr.save(path)
+    if counters_text is not None:
+        (path.with_name(path.stem + ".counters.jsonl")).write_text(counters_text)
+    return tr
+
+
+@pytest.mark.parametrize("stage", [None, "inserters"])
+def test_an_empty_counters_file_is_unaudited_not_refused_in_every_variant(tmp_path, stage):
+    """audit_trace.py gave an empty file exit 3 (unaudited); load_game raised and the run was REFUSED.  One verdict: UNAUDITED."""
+    spec = MacroSpec(SPEC.gd, logistics=stage)
+    path = tmp_path / "t.jsonl"
+    _flat_game(path, spec, counters_text="  \n")
+    res = le.load_game(path)
+    assert res["header"]["audit"]["status"] == "unaudited"
+    assert "empty" in " ".join(res["header"]["audit"]["problems"])
+    assert "AUDIT UNAUDITED" in le.format_results([res])
+    other = tmp_path / "u.jsonl"
+    _flat_game(other, spec)  # no file at all: only a logistics variant is unaudited
+    assert le.load_game(other)["header"]["audit"]["status"] == ("unaudited" if stage else "not applicable")
+
+
+def test_units_follow_tech_progress_in_a_research_switch_trace():
+    spec = MacroSpec(SPEC.gd, research_switch=True)
+    tech_i = {t: i for i, t in enumerate(spec.techs)}
+    a, b, c = [t for t in spec.techs if float(spec.tech_cost[tech_i[t]]) > 0][:3]  # (the first technologies of the closure are free)
+    done_cost = float(spec.tech_cost[tech_i[a]])
+    snap = {"techs": [a], "research": c, "research_frac": 0.5, "tech_progress": {c: 0.5, b: 0.25}}
+    want = done_cost + 0.5 * float(spec.tech_cost[tech_i[c]]) + 0.25 * float(spec.tech_cost[tech_i[b]])
+    assert le._units(spec, snap, tech_i) == pytest.approx(want)  # the interrupted technology b counts with the progress it was left with
+    snap["tech_progress"][a] = 1.0  # a finished technology is never counted twice
+    assert le._units(spec, snap, tech_i) == pytest.approx(want)
+    plain = {"techs": [a], "research": c, "research_frac": 0.5}  # no tech_progress key: the old rule
+    assert le._units(SPEC, plain, tech_i) == pytest.approx(done_cost + 0.5 * float(spec.tech_cost[tech_i[c]]))
+
+
+def test_the_logistics_choices_and_the_lock_location_are_documented_in_the_options(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(le, "LOGISTICS_SELECTABLE", ("inserters", "later-stage"))
+    path = tmp_path / "t.jsonl"
+    _flat_game(path, SPEC)
+    monkeypatch.setattr(sys, "argv", ["logi_eval.py", "--dry", "--logistics", "later-stage", "--out", str(tmp_path / "o.json"), str(path)])
+    assert le.main() == 0  # the choices come from LOGISTICS_SELECTABLE, not a literal ("inserters",)
+    capsys.readouterr()
+    monkeypatch.setattr(sys, "argv", ["logi_eval.py", "--help"])
+    with pytest.raises(SystemExit):
+        le.main()
+    text = " ".join(capsys.readouterr().out.split())
+    assert "outside the repository" in text and ".factorio_game.lock" in text and "share" in text
+
+
+def _cell_env(monkeypatch, tmp_path, games):
+    """run_set against stand-ins for play.py: ``games[seed]`` is the python source of what that cell's game does (NAME and OUT are
+    replaced by the cell's name and the trace directory).  Only the audit call is faked; taskkill / kill_tree run for real."""
+    import subprocess
+    monkeypatch.setattr(le, "ROOT", tmp_path)
+    monkeypatch.setattr(le, "git_commit", lambda: "abc1234")
+    monkeypatch.setattr(le, "play_cmd", lambda a, seed, enemies, name, instance:
+                        [sys.executable, "-c", games[seed].replace("NAME", name).replace("OUT", str(tmp_path / "runs" / "play").replace("\\", "/"))])
+    real_run = subprocess.run
+
+    class Done:
+        returncode, stdout, stderr = 0, "audited\n", ""
+
+    monkeypatch.setattr(le.subprocess, "run", lambda cmd, *a, **k: Done() if "audit_trace.py" in " ".join(map(str, cmd)) else real_run(cmd, *a, **k))
+
+
+def test_run_set_never_scores_a_stale_trace_and_names_every_missing_cell(tmp_path, monkeypatch, capsys):
+    import argparse
+    write = "import pathlib; pathlib.Path('OUT/NAME.jsonl').write_text('{}\\n')"
+    games = {1: "import sys; sys.exit(1)",                    # crashes: no new trace
+             2: write,                                         # a good game
+             3: "import time; time.sleep(60)",                 # hits the wall limit
+             4: "pass"}                                        # exits 0 but wrote nothing
+    _cell_env(monkeypatch, tmp_path, games)
+    out = tmp_path / "runs" / "play"
+    out.mkdir(parents=True)
+    for seed in (1, 3):  # leftovers of an earlier run with the same tag: a trace and its sidecars
+        for suffix in (".jsonl", ".logi.json", ".audit.txt", ".counters.jsonl"):
+            (out / f"logi_t_off_s{seed}{suffix}").write_text("stale")
+    a = argparse.Namespace(policy="scripted", seeds=[1, 2, 3, 4], enemies="off", max_hours=1.0, max_steps=9000, logistics=None, instance=10,
+                           tag="t", no_render=True, skill_checkpoint=None, wall_limit_min=0.03, lock_file="")
+    missing: list = []
+    paths = le.run_set(a, missing)
+    assert [p.name for p in paths] == ["logi_t_off_s2.jsonl"]  # only the game that exited 0 is scored
+    assert not [f for f in out.glob("logi_t_off_s[13].*") if f.suffix != ".log"]  # the stale trace and its sidecars are gone
+    assert json.loads((out / "logi_t_off_s2.logi.json").read_text())["exit"] == 0
+    text = capsys.readouterr().out
+    for seed, why in ((1, "exit 1"), (3, "wall limit"), (4, "no trace")):
+        assert f"missing cell: logi_t_off_s{seed}" in text and why in text
+    assert [m.split(":")[0] for m in missing] == ["logi_t_off_s1", "logi_t_off_s3", "logi_t_off_s4"]
+    assert "missing cell: logi_t_off_s2" not in text
+
+
+# ---------------------------------------------------------------------------------------------- hand crafts and their intermediates
+def _planner_net(spec, recipe):
+    """The planner's own account of one hand craft started with every raw item in stock and no intermediate: (gain - consume)."""
+    codec = MacroCodec(spec)
+    raw = torch.tensor([[1e6 if spec.item_hand[i] < 0 else 0.0 for i in range(spec.n_items)]])
+    ok, consume, gain, _ = codec.craft_execute(raw, torch.ones(1, spec.n_techs, dtype=torch.bool), torch.tensor([spec.hand.index(recipe)]))
+    return gain[0] - consume[0]
+
+
+def test_a_hand_craft_counts_the_intermediates_the_planner_crafts_for_it():
+    """docs/MACRO_SPEC.md section 7: the game's statistics count the intermediate crafts.  hand_flows takes them from MacroCodec's planner."""
+    spec = SPEC
+    prod, ing = flow.hand_flows(spec, [{"action": "craft(electric-mining-drill)", "valid": True}])
+    assert prod["electric-mining-drill"] == 1.0
+    assert prod["iron-gear-wheel"] == 5.0 and prod["electronic-circuit"] == 3.0  # the drill's 5 gears and 3 circuits, crafted by hand
+    assert prod["copper-cable"] == 10.0 and ing["copper-cable"] == 9.0           # 9 cables needed, 5 crafts of 2: the surplus one returns
+    assert ing["iron-gear-wheel"] == 5.0 and ing["electronic-circuit"] == 3.0 and ing["iron-plate"] == 10.0 + 10.0 + 3.0
+    assert flow.hand_and_mined(spec, [{"action": "craft(electric-mining-drill)", "valid": True}])["iron-gear-wheel"] == 5.0
+    assert flow.hand_flows(spec, [{"action": "craft(electric-mining-drill)", "valid": False}]) == ({}, {})
+    # the same as the planner, for every hand recipe: net flows equal gain - consume
+    for recipe in spec.hand:
+        p, i = flow.hand_flows(spec, [{"action": f"craft({recipe})", "valid": True}])
+        net = _planner_net(spec, recipe)
+        for k, item in enumerate(spec.items):
+            assert p.get(item, 0.0) - i.get(item, 0.0) == pytest.approx(float(net[k]), abs=1e-4), (recipe, item)
+
+
+def test_free_supply_does_not_count_intermediates_a_hand_craft_made_and_used():
+    drill = {"action": "craft(electric-mining-drill)", "valid": True}
+    a0 = {"stock": {"iron-plate": 100.0}}
+    a1 = {"stock": {"iron-plate": 100.0 - 23.0}}  # the 23 plates the drill cost, all of them through gears and circuits
+    f = flow.free_supply(SPEC, [drill], a0, a1, 600.0)
+    assert f["iron-gear-wheel"] == 0.0 and f["electronic-circuit"] == 0.0 and f["iron-plate"] == 0.0  # none of it is supply for the machines
+    assert f["electric-mining-drill"] == pytest.approx(1.0 / 600.0)

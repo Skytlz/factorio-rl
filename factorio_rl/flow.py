@@ -24,8 +24,9 @@ did not make.
 from __future__ import annotations
 
 import numpy as np
+import torch
 
-from .spec import MINE_TARGETS, MacroSpec
+from .spec import MINE_TARGETS, MacroCodec, MacroSpec
 
 
 def lp_max(c: np.ndarray, M: np.ndarray, b: np.ndarray, u: np.ndarray, tol: float = 1e-9, max_iter: int = 100_000):
@@ -140,19 +141,65 @@ def rocket_part_rate(spec: MacroSpec, machines: np.ndarray, free: dict[str, floa
     return max(0.0, lp_max(c, -A, _free_vector(spec, free), ub[ks])[0])
 
 
+def _craft_totals(spec: MacroSpec, recipe: str) -> tuple[dict[str, float], dict[str, float]]:
+    """(products, ingredients) of ONE hand craft of ``recipe`` with every intermediate crafted by hand too: what the game's production
+    statistics count for it (docs/MACRO_SPEC.md section 7: the executor crafts missing intermediates first).
+
+    The numbers come from ``MacroCodec.hand_plan``, the one hand-crafting planner (nothing of it is copied here), run on an
+    EMPTY inventory, so that every intermediate is crafted.  Two probes of it give the totals without a crafts count:
+
+    * the amount of an item the whole craft needs (ingredients of the recipe plus those of its intermediate crafts) is what the planner
+      reports as ``consume`` when exactly that item is in stock in plenty (nothing of it is crafted, the levels above it are unchanged);
+    * the surplus intermediates it returns on completion (the 4th copper cable of two crafts) is its ``extra`` on the empty inventory.
+
+    Every item the craft needs is consumed (by the recipe itself or by an intermediate craft); an item with a hand recipe is produced
+    in the amount needed plus the surplus; the recipe's own products come on top.  This is a stock-FREE count, an upper bound on the
+    intermediates: the real executor uses what the inventory holds first (docs/LOGI_EVAL.md section 4)."""
+    cache = spec.__dict__.setdefault("_flow_craft_totals", {})
+    if recipe in cache:
+        return cache[recipe]
+    rec = spec.gd.recipes[recipe]
+    prod, ing = dict(rec.products), {}
+    if recipe in spec.hand:
+        codec = spec.__dict__.get("_flow_codec") or spec.__dict__.setdefault("_flow_codec", MacroCodec(spec))
+        n, h = spec.n_items, spec.hand.index(recipe)
+        stock = torch.zeros(n + 1, n)  # row 0: empty inventory; row 1 + b: plenty of item b only
+        stock[1 + torch.arange(n), torch.arange(n)] = 1e9
+        need = codec.hand_in[h].reshape(1, 1, n).expand(n + 1, 1, n)
+        ok = torch.ones(n + 1, spec.n_hand, dtype=torch.bool)
+        _, consume, extra, _ = codec.hand_plan(stock, need, ok)
+        needed = torch.diagonal(consume[1:, 0, :]).numpy()  # [I] what the whole craft takes of each item
+        surplus = extra[0, 0].numpy()
+        for i, name in enumerate(spec.items):
+            if needed[i] > 1e-6:
+                ing[name] = round(float(needed[i]), 4)
+                if spec.item_hand[i] >= 0:
+                    prod[name] = prod.get(name, 0.0) + round(float(needed[i] + surplus[i]), 4)
+    else:  # not a hand recipe of the spec: the recipe alone
+        ing = dict(rec.ingredients)
+    cache[recipe] = (prod, ing)
+    return prod, ing
+
+
 def hand_flows(spec: MacroSpec, steps: list[dict]) -> tuple[dict[str, float], dict[str, float]]:
     """(products, ingredients) of the valid hand crafts in ``steps`` plus, added to the products, the yield of its MINE actions: what
-    the character produced and consumed outside every machine and every daemon move."""
+    the character produced and consumed outside every machine and every daemon move.
+
+    A craft counts as the game's production statistics count it: the intermediates the hand-crafting planner makes for it are in
+    both sums (a hand-built drill is 5 gears, 3 circuits and 10 cables as well as the drill; the gears the drill takes appear as
+    produced and as consumed, so their net is zero).  The trace does not carry the stock before each craft, so the intermediates are
+    counted as if none were in stock: an UPPER BOUND on what was crafted (see :func:`_craft_totals`), which is the sound side for the
+    audit's lower bound on what the cells produced."""
     prod: dict[str, float] = {}
     ing: dict[str, float] = {}
     recipes = spec.gd.recipes
     for st in steps:
         act, valid = st["action"], st.get("valid", True)
         if valid and act.startswith("craft(") and act[6:-1] in recipes:
-            rec = recipes[act[6:-1]]
-            for it, amt in rec.products.items():
+            p, g = _craft_totals(spec, act[6:-1])
+            for it, amt in p.items():
                 prod[it] = prod.get(it, 0.0) + amt
-            for it, amt in rec.ingredients.items():
+            for it, amt in g.items():
                 ing[it] = ing.get(it, 0.0) + amt
         elif valid and act.startswith("mine(") and act[5:-1] in MINE_TARGETS:
             it = act[5:-1]
@@ -162,7 +209,8 @@ def hand_flows(spec: MacroSpec, steps: list[dict]) -> tuple[dict[str, float], di
 
 def hand_and_mined(spec: MacroSpec, steps: list[dict]) -> dict[str, float]:
     """Items the character made or mined in ``steps`` (decisions of a trace: ``{"action": ..., "valid": ...}``): the products of its
-    valid hand crafts and the yield of its MINE actions, gross (no machine made them, but the game's production statistics count them)."""
+    valid hand crafts, intermediates included (:func:`hand_flows`), and the yield of its MINE actions, gross (no machine made them,
+    but the game's production statistics count them)."""
     return hand_flows(spec, steps)[0]
 
 

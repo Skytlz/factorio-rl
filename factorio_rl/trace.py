@@ -7,10 +7,11 @@ and what the reports print (milestone timelines).
 """
 from __future__ import annotations
 
+import itertools
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, NamedTuple
 
 import torch
 
@@ -25,20 +26,43 @@ class UnknownFingerprint(ValueError):
     """A trace names a spec fingerprint that none of the known variants has."""
 
 
-_VARIANTS: dict[str, MacroSpec] = {}
+class VariantAxis(NamedTuple):
+    """One flag of ``MacroSpec`` that a trace can have been recorded under: its constructor keyword, the values to build, and the
+    word that ``describe_variant`` puts in the variant's name for a value (None: nothing, the default)."""
+    flag: str
+    values: tuple
+    label: Callable[[Any], str | None]
+
+
+# THE TABLE OF VARIANT AXES.  Every MacroSpec flag that can differ between two traces has a row here, and this is the only place
+# that lists them: ``spec_variants`` builds the product of the rows and ``describe_variant`` names a spec from them.
+#
+# A MASK-ONLY flag (one that changes the action mask but not the observation, so that it enters the fingerprint only when set, such as
+# the force_research, force_launch and craft_cap flags of the owner's branch ``fix-training-collapse``) MUST be added as a row too:
+# the traces of a game played with it carry the fingerprint of that variant, and a variant that is not built here is not found by
+# ``spec_for_fingerprint``, so ``audit_trace.py`` and ``logi_eval.py`` REFUSE the trace.  tests/test_trace.py fails while a MacroSpec
+# flag has no row.  Keep the rows in the order the names should read (logistics first); the order of rows is the order of the loops.
+VARIANT_AXES: tuple[VariantAxis, ...] = (
+    VariantAxis("logistics", (None, *LOGISTICS_SELECTABLE), lambda v: f"logistics-{v}" if v else None),
+    VariantAxis("defence", (False, True), lambda v: "defence" if v else None),
+    VariantAxis("research_switch", (False, True), lambda v: "research-switch" if v else None),
+)
+
+_VARIANTS: dict[int | None, tuple[Any, dict[str, MacroSpec]]] = {}  # id(game data) (None: the default data) -> (that data, its variants)
 
 
 def spec_variants(gd=None) -> dict[str, MacroSpec]:
-    """Every MacroSpec a trace can have been recorded with, by fingerprint: the default MDP and each selectable
-    ``logistics`` stage (``LOGISTICS_SELECTABLE``), each with and without ``defence`` and ``research_switch``.  Built once
-    per process (the game data is read once)."""
-    if not _VARIANTS:
-        for logistics in (None, *LOGISTICS_SELECTABLE):
-            for defence in (False, True):
-                for research_switch in (False, True):
-                    sp = MacroSpec(gd, defence=defence, research_switch=research_switch, logistics=logistics)
-                    _VARIANTS[sp.fingerprint], gd = sp, sp.gd
-    return _VARIANTS
+    """Every MacroSpec a trace can have been recorded with, by fingerprint: the product of ``VARIANT_AXES`` (the default MDP, each
+    selectable ``logistics`` stage, with and without ``defence`` and ``research_switch``).  Built once per game data object (the
+    default data when ``gd`` is None): a different ``gd`` gets its own variants, not the ones of the first call."""
+    key = None if gd is None else id(gd)
+    if key not in _VARIANTS:
+        out: dict[str, MacroSpec] = {}
+        for combo in itertools.product(*(a.values for a in VARIANT_AXES)):
+            sp = MacroSpec(gd, **{a.flag: v for a, v in zip(VARIANT_AXES, combo)})
+            out[sp.fingerprint], gd = sp, sp.gd
+        _VARIANTS[key] = (gd if key is not None else None, out)  # the object stays referenced, so its id is not reused
+    return _VARIANTS[key][1]
 
 
 def spec_for_fingerprint(fingerprint: str, gd=None) -> MacroSpec:
@@ -56,10 +80,9 @@ def spec_for_fingerprint(fingerprint: str, gd=None) -> MacroSpec:
 
 
 def describe_variant(spec: MacroSpec) -> str:
-    """"default", "defence", "logistics-inserters+defence", ... (the abstraction header names it)."""
-    parts = [f"logistics-{spec.logistics}"] if spec.logistics else []
-    parts += ["defence"] * spec.defence + ["research-switch"] * spec.research_switch
-    return "+".join(parts) or "default"
+    """"default", "defence", "logistics-inserters+defence", ... (the abstraction header names it; the words are the rows of ``VARIANT_AXES``)."""
+    parts = [a.label(getattr(spec, a.flag)) for a in VARIANT_AXES]
+    return "+".join(p for p in parts if p) or "default"
 
 
 def _logistics_block(spec: MacroSpec, raw: RawObs, i: int) -> dict:
@@ -396,6 +419,15 @@ def audit_virtual_scope(spec: MacroSpec, declared: list[str]) -> list[str]:
 def sidecar_path(trace_path: str | Path, suffix: str) -> Path:
     p = Path(trace_path)
     return p.with_name(p.stem + suffix)
+
+
+def counters_state(path: str | Path) -> str:
+    """"missing", "empty" (no line but blanks) or "present": the one reading of a ``.counters.jsonl`` that ``audit_trace.py`` and
+    ``logi_eval.load_game`` share, so that an empty file gets the same verdict from both (UNAUDITED: nothing was checked)."""
+    p = Path(path)
+    if not p.exists():
+        return "missing"
+    return "present" if p.read_text(encoding="utf-8").strip() else "empty"
 
 
 def _jsonl(path: Path) -> list[dict]:

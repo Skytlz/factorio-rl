@@ -81,7 +81,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--logistics", choices=("none",) + LOGISTICS_SELECTABLE, default=S,
                    help="train the logistics MDP (MacroSpec(logistics=...), docs/MACRO_SPEC.md section 10): the vocabulary of the "
                         "stage and the measured features; the simulator does not model them yet (wave 1: all zero).  'none' "
-                        "returns a resumed run to the default MDP")
+                        "is the default MDP; it does NOT turn a resumed logistics run into a default one (the observation size and the "
+                        "fingerprint differ, so that checkpoint is refused)")
     g.add_argument("--env-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="further EnvConfig fields, e.g. mask_in_obs=False")
     g.add_argument("--sim-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="fields of the simulator's config dataclass")
     g.add_argument("--reward-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="fields of RewardConfig, e.g. decision=0.002")

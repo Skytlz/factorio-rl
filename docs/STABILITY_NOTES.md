@@ -411,7 +411,7 @@ changes what phase 1 suggested.
 
 ### 8.1 What was run
 
-All commands were started from `C:\Users\yunus\source\repos\factorio-rl` with the helper scripts in `runs/stab_tools/` (gitignored:
+All commands were started from the repository root (the clone of this repository) with the helper scripts in `runs/stab_tools/` (gitignored:
 `launch2.ps1`, `snap.ps1`, `queue2.ps1`, `eval2.py`, `summ2.py`, `summary3.py`, `trtab.py`, `compare_rep.py`).  The runs went one at a
 time, with an `nvidia-smi` check (memory under 6 000 MiB and utilisation under 60 %) before each start.
 
