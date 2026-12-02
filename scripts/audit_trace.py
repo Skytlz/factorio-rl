@@ -21,7 +21,8 @@ The spec is chosen by the fingerprint the trace carries, among every variant (de
 refused with exit status 2: decoding it under another vocabulary would read the wrong items.
 
 * (with counters) the minimum ``virtual_scope`` is that of the game's EXECUTOR STEP (R0 to R6, docs/SCRIPTED_EXECUTOR.md section 7.2) when
-  its settings (``X.logi.json`` or the trace's ``meta``: ``executor_step``, and ``caps_off`` / ``no_repairs`` for R4 and R5) say it; a trace
+  its settings (``X.logi.json`` or the trace's ``meta``: ``executor_step``, ``no_repairs`` (an operator label) for R5, ``skill_checkpoint``) say it; a
+  ``caps_off`` in the settings is refused (the caps-off setting belongs to the spec); a trace
   without one is audited as before (keyed on the spec alone); a step that does not fit the spec is refused (exit 2);
 * (with counters) the daemon's other keys against the declared abstractions (``other_moves``, ``cleared``; ``cheat`` always fails), and
   the counters cover the game (reports inside it, at most 600 s apart, the last within 600 s of its end) and agree
@@ -133,7 +134,8 @@ def main() -> int:
                 worst = bump(worst, 2)  # unreadable records are not a pass and not a finding: the trace could not be audited
                 continue
             try:
-                scope_problems = audit_counters(spec, tr, counters, ex["executor_step"], caps_off=ex["caps_off"], no_repairs=ex["no_repairs"])
+                scope_problems = audit_counters(spec, tr, counters, ex["executor_step"], caps_off=ex["caps_off"], no_repairs=ex["no_repairs"],
+                                                skill_checkpoint=ex["skill_checkpoint"])
             except ValueError as e:  # a step that does not fit the spec (R1 or later with the default MDP, R0 with a logistics variant)
                 print(f"  daemon scopes: REFUSED: {e}")
                 worst = bump(worst, 2)
@@ -142,6 +144,10 @@ def main() -> int:
                 print("  note: the last snapshot of this trace repeats the step before it (recorded before the final snapshot was taken): counter reports "
                       "inside the last decision are not compared against the game's statistics")
             print(f"  executor step: {ex['executor_step'] or 'not recorded (the minimum virtual_scope is keyed on the spec alone)'}")
+            if ex["executor_step"] is None and spec.logistics:
+                print("  note: step not recorded, audited under the R1 rule (it becomes a failure once the executor writes the step into the counters line)")
+            if ex["no_repairs"]:
+                print("  note: no repairs (an operator label until the executor writes it: the game is labelled so, the audit relaxes `repairs` at R5 on it)")
             print(f"  daemon scopes: {len(counters)} reports, virtual_scope {len(counters[-1]['virtual_scope'])} classes"
                   + ("   " + "; ".join(scope_problems) if scope_problems else "   no item moved in a real scope, every class the variant must declare virtual is declared, and the counters cover the game"))
         elif spec.logistics or state == "empty":  # an empty file says "there were counters" and holds none: unaudited in every variant

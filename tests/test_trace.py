@@ -677,7 +677,7 @@ _R3 = _S("fuel", "boiler_water", "steam", "ingredients", "products", "drill_outp
          "pole_lattice_wiring", "planner_site_choice", "port_selection", "character_only_courier")
 _R4 = _S("hand_mining_bookkeeping", "stock_caps", "planner_site_choice", "port_selection", "character_only_courier")
 _R5 = _S("stock_caps", "planner_site_choice", "port_selection", "character_only_courier")
-_R6 = _S("planner_site_choice", "port_selection")
+_R6 = _S("planner_site_choice", "port_selection", "stock_caps")
 _DEF = _S("ammunition", "repairs", "battery_planner", "pole_healing")
 STEP_MIN = {  # docs/SCRIPTED_EXECUTOR.md section 7.2 as implemented: without defence, and what defence adds
     "R2": (_R2, _DEF), "R3": (_R3, _DEF), "R4": (_R4, _S("repairs", "battery_planner")), "R5": (_R5, _S("repairs", "battery_planner")),
@@ -704,13 +704,38 @@ def test_the_minimum_virtual_scope_follows_the_executor_step():
     assert sizes == [20, 24, 16, 20]  # section 6 of docs/LOGI_EVAL.md, unchanged
 
 
+class _CapsOff:
+    """The spec with a caps-off setting that is on (spec.py has none yet): everything else is read from the real spec."""
+    caps_off = True
+
+    def __init__(self, sp):
+        self._sp = sp
+
+    def __getattr__(self, name):
+        return getattr(self._sp, name)
+
+
+def test_the_skill_stub_is_required_at_every_step_while_the_settings_say_no_skill_checkpoint():
+    v = spec_variants()
+    for fp in ("cf2b31eaa26b", "5603e85e514b"):
+        for step in ("R1", "R2", "R3", "R4", "R5", "R6"):
+            assert "oracle_skill_stub" in min_virtual_scope(v[fp], step, skill_checkpoint="none"), (fp, step)
+            assert "oracle_skill_stub" not in min_virtual_scope(v[fp], step) and "oracle_skill_stub" not in min_virtual_scope(v[fp], step, skill_checkpoint="x.pt")
+
+
 def test_caps_off_and_no_repairs_relax_exactly_what_the_design_says():
     sp = spec_variants()["5603e85e514b"]  # inserters + defence
-    assert "stock_caps" in min_virtual_scope(sp, "R4") and "stock_caps" not in min_virtual_scope(sp, "R4", caps_off=True)
-    assert "stock_caps" in min_virtual_scope(sp, "R5") and "stock_caps" not in min_virtual_scope(sp, "R5", caps_off=True)
+    capped = _CapsOff(sp)  # caps_off comes from the spec, never from an operator flag
+    assert "stock_caps" in min_virtual_scope(sp, "R4") and "stock_caps" not in min_virtual_scope(capped, "R4")
+    assert "stock_caps" in min_virtual_scope(sp, "R5") and "stock_caps" not in min_virtual_scope(capped, "R5")
+    assert "stock_caps" in min_virtual_scope(sp, "R6") and "stock_caps" not in min_virtual_scope(capped, "R6")  # R6 keeps the caps unless the spec turns them off
+    assert "stock_caps" not in min_virtual_scope(capped, "R6", caps_off=True)  # the flag agrees with the spec: accepted
+    for step in ("R4", "R5", "R6"):
+        with pytest.raises(ValueError, match="caps_off"):
+            min_virtual_scope(sp, step, caps_off=True)  # the flag alone cannot relax the audit while the spec has no caps-off setting
     assert "repairs" in min_virtual_scope(sp, "R5") and "repairs" not in min_virtual_scope(sp, "R5", no_repairs=True)
     assert "repairs" in min_virtual_scope(sp, "R4", no_repairs=True)  # the relaxation is R5's only
-    assert "stock_caps" in min_virtual_scope(sp, "R3", caps_off=True)  # and R4's and R5's only
+    assert "stock_caps" in min_virtual_scope(capped, "R3")  # and R4's, R5's and R6's only
     assert "repairs" not in min_virtual_scope(spec_variants()["cf2b31eaa26b"], "R5")  # no enemies: no repairs class
 
 
@@ -753,7 +778,7 @@ def test_an_honest_later_step_game_passes_its_own_minimum_and_fails_the_old_one_
 
 def test_the_executor_step_and_piece_table_are_read_from_the_settings_over_the_trace_meta(tmp_path):
     tr, path = _short_trace(tmp_path, MacroSpec(), hours=0.3)
-    assert run_settings(path, tr) == {"executor_step": None, "pieces": None, "caps_off": False, "no_repairs": False}  # nothing recorded: the old rule
+    assert run_settings(path, tr) == {"executor_step": None, "pieces": None, "caps_off": False, "no_repairs": False, "skill_checkpoint": None}  # nothing recorded: the old rule
     tr.meta.update({"executor_step": "R2", "caps_off": True})
     assert run_settings(path, tr)["executor_step"] == "R2" and run_settings(path, tr)["caps_off"] is True
     sidecar_path(path, ".logi.json").write_text(json.dumps({"executor_step": "R3", "pieces": {"cells": "scripted", "trips": "learned:ab12"}}))
@@ -771,7 +796,7 @@ def test_job_records_of_format_3_carry_the_job_type(tmp_path):
     names = MacroSpec().kind_index
     _write(p, [_job(), _job(format=JOBS_FORMAT_3, job_type="haul"), _job(format=JOBS_FORMAT_3, job_type="build")])
     jobs = load_jobs(p, ITEMS, names)  # /2 without a type stays valid; /3 with one is accepted
-    assert [j.get("job_type") for j in jobs] == [None, "haul", "build"] and set(HOUSEKEEPING_TYPES) == {"haul", "refuel"}
+    assert [j.get("job_type") for j in jobs] == [None, "haul", "build"] and set(HOUSEKEEPING_TYPES) == {"haul", "refuel", "rebuild"}
     for rec, why in ((_job(format=JOBS_FORMAT_3), "job_type"), (_job(format=JOBS_FORMAT_3, job_type="mine"), "job_type"), (_job(format="logi-job/4"), "format")):
         _write(p, [rec])
         with pytest.raises(ValueError, match=why):

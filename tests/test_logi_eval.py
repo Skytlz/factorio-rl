@@ -756,19 +756,26 @@ def test_the_audit_status_of_a_game_follows_its_executor_step(tmp_path):
     write_lines(tmp_path / "s.counters.jsonl", _honest(tr, sp, virtual_scope=declared))
     r = le.load_game(path)
     assert r["header"]["audit"]["status"] == "failed" and "claims realism" in " ".join(r["header"]["audit"]["problems"])  # no step: the stage 1 rule
+    assert r["header"]["step_note"] == le.STEP_NOT_RECORDED and "step not recorded, audited under the R1 rule" in le.format_results([r])  # counters but no step: said, not silent
     (tmp_path / "s.logi.json").write_text(json.dumps({"executor_step": "R3", "pieces": PIECES, "exit": 0, "enemies": False}))
     r = le.load_game(path)
     assert r["header"]["audit"]["status"] == "audited" and r["header"]["executor_step"] == "R3"
     assert r["header"]["scope_groups"]["deciders"] == ["planner_site_choice", "port_selection", "pole_lattice_wiring"]  # R3's declaration, grouped
     assert "AUDIT AUDITED" in le.format_results([r]) and "virtual_scope in groups" in le.format_results([r])
+    assert r["header"]["step_note"] is None and "step not recorded" not in le.format_results([r])
+    (tmp_path / "s.logi.json").write_text(json.dumps({"executor_step": "R3", "pieces": PIECES, "no_repairs": True}))
+    r = le.load_game(path)
+    text = le.format_results([r])
+    assert r["header"]["no_repairs"] is True and "no repairs (operator label)" in text and "caps off" not in text  # printed whenever used; caps_off is the spec's, off here
+    assert le.executor_label({"executor_step": "R5", "pieces": None, "no_repairs": False}, True).count("caps off") == 1
 
 
 def test_run_mode_labels_the_games_with_the_declared_step_and_pieces():
     import argparse
     ns = lambda **kw: argparse.Namespace(**{"executor_step": None, "piece": [], "caps_off": False, "no_repairs": False, **kw})
     assert le.executor_settings(ns()) == {}  # nothing declared, nothing written: a default run is what it was
-    got = le.executor_settings(ns(executor_step="R4", piece=["cells=scripted", "trips=learned:ff00"], caps_off=True))
-    assert got == {"executor_step": "R4", "pieces": {"cells": "scripted", "trips": "learned:ff00"}, "caps_off": True}
+    got = le.executor_settings(ns(executor_step="R4", piece=["cells=scripted", "trips=learned:ff00"]))
+    assert got == {"executor_step": "R4", "pieces": {"cells": "scripted", "trips": "learned:ff00"}}
     with pytest.raises(ValueError, match="unknown pieces"):
         le.executor_settings(ns(piece=["roads=scripted"]))
     with pytest.raises(ValueError, match="expected"):

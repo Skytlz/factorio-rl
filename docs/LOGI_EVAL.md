@@ -72,8 +72,10 @@ this game.  **Before each game the trace and its sidecars (`.logi.json`, `.audit
 of an earlier run with the same tag are deleted, and only a game that exited 0 and wrote a trace is scored.**  Every other cell
 (a crash, the wall limit, exit 0 without a trace) is printed as `missing cell: <name> (<why>)`, listed again under the table, and makes
 the exit status 2: a set with a hole is not a finished set.  `--logistics inserters` plays the variant; `--max-steps 20000` selects the other decision cap.
-`--executor-step R0..R6`, `--piece NAME=scripted|learned:<hash>` (repeated), `--caps-off` and `--no-repairs` do not change how a game is played (`play.py` does not
-know them): they LABEL the run, writing `executor_step`, `pieces`, `caps_off` and `no_repairs` into `X.logi.json`, which the header and the audit read back (sections 2 and 6.1).
+`--executor-step R0..R6`, `--piece NAME=scripted|learned:<hash>` (repeated) and `--no-repairs` do not change how a game is played (`play.py` does not
+know them): they LABEL the run, writing `executor_step`, `pieces` and `no_repairs` into `X.logi.json`, which the header and the audit read back (sections 2 and 6.1).  There is
+no `--caps-off`: the caps-off setting belongs to the spec and is read from it (`spec.caps_off`, once `spec.py` has one; today it has none, so it is always off), never from an
+operator flag.  `no_repairs` is an **operator label** until the executor writes it itself; the header prints it as such whenever it is used, and prints "caps off" whenever the spec has it.
 Exit status of `logi_eval.py`: 0; 2 when any trace was refused (an unknown fingerprint, a malformed trace or sidecar) or any cell is
 missing (above), which the table lists.  Exit status of `audit_trace.py` (the worst over its traces wins, in the order 2, 1, 3, 0): 1 a finding (an item beyond what was
 produced, a daemon move in a real scope, a missing minimum class, counters that do not cover the game); 2 not auditable (unknown
@@ -335,9 +337,9 @@ when no full window was measured.
 
 **`logi-job/3`** (proposed by slice P, **to be agreed with the builder of E3**; nothing emits it yet; `load_jobs` reads it and still reads `/2`): the `/2` record plus the
 required `job_type`, one of `build`, `connect`, `remove`, `haul`, `refuel`, `rebuild`.  A `/2` record may carry `job_type` too.  The replacement test (section 9)
-needs it to separate the courier's housekeeping (`haul`, `refuel`; `factorio_rl.trace.HOUSEKEEPING_TYPES`) from the jobs whose reliability and cost it compares.
-The courier's busy share is defined from the log (**[designed]**, E3 to confirm): (the `ticks` of the housekeeping jobs + the `walk_ticks` of every other job) / the
-game's ticks.  Without `job_type` that figure and the housekeeping ticks are "not measured".
+needs it to separate the housekeeping (`haul`, `refuel`, `rebuild`; `factorio_rl.trace.HOUSEKEEPING_TYPES`; restocking a depot is a `haul`) from the jobs whose reliability and cost it compares.
+The builder's busy share is defined from the log (**[designed]**, PM ruling): the sum of ALL job `ticks` / the game's ticks.  Without `job_type` the housekeeping ticks are "not measured"
+(the busy share needs no type).
 
 ### 5.3 For the executor slice (slice E): the contract
 
@@ -392,7 +394,7 @@ audit does **not** compare counters against a stale terminal snapshot: reports i
 (`path.produced`, `path.consumed`, `daemon_removed`), keep the lower bounds (against the last known snapshot) and the coverage rule (the true end time is
 still the end), and an in-range report is checked as before.  `audit_trace.py` prints a note for such a trace.  `scripts/logi_eval.py` is unchanged in what it
 reads (`steps[:-1]` stay the complete snapshots), so no published figure moves.  **A trace recorded by the old code stays stale; re-record to get a final
-snapshot.**  Callers: `scripts/play.py` installs its own `env.on_episode_end` before `record_episode`; the recorder chains it (its hook still runs, once) and puts
+snapshot.**  What this does not detect: counters inflated inside the last decision of such an old stale trace (the upper bounds are the ones skipped there).  Callers: `scripts/play.py` installs its own `env.on_episode_end` before `record_episode`; the recorder chains it (its hook still runs, once) and puts
 it back afterwards, so no change to `play.py`, the backends or the vec env was needed.
 
 ## 6. The minimum `virtual_scope` per variant
@@ -435,7 +437,7 @@ free fuel: arenas only).
 
 ### 6.1 The minimum per executor step (wave 2)
 
-`min_virtual_scope(spec, step=None, *, caps_off=False, no_repairs=False)`: with no step the rule above, keyed on the spec alone, so **every existing trace audits
+`min_virtual_scope(spec, step=None, *, caps_off=False, no_repairs=False, skill_checkpoint=None)`: with no step the rule above, keyed on the spec alone, so **every existing trace audits
 exactly as before**.  A game's step is the explicit field `executor_step` (`R0` to `R6`, docs/SCRIPTED_EXECUTOR.md section 7.2) of its `X.logi.json` (which wins) or
 of the trace's `meta`; `audit_trace.py`, `logi_eval.py` and `audit_counters(spec, tr, counters, step)` pass it on.  The default when the field is absent is *no step*,
 not R0.  The table is that of section 7.2 (the classes the step still leaves to the daemon or the script), as implemented; a game that declares more passes, fewer
@@ -448,12 +450,13 @@ fails (`defence` stands for "with enemies"):
 | `R3` (13) | `fuel`, `boiler_water`, `steam`, `ingredients`, `products`, `drill_output`, `flat_build_time`, `hand_mining_bookkeeping`, `stock_caps`, `pole_lattice_wiring`, `planner_site_choice`, `port_selection`, `character_only_courier` | the same four |
 | `R4` (5) | `hand_mining_bookkeeping`, `stock_caps` (not with `caps_off`), `planner_site_choice`, `port_selection`, `character_only_courier` | `repairs`, `battery_planner` |
 | `R5` (4) | `stock_caps` (not with `caps_off`), `planner_site_choice`, `port_selection`, `character_only_courier` | `battery_planner`, `repairs` (not with `no_repairs`) |
-| `R6` (2) | `planner_site_choice`, `port_selection` | `battery_planner` |
+| `R6` (3) | `planner_site_choice`, `port_selection`, `stock_caps` (not with `caps_off`) | `battery_planner` |
 
-Points the table decides: `oracle_skill_stub` is in no minimum, as today (a game that uses the stub should declare it, which the audit cannot know); the classes of
+Points the table decides: `oracle_skill_stub` is added to the minimum of R1 to R6 when the run's settings say `skill_checkpoint` is `"none"` (the game then uses the stub; the audit knows it from the settings) and is in no minimum otherwise; the classes of
 section 7.2's R1 row that hold only "for every kind not built by a job" (`ingredients`, `products`, `drill_output`, `flat_build_time`, `free_drill_moves`,
 `inventory_bonus`) are not required at R1 or R2, as today, and R3 requires four of them (the fluid kinds stay flat jobs there); `character_only_courier` holds
-through R5 and is dropped at R6; `caps_off` and `no_repairs` are keywords (and `caps_off` / `no_repairs` keys of the settings) because `spec.py` has no caps-off setting yet.
+through R5 and is dropped at R6, while R6 keeps `stock_caps` unless the spec's caps are off.  `caps_off` is read from the spec (`spec.caps_off`); `min_virtual_scope(..., caps_off=True)` raises `ValueError` while the spec
+has no caps-off setting that is on, so an operator flag cannot relax the audit.  `no_repairs` is an operator label (a keyword and a settings key) until the executor writes it.
 A step that does not fit the spec (`R1` or later with the default MDP, `R0` with a logistics variant, a name outside `R0` to `R6`) is an error: `audit_trace.py`
 refuses the trace (exit 2) rather than guess.  `cannot_occur` is unchanged.
 
@@ -553,43 +556,49 @@ is noise**; differences between rows, and between these rows and `DESIGN.md`, ar
 * **No change to `spec.py` is needed** for fluids (the format validates against the game data).  If the project wants steam in the spec's
   item vocabulary anyway, it is a spec change that moves every fingerprint (`docs/MACRO_SPEC.md` section 10).
 
-## 9. The replacement test (`scripts/logi_compare.py`)
+﻿## 9. The replacement test (`scripts/logi_compare.py`)
 
-The rule of `docs/LEARNED_LOGISTICS.md` section 3.7.1 (rules 2, 3, 4 and 7) as a tool, run on **two sets of games** of the same maps and seeds, the same fixed strategist,
-enemies on, whose executors differ in one row of the piece table.  Nothing here starts a game.  `python scripts/logi_compare.py --piece site_choice --script
-<traces> --learned <traces>`; every number of the rule is a parameter of `Rule` and a flag (`--min-jobs 200 --min-maps 8 --min-games 2 --margin 0.02 --cost-margin 0.20
---eta-floor 0.1 --spread-k 1 --conf 0.95 --boots 2000 --seed 0 --enemies on`); all are **[designed]** guesses.  Exit status 0 win, 1 no win, 3 no verdict, 2 a trace refused.
+The rule of `docs/LEARNED_LOGISTICS.md` section 3.7.1 (rules 2, 3, 4, 5 and 7) as a tool, run on **two sets of games** of the same maps and seeds, the same fixed strategist,
+enemies on, whose executors differ in one row of the piece table.  Nothing here starts a game.  `python scripts/logi_compare.py --piece trips --script
+<traces> --learned <traces>`; every number of the rule is a parameter of `Rule` and a flag (`--min-jobs 200 --min-maps 8 --min-games 2 --margin 0.05 --wilson-margin 0.02
+--cost-margin 0.20 --eta-floor 0.1 --spent-tol 1.05 --failed-tol 0.02 --job-eta-floor 0.05 --spread-k 1 --conf 0.95 --boots 2000 --seed 0 --enemies on`); all are **[designed]**
+guesses.  Exit status 0 win, 1 no win, 3 no verdict, 2 a trace refused.
 
 **What it computes.**  *Reliability* (rule 2): the share of jobs `connected` with `job_eta` > 0.8 over each executor's pooled jobs (housekeeping jobs not counted), with
-the Wilson interval of each, and the learned-minus-script difference with a percentile interval from a **two-stage bootstrap over games**: the maps are drawn with
-replacement (the same draw for both executors, so the pairing by map stays), then, inside each drawn map, the games of each executor.  (Resampling games inside fixed
-maps would leave out the variation between maps and gives no spread with one game per map.)  *Cost* (rule 3): per (map, job kind) the median `ticks` of each executor,
-paired by map; the statistic is the mean over the pairs of (learned median minus script median), its interval from the same bootstrap; cells with a kind only one
-executor built, or fewer than `min_jobs_per_cell` (default 1) jobs on a side, are left out and counted.  *Guards* (rules 4 and 7): the courier's busy share and the
-housekeeping ticks per game and idle by cause per game (the learned mean may exceed the script's by at most `spread_k` standard deviations of the script's per-game
-values; the spread is a standard deviation over the script's games); `items_spent` per job (all items counted alike) and the share of failed jobs (status other than
-`connected`), pooled, not higher; `factory_eta` (research, 10 minute and 1 hour windows) not below the script's by more than 0.1; the virtual share not higher; every
-game `AUDITED`.  A guard that is not measured (a `/2` job log has no job types, so no courier figures) **blocks a win**: non-inferiority cannot be claimed on what was not
-measured.
+the Wilson interval of each, and the learned-minus-script difference with a percentile interval from a **two-stage bootstrap**: the maps are drawn with replacement (the same
+draw for both executors, so the pairing by map stays), then, inside each drawn map, the games of each executor.  **Non-inferiority [designed, PM ruling]** is: the lower bound of
+that difference above `-margin` (0.05).  The earlier form (the learned Wilson lower bound at or above the script's point estimate minus 0.02) is printed as a secondary figure and
+decides nothing.  *Cost* (rule 3): per (map, job kind) the median `ticks` of each executor, paired by map; the statistic is the mean over the pairs of (learned median minus
+script median), its interval from the same bootstrap.  **A (map, kind) cell the script has and the learned set lacks, or has fewer than `min_jobs_per_cell` jobs in, is a failure**
+(a piece that never logs the hard kind is not compared on it); a cell only the learned set has is left out and counted.  Housekeeping is `haul` (restocking a depot is one),
+`refuel` and `rebuild`.
 
-**How it decides.**  `NO VERDICT` first, whatever the numbers say, when the games do not meet the rule's floor: fewer than 200 jobs for an executor ("not enough jobs"),
-fewer than 8 maps in common, fewer than 2 games for an executor on a map, enemies not on, a strategist not fixed and recorded, a piece table not recorded or not shared
-within a set, or the two executors differing in more than the one piece (or that piece not `scripted` / `learned:<hash>` respectively).  The figures are still printed,
-labelled as resting on too little.  Otherwise **`WIN`** needs all of: the learned Wilson lower bound at or above the script's point estimate minus 0.02; the upper bound
-of the paired ticks difference below 20 % of the script's median ticks; every guard ok and measured; and superiority on at least one primary measure: the lower bound of
-the reliability difference above 0, or the upper bound of the ticks difference below 0.  **`NO WIN`** otherwise, one reason per failed condition; a piece that is
-non-inferior everywhere and superior nowhere is "a candidate" and replaces nothing.  Note (the rule's own remark): at 240 jobs an executor merely as good as the script
-at reliability 0.85 already fails non-inferiority, because its Wilson lower bound lies a few points under its estimate.
+*Guards* (rules 3, 4 and 7), each measured, or the win is blocked (non-inferiority cannot be claimed on what was not measured).  Against the script's per-game values the learned mean
+may be worse by at most `spread_k` standard deviations of the script's per-game values: the builder busy share (all job ticks over game ticks), housekeeping ticks per game,
+idle by cause, entities per pack, hours to each milestone (the learned games must also reach it at least as often) and survival hours (spread on the low side).  Pooled:
+`items_spent` per job at most 1.05 times the script's; the share of failed jobs and the share of refused builds at most 0.02 above the script's (**[designed]**; a strict 'not
+higher' blocked a clearly better piece on Poisson noise alone); the mean `job_eta` of connected jobs not lower by more than 0.05.  Also `factory_eta` (10 minute and 1 hour windows)
+not below the script's by more than 0.1, the virtual share not higher, every game `AUDITED`.  The reviewer's two counter-examples are tests: a learned piece that logs only the
+easy kind (set A) and one with job_eta 0.81 against 0.93 and factory_eta 0.09 lower (set B) are `NO WIN`.
+**How it decides.**  `NO VERDICT` first, whatever the numbers say, when the games do not meet the rule's floor: fewer than 200 jobs for an executor, fewer than 8 maps in common,
+fewer than 2 games per map, enemies not on, a strategist not fixed and recorded, a piece table not recorded or not shared within a set, the executors differing in more than the one
+piece, or **the two sets not sharing the spec fingerprint, `executor_step`, `caps_off` and `no_repairs`** (`load_for_compare` carries them from each game's header).  The figures are
+still printed, labelled as resting on too little.  Otherwise **`WIN`** needs: non-inferior reliability; the upper bound of the paired ticks difference below 20 % of the script's median;
+every guard ok and measured; and superiority on at least one primary measure (the reliability difference lower bound above 0, or the ticks difference upper bound below 0).
+**Rule 5** (`site_choice`, `long_connect`) has no job-level reliability that stands alone: they are judged without it and without the cost test, by the guards plus superiority in
+entities per pack (more than one spread lower than the script's; **[designed]** reading of "entities per pack").  `NO WIN` otherwise; a piece non-inferior everywhere and superior
+nowhere is "a candidate" and replaces nothing.
 
-**Worked example** (synthetic job logs, `tests/test_logi_compare.py`, seed 0, 2000 replicates): 8 maps x 2 games per executor, 15 jobs per game (240 jobs per
-executor), enemies on, one piece (`site_choice`) `scripted` against `learned:ab12cd`, the same strategist.  The script's jobs connect 80.8 % of the time, the learned
-piece's 97.1 %, and its jobs are shorter.  Output (guards cut): script 0.808 (Wilson 0.754 to 0.853), learned 0.971 (Wilson 0.941 to 0.986); difference +0.162, 95 %
-interval +0.117 to +0.213; paired ticks difference -457.2 over 16 (map, kind) pairs, script median 2747.0, interval -488.0 to -425.2, limit 549.4; every guard ok;
-**VERDICT: WIN** (reliability lower bound above 0 and ticks upper bound below 0).  The same learned piece with `items_spent` 9 per job against 4 gives **NO WIN: guard
-'items_spent per job' fails**, and with 2 maps and 30 jobs it gives **NO VERDICT: not enough jobs, not enough maps, not enough games**.  These are synthetic: no learned
-piece exists, and the 80 to 97 % are made-up inputs, not measurements.
+**Which rule items are checked.**  Checked: rule 2 (counts, non-inferiority, bootstrap), rule 3 (paired cost with the missing-cell failure), rule 4's guards above, rule 5 (as
+described), rule 7's `items_spent` and failed-job tolerances.  **Unchecked: rule 1, the arena entry gate**, which needs the checkpoint record (nothing writes it yet).  Until the executor
+writes the step into the counters line, a logistics game with counters but no step is shown as "step not recorded, audited under the R1 rule"; **it becomes a failure once the
+executor writes the step there.**
 
-**What it rests on.**  Every printed result names the games, maps and jobs of each set.  A win here is a statement about those games under that executor and strategist,
-with real games not repeatable from a seed (section 7), so the rule asks for counts and this tool refuses a verdict without them.  The bootstrap draws are seeded, so a
-rerun gives the same interval.  Not tested by it, although rule 4 names them: hours to milestones and survival (the brief of slice P lists the guards above); they are a
-follow-up.  Waits for slice E / E3: the `logi-job/3` emitter, `executor_step` and `pieces` written into the run settings, per-game courier figures from a real log.
+**Worked example** (synthetic job logs, `tests/test_logi_compare.py`, seed 0, 2000 replicates): 8 maps x 2 games per executor, 15 jobs per game, enemies on, the `trips` piece
+`scripted` against `learned:ab12cd`.  Script 0.808 (Wilson 0.754 to 0.853), learned 0.971 (Wilson 0.941 to 0.986); difference +0.162, 95 % interval +0.117 to +0.213; non-inferior
+yes; paired ticks difference -457.2 over 16 pairs, script median 2747.0, interval -488.0 to -425.2, limit 549.4; every guard ok; **VERDICT: WIN**.  With `items_spent` 9 against 4:
+**NO WIN, guard 'items_spent per job' fails**; with 4 maps: **NO VERDICT**.  These are synthetic, made-up inputs, not measurements.
+
+**What it rests on.**  Every printed result names the games, maps and jobs of each set; a win is a statement about those games under that executor and strategist, with real games
+not repeatable from a seed (section 7).  The bootstrap draws are seeded, so a rerun gives the same interval.  Waits for slice E / E3: the `logi-job/3` emitter, `executor_step`,
+`pieces` and `skill_checkpoint` written into the run settings, `caps_off` in `spec.py`, per-game figures from a real log.

@@ -350,7 +350,7 @@ JOBS_FORMAT = "logi-job/2"
 # replacement test can tell a build from the courier's housekeeping.  Nothing emits it yet; the reader accepts both.
 JOBS_FORMAT_3 = "logi-job/3"
 JOB_TYPES = ("build", "connect", "remove", "haul", "refuel", "rebuild")
-HOUSEKEEPING_TYPES = ("haul", "refuel")  # the courier's service jobs: their ticks are the courier's housekeeping time
+HOUSEKEEPING_TYPES = ("haul", "refuel", "rebuild")  # the courier's service jobs (restocking depots is `haul`): their ticks are its housekeeping time
 # What the daemon (macro_logistics.lua) moves, by class: a count of items it inserted into / removed from entities.  A class
 # in a game's ``virtual_scope`` may be nonzero; a class outside it must read zero, or the audit fails.
 FLOW_SCOPES = (
@@ -465,7 +465,8 @@ def check_step(step: str | None) -> str | None:
     return step
 
 
-def min_virtual_scope(spec: MacroSpec, step: str | None = None, *, caps_off: bool = False, no_repairs: bool = False) -> tuple[str, ...]:
+def min_virtual_scope(spec: MacroSpec, step: str | None = None, *, caps_off: bool = False, no_repairs: bool = False,
+                      skill_checkpoint: str | None = None) -> tuple[str, ...]:
     """The classes a game of this variant AND executor step must declare virtual (the audit fails a game that declares fewer; declaring
     more is always fine).  With ``step=None`` the rule is the old one keyed on the spec alone (``_min_by_spec``: every existing trace audits
     as before).  With a step it is the table of docs/SCRIPTED_EXECUTOR.md section 7.2 (**[designed]**), the classes the step still
@@ -481,16 +482,24 @@ def min_virtual_scope(spec: MacroSpec, step: str | None = None, *, caps_off: boo
       ``planner_site_choice``, ``port_selection``, ``pole_lattice_wiring`` and ``character_only_courier``; with ``defence`` also
       ``ammunition``, ``repairs``, ``pole_healing``, ``battery_planner``.  ``depot_hauling``, ``lab_packs``, ``silo_parts`` and
       ``stockpile_hub`` are not required any more (the courier walks to chests, cells are real inserter cells).
-    * ``R4``: ``hand_mining_bookkeeping``, ``stock_caps`` unless ``caps_off`` (slice N's caps-off setting, a keyword because ``spec.py``
-      has no such flag yet), ``planner_site_choice``, ``port_selection``, ``character_only_courier``; with ``defence`` ``repairs``,
-      ``battery_planner``.
+    * ``R4``: ``hand_mining_bookkeeping``, ``stock_caps`` unless the SPEC has a caps-off setting that is on (slice N adds it; read from
+      ``spec.caps_off`` when it exists), ``planner_site_choice``, ``port_selection``, ``character_only_courier``; with ``defence``
+      ``repairs``, ``battery_planner``.
     * ``R5``: as R4 without ``hand_mining_bookkeeping``; with ``defence`` ``repairs`` unless ``no_repairs`` (the executor does not repair
-      and the game is labelled "no repairs").
-    * ``R6`` (robots): ``planner_site_choice``, ``port_selection``; with ``defence`` ``battery_planner``.  The courier rule no longer holds.
+      and the game is labelled "no repairs": an OPERATOR LABEL until the executor writes it into the counters, so it is printed in the header).
+    * ``R6`` (robots): ``stock_caps`` (a ``MacroCodec`` rule that robots do not remove) unless the spec's caps-off setting is on,
+      ``planner_site_choice``, ``port_selection``; with ``defence`` ``battery_planner``.  The courier rule no longer holds.
 
+    ``caps_off=True`` raises ValueError unless the spec itself has the setting on: an operator flag must not be able to relax the audit.
+    ``skill_checkpoint="none"`` (the run's settings) adds ``oracle_skill_stub`` at R1 to R6: no learned checkpoint plays, so the stub does (**[designed]**);
+    None (not recorded) adds nothing, as before.
     ``defence`` stands for 'with enemies' as everywhere in the variant table.  A step that does not fit the spec (``R1`` or later with the
     default spec; ``R0`` with a logistics spec) is a ValueError: the audit refuses the trace (exit 2) instead of guessing."""
     check_step(step)
+    spec_caps = bool(getattr(spec, "caps_off", False))
+    if caps_off and not spec_caps:
+        raise ValueError("caps_off: the spec has no caps-off setting that is on (spec.py gets it with slice N); an operator flag cannot relax the audit")
+    caps_off = spec_caps
     if step is None:
         return _min_by_spec(spec)
     if step == "R0":
@@ -499,8 +508,9 @@ def min_virtual_scope(spec: MacroSpec, step: str | None = None, *, caps_off: boo
         return _min_by_spec(spec)
     if spec.logistics is None:
         raise ValueError(f"executor step {step} needs a logistics variant, but the spec is {describe_variant(spec)}")
+    stub = ("oracle_skill_stub",) if skill_checkpoint == "none" else ()
     if step == "R1":
-        return _min_by_spec(spec)
+        return _min_by_spec(spec) + stub
     d = spec.defence
     if step == "R2":
         need = {"depot_hauling", "fuel", "boiler_water", "steam", "lab_packs", "silo_parts", "hand_mining_bookkeeping", "stock_caps", "pole_lattice_wiring",
@@ -521,8 +531,8 @@ def min_virtual_scope(spec: MacroSpec, step: str | None = None, *, caps_off: boo
         if d:
             need |= {"battery_planner"} | (set() if no_repairs else {"repairs"})
     else:  # R6
-        need = {"planner_site_choice", "port_selection"} | ({"battery_planner"} if d else set())
-    return tuple(c for c in VIRTUAL_SCOPE_ALL if c in need)
+        need = {"planner_site_choice", "port_selection"} | (set() if caps_off else {"stock_caps"}) | ({"battery_planner"} if d else set())
+    return tuple(c for c in VIRTUAL_SCOPE_ALL if c in need or c in stub)
 
 
 def audit_virtual_scope(spec: MacroSpec, declared: list[str], step: str | None = None, **kw) -> list[str]:
@@ -555,14 +565,16 @@ def check_pieces(pieces) -> dict[str, str]:
 
 def executor_info(src: dict) -> dict:
     """The executor fields of a settings dict (``X.logi.json`` over the trace's ``meta``): ``executor_step`` (None: not recorded, the old rule keyed on
-    the spec), ``pieces`` (None: not recorded), ``caps_off``, ``no_repairs``.  A malformed value is a ValueError."""
+    the spec), ``pieces`` (None: not recorded), ``no_repairs`` (an operator label), ``skill_checkpoint`` (None: not recorded), and ``caps_off``, which a
+    settings file cannot honour: it is passed on and ``min_virtual_scope`` refuses it (the caps-off setting belongs to the spec).  A malformed value is a
+    ValueError."""
     return {"executor_step": check_step(src.get("executor_step")), "pieces": check_pieces(src["pieces"]) if src.get("pieces") is not None else None,
-            "caps_off": bool(src.get("caps_off", False)), "no_repairs": bool(src.get("no_repairs", False))}
+            "caps_off": bool(src.get("caps_off", False)), "no_repairs": bool(src.get("no_repairs", False)), "skill_checkpoint": src.get("skill_checkpoint")}
 
 
 def run_settings(path: str | Path, tr: "Trace | None" = None) -> dict:
     """How a game was run, from its settings file ``X.logi.json`` (which wins) over the trace's ``meta``: ``executor_step`` (None when not
-    recorded: the old rule), ``pieces`` (None when not recorded), ``caps_off``, ``no_repairs``.  Raises ValueError for a malformed value."""
+    recorded: the old rule), ``pieces`` (None when not recorded), ``caps_off``, ``no_repairs``, ``skill_checkpoint``.  Raises ValueError for a malformed value."""
     src: dict = dict((tr.meta if tr is not None else {}) or {})
     lp = sidecar_path(path, ".logi.json")
     if lp.exists():
