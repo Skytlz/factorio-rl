@@ -22,14 +22,14 @@ about the game that was not checked here).  What the owners decided is written a
   housekeeping (hauling, refuelling, rebuilding), which a single courier makes continuous.
 * **Durations** (section 6) reach the simulator as a table fitted from the executor's job log (`logi-job/2`), indexed by kind and by
   machine count, drawn per build with one `torch.rand` and a gather.  No per-environment loop, no constant typed by hand.
-* **The order** (sections 7 and 8).  Five steps after the merge of wave 1's executor slice, R2 to R6, and thirteen slices plus a paused training track.  The first game
+* **The order** (sections 7 and 8).  Five steps after the merge of wave 1's executor slice, R2 to R6, and seventeen slices, two of them (U, V) named and deferred.  The probes slice E0 and the arena-engine slice T can start now.  The first game
   the strategist can run in with real costs is R3: every solid-item kind is a scripted inserter cell, the character walks and carries 80
   slots, and clearing is real.  The first step with no virtual physics class is R5 (belts, pipes, routed poles, real hand mining, the
   character can die), in a game without enemies.  With enemies on, `repairs` stays virtual until construction robots (R6), because the
   repo found that a player-less character cannot be driven to repair (`docs/EXECUTOR.md` section 11.6).
 * **The small environments** (section 9).  Furnace and powered-cell insertion, short belts and the belt hop are built (levels 3u to 9).
   Missing for the owner's examples: an assembler level (no recipe interface in the arena), a pole run to an outpost (arena larger than the
-  window), anything about trains.  Training is paused by the owner; nothing here is trained.
+  window), anything about trains.  Skill training is deferred behind the scripted executor (ledger, 2026-12-02); nothing here is trained.
 
 ## 1. What the owners decided
 
@@ -48,7 +48,8 @@ furnace, or how to run power poles to outposts, how to set up train networks, et
 E's skill job runs the scripted solver behind the job interface, slice D moves behind the scripted executor, next slices are a router for
 real maps with cost switches, walking and inventory trips, measured job durations fed back into the simulator).
 
-Earlier decisions that still stand (`docs/LEARNED_LOGISTICS.md` section 9.2): the cap is 20 game hours; the inventory is realistic;
+Earlier decisions that still stand (`docs/LEARNED_LOGISTICS.md` section 9.2): a learned `CONNECT` and a learned site choice judged on LOGI-EVAL
+outcomes are the end state (item 1); the pen action set is the fallback for belt runs, after the open-end planes have been tried (item 7); the cap is 20 game hours; the inventory is realistic;
 the character is the courier, can be killed and respawns; clearing trees and rocks is not free; biters from the start, driven by
 pollution with evolution and migration; free power until steam is taught; free fuel in arenas until the fuel level; the agent builds its
 own belts, inserters and poles; the small arenas have no biters; builds run alongside the running factory; hand mining becomes real, at
@@ -73,7 +74,7 @@ low priority; the camera rule of `CONNECT` is accepted.
 
 State: **exists** (works for its purpose), **partial** (works in part or only in an arena), **missing**.  "Arena" means
 `factorio_rl/envs/micro_oracles.py` and `micro_levels.py`, which read a 12 to 24 tile window through planes and a mask.  Slice E is
-on branches `wave1-slice-E1` and `wave1-slice-E2` (E2's head is 0c66968, "WIP part B (not for merge)") and is **not merged**; I read it and
+on branches `wave1-slice-E1` and `wave1-slice-E2` (E2's head is 1602bd3; `macro_skill.lua` is identical to the version at 0c66968 that I read) and is **not merged**; I read it and
 changed nothing.
 
 | piece | state | where | what a real map needs that the arena version lacks |
@@ -83,9 +84,10 @@ changed nothing.
 | long belts, undergrounds, splitters | partial (undergrounds), missing (splitters, long runs) | undergrounds: the hop move of `BeltOracle` (distance from the prototype, measured gap 4 tiles, `docs/MICRO.md` section 13.1); splitters: in the `BELTS` vocabulary, no oracle uses them; long runs: level 11 is a stub (arena larger than the window, `docs/MICRO_LEVELS.md` section 5) | runs of 30 to 200 tiles: the second iron patch is typically 150 to 200 tiles away and the nearest oil well 208 / 427 / 503 tiles (p10 / median / p90, `docs/MAP_SURVEY.md`); a router over a map-sized grid, not a 32 tile window; crossing one's own belts by underground; splitters with lane discipline; the yellow belt carries 15.0 items/s (measured, `docs/MICRO.md` section 13.1), so a trunk is several belts |
 | pipes and fluids | missing | the micro engine can place pipes, pipe-to-ground and a pump (`docs/MICRO.md` section 12) but no oracle uses them and levels F1, F2 are stubs; the default game's water and steam are the daemon's (`macro_logistics.lua`: `feed`, `collect`); only the sites of the pump and the pumpjack are scripted (`plan.offshore_site`, `plan.well_site`) | a pipe router with the adjacency rule (pipes join every neighbour, so a pipe beside a foreign fluid is a fault), pipe-to-ground reach 10 (prototype `max_underground_distance`, **[measured]** in the dump), boiler and engine clusters sized from the power demand, refinery and chemical plant recipes with several outputs that block when one is full, throughput that depends on how full a pipe is since 2.0.7 (wiki, **[unverified]**) |
 | power poles to outposts | partial | the lattice and its A* over 7-tile nodes (`plan.find_path`, `ensure_cover`, `place_poles`, `macro_plan.lua`), obstacles through `node_usable`, `ghost_ok`, `no_water`; arena: `PoleNet` (exact three-terminal search, `micro_oracles.py`), level 5 | pole kinds by cost (dump: small 7.5 wire and 2.5 supply, medium 9 and 3.5, big 32 and 2, substation 18 and 9); wire spans over water and cliffs; lines of 30 to 70 poles to oil (`docs/MAP_SURVEY.md`); routing off the lattice (class `pole_lattice_wiring`); rebuilding poles that enemies destroy (class `pole_healing`) |
-| fuel feed | partial (arena) | `Level6Oracle` (two inserters from a coal chest to a furnace and a boiler); level 6 is built and not gate-ready, its reward cannot see the boiler (`docs/MICRO_ORACLES.md` section 4); the default game's `refuel`, `pick_fuel` (`macro_logistics.lua`) are virtual | a coal supply (a drill on coal, a belt or a haul), burner drills, furnaces and boilers at scale, one inserter and one coal source per machine or a fuel belt; free in arenas until the fuel level (decided) || site choice and port selection | site choice exists (scripted); port selection is a fixed scaffold | `plan.district_site`, `ore_site`, `well_site`, `offshore_site`, `site_plan`, `prepare_site` (`macro_plan.lua`); E2: the planner's block plus a depot chest at a fixed tile (`skill.begin`) | area reservation that leaves logistics room and corridors; port choice among real belts and chests with measured flow (needs the belt-content planes of `planes.lua`); distance to ports in the score; ore edges and enemy range |
+| fuel feed | partial (arena) | `Level6Oracle` (two inserters from a coal chest to a furnace and a boiler); level 6 is built and not gate-ready, its reward cannot see the boiler (`docs/MICRO_ORACLES.md` section 4); the default game's `refuel`, `pick_fuel` (`macro_logistics.lua`) are virtual | a coal supply (a drill on coal, a belt or a haul), burner drills, furnaces and boilers at scale, one inserter and one coal source per machine or a fuel belt; free in arenas until the fuel level (decided) |
+| site choice and port selection | site choice exists (scripted); port selection is a fixed scaffold | `plan.district_site`, `ore_site`, `well_site`, `offshore_site`, `site_plan`, `prepare_site` (`macro_plan.lua`); E2: the planner's block plus a depot chest at a fixed tile (`skill.begin`) | area reservation that leaves logistics room and corridors; port choice among real belts and chests with measured flow (needs the belt-content planes of `planes.lua`); distance to ports in the score; ore edges and enemy range |
 | walking and inventory trips | missing | default: the character never walks, `inventory_bonus` is 20 000 stacks (`macro.lua` lines 52 and 188) and it is indestructible (line 194); E2: walking is charged as `ceil(distance / running_speed)` and then a teleport, the log writes `trips = 0` and `store_dist = 0` (`macro_skill.lua` lines 304 - 312 and 240) | stores (chests) and carrying with 80 slots (`inventory_size` 80 in the dump) and stack sizes from `GameData`; a trip planner; a real path (`LuaSurface.request_path` is asynchronous, its result arrives in `on_script_path_request_finished`, `tools/apidoc.py`) and steering by `walking_state`; reach 10 (`can_reach_entity`); a stuck character; death and respawn of a character that has no player (**[unverified]**, `docs/LEARNED_LOGISTICS.md` section 2.5) |
-| tree and rock clearing | partial (free) | `clear_area` and `plan.prepare_site` destroy them at once (`macro_plan.lua`), counted in `cleared`, class `free_clearing`; the rocks give nothing (`docs/EXECUTOR.md` section 14.1) | `LuaControl.mine_entity` (exists; its behaviour for a player-less character is **[unverified]**) with time = mining time / mining speed (dump: `tree-01` 0.55 s, `big-rock` 2 s, `huge-rock` 3 s, character mining speed 0.5, so 1.1 s, 4 s, 6 s **[derived]**), a yield into the inventory (a `huge-rock` gives 24 - 50 stone and 24 - 50 coal), reach 2.7 (`reach_resource_distance`) |
+| tree and rock clearing | partial (free) | `clear_area` and `plan.prepare_site` destroy them at once (`macro_plan.lua`), counted in `cleared`, class `free_clearing`; the rocks give nothing (`docs/EXECUTOR.md` section 14.1) | `LuaControl.mine_entity` (exists; its behaviour for a player-less character is **[unverified]**) with time = mining time / mining speed (dump: `tree-01` 0.55 s, `big-rock` 2 s, `huge-rock` 3 s, character mining speed 0.5, so 1.1 s, 4 s, 6 s **[derived]**; `mine_entity` itself is instant, the apidoc says it mines "as if this player mined it", so these seconds are time that the executor charges, like `place_ticks`, and not game physics), a yield into the inventory (a `huge-rock` gives 24 - 50 stone and 24 - 50 coal), reach 2.7 (`reach_resource_distance`) |
 | cliffs, with the cost switch | missing | nothing: maps are generated with cliffs off (`map_gen_settings(cliffs=False)`, `factorio_rl/instance.py`; `docs/MAP_SURVEY.md`); `macro_plan.lua` does not test for cliffs | facts below the table; a router cost switch (section 4.3); the explosives chain as opt-in vocabulary; a throw primitive |
 | rails and trains | missing | no rail or train code exists in the repo (searched `*.py`, `*.lua`, `*.md`); the default vocabulary already holds the item `rail` and the technology `railway`; locomotive, train stop and signals are absent | a rail router on the rail grid with curves, signals and blocks, stations with loading inserters and chests, schedules, a train layout planner; fuel for locomotives.  Later wave (section 8) |
 | robots | missing | nothing | roboports, ghosts, repairs, the requester chest rule (`docs/LEARNED_LOGISTICS.md` section 4.1, **[unverified]**).  Later wave |
@@ -190,7 +192,7 @@ explosives are worth making, the kind of decision it already learns.  A crossing
 |---|---|---|
 | running speed 0.15 tiles/tick, build and reach distance 10, mining speed 0.5, resource reach 2.7, 80 inventory slots | dump, `character` | **[measured]** (read 2026-12-02) |
 | stack sizes, recipes, raw-material weights | `GameData` | **[measured]** |
-| mining time and yield of trees and rocks | dump, `tree`, `simple-entity` | **[measured]** |
+| mining time and yield of trees and rocks | dump, `tree`, `simple-entity` | **[measured]**; the time is charged by the executor, `mine_entity` is instant (`tools/apidoc.py`) |
 | inserter 0.857, burner inserter 0.790, long-handed 1.250, fast 2.500 items/s; yellow belt 15.0 items/s; underground gap 4 tiles | slice A, `docs/MICRO.md` section 13.1 | **[measured]** in the game |
 | underground belt distance, pipe-to-ground reach, pole wire reach and supply area | dump | **[measured]** |
 | capsule radius, range, recipe and technology | dump | **[measured]** |
@@ -231,7 +233,7 @@ fills it with zeros (`factory_sim.py`, `raw()`).
 * *Housekeeping* (hauling, refuelling, restocking depots, rebuilding lost entities, from step R3) is the same kind of job, created by the
   executor and not chosen by the strategist.  Rule: when the builder is idle and the strategist started no job in its last step, take the
   oldest of (a) cells whose machines report no ingredients, no fuel or output full for longer than a threshold, (b) lost entities to
-  rebuild, poles first.  Never preempt a running job.  Its time is inside `builder_busy`, so the strategist sees a busy builder.
+  rebuild, poles first.  Never preempt a running job.  Its time is inside `builder_busy`, so the strategist sees a busy builder; the simulator models its occupancy in section 6.
 * Failures: a step the game refuses means re-plan, then `failed`; an entity of the job destroyed means `entity_destroyed`; the character's death
   means `character_died`, the queue is cleared and the executor respawns it (R5).  The statuses are those of `factorio_rl.trace.JOB_STATUSES`.
 * An option for E3 to decide, not required: release the builder after the last step and let the flow-measurement window of the finished cell
@@ -274,13 +276,21 @@ to predict a plan, applied to anchors sampled from `SimConfig`'s ranges, and it 
   length stays static.
 * The `skill_record` feature (`SKILL_RECORD` in `spec.py`: success, placements, items, ticks, jobs per kind) is updated from the simulator's
   own draws by an exponential average per (environment, kind), the same vector operations, and comes from the job log in the real backend.
+* Housekeeping occupies the one builder (section 5), so the table has a term for it: for the kinds `haul`, `refuel` and `rebuild` it holds an
+  arrival rate per machine-hour and a quantile function of `ticks`, from the same log.  In each sub-step, for the environments whose builder is
+  idle and that started no job, one `torch.rand` against the arrival probability decides whether a housekeeping job takes the pending slot, and
+  its duration is drawn as for a build.  `builder_busy` then includes it, and the courier's busy share comes out of the simulator as it comes
+  out of the log.  Before real logs the rates are a prior from slice K's duration function.
+* `REMOVE` and `CONNECT` need effects in the simulator, and the scripted strategist (slice O) needs them: slice M adds them (`REMOVE` returns
+  a share of the bill and lowers the machine count; `CONNECT` draws from the rows of kind `connect`).  The codec's masks stay in slice N.
 * `SimConfig` gets multiplicative ranges on duration and on success probability, so that the strategist is not fitted to one executor.  Their
   limits come from the spread between maps and executors in the logs, not from typed numbers.
 * Default: `duration_table=None` keeps the present branch and no `pend_*` tensor exists; the pinned trajectory `PEACEFUL_FINGERPRINT` of
   `tests/test_sim.py` must stay equal, and a variant spec with no table plays the flat 120 ticks and says `flat_build_time`.
-* The table's hash goes into checkpoint metadata and every header.  It is not part of the spec fingerprint: it is simulator data, not MDP
-  semantics.  The semantics (a BUILD returns at issue, `builder_busy` masks the next build) belong to the variant and its fingerprint (slice N).
-  Open question 7.
+* The table's hash goes into checkpoint metadata and every header; the checkpoint loader warns on a hash mismatch, and the `SimConfig` ranges are
+  recorded with it.  The table is not part of the spec fingerprint: it is simulator data, not MDP semantics.  The semantics (a BUILD returns at
+  issue, `builder_busy` masks the next build) belong to the variant and its fingerprint (slice N).  This is a project manager's ruling, and it
+  stands provided those semantics are in the fingerprint (section 10.1).
 
 Calibration is the loop of `docs/LEARNED_LOGISTICS.md` section 5.3: rebuild the table from a fresh log and compare it with the table in use;
 play the scripted strategist with the scripted executor and in the simulator on the same eight maps and compare hours to milestones, idle by
@@ -302,6 +312,12 @@ list: a router that chooses the route is not a daemon that moves the item.  I pr
 * **the accepted rule** (1): `character_only_courier`, which the owner accepted ("the character is the courier ... as a human plays the
   early game").
 
+**The audit's minimum has to follow the step.**  `trace.min_virtual_scope` is keyed on the spec only: for any `logistics` variant it requires,
+among others, `free_clearing`, `character_indestructible`, `hand_craft_from_stockpile`, `stock_caps` and `stockpile_hub`.  A game at R2 to R5
+that declares fewer classes would fail the audit although its game is more realistic.  A minimum keyed on (spec, executor step) is needed
+(**[designed]**).  Owner: slice P, in `trace.py` and `scripts/audit_trace.py`, with the table of section 7.2 as its content; E3's `derive_virtual`
+supplies the step the game ran at.  A game that declares more than the minimum passes; one that declares fewer fails.
+
 The header also prints the executor's **piece table**: for each of cells, short belts, long connect, poles, fuel feed, site choice, trips,
 clearing and turret placement, `scripted` or `learned:<checkpoint hash>`.  A result that does not print it is not a result.
 
@@ -311,25 +327,33 @@ R1 is wave 1's slice E once merged; R2 to R6 are new.  "Declared" means named in
 
 | step | delivered by | what is real afterwards | physics classes still declared | deciders declared |
 |---|---|---|---|---|
-| R0, today | - | nothing | all 21 (the stage 0 row assumes all 27 classes, `docs/LOGI_EVAL.md` section 7) | `planner_site_choice`, `pole_lattice_wiring` |
+| R0, today | - | nothing | all 21 (the stage 0 row assumes all 27 classes, `docs/LOGI_EVAL.md` section 7) | `planner_site_choice`, `pole_lattice_wiring` (`battery_planner` with `defence`) |
 | R1, stage 1 partial | slice E merged, P | one cell kind (`stone-furnace:iron-plate`) as a job with real inserters; walking charged, then a teleport | the minimum of `docs/LOGI_EVAL.md` section 6: `depot_hauling`, `fuel`, `boiler_water`, `steam`, `lab_packs`, `silo_parts`, `free_clearing`, `hand_mining_bookkeeping`, `character_indestructible`, `hand_craft_from_stockpile`, `stock_caps`, `stockpile_hub` (12; with `defence` also `ammunition`, `repairs`, `pole_healing`); and, for every kind not built by a job, `ingredients`, `products`, `drill_output`, `flat_build_time`, `free_drill_moves`, `inventory_bonus` | `planner_site_choice`, `port_selection`, `oracle_skill_stub`, `pole_lattice_wiring` (`battery_planner` with `defence`) |
 | R2, a real builder | E3 | the character walks a real path, carries 80 slots, takes from and gives to chests, mines trees and rocks with time and yield, can die and respawn; the builder timeline of section 5 | R1's list without `free_clearing`, `hand_craft_from_stockpile`, `inventory_bonus`, `character_indestructible` | as R1 |
-| R3, the first realistic game | E4, J, K, M, N, O | every solid-item kind (furnaces, assemblers, labs, drills, silo, turrets) is a scripted inserter cell with depot chests; the courier hauls, refuels and restocks; `REMOVE`; durations from the job log | `boiler_water`, `steam`, `hand_mining_bookkeeping`, `stock_caps`; `drill_output` and `flat_build_time` for the fluid kinds (pumpjack, refinery, chemical plant, pump, boiler, engine), which stay flat jobs; with `defence` `repairs`, `pole_healing` | as R1 |
-| R4, belts, pipes, routed poles | E5, H, Q, R | `CONNECT(item)`; belts, undergrounds, splitters and pipes between cells; offshore pump, boilers and engines by real fluids; poles routed by the pole mover; rebuild jobs for lost entities; the cliff switch | `hand_mining_bookkeeping`; with `defence` `repairs` | `planner_site_choice`, `port_selection`, `oracle_skill_stub` (`battery_planner` with `defence`) |
-| R5, no virtual physics class | E6 | hand mining by the character (`mine_entity` loop); nothing else left | none without enemies; with enemies `repairs` | as R4 |
+| R3, the first realistic game | E4, J, K, M, N, O | every solid-item kind (furnaces, assemblers, labs, drills, silo, turrets) is a scripted inserter cell with depot chests; the courier hauls, refuels and restocks; `REMOVE`; durations from the job log | `boiler_water`, `steam`, `hand_mining_bookkeeping`, `stock_caps`; `ingredients`, `products`, `drill_output` and `flat_build_time` for the fluid kinds that stay flat jobs (pumpjack, pump, boiler, engine; the refinery and the chemical plant have solid inputs and outputs, so their solid ports are real cells and only their fluid ports are flat); `fuel` for boilers until R4 (R3 refuels burner machines and furnaces); with `defence` `repairs`, `pole_healing` and `ammunition` for the flamethrower turret's fluid part.  `stockpile_hub` is dropped at R3 (**[designed]**, a departure from section 2.2 of `docs/LEARNED_LOGISTICS.md`, which removes it at stage 2): from R3 the stock is chests that the courier walks to, with real trips, so no hub moves items for free | as R1 |
+| R4, belts, pipes, routed poles | E5, H, Q, R | `CONNECT(item)`; belts, undergrounds, splitters and pipes between cells; offshore pump, boilers and engines by real fluids; poles routed by the pole mover; rebuild jobs for lost entities; the cliff switch | `hand_mining_bookkeeping`; with `defence` `repairs`; `stock_caps` unless slice N's caps-off setting exists (below) | `planner_site_choice`, `port_selection`, `oracle_skill_stub` (`battery_planner` with `defence`) |
+| R5, no virtual physics class | E6 | hand mining by the character (`mine_entity` loop); nothing else left | none without enemies; with enemies `repairs`, unless the executor does not repair (below) | as R4 |
 | R6, robots | a robots wave | construction robots repair; logistic robots carry | none | as R4; `character_only_courier` no longer holds for what robots carry |
 
 **The first realistic game the strategist can run in is R3**, with real costs (walking, hauling, 80 slots, real clearing, jobs that take tens
 of game seconds) and a courier economy that is the early game of a human player.  It cannot launch honestly: crude oil, water and steam are
 still the daemon's, which the header says.  **The first step with no virtual physics class is R5, in a game without enemies.**  With enemies
-on, which every full game has by the owners' decision, it is R6, because `repairs` cannot be driven for a character without a player
-(section 3.2).  R2 and R3 stay under `defence` and enemies as the owners decided; the deciders never leave the header until a learned piece
-replaces them by the rule of `docs/LEARNED_LOGISTICS.md` section 3.7.1.  Whether a script-written repair at a measured rate may count as real is
-open question 3.
+on, which every full game has by the owners' decision, it is R6 by the strict reading, because `repairs` cannot be driven for a character
+without a player (section 3.2).  R2 and R3 stay under `defence` and enemies as the owners decided; the deciders never leave the header until a
+learned piece replaces them by the rule of `docs/LEARNED_LOGISTICS.md` section 3.7.1.
+
+**An earlier honest path for repairs** (open question 3).  The executor can simply not repair: a damaged entity stays damaged, and a destroyed
+one is rebuilt by the rebuild jobs of R4.  The `repairs` counter is then 0 and the class need not be declared, because nothing is moved or healed
+for free.  "No virtual physics with enemies" then arrives at R5 instead of R6.  The price is a factory that decays under attack more than a
+human's, which the header does not hide: the game is labelled "no repairs".  Whether this counts as real is for the owners.
+
+**Stock caps.**  `stock_caps` is a `MacroCodec` rule that only slice N may change.  **[designed]** N adds an opt-in caps-off setting with its own
+fingerprint, used from R4 when stock is chests.  Without it `stock_caps` stays declared through R5, and the claim of R5 reads "no virtual physics
+except `stock_caps`", which is not "none".  The default spec keeps its caps.
 
 R3 and R4 are built in parallel (the two routes share nothing except the executor core, E3).  R3 is the quicker to a realistic game
 because it needs no router; R4 is the one that scales.  The first R3 games say how busy the courier is, which decides how much R4 is
-needed before the strategist trains in earnest (open question 6).
+needed before the strategist trains in earnest (section 10.1, ruling 1).
 ## 8. The next wave, cut into slices
 
 All of this is **[designed]**.  Style and rules as the wave 1 table of `docs/LEARNED_LOGISTICS.md` section 8: no two concurrent slices own a file;
@@ -341,23 +365,28 @@ baseline is the ledger's last count: 311 pure tests and 48 micro game tests (the
 
 | slice | what | owns | depends on | can start |
 |---|---|---|---|---|
-| H | world grid, router, cost model | `factorio_rl/solvers/{__init__,grid,costs,router}.py`, `factorio_rl/gamedata/model.py` (additive), `tests/test_solvers_router.py`, `docs/SOLVER_ROUTER.md` | none; first commit is the `WorldGrid` and `Mover` interface | now |
-| J | cell solvers and layout | `solvers/{cells,layout}.py`, `tests/test_solvers_cells.py`, `docs/SOLVER_CELLS.md` | H's interface | after H's first commit |
+| H | world grid, router, cost model | `factorio_rl/solvers/{__init__,grid,costs,router}.py`, `factorio_rl/gamedata/model.py` (additive; only H edits it, J and N read it), `tests/test_solvers_router.py`, `docs/SOLVER_ROUTER.md` | none; first commit is the `WorldGrid` and `Mover` interface | now |
+| J | cell solvers and layout | `solvers/{cells,layout}.py`, `solvers/data/rates.json`, `tests/test_solvers_cells.py`, `docs/SOLVER_CELLS.md` | H's interface | after H's first commit |
 | K | trips, inventory, clearing, step durations | `solvers/{steps,trips,clearing}.py`, `tests/test_solvers_trips.py`, `docs/SOLVER_TRIPS.md` | H's interface | after H's first commit |
-| M | measured durations in the simulator | `sim/factory_sim.py`, `sim/durations.py`, `scripts/fit_durations.py`, `tests/test_sim.py` (additions), `tests/test_sim_durations.py`, `docs/SIM.md` | none for the table and the draw; N for the mask in the integration test | now |
-| P | evaluation: header groups, replacement test | `scripts/logi_eval.py`, `scripts/logi_compare.py`, `trace.py`, `scripts/audit_trace.py`, `tests/test_logi_eval.py`, `tests/test_trace.py`, `docs/LOGI_EVAL.md` | none | now |
-| E3 | executor core: real builder | the macro mod modules, `macro_world.lua`, `macro_exec.lua`, `real_backend.py` (not N's parts), `factorio_rl/skills/`, `tests/test_skill_job.py`, `tests/test_real_macro.py`, `tests/test_exec_real.py`, `docs/EXECUTOR.md` | slice E merged; K's `steps.py` | after E merges |
-| N | spec variant: `REMOVE`, bill, builder-busy, `belts`, `cliffs` | `spec.py`, `real_backend.py` (`_SCALARS`, `raw()`, `_parse()` only), `train_macro.py`, `scripts/play.py`, `scripts/eval_real.py`, `tests/test_spec.py`, `docs/MACRO_SPEC.md`, `DESIGN.md` section 10 | E3's field list | interface with E3, lands before E4 |
+| M | measured durations in the simulator, `REMOVE` and `CONNECT` effects in `FactorySim`, the housekeeping occupancy draw | `sim/factory_sim.py`, `sim/durations.py`, `scripts/fit_durations.py`, `tests/test_sim.py` (additions), `tests/test_sim_durations.py`, `docs/SIM.md` | K's `duration()` (or a stub with its signature until K lands); N for the mask in the integration test | now, with a stub |
+| P | evaluation: header groups, replacement test, per-step minimum of `virtual_scope` | `scripts/logi_eval.py`, `scripts/logi_compare.py`, `trace.py`, `scripts/audit_trace.py`, `tests/test_logi_eval.py`, `tests/test_trace.py`, `docs/LOGI_EVAL.md` | none; E3's `derive_virtual` for the integration | now, with the per-step minimum of `virtual_scope` |
+| E0 | probes: the game facts that are unverified | `tests/test_probes_real.py` (a new game-test file, nothing shared) | none | now |
+| E3 | executor core: real builder | the macro mod modules, `macro_world.lua`, `macro_exec.lua`, `real_backend.py` (all but N's functions `_SCALARS`, `raw()` and `_parse()`; E3 gives N the field list and does not edit them), `factorio_rl/skills/`, `tests/test_skill_job.py`, `tests/test_real_macro.py`, `tests/test_exec_real.py`, `docs/EXECUTOR.md` | slice E merged; K's `steps.py`; E0's findings | after E merges |
+| N | spec variant: `REMOVE`, bill, builder-busy, `belts`, `cliffs`, a caps-off setting | `spec.py`, `real_backend.py` (`_SCALARS`, `raw()`, `_parse()` only), `train_macro.py`, `scripts/play.py`, `scripts/eval_real.py`, `tests/test_spec.py`, `docs/MACRO_SPEC.md`, `DESIGN.md` section 10 | the `spec.py` parts: none (can start now); the `real_backend.py` parts and `scripts/play.py`: slice E merged and E3's field list.  N is the only owner of those functions and of `play.py`; a flag E3 needs in `play.py` is added by N on E3's request | `spec.py` now, the rest in sequence after E3, before E4 |
 | O | scripted strategist under the variants | `baselines/scripted.py`, `tests/test_scripted.py` | N | after N |
 | E4 | every solid-item kind as a scripted cell, housekeeping, `REMOVE` | E3's files | E3, J, K, N | after them (R3) |
 | Q | fluid solvers | `solvers/fluids.py`, `tests/test_solvers_fluids.py`, `docs/SOLVER_FLUIDS.md` | H | after H's first commit |
 | R | `CONNECT` solver: ports, trunks, runs | `solvers/connect.py`, `tests/test_solvers_connect.py`, `docs/SOLVER_CONNECT.md` | H, J | after J |
 | E5 | belts, pipes, routed poles, cliff crossing in the real game | E3's files | E4, H, Q, R, N (the `belts` variant) | after them (R4) |
 | E6 | real hand mining | E3's files | E5 | after E5 (R5), low priority |
-| T | the training track: arena engine gaps and levels | `envs/micro_env.py`, `micro.lua`, `micro_levels.py`, their tests and docs, `scripts/skill_train.py` | owner resumes training | **paused** |
+| T | arena-engine gaps (recipe interface, share-of-window reward, arena larger than the window, per-sink counters) and the levels that need them | `envs/micro_env.py`, `micro.lua`, `micro_levels.py`, their tests and docs | none for the engine gaps (project manager's ruling, 2026-12-02); skill training itself is deferred behind the scripted executor | engine gaps: **now**; training: deferred |
+| U | strategist training against the real costs (memo point 4; the two old wave 2 items "first strategist under `inserters` and `belts`") | `train_macro.py` runs, `docs/PPO.md` | R3 games, M with real logs | **deferred** |
+| V | re-fit of the attack model on real games with enemies (`docs/LEARNED_LOGISTICS.md` section 5.1; risk 14) | `sim/threat.py`, its tests | R3 games with enemies | **deferred** |
 
-The critical path to R3 is: slice E merged, then E3, then E4; H, J, K, M, N, O, P run meanwhile.  R4 follows from H, Q, R finished in
-parallel with that path and E5 after E4.
+**Start order.**  Can start now: H; P with the per-step minimum; M with stub durations; the `spec.py` parts of N; E0 (probes); T (arena-engine
+gaps).  After H's first commit: J and K.  After N: O.  Everything that touches `real_backend.py` or the mod waits for slice E to merge: E3, then E4.
+The critical path to R3 is: slice E merged, then E3, then E4; H, J, K, M, N, O, P run meanwhile.  R4 follows from H, Q, R finished in parallel
+with that path and E5 after E4.
 
 ### 8.2 The slices
 
@@ -379,9 +408,7 @@ the lattice does not cover it, a fuel inserter for burner machines, and the area
 and steel furnace, assembling machines by recipe from `GameData`, lab, mining drill with chest, gun turret feed, silo inputs.  *Done
 means.*  Pure tests: every solid-recipe kind of the default and `inserters` specs gets a valid plan on an empty 24 x 24 grid and on 100
 random grids with trees, water and ore (no shared tile, every pickup and drop tile from the prototypes lands on the machine or the port, every
-electric entity is covered); the inserter count equals ceil(needed rate / measured rate) from a table read from `docs/MICRO.md` section
-13.1; the reserved rectangle contains every placement.  Game test: for `stone-furnace:iron-plate` the plan equals `Level4Oracle`'s entities
-(same set after symmetry) on 256 stored level 4 observations.  *Out of scope.*  Belts and pipes between cells; fluid machines (Q); executing.
+electric entity is covered); the inserter count equals ceil(needed rate / measured rate) from the data file `solvers/data/rates.json`, which holds the measured rates with their source (`docs/MICRO.md` section 13.1); the reserved rectangle contains every placement.  Game test: for `stone-furnace:iron-plate` the plan is valid and has no more entities and no more inserters than `Level4Oracle`'s, on 256 stored level 4 observations.  *Out of scope.*  Belts and pipes between cells; fluid machines (Q); executing.
 
 **K, trips, inventory, clearing.**  *Goal.*  From a bill of materials, an inventory (80 slots, stack sizes from `GameData`), stores and a
 site: ordered `walk`, `take`, `mine`, `give` and placement steps, each with a duration from the prototypes (`duration(step)`, the function
@@ -397,31 +424,31 @@ durations follow its quantile function (exact check at fixed seeds), the machine
 returns the bill, `builder_busy` equals `pend_due - t`; borrowing from a neighbour bucket is counted; `fit_durations.py` on synthetic
 `logi-job/2` files recovers the distribution that generated them; at 4 096 environments a step with the table costs within a stated factor of
 a step without (reported), and no code path loops over environments.  *Out of scope.*  The codec's mask (N); real logs (E3, E4).
-**P, evaluation.**  *Goal.*  (1) The three-group header and the executor piece table (`pieces` in `X.logi.json`).  (2) `scripts/logi_compare.py`, the
+**P, evaluation.**  *Goal.*  (0) The per-step minimum of `virtual_scope` of section 7.1: `trace.min_virtual_scope` keyed on (spec, executor step), whose content is the table of section 7.2, with E3's `derive_virtual` supplying the step; a game that declares fewer classes than its step's minimum fails the audit.  (1) The three-group header and the executor piece table (`pieces` in `X.logi.json`).  (2) `scripts/logi_compare.py`, the
 replacement test of `docs/LEARNED_LOGISTICS.md` section 3.7.1 on two sets of games: reliable share with Wilson bounds, paired cost differences with
 a bootstrap over games, the guard figures, and "no verdict: not enough jobs" under the floor.  (3) Job types in the log (`build`, `connect`,
 `remove`, `haul`, `refuel`, `rebuild`) and the courier's busy share, which needs a `logi-job/3` agreed with E3.  *Done means.*  Tests on synthetic
 job logs for equal, better, worse and too-few cases; the bootstrap is seeded and repeatable; every existing trace gives byte-identical output
 (the four stage 0 figures unchanged); the audit still refuses an undeclared daemon move.  *Out of scope.*  Running games.
 
+**E0, probes.**  *Goal.*  One new game-test file, no shared files, that settles the unverified facts: `walking_state` steering for a player-less character, also under `ticks_to_run` stepping; `LuaSurface.request_path` under paused stepping; hand crafting while walking; the corpse and its contents after the death of a player-less character; `mine_entity` and `mining_state`; `can_reach_entity`.  *Done means.*  Each probe is a game test that prints what it found and passes either way, and a short result table is written to `docs/EXECUTOR.md` by E3 (E0 does not edit it).  *Out of scope.*  Fixing anything the probes find.
+
 **E3, executor core.**  *Goal.*  `macro_world`, a real walk, the real inventory and stores, real clearing by `mine_entity`, death and
 respawn (they go together with the inventory: `docs/LEARNED_LOGISTICS.md` section 2.5), the builder timeline and exact `builder_busy`
-(section 5), the job log with real `walk_ticks`, `trips`, `store_dist`, `clearing`, `derive_virtual` for R2.  First, the game tests that
-settle the **[unverified]** facts: `mine_entity` and steering for a player-less character, steering under paused stepping, the corpse and its
-contents after `die`, `request_path`, `can_reach_entity`.  *Done means.*  Game tests: the grid equals the game on 64 x 64 windows of three maps
-(and of a map generated with `cliffs=True`); a walk of N tiles takes within 5 % of path length over 0.15 tiles/tick; a tree costs 1.1 s and yields
+(section 5), the job log with real `walk_ticks`, `trips`, `store_dist`, `clearing`, `derive_virtual` for R2.  The game facts that are **[unverified]** are settled first by slice E0; E3 starts from its findings.  *Done means.*  Game tests: the grid equals the game on 64 x 64 windows of three maps
+(and of a map generated with `cliffs=True`); a walk of N tiles takes within 5 % of path length over 0.15 tiles/tick; a tree is charged 1.1 s (the executor charges it like `place_ticks`; `mine_entity` is instant) and yields
 4 wood in the inventory; the inventory never exceeds 80 slots and a take beyond reach 10 is refused; the job log equals hand-measured values;
 the declared scope of an R2 game is the table's; with the flag off every test of `tests/test_real_macro.py` passes with identical results.
 *Out of scope.*  Other cell kinds, belts, pipes.
 
 **N, the spec variant.**  *Goal.*  `REMOVE(kind)`, the bill-of-materials clause of the BUILD mask (the ledger's follow-up to slice F), the
 builder-busy mask (BUILD, CONNECT, REMOVE and MINE off while busy; BUILD returns at issue time), `CONNECT(item)` for R4, `logistics="belts"`
-with the underground belt, the splitter and the pipe-to-ground, and an opt-in `cliffs` flag that adds `explosives`, `barrel`,
-`cliff-explosives` and the technologies `explosives` and `cliff-explosives`, with kinds and recipes derived from `GameData`.  Each has its own
+with the underground belt, the splitter and the pipe-to-ground, an opt-in caps-off setting for `stock_caps` (section 7.2), and an opt-in `cliffs` flag that adds `explosives`, `barrel`,
+`cliff-explosives` and the technologies `explosives` and `cliff-explosives`, with kinds and recipes derived from `GameData`; without `defence` the technology closure of `cliff-explosives` must also bring in what its prerequisites and its recipe need (the review names `military`, `military-2` and `grenade`, and the barrel from `fluid-handling`, already in the default spec; the test computes the set from `GameData` and compares, with no typed list).  Each has its own
 fingerprint.  *Done means.*  The five checks of `docs/LEARNED_LOGISTICS.md` section 6: `MacroSpec().fingerprint` is 55897a13be6c as before,
 `encode` and `action_mask` identical on a stored batch with each flag off, `PEACEFUL_FINGERPRINT` equal, an old checkpoint loads and plays,
 new `RawObs` fields zero by default; the new vocabulary equals the closure computed from `GameData`, with no typed item list beyond the names
-of the technology and the capsule; mismatched backends are refused.  *Out of scope.*  The executor's side (E3, E4, E5).
+of the technology and the capsule; mismatched backends are refused; a test that with `cliffs` on and `defence` off the closure contains every prerequisite technology and recipe ingredient of the capsule, and that with `cliffs` off the vocabulary is unchanged.  *Out of scope.*  The executor's side (E3, E4, E5).
 
 **O, the scripted strategist.**  *Goal.*  `ScriptedStrategist` plays under the variants: waits while the builder is busy, issues `REMOVE` and
 `CONNECT`, and decides whether to make explosives when a cliff crossing is worth it.  *Done means.*  Default behaviour byte-identical (the existing
@@ -450,20 +477,27 @@ rules; poles are routed; a lost entity is rebuilt by a job; the throw primitive 
 Real games with `CONNECT` on two or more maps with `AUDITED` and the R4 declaration; `real_moves` within the audit's bound; on a map generated
 with cliffs the router crosses one with explosives in stock and the log records capsules per crossing.
 
-**E6, real hand mining (R5).**  The `MINE` action becomes a walk, `mine_entity` and a return, with time and yield from the dump.  Low priority
+**E6, real hand mining (R5).**  The `MINE` action becomes a walk, `mine_entity` and a return, with the charged time and the yield from the dump.  E0 also probes whether `mining_state` works for a player-less character (`repair_state` did not); if it does, hand mining can run for real game time.  Low priority
 (decided).
 
-**T, the training track.**  Paused by the owner.  Named in section 9; not scoped.
+**T, arena-engine gaps.**  The engine pieces of the ledger that the levels of section 9.2 need: recipe setting and observing (level 12a), a
+share-of-window reward source (level 6's gate), arenas larger than the window, per-sink counters.  These may go ahead now as a slice of their own
+(project manager's ruling, 2026-12-02).  Skill training is deferred behind the scripted executor (ledger, 2026-12-02) and is not scoped here.
+
+**U, strategist training on real costs** and **V, re-fit of the attack model.**  Two old wave 2 items that were dropped silently and are
+marked deferred here: the strategist trained under `logistics="inserters"` and then `"belts"` against the real costs (memo point 4), and the
+re-fit of `sim/threat.py` on real games with enemies (`docs/LEARNED_LOGISTICS.md` section 5.1, risk 14, which still cites it).  Both need real
+logs from R3.
 
 ### 8.3 Later waves, named
 
-**Wave 3, rails and trains** (an opt-in variant of its own): a rail router on the rail grid, a train layout planner, stations, signals and
+**Wave 3, rails and trains** (numbered before the owners answer open question 4; pending Q4; an opt-in variant of its own): a rail router on the rail grid, a train layout planner, stations, signals and
 schedules, locomotive fuel; the first learning pieces (levels) for it.  Placed before robots because the distances in `docs/MAP_SURVEY.md`
 (second iron patch 150 to 200 tiles, nearest oil 208 to 503 tiles) are where belts get long.  **Wave 4, robots**: roboports, ghost mode,
 repairs by construction robots (R6), the requester chest rule checked in the game first.  Neither is scoped here.
 ## 9. The small-environment learning track
 
-Training is paused by the owner.  Nothing here is designed in detail or run; this section only maps what the owners named onto the levels that
+Skill training is deferred behind the scripted executor (ledger, 2026-12-02).  Nothing here is designed in detail or run; this section only maps what the owners named onto the levels that
 exist (`docs/MICRO_LEVELS.md` section 1) and says what is missing.  Yunushan: the learning comes "from small pieces in small ideal
 environments".  The arenas are those environments, and the scripted solvers are their baselines and demonstration sources.
 
@@ -487,8 +521,7 @@ environments".  The arenas are those environments, and the scripted solvers are 
 
 The missing levels, in one list: 10 (merge and split), 11 (`CONNECT`), 12, 13, 14, 15 (assemblers, furnace column, red science block), F1, F2,
 the new 12a and 5b, rail levels, the robot levels R1 to R3 of `docs/LEARNED_LOGISTICS.md` section 4.1, and level 6's gate.  The engine pieces behind
-them are the ledger's: recipe setting and observing, a share-of-window reward source, arenas larger than the window, per-sink counters.  They are
-slice T's files and wait for the owner.
+them are the ledger's: recipe setting and observing, a share-of-window reward source, arenas larger than the window, per-sink counters.  They are slice T's files: the engine gaps may go ahead now (project manager's ruling), and the training waits.
 
 ### 9.3 What the scripted executor gives the track
 
@@ -506,34 +539,51 @@ Each is something only an owner can settle.  The recommendation is mine.
    under virtual logistics is not an unassisted win.  A router that chooses a belt route does not move an item for free.  *Recommendation:* keep
    all 27 names, print them in three groups (physics, scripted deciders, the accepted courier rule) and the piece table, and call a game
    "no virtual physics" when the first group is empty (section 7.1).  A launch with scripted deciders is then labelled "scripted executor", not "unassisted".
-2. **How much game time does one placement cost?**  The game charges none inside reach; E2 charges `place_ticks` (**[guess]** 30 ticks, 0.5 s),
-   which is where the memo's "about 45 s per BUILD" comes from.  It decides whether the strategist trains against human-like or bot-like building
-   speed.  *Recommendation:* keep it a header parameter, default 30 ticks, report the first strategist runs at 0, 30 and 60, and let the owner
-   choose after seeing walking, mining and hauling, which cost real time whatever the value.
-3. **May a script-written repair at a measured rate count as real?**  `repairs` cannot be driven by a character without a player
-   (`docs/EXECUTOR.md` section 11.6).  *Recommendation:* no; keep `repairs` declared until robots, and ask whether a character with a player can be
-   created in the headless server (an investigation in E3, **[unverified]**).
+2. **How much game time does one placement cost?**  The game charges none inside reach; E2 charges `place_ticks` (**[guess]** 30 ticks, 0.5 s).
+   The memo's "about 45 s per BUILD" is, per `docs/LEARNED_LOGISTICS.md` section 3.3, about 15 s of placements plus 30 s of run windows, plus
+   walking.  It decides whether the strategist trains against human-like or bot-like building speed.  *Recommendation:* keep it a header
+   parameter, default 30 ticks, report the first strategist runs at 0, 30 and 60, and let the owner choose after seeing walking, mining and
+   hauling, which cost real time whatever the value.  The same holds for mining time: `mine_entity` is instant, the seconds are charged.
+3. **May the executor decline to repair, or a script-written repair at a measured rate count as real?**  `repairs` cannot be driven by a
+   character without a player (`docs/EXECUTOR.md` section 11.6).  Option A: keep `repairs` declared until robots (R6).  Option B: the executor
+   does not repair, damaged stays damaged, destroyed entities are rebuilt by R4's rebuild jobs; the counter is 0, the class need not be declared, and
+   "no virtual physics with enemies" comes at R5 instead of R6, labelled "no repairs" (section 7.2).  *Recommendation:* B for the first realistic
+   enemy games, because it names the loss instead of hiding it, and ask whether a character with a player can be created in the headless server
+   (an E0 probe, **[unverified]**) before deciding on a scripted repair.
 4. **Trains before robots?**  *Recommendation:* trains first: the distances to the second iron patch (150 to 200 tiles) and to oil (208 to 503
-   tiles, `docs/MAP_SURVEY.md`) are where belts get long, and robots remove only `repairs` from the header.
+   tiles, `docs/MAP_SURVEY.md`) are where belts get long, and robots remove only `repairs` from the header.  The waves are already numbered
+   with trains as wave 3 in this document and in `docs/LEARNED_LOGISTICS.md` section 8; both are **pending Q4** and are renumbered if the answer
+   differs.
 5. **Do full games have cliffs?**  Every map the repo generates has cliffs off (`map_gen_settings(cliffs=False)`).  The cost switch has nothing to
    do until they are on, and explosives sit behind oil.  *Recommendation:* cliffs stay off through R3, and are turned on from R4 as an opt-in
    `cliffs` map and spec setting, so the explosives decision is a real one.
-6. **Is the courier stage (R3) worth running before belts?**  One courier hauling for hundreds of cells may saturate.  *Recommendation:* build R3 and
-   R4 in parallel as in section 8, run the first R3 games to measure the courier's busy share, and start the strategist's real training on R4 if
-   that share is near full.
-7. **Is the duration table part of the spec fingerprint?**  *Recommendation:* no.  It is simulator data; its hash goes into the checkpoint
-   metadata and every header.  The MDP semantics (BUILD returns at issue, the builder-busy mask) are in the variant and its fingerprint (section 6).
+6. **May a scripted `CONNECT` be permanent?**  The memo says long-distance `CONNECT` is replaced "last or never, depending on the measurements";
+   decided item 1 of `docs/LEARNED_LOGISTICS.md` section 9.2 says a learned `CONNECT` owns global layout as the end state.  The two differ in
+   whether "never" is allowed.  *Recommendation:* yes, if a learned `CONNECT` does not win under rule 3.7.1 after a fair run, the scripted one
+   stays and the header says so, which is what the replacement rule already implies; decided item 1 then reads "end state if it wins".
+
+### 10.1 Project manager's rulings (technical, not for the owners)
+
+1. **Is the courier stage (R3) worth running before belts?**  One courier hauling for hundreds of cells may saturate.  Ruling: build R3 and R4
+   in parallel as in section 8, run the first R3 games to measure the courier's busy share, and start the strategist's real training on R4 if that
+   share is near full.
+2. **Is the duration table part of the spec fingerprint?**  Ruling: no.  It is simulator data; its hash goes into checkpoint metadata and every
+   header, the checkpoint loader warns on a mismatch, and the `SimConfig` ranges are recorded too.  The ruling stands provided the MDP semantics
+   (BUILD returns at issue, the builder-busy mask) are in the variant's fingerprint (section 6, slice N).
+3. **Which slice may go ahead now?**  E0 (probes), T (arena-engine gaps), H, P, M with stub durations and the `spec.py` parts of N (section 8.1).
+   Skill training is deferred behind the scripted executor (ledger, 2026-12-02).
 
 ## 11. What I could not verify
 
 * Nothing was run: no game started, no test run.  The pure and game suite counts in section 8 are the ledger's, not re-counted here.
-* Slice E is read from its branches (`wave1-slice-E1`, `wave1-slice-E2` at 0c66968, "not for merge"), which are not merged and may change; what
-  I say about walking, `trips = 0`, `store_dist = 0` and the job clock is what those files say on 2026-12-02.  I did not check whether E's
-  variant switches `inventory_bonus` off.
+* Slice E is read from its branches (`wave1-slice-E1`, `wave1-slice-E2`, whose head is now 1602bd3; the earlier read was at 0c66968 and
+  `macro_skill.lua` is identical), which are not merged and may change; what I say about walking, `trips = 0`, `store_dist = 0` and the job clock is
+  what those files say on 2026-12-02.  I did not check whether E's variant switches `inventory_bonus` off.
 * The game facts in section 3.1 come from the data dump and `tools/apidoc.py`.  Not tested in the game: `LuaControl.mine_entity` and
-  `walking_state` for a character without a player, `LuaSurface.request_path` under the bridge's paused stepping, `LuaItemStack.use_capsule` and
-  the creation of the `cliff-explosives` projectile for a script, capsules needed per cliff crossing, hand crafting that goes on while the
-  character walks, the corpse of a player-less character.  Slice E3's first game tests settle them.
+  `walking_state` for a character without a player, `mining_state`, `LuaSurface.request_path` under the bridge's paused stepping,
+  `LuaItemStack.use_capsule` and the creation of the `cliff-explosives` projectile for a script, capsules needed per cliff crossing, hand crafting
+  that goes on while the character walks, the corpse of a player-less character.  Slice E0 settles them.
 * `docs/CALIBRATION.md`, which `docs/SIM.md` names, does not exist.
 * The memo's claim that the arena oracles can be "promoted" is checked in section 3.3 only by reading `micro_oracles.py` and
   `MICRO_ORACLES.md`; I did not run them.
+* The wording of `trace.min_virtual_scope` is read from `factorio_rl/trace.py`; the per-step minimum of section 7.2 is not implemented.

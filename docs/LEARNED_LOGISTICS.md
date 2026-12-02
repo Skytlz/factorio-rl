@@ -73,7 +73,7 @@ the scheduler and the duration table, and cuts the next wave.
   real macro game under that variant.  The learned part of the original deliverable is a success rate over
   unassisted episodes without shaping terms (at or above floor(ideal) - 1; 90 % for levels 3u, 4 and 5,
   80 % for level 8 band A; round-number gates, section 4.2); it is a learned skill's entry gate in
-  section 3.7.1 and waits for training to resume, which the owner has paused.
+  section 3.7.1 and waits for skill training, which is deferred behind the scripted executor (ledger, 2026-12-02).
 * **Honest risk.**  The biggest unknown is whether absolute placement can learn a belt run of
   10 - 40 tiles from sparse reward.  Since 2026-12-02 it no longer decides whether the first realistic
   game exists (scripted solvers provide it); it decides when a learned piece can replace the scripted
@@ -603,12 +603,12 @@ every row that is a solver.
 | the lattice planner's site choice (`macro_plan.lua`) | gives the anchor of a job | (owner decision: site choice is learned) a learned anchor head (a coarse-grid policy over buildable cells, trained on the mid-scale environment of wave 3) beats the planner's anchors by rule 3.7.1 on the same maps (real share, `factory_eta`, idle by cause, entities per pack, hours to milestones); the planner's anchors are the baseline to beat, not the target to copy |
 | port selection (which source port or starved machine a job takes) | picks the nearest port with measured flow | the port-and-target selection head of wave 3 chooses, judged by outcomes as above |
 | the window re-centring rule of `CONNECT` (the window follows the open end) | a camera rule: it moves the view and decides no placement | owner decision of 2026-12-02: accepted as a permanent rule.  It moves the view and chooses no tile and decides no placement; a learned "where to look" is not planned |
-| the oracles (BFS belt router, furnace column, battery planner) | the first solvers of the executor, the baselines, and demonstration sources | never removed from the repo.  Reworded 2026-12-02: they may be the policy of a job while no learned skill beats them (rule 3.7.1); every result names which executor ran, and demonstrations are labelled in every result that uses them.  Correction: no furnace-column oracle exists (level 14 is a stub) and the battery planner is `macro_defence.lua` (`docs/SCRIPTED_EXECUTOR.md` section 3.3) |
+| the oracles (BFS belt router, furnace column, battery planner) | the algorithms that the executor's solvers generalise, the references they are tested against, and demonstration sources | never removed from the repo.  Reworded 2026-12-02: the arena oracles never run on a real map; the solvers of `factorio_rl/solvers/` are the policy of a job while no learned skill beats them (rule 3.7.1), and every result names which executor ran, and demonstrations are labelled in every result that uses them.  Correction: no furnace-column oracle exists (level 14 is a stub) and the battery planner is `macro_defence.lua` (`docs/SCRIPTED_EXECUTOR.md` section 3.3) |
 | the daemon in the scopes not yet replaced | remaining virtual movement | by stage, section 2.2; the `virtual_scope` flag says which classes still use it and is printed with every result |
 | the oracle skill stub in the job protocol (`OracleSkillStub`) | the first executor of a job, and the plumbing test before a checkpoint exists | a learned checkpoint beats it by rule 3.7.1 for that kind of job; until then every run names the executor, `oracle-stub` or `learned:<hash>` |
-| pole placement by A* over the lattice | power for the base and trunk lines | scripted first (`PoleNet`, `docs/SCRIPTED_EXECUTOR.md` section 3); poles inside a window are replaced from level 5 by rule 3.7.1; trunk power is `CONNECT(power)`; the A* stays an oracle |
+| pole placement by A* over the lattice | power for the base and trunk lines | scripted first: in macro games the lattice A* of `macro_plan.lua`, then the router's pole mover (slice H, `docs/SCRIPTED_EXECUTOR.md` sections 3 and 4.3); `PoleNet` is the arena oracle only; poles inside a window are replaced from level 5 by rule 3.7.1; trunk power is `CONNECT(power)`; the A* stays an oracle |
 | the free `electric-energy-interface` in arenas | power for micro levels | owner decision: free power until the agent is taught steam, and from then real power with poles; removed at level F1 (**[designed]**: F1 is extended so that the skill places the offshore pump, boiler, engines, pipes and the poles that carry the power to a consumer, with fuel by inserter as in level 6; connecting poles is learned earlier, at level 5, under the free source) |
-| the environment fuelling burner entities in arenas | levels 1 - 3 and the macro furnaces | the level 6 gate (owner decision of 2026-12-02: fuel is free until the fuel level is trained); until then fuel stays in `virtual_scope` |
+| the environment fuelling burner entities in the training arenas | levels 1 - 3 | the level 6 gate (owner decision of 2026-12-02: in the training arenas fuel is free until the fuel level is trained).  In macro games fuel goes real through scripted refuelling at step R3 of `docs/SCRIPTED_EXECUTOR.md` (**[designed]**); until then `fuel` stays in `virtual_scope` |
 | the minimum bill of materials in the BUILD mask, taken from the oracle's layouts | tells the mask when a job may start; the items still have to be in stock and made by the agent (section 2.2), so it grants nothing | after wave 2 it becomes a percentile of items spent by successful learned jobs in the job log; the skill's own budget is the job inventory taken from stock at the start (**[designed]**: the minimum bill times a slack factor, a guess of 2, capped by what is in stock; unspent items return to stock; the reward's cost term charges what is spent, so the budget is a cap and not a target) |
 | the indestructible character (`destructible = false`, `macro.lua` line 194) | the character as the stockpile and the courier | stage 1 (**[designed]**), when the death and respawn of section 2.5 is in (wave 2) (owner decision of 2026-12-02: the character can be killed and respawns); named in `virtual_scope` until then |
 | the abstractions of `defence` in stage 1: ammunition and repairs reaching everything at once, the battery planner, pole healing from the store | the defence mode of `docs/EXECUTOR.md` section 11 | the table of section 2.5, stage by stage; all are named in `virtual_scope` until then |
@@ -630,11 +630,11 @@ section 7.1 (for example the short-belt router, the pole net, site choice).
    `job_eta` above `ETA_OK`, `docs/LOGI_EVAL.md`) has a Wilson lower bound, at 95 %, that is at least the
    scripted executor's point estimate minus 0.02, over at least 200 jobs per executor, on at least 8 maps
    with at least 2 games per executor and map, enemies on.
-3. **Cost.**  The job durations (`job_eta`, the measured game time of a job from `logi-job/2`) are
-   compared pairwise, on the same job kind and the same map, as paired differences, with a bootstrap
-   interval clustered by game.  The learned median must not be above the script's median, and the upper
-   bound of the interval of the difference must be below 20 % of the script's median.  Entities per pack
-   (`docs/LOGI_EVAL.md`) is not higher than the script's by more than its spread over seeds.
+3. **Cost.**  The cost of a job is its game time, the field `ticks` of `logi-job/2` (`job_eta` is delivered flow over ideal flow,
+   not a duration: `docs/LOGI_EVAL.md`).  Jobs of different games cannot be paired.  For each (map, job kind) the median `ticks` is taken
+   per executor, the two medians are paired by map, and the interval of the paired difference comes from a bootstrap over games.  Non-inferiority:
+   the upper bound of the difference is below 20 % of the script's median.  Entities per pack (`docs/LOGI_EVAL.md`) is not higher than
+   the script's by more than its spread over seeds.
 4. **Game guard.**  `factory_eta` (10-minute and 1-hour windows) is not below the script's by more than
    the noise floor 0.1; idle by cause, hours to milestones and survival lie within the script's spread
    over the same seeds; the virtual share is not higher; the audit (`scripts/audit_trace.py`) is AUDITED.
@@ -644,10 +644,15 @@ section 7.1 (for example the short-belt router, the pole net, site choice).
    `learned:<hash>`.  A replacement changes one row, so that a result can be attributed, and it is
    reversible: if a later measurement fails rule 2, 3 or 4 the row returns to `scripted`.  The table is
    printed with every result (it is part of "names its abstraction").
-7. **No replacement without a measured win.**  A learned piece that is merely as good stays a candidate.
-   One game per cell is a point result (real games are not repeatable from a seed); the rule therefore
-   asks for counts, and a result that rests on fewer games than rule 2 states says so and does not
-   replace anything.
+7. **A measured win.**  Rules 2 to 4 are non-inferiority tests; a replacement needs a win.  **[designed]** A win is superiority on at least
+   one primary measure plus non-inferiority on all the others.  Primary measures: the lower bound of the reliability difference (learned minus
+   script, rule 2) is above 0, or the upper bound of the paired `ticks` difference (rule 3) is below 0.  The strategist is fixed for the
+   comparison (the scripted strategist, slice O) and both executors play the same seeds and maps.  Three guards against gaming a measure: the
+   courier's busy share and the housekeeping ticks are not higher than the script's by more than their spread; `items_spent` per job is not higher;
+   the share of failed jobs (status other than `connected`) is not higher.  Note that at 200 jobs the margin 0.02 of rule 2 is close to a
+   superiority test when the script's reliability is near 1.  A learned piece that is merely as good stays a candidate.  One game per cell is a
+   point result (real games are not repeatable from a seed); the rule therefore asks for counts, and a result that rests on fewer games than
+   rule 2 states says so and does not replace anything.
 
 ### 3.8 What the game will expose that this design does not yet handle
 
@@ -715,7 +720,7 @@ Level 15 is the top rung asked for.  A powered block fed by belts is not yet a f
 plant (F1), a smelter column (14), mining with belts (7) and `CONNECT` (11) are parts that wave 2
 must join under one anchor.
 
-Scripted first, learned later (2026-12-02): each rung below has a scripted solver in the arena (the oracles of `micro_oracles.py`) and a scripted piece in the executor, and the learned skill that is trained on the rung is a replacement candidate under rule 3.7.1; the mapping of rungs to what is built is in `docs/SCRIPTED_EXECUTOR.md` section 9.  Training is paused by the owner.
+Scripted first, learned later (2026-12-02): each rung below has a scripted solver in the arena (the oracles of `micro_oracles.py`) and a scripted piece in the executor, and the learned skill that is trained on the rung is a replacement candidate under rule 3.7.1; the mapping of rungs to what is built is in `docs/SCRIPTED_EXECUTOR.md` section 9.  Skill training is deferred behind the scripted executor (ledger, 2026-12-02).
 
 The robot track, for stage 3, starts after level 9: **R1** place roboports so that the ghosts of
 a given entity set are all built (success: share of ghosts built in a window, time to build);
@@ -958,14 +963,14 @@ across stages:
 
 ## 8. Wave 1: the first thing that is real, and the waves after it
 
-Status 2026-12-02: wave 1 keeps its slices A to G.  Its learned deliverable (item 1 below) is paused with the training track; items 2 and 3 are
+Status 2026-12-02: wave 1 keeps its slices A to G.  Its learned deliverable (item 1 below) is deferred behind the scripted executor (ledger, 2026-12-02); items 2 and 3 are
 carried out with the oracle skill stub as the executor.  The wave plan after wave 1 is rewritten for the scripted-first decision (waves 2 to 4 below
 and `docs/SCRIPTED_EXECUTOR.md` sections 7 and 8).
 
 **Deliverable of the wave** (**[designed]** gates, round numbers to be revised after the first
 runs; basis in section 4.2; none is measured yet):
 
-1. (Learned track, paused by the owner; the gate of a learned skill, rule 3.7.1.)  In the real engine, from the game's outcome alone, with no shaping term and two training seeds
+1. (Learned track, deferred behind the scripted executor (ledger, 2026-12-02); the gate of a learned skill, rule 3.7.1.)  In the real engine, from the game's outcome alone, with no shaping term and two training seeds
    each, with oracle and random numbers beside them: a success rate over unassisted episodes
    (`level.success_rate`, `k=None`; success at or above floor(ideal) - 1, `docs/MICRO_LEVELS.md`) of at
    least 90 % for levels 3u, 4 and 5 and at least 80 % for level 8 band A (belt run of 3 to 6 tiles).
@@ -1133,10 +1138,11 @@ stated, and `eta` measured.  *Out of scope.*  Running new training; changing the
 its slices (H, J, K, M, P, E3, N, O, E4, Q, R, E5, E6), the steps R0 to R6 and the virtual classes still
 on at each step are in `docs/SCRIPTED_EXECUTOR.md` sections 7 and 8; this is the summary.
 
-* Scripted solvers carry out the jobs in the real game: inserter cells (R3, `Level3uOracle` to
-  `Level7Oracle` carried to the macro game), short belts and pipes, poles routed by `PoleNet`, the
-  `CONNECT` solver on the BFS router, real walking and an 80-slot inventory with real trips, clearing as a
-  scripted `mine` job, and the world read as data (`macro_world`).
+* New scripted solvers (`factorio_rl/solvers/`, slices H, J, K, Q, R) carry out the jobs in the real game.  The arena oracles
+  (`micro_oracles.py`) cannot run on a real map: they are the algorithms the solvers generalise and the references they are tested
+  against (`docs/SCRIPTED_EXECUTOR.md` sections 3.3 and 4.1).  The solvers do inserter cells, short belts and pipes, the `CONNECT`
+  solver on a new router, real walking and an 80-slot inventory with real trips, clearing as a scripted `mine` job, and the world read as data
+  (`macro_world`).  Macro poles stay the lattice A* of `macro_plan.lua` until the router's pole mover (slice H) replaces them.
 * The first item remains the character's death and respawn (section 2.5), and the scripted battery planner
   of `macro_defence.lua` stays the turret placer.
 * The scheduler becomes simpler, not harder: one queue and one courier in the scripted executor
@@ -1144,11 +1150,11 @@ on at each step are in `docs/SCRIPTED_EXECUTOR.md` sections 7 and 8; this is the
 * The simulator learns measured job durations as data (a quantile table fitted from the job logs, one
   pending slot per env, a vectorised draw; section 6 of that document); the default path is unchanged.
 * The first step with no virtual class is R5 without enemies and R6 with enemies (the virtual class
-  `repairs` needs construction robots).  Until then each result prints its classes, as in section 2.2.
+  `repairs` needs construction robots); under option B of open question 3 (the executor does not repair) it is R5 with enemies too.  Until then each result prints its classes, as in section 2.2.
 * Learned skills of levels 6 to 15 and F1 and F2 are no longer the first realistic game's gate.  They are
-  replacement candidates for the pieces above: the replacement rule is section 3.7.1, the training track is
-  paused by the owner (it needs the arena gaps of section 4.1 and the long unshaped control of 4.2), and the
-  mapping of levels to scripted pieces is `docs/SCRIPTED_EXECUTOR.md` section 9.  The learned anchor head
+  replacement candidates for the pieces above: the replacement rule is section 3.7.1, skill training is deferred behind the scripted executor (ledger, 2026-12-02; it needs the long unshaped control of 4.2), except
+  the arena-engine gaps of section 4.1 (for example the recipe interface that level 12a needs), which may go ahead now as a slice of their own
+  (slice T, a project manager's ruling); the mapping of levels to scripted pieces is `docs/SCRIPTED_EXECUTOR.md` section 9.  The learned anchor head
   on a mid-scale environment stays a candidate against the planner's anchors, which are the baseline to
   beat.
 
@@ -1189,7 +1195,7 @@ well, and `docs/SCRIPTED_EXECUTOR.md` sections 4 to 6 answer parts of them.
 6. The scheduler of section 3.3 (a job's placements and charged ticks interleaved with the
    strategist's steps and the running factory) is designed in outline only; for the scripted executor it
    reduces to one queue and one courier, proposed in `docs/SCRIPTED_EXECUTOR.md` section 5 (whether one courier saturates is
-   question 6 there); slice E's first job logs settle the details.
+  ruling 1 of section 10.1 there); slice E's first job logs settle the details.
 7. Whether a job's entities destroyed by enemies mid-job end the job or let the skill go on, and
    how the job log marks it.
 8. The character's death and respawn (section 2.5): the corpse check is slice E work in wave 1; the executor's respawn, the dead-flag features and
@@ -1218,20 +1224,20 @@ well, and `docs/SCRIPTED_EXECUTOR.md` sections 4 to 6 answer parts of them.
 | 15 | The character dies (biters at a site, a courier trip, a pole run) and the run loses the carried items, the hand queue and the job in progress | with a real inventory and a courier a death costs real material and builder time, and neither the strategist nor the simulator has seen it (the simulator's character is indestructible until wave 2); the corpse behaviour for a body without a player is unverified | slice E's game test of death and corpse; deaths per game hour, jobs failed by death and items lost per death in the job log |
 | 16 | The scripted router (BFS over a world grid) meets real maps: water, trees, rocks, cliffs, ore, other builds and biters on the route, which the arena never had | a router that is perfect in an arena may fail or stall on 15 of 20 sites, and the resulting job log would then be a data point about the router, not about logistics | per-map job reliability and failure cause by status in the first scripted games (`docs/SCRIPTED_EXECUTOR.md` sections 4.3 and 7); the terrain price table is data, so a failing price is a data change |
 | 17 | A scripted result is read as a learned one, or a replaced piece as a lasting gain | the label problem CLAUDE.md warns about, now at the executor level; and one game per cell is a point result | the piece table (`scripted` or `learned:<hash>`) printed with every result; rule 3.7.1 asks for counts and a reversible switch |
-| 18 | A single courier saturates: one character hauling for hundreds of cells is busy the whole game, and the strategist's builds queue behind it | the simplified scheduler (`docs/SCRIPTED_EXECUTOR.md` section 5) charges the courier its walking time; if its busy share is near full, growth is capped by hauling, not by logistics | the courier's busy share in the first scripted games (question 6 there); if it is high, the belt stage runs earlier |
+| 18 | A single courier saturates: one character hauling for hundreds of cells is busy the whole game, and the strategist's builds queue behind it | the simplified scheduler (`docs/SCRIPTED_EXECUTOR.md` section 5) charges the courier its walking time; if its busy share is near full, growth is capped by hauling, not by logistics | the courier's busy share in the first scripted games (ruling 1 of section 10.1 there); if it is high, the belt stage runs earlier |
 
 ### 9.2 Questions for the owner
 
-No question waits for the owner.  The four that were open on 2026-12-01 (the camera rule, the
-character's death, enemies in the arenas, fuel) were answered on 2026-12-02 and are decided below,
-recorded in `docs/LEDGER.md`, with the options that were considered kept short as the record.
-What remains is design work, listed under "Open design items for wave 2" in section 8.  The seven questions that the scripted-first
-direction adds are in `docs/SCRIPTED_EXECUTOR.md` section 10, each with a recommendation; they wait for the owners.  How and
-when each decision is carried out is **[designed]** and is written in the sections named.
+Two kinds of entry follow.  The owner decisions of 2026-12-01 and 2026-12-02 are listed under "Decided".  The scripted-first direction
+leaves open questions for the owners, each with a recommendation, in `docs/SCRIPTED_EXECUTOR.md` section 10: whether scripted deciders
+count as virtual abstractions in the header, the cost of one placement in game time, whether a scripted repair may count as real, trains
+before robots, cliffs in full games, whether a scripted long-distance `CONNECT` may be permanent.  Technical points that are not for the owners
+are the project manager's rulings, listed after "Decided".  What remains besides is design work, listed under "Open design items for
+wave 2" in section 8.  How and when each decision is carried out is **[designed]** and is written in the sections named.
 
 **Open**
 
-None for the owner.
+The six questions of `docs/SCRIPTED_EXECUTOR.md` section 10.
 
 **Decided** (2026-12-01 and 2026-12-02)
 
@@ -1249,10 +1255,10 @@ None for the owner.
    stage 1 (section 3.7); the character carries 80 slots and the stockpile becomes storage chests
    (section 2.3).
 4. **Hand mining becomes real**, so that the agent knows what to do in the early game; low
-   priority, removed in wave 3 or later (**[designed]**, section 3.7).  Considered: permanent
+   priority, real in the scripted executor at slice E6, step R5 (**[designed]**, section 3.7 and `docs/SCRIPTED_EXECUTOR.md`).  Considered: permanent
    bookkeeping.
 5. **Clearing trees and rocks is not free**: the character mines them, with time, reach and yield
-   (section 3.7); how (**[designed]**): the skill's action set gets a `mine` step in wave 2.
+   (section 3.7); how (**[designed]**): a scripted `mine` job in the executor (slice E3, step R2); a learned `mine` step replaces it by rule 3.7.1.
    Considered: free clearing through stage 2.
 6. **The character as courier in the early stages, with walking and reach enforced, is
    accepted**, as a human plays the early game (rung 2 of `DESIGN.md`; declared in every
@@ -1269,7 +1275,7 @@ None for the owner.
    jobs that block the strategist, and overlapping builders.
 10. **Free power until the agent is taught steam, and from then on real power with connected
     poles.**  Removal point (**[designed]**): level F1, which places pump, boiler, engines, pipes
-    and poles (section 4.1 and the 3.7 row); poles are learned earlier at level 5 under the free
+    and poles (section 4.1 and the 3.7 row); macro poles are the scripted lattice A* first (a learned pole piece replaces it by rule 3.7.1); poles are learned earlier at level 5 under the free
     source.  Macro games already pay for real power and poles; only their water and steam are
     virtual, and those go at stage 2 per the table in section 2.2 (**[designed]**).
 11. **The agent makes everything it places, belts and inserters included.**  It needs the
@@ -1289,17 +1295,24 @@ None for the owner.
     creation of the factory, getting better at placing builds and making assembly lines; every
     full game has biters (item 8).  The transfer risk this adds is risk 13 of section 9.1.
     Considered: biters in some arenas.
-15. **Fuel is free until the fuel level is trained** (2026-12-02): the environment's and the
-    daemon's fuelling of burner entities stay, named in `virtual_scope`, until the level 6 gate
-    (section 3.7).
+15. **Fuel is free in the training arenas until the fuel level is trained** (2026-12-02): the environment's fuelling of burner entities in
+    the arenas stays until the level 6 gate (section 3.7).  The owner's text is about the arenas; in macro games fuel goes real through
+    scripted refuelling at step R3 (**[designed]**), and `fuel` stays in `virtual_scope` until then.
 
 16. **A realistic game first, through scripted solvers; learned skills replace scripted pieces one at a time** (2026-12-02, memo of Skytlz,
     accepted by Yunushan).  Everything learned stays the end goal.  How (**[designed]**): the scripted executor and its steps R0 to R6 in
     `docs/SCRIPTED_EXECUTOR.md`; the replacement rule in section 3.7.1 above.  Considered: learned placement first (the decision of
     2026-12-01), which is kept as the end state.  The first learning comes from small pieces in small ideal environments (section 4.1).
-17. **Gate wording is a success rate over unassisted episodes** (2026-12-02): `level.success_rate`, `k=None`, success at or above
-    floor(ideal) - 1, 90 % for levels 3u, 4 and 5 and 80 % for 8 band A (`docs/MICRO_LEVELS.md`; sections 4.2 and 8).  The older
-    "at least 90 % of the oracle's stored plates" and "reward >= 0.9 x ideal" are replaced.
+**Project manager's rulings** (2026-12-02; not owner decisions)
+
+1. **The gate wording is a success rate over unassisted episodes**: `level.success_rate`, `k=None`, success at or above floor(ideal) - 1
+   (`docs/LEDGER.md` row 60, `docs/MICRO_LEVELS.md` item 12).  The numbers 90 % for levels 3u, 4 and 5 and 80 % for 8 band A are the older
+   **[designed]** numbers (`docs/MICRO_LEVELS.md`), unchanged; sections 4.2 and 8 use this wording.
+2. **The arena-engine gaps may go ahead now** as a slice of their own (slice T of `docs/SCRIPTED_EXECUTOR.md`): for example the recipe
+   interface that level 12a "insert into an assembler" needs.  Skill training itself is deferred behind the scripted executor (ledger,
+   2026-12-02).
+3. **The courier-saturation check and the duration table's place outside the fingerprint** are technical, with rulings in
+   `docs/SCRIPTED_EXECUTOR.md` section 10.
 
 ## Sources
 
