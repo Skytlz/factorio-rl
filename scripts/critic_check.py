@@ -111,6 +111,13 @@ def main() -> None:
         if s.any():
             err = ((1 - disc[:-1][s]) * dV[s]).mean()
             print(f"   {n:9s} {s.sum().item() / nxt_ok.sum().item():.3f}  {S[:-1][s].mean():5.1f} s  {dV[s].mean():+7.2f}  {err:+.4f}")
+    print("change across the decision by action group (critic V(s') - V(s) against real G(s') - G(s); an action whose "
+          "critic change is below its real change is penalised by the critic alone):")
+    for k, n in enumerate(names):
+        s = nxt_ok & (g == k)
+        if s.any():
+            dv, dg = (V[1:] - V[:-1])[s], (G[1:] - G[:-1])[s]
+            print(f"   {n:9s} critic {dv.mean():+.3f}  real {dg.mean():+.3f}  critic - real {(dv - dg).mean():+.3f}")
     s = nxt_ok & (g == 5)
     if s.any():
         Vb, Va, Gb, Ga = V[:-1][s], V[1:][s], G[:-1][s], G[1:][s]

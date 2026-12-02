@@ -400,8 +400,15 @@ at most 20 000 decisions and 12 game hours):
 | default | 2 | 98 % · 98 % | **97.7 %** | 4 680 | 7.8 |
 | default | 3 | 94 % · 90 % | **92.6 %** | 7 380 | 8.2 |
 | research switching | 2 | 96 % · 94 % | **96.1 %** | 5 190 | 8.2 |
+| default | 4 | 94 % · 93 % | **98.4 %** | 4 890 | 8.4 |
+| default | 5 | 77 % · 42 % | **61.7 %** | 10 580 | 10.9 |
 
-All four learn to launch and keep it, where the first recipe ended at 0 % with the same seed 2
+(Seeds 4 and 5 with LAUNCH taking precedence over forced research, a one-decision fix.)  Seed 5
+drifted: its policy hand-crafts inserters for logistic science packs thousands of times per game
+instead of having assemblers make them - each craft useful when made, so the cost per active
+decision does not stop it (`docs/PPO.md` section 12).  The drift is reduced, not eliminated.
+
+The first four learn to launch and keep it, where the first recipe ended at 0 % with the same seed 2
 in the default MDP; without the active-decision cost and forced launch the same seeds end at
 68 - 95 % after dips of their training curves (`runs/sim_g9995_*`).  No evaluation game ends
 on the 20 000-decision limit (16 % of seed 3's games did without the last two changes); the few

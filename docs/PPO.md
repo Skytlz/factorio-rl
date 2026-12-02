@@ -493,8 +493,8 @@ attribute was supplied on the instance in a scratch script).  That probe is not 
 * **Deploy the sampled policy** (section 6).  `Policy.act` samples by default; there is no
   temperature parameter.
 * **Hyper-parameters are untuned** on the simulator beyond section 12: three of the four runs of
-  the recipe of `sim_slots_v1` lost their launches; the recipe of section 12 held in four runs
-  of 200 M decisions, three seeds and both MDPs, ending at 91 - 98 %.
+  the recipe of `sim_slots_v1` lost their launches; the recipe of section 12 held in five of six
+  runs of 200 M decisions (five seeds, both MDPs), ending at 91 - 98 %; seed 5 drifted to 62 %.
 * **Stall truncations are bootstrapped** like time limits: stalling costs the agent only the
   discounting of what comes later.  Treating `info["stalled"]` as a termination did not prevent
   the drift of section 11 (item 7); the recipe of section 12 does without the stall rule.
@@ -778,8 +778,20 @@ comparison the same seeds without the last two changes (`runs/sim_g9995_*`,
 | seed 2 | 89 M · 110 M · 98 % (198 M) · 98 % | **97.7 %** | 4 680 | 7.8 | 95.3 %, 5 920 |
 | seed 3 | 75 M · 101 M · 94 % (197 M) · 90 % | **92.6 %** | 7 380 | 8.2 | 67.6 %, 14 540 |
 | seed 2, research switching | 56 M · 73 M · 96 % (197 M) · 94 % | **96.1 %** | 5 190 | 8.2 | 69.5 %, 9 950 |
+| seed 4 (after the fix below) | 120 M · 138 M · 94 % (199 M) · 93 % | **98.4 %** | 4 890 | 8.4 | - |
+| seed 5 (after the fix below) | 121 M · 139 M · 77 % (155 M) · 42 % | **61.7 %** | 10 580 | 10.9 | - |
 
-All four learn to launch and keep it in evaluation.  Their training curves show no dips like
+Seeds 4 and 5 were trained after LAUNCH was given precedence over forced research (it had lost
+LAUNCH for one decision when both could apply).  **Seed 5 drifted**: its training games
+launching fell from 77 % at 155 M to 42 % at 200 M while its decisions per game rose to 13 900.
+In a simulated game of its last checkpoint (15 140 decisions, launched at 10.8 game hours) 57 -
+74 % of the decisions are hand crafts, above all of inserters (6 200 crafts, always at a stock
+of 0: each goes straight into logistic science packs).  Unlike the crafts of finding 4 every
+one of them is useful at the moment it is made - the policy hand-feeds a chain that assemblers
+should run - so the cost per active decision does not stop it.  The drift is reduced, not
+eliminated: one of six runs of the recipe shows it.
+
+The first four learn to launch and keep it in evaluation.  Their training curves show no dips like
 those of the runs without the active-decision cost (where seed 1 fell to 27 % and seed 3 to
 53 % of the training games after their peaks), except a smaller late one of seed 1 (93 % at
 179 M, 80 - 82 % at 200 M).  No evaluation game ends on the 20 000-decision limit (16 % of
@@ -795,3 +807,31 @@ learn the end-game later (50 % of the training games at 116 M and 110 M against 
 under the logistics abstraction (median 6.7 game hours; two maps ended on the 20 000 decisions
 with about 10 500 machines, stalled at rocket-silo after the iron drills of one map ran dry
 and dropped out of the machine count - a gap between simulator and game; DESIGN.md section 7.6).
+
+**5. The critic misjudges actions, and lambda 0.95 lets it decide.**  At its best checkpoint
+(157 M) seed 5 still built 6 - 12 inserter assemblers per game, but they stood idle for two
+game hours for lack of electronic circuits, which hand crafting makes on the way; by 200 M it
+built none.  `scripts/critic_check.py` compares, per action group, the critic's change across a
+decision V(s') - V(s) with the change of the real return: for seed 5 at 200 M the critic
+understates BUILD by 0.104, research starts by 0.148 and MINE by 0.079 and overstates hand
+crafts by 0.068, where the real return changes by at most 0.03; for seed 4 the same errors are
+at most 0.061.  `scripts/advantage_check.py` shows BUILD with the most negative advantage of the
+ordinary actions (-0.071 standard deviations; seed 4: -0.015).  GAE with lambda 0.95 per
+decision looks about 20 decisions ahead - ten game seconds of hand crafts - so the advantage
+is mostly r + V(s') - V(s), and an error of V(s') that depends on the action becomes the
+action's advantage.  With lambda near 1 the advantage is the real return minus V(s), which is
+the same for all actions in a state.  Continued from seed 5's best checkpoint to 200 M:
+
+| lambda | evaluation at 200 M | decisions per game |
+|---|---|---|
+| 0.95 (control) | 18.4 % | 16 590 |
+| **0.99** | **88.3 %** | 4 940 |
+| 0.998 | 48.1 % | 8 680 |
+| 0.95 per 10 game seconds (`--lambda-tau 10`) | 74.2 % | 7 010 |
+
+Four new runs from scratch with the recipe and `--gae-lambda 0.99` (`runs/sim_lam99_s*`, 2.0e8
+steps, 256 evaluation games each) did worse than the recipe: seed 1 48.8 % (recipe 91.4 %),
+seed 3 75.4 % (92.6 %), seed 5 68.0 % (61.7 %), seed 6 4.3 %.  All four peaked at 72 - 95 % of
+the training games between 96 M and 177 M and drifted after it, while their decisions per game
+rose to 9 300 - 16 300.  So lambda 0.99 rescues a drifted policy but does not keep a policy
+from drifting; the recipe keeps lambda 0.95.
