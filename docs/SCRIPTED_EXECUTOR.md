@@ -431,10 +431,7 @@ a bootstrap over games, the guard figures, and "no verdict: not enough jobs" und
 job logs for equal, better, worse and too-few cases; the bootstrap is seeded and repeatable; every existing trace gives byte-identical output
 (the four stage 0 figures unchanged); the audit still refuses an undeclared daemon move.  *Out of scope.*  Running games.
 
-**E0, probes.**  *Goal.*  One new game-test file, no shared files, that settles the unverified facts: `walking_state` steering for a player-less character,
-=====END=====REPL
-mine_entity and mining_state; can_reach_entity.
-mine_entity and mining_state; can_reach_entity; whether a character with a player can be created in the headless server (the probe of open question 3). also under `ticks_to_run` stepping; `LuaSurface.request_path` under paused stepping; hand crafting while walking; the corpse and its contents after the death of a player-less character; `mine_entity` and `mining_state`; `can_reach_entity`.  *Done means.*  Each probe is a game test that prints what it found and passes either way, and a short result table is written to `docs/EXECUTOR.md` by E3 (E0 does not edit it).  *Out of scope.*  Fixing anything the probes find.
+**E0, probes.**  *Goal.*  One new game-test file, no shared files, that settles the unverified facts: `walking_state` steering for a player-less character, also under `ticks_to_run` stepping; `LuaSurface.request_path` under paused stepping; hand crafting while walking; the corpse and its contents after the death of a player-less character; `mine_entity` and `mining_state`; `can_reach_entity`; whether a character with a player can be created in the headless server (the probe of open question 3).  *Done means.*  Each probe is a game test that prints what it found and passes either way, and a short result table is written to `docs/EXECUTOR.md` by E3 (E0 does not edit it).  *Out of scope.*  Fixing anything the probes find.
 
 **E3, executor core.**  *Goal.*  `macro_world`, a real walk, the real inventory and stores, real clearing by `mine_entity`, death and
 respawn (they go together with the inventory: `docs/LEARNED_LOGISTICS.md` section 2.5), the builder timeline and exact `builder_busy`
