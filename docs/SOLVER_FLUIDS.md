@@ -50,15 +50,12 @@ and is a bug).
   steam pipe**.  The engines per boiler is `floor(boiler power / engine power)` = 2 **[derived]** (1.8 MW and 0.9 MW from the dump).  The template is built for direction north and
   rotated 0 to 3 quarter turns, so the pump and block can be on any shore; the template refuses (`layout`) if the dump's boiler or engine ports are not where it expects.
 * **Fuel.** One fuel inserter (default `burner-inserter`, needs no power) and one chest per boiler under it, picking up ahead (the arena's convention, docs/MICRO.md, the real mechanics: a burner inserter picks up one tile ahead of the way it faces) and
-  dropping into the boiler.  The inserter is checked against the measured rate (`MEASURED_ITEMS_PER_S`, a copy of docs/MICRO.md section 13.1; J's `rates.json` is the home):
-  a boiler burning more than one inserter moves is refused (`capacity`; 0.45 coal/s against 0.79 items/s passes, wood would not).  Filling the chest is the executor's.
-* **Size limit.** `boilers_per_pump` is a **[designed]** parameter, default derived from the dump: pump output 1200 / s over a boiler's steam 60 / s (power / ((target - water
-  temperature) x steam heat capacity)) = 20.  A block that needs more is refused with `capacity`; ask `blocks_for_demand` for blocks that each fit and plan each with its own pump.
-  **[unverified]**: the dump gives water a heat capacity of 2 kJ and steam 0.2 kJ, so the boiler may use a tenth of that water; the conservative reading is used.  Pipe throughput
-  over the length of the run is NOT modelled and no number is invented: `max_run_tiles` (default None) is the hook, a plan warns that it is not modelled.
+  dropping into the boiler.  The inserter is checked against the measured rate in `factorio_rl/solvers/data/fluid_inserter_rates.json` (items/s, source docs/MICRO.md section 13.1, slice A, game 2.1.25; J's `rates.json` is the eventual home): a boiler burning more than one inserter moves is refused (`capacity`; 0.45 coal/s against 0.79 items/s passes, wood would not).  The coal, the burner inserter and the wooden chest are **[designed]** choices (`FluidParams`), not game rules.  Filling the chest is the executor's.
+* **Size limit.** Boiler numbers come from the dump's own formula (`boiler_rates`): water per second = boiler power / ((target temperature - water temperature) x water heat capacity) = 6 / s, steam = water x water capacity / steam capacity = 60 / s, so 2 engines per boiler **[derived]**, and a pump (1200 / s) feeds 200 boilers **[derived]**.  The names of the fluids, the water temperature and the underground reach are read from the prototypes (no literal "steam", "water" or 10 in the code).  Because pipe throughput over the length of a run is NOT modelled (no number is invented), `FluidParams.pipe_throughput_cap = 20` boilers per pump is a **[designed]** cap, and only that; `boilers_per_pump` overrides it.  A block that needs more is refused with `capacity`; `blocks_for_demand` gives blocks that each fit, each planned with its own pump.  `max_run_tiles` (default None) is the hook for a run-length rule, and a plan warns that throughput is not modelled.
 * **Placement.** Pump candidates nearest to `near` first (default grid centre); for each, the free rectangles for the block in the four rotations are found with a summed-area table
   and ranked by the run length to the water inlet and, lightly, by the distance to `near`; the best few are routed with slice H's pipe mover (stamped grid: block and pump are own
   entities with every fluid port cell carrying its fluid's id) and the cheapest total (pieces, machines, clearing) wins.
+* **Checks against the world.** The block's open fluid ports (water ends, steam ports facing nothing) are checked against foreign pipes on the grid and against every other port of the block (a candidate that would join a foreign network is skipped, its tiles banned and the cells reserved); the plan carries the tree and rock `clearings` of the block, the pump and the run.
 * **Not covered.** Electric poles for the engines and the pumpjacks (the pole mover's job; `info['engine_anchors']` says where the generators are), hauling fuel into the chests,
   more than one block per call, solar and other power.
 
@@ -75,9 +72,7 @@ and is a bug).
 * **Adjacency.** Pipes join every neighbour of the same fluid system.  The grid has every fluid port cell stamped with its fluid's id, the stubs of the ports not yet routed are
   stamped while a run is searched, and slice H's pipe mover never puts a pipe on or beside a different fluid, ends included.  If a fixed order of runs fails, up to six orders are
   tried.  Two ports of different fluids whose stubs are adjacent are refused (`conflict`).  A foreign pipe beside a stub makes it `blocked_endpoint`.
-* **Pipe-to-ground ends.** A pipe-to-ground connects only through its open side.  If the cheapest run starts or ends with an underground whose open side does not face what it
-  connects to, the cheapest run without underground pairs is used instead (`_end_problems`).  This is a limitation of the router, which has no end-direction rule for pipes;
-  it costs pipes, never validity.
+* **Pipe-to-ground ends.** A pipe-to-ground connects only through its open side, and the router has no end rule for pipes.  `_connect` therefore (1) repairs the cheapest run with `_fix_ends` (the end underground moves one tile along its hop and a plain pipe takes the end tile; needs a hop of 3 or more), else (2) uses the cheapest run without underground pairs, else (3) refuses with `no_path` naming this limit.  This does cost validity of the attempt, not only pipes: the reviewer measured 548 failures in 1320 bad first routes on oil fields (they surfaced as `conflict`), and an advanced-oil refinery on a clean empty map with five networks to the west was refused in 3 of 4 orientations.  With `_fix_ends`, 1200 cluttered fuzz maps (about 60000 runs) had 1338 bad first routes: 644 repaired by the shift, 598 by the hop-free fallback, 96 failed (7 % of the bad first routes, 0.6 % of all runs); the failures surface as `no_path` or `conflict`.  **The remedy is a pipe end rule in the router (open side of an underground at the first and last piece), slice H's frozen file, scheduled separately.**
 * **Sizes and rotation.** Footprints come from `tile_width` / `tile_height` where the prototype has them (the pump) else the collision box rounded up: refinery 5x5, chemical
   plant 3x3, boiler 3x2, engine 3x5, pumpjack 3x3.  A machine on water, ore, a cliff, foreign ground or an own entity does not fit (`blocked`); trees and rocks are cleared and
   listed in `clearings` (`allow_clearing=False` refuses them).
@@ -104,7 +99,9 @@ and is a bug).
 | pipe-to-ground direction is its open side, the underground side the opposite | settled by review, matches the dump's connection list (regular connection `direction` 0, underground 8) | dump |
 | pipes join every adjacent pipe, so different fluids must never be adjacent | settled by review | validator: any two fluids in one connected system is a fault |
 | pump placement rule | the rule itself **[measured]**; its reading as whole overlapped tiles and the direction convention **[unverified]** | dump `tile_buildability_rules` |
-| engines per boiler 2, pump supports 20 boilers | **[derived]** from the dump, the 20 is a **[designed]** conservative reading (**[unverified]**, section 2.1) | dump |
+| engines per boiler 2, 6 water / s and 60 steam / s per boiler, a pump feeds 200 boilers | **[derived]** from the dump formula (boiler power, temperatures, heat capacities); the cap of 20 is **[designed]** and stands only for unmodelled pipe throughput | dump |
+| an underground on the other axis inside a tunnel's span does not block it | **[unverified]** (probe 6); the validator and the router both allow it | game test |
+| pipes and pipe-to-ground on ore tiles | accepted by the validator (the router allows it); **[unverified]** in the game | game test |
 | steam passes boiler to engine and engine to engine by adjacency of their end ports | follows from the fluid boxes; **[unverified]** in the game | game test: build the block of a plan and read the engines' output |
 | unused fluid boxes may not be joined | **[unverified]** (conservative) | game test: pipe at an unused refinery port |
 | inserter pickup ahead, drop 1.2 tiles behind | **[measured]** docs/MICRO.md (the real mechanics list) | micro engine |
@@ -120,11 +117,11 @@ the fuel inserter of each boiler (picks from a container, drops into the boiler)
 box has a connection facing back; pipes join all four sides; a pipe-to-ground joins its open side and the next pipe-to-ground on the underground side within the prototype's reach
 whose open side faces the same way.  Existing grid pipes (with their ids) are nodes too.  Faults reported: two fluids in one system, a consuming box with no producer in its system, a
 producing box with no consumer, something joined to a box the recipe does not use, a pipe-to-ground with no partner within reach, a pump or boiler count above `boilers_per_pump`,
-a bill that differs from the entities.
+a bill that differs from the entities.  Grid cells of an existing machine's fluid port (`Own.OTHER` with `own_fluid`) count as port cells, so a pipe beside one joins its fluid.  A pipe-to-ground is blocked only by an underground on the same axis.  Pipes and pipe-to-ground are accepted on ore.
 
 ## 5. Tests and measurements
 
-`tests/test_solvers_fluids.py`, 43 pure tests, all on synthetic grids (arrays built in the test, sizes 30x20 to 128x128, named seeds) with the prototypes from the real dump
+`tests/test_solvers_fluids.py`, 55 pure tests, all on synthetic grids (arrays built in the test, sizes 30x20 to 128x128, named seeds) with the prototypes from the real dump
 (skipped when the cache is missing).  They cover: sizes and ports from the dump and their rotation; the pump rule offsets; exact pump sites on a straight shore (every row from 1 to
 H-2, facing the sea) and none on a one-tile stream, none without water, none on a tree or own entity; sizing (4 MW gives 5 engines and 3 boilers, 1.8 MW one boiler); a valid block on
 each of four shores with the steam geometry checked in the test; 8 seeded random maps with trees, rocks, ore and foreign ground; the boiler limit (21 boilers refused at the derived 20,
@@ -143,22 +140,25 @@ stubs of unrouted ports is an ordering aid: with it off the order search finds t
 Speed, one run on a shared Windows PC with the full test suite running at the same time, CPython: `plan_power` 0.04 to 0.22 s on 64x64 and 0.13 to 0.25 s on 128x128 with 10 % trees (2, 12
 and 40 engines); `plan_oil_field` with three pumpjacks on 128x128 0.49 s.  For scale only.
 
+Fuzz (`C:\\Users\\yunus\\fuzz_q*.py`, scratch, not in the repo): 1200 cluttered maps (trees, rocks, ore, foreign ground, cliff, water, 0 to 3 foreign networks), 4 planners each: 0 refusals with code `invalid`; the other refusals are named (`blocked_endpoint` 9 % of machine plans, `no_site` 1 %, `stock` 1 %).  One earlier `invalid` was the validator treating a perpendicular underground inside a span as a blocker, now fixed.
+
 The game tests that would settle the **[unverified]** rows are not written: no game was run here.
 
 ## 6. What GameData lacks (the temporary accessor)
 
-`GameData` (`gamedata/model.py`, only slice H edited it) keeps no fluid boxes: `Machine` has no connections, `Recipe` drops `fluidbox_index` and the type of each ingredient, `undergrounds`
-holds only the reach, and no placement rules or inserter vectors are kept.  `FluidProtos` reads the cached raw dump (`data-raw-dump.json`) through `load_raw` and exposes exactly
-these fields: `size`, `boxes` / `ports` (fluid boxes, positions, directions, filters, production types), `_recipe_slots` (`recipe.ingredients[].fluidbox_index`, `.type`), `pump_rules`
-(`tile_buildability_rules`), `reach`, `inserter_tiles` (`pickup_position`, `insert_position`), `water_fluid` (tile `fluid`), `well_fluid` (resource `minable.results`).  This is a
-**temporary measure**: the clean fix is an additive `GameData.fluid_boxes` (per entity: boxes with production type, filter and connections), `Recipe.fluid_slots`, and
-`GameData.placement_rules`, owned by whoever edits `model.py` next.  Sizes of power, rate and recipe data (engine and boiler power, pumping speed, crafting speed, recipe time, fuel
-value, pumpjack speed, mining time) are read from `GameData` as usual.
+`GameData` (`gamedata/model.py`, frozen for this slice) keeps no fluid boxes.  `FluidProtos` reads the cached raw dump (`data-raw-dump.json`) through `load_raw` (a missing or unreadable dump raises a clear
+`FluidError`) and exposes: `size`, `boxes` / `ports`, `_recipe_slots` (`fluidbox_index`, `type`; a recipe that uses `optional_fluidbox_indexes` is refused), `pump_rules`, `reach`, `inserter_tiles`,
+`boiler_fluids`, `fluid_heat`, `water_fluid`, `well_fluid`.  This is a **temporary measure**.  GameData fields to add (owner: whoever edits `model.py` next): fluid boxes with their connections (position, direction,
+production type, filter, volume), tile buildability rules, inserter pickup and insert positions, recipe fluid typing and `fluidbox_index`, fluid heat capacity and temperatures (default and maximum), generator
+fluid usage, tile `fluid` (what water a tile gives).
 
-## 7. Open questions
+## 7. Open game probes (in order; items 1 to 5 must be probed before any pipe is placed in the real game)
 
-1. Does the game accept a pipe at a fluid box that the recipe does not use (basic oil processing's three spare ports)?  Refused here, which only costs layouts.
-2. The exact reading of the pump rule (whole tiles) and the pump's direction convention in `create_entity`.
-3. Water use of a boiler (60 / s or 6 / s) and so how many boilers one pump feeds; pipe throughput over distance, for which `max_run_tiles` is the hook.
-4. Wells and ore: the grid reader (slice E3) must tell oil wells apart from solid ore; here they are passed as `wells` tiles.
-5. A router end rule for pipes (open side of an underground at the ends) would remove the fallback to hop-free runs in `_connect`; that is a change in slice H's file.
+1. Does the game accept a pipe at a fluid box the recipe does not use (basic oil processing's spare ports)?  Refused here, which only costs layouts.
+2. The pump rule's reading (whole tiles) and the pump's direction convention in `create_entity`.
+3. Boiler water use (6 / s by the formula) and the real pipe throughput over distance (`max_run_tiles` is the hook; 20 boilers per pump is only a designed cap).
+4. Steam by direct adjacency (boiler steam port into engine end port, engine into engine): build a plan's block and read the engines' output.
+5. The pipe-to-ground rules the validator relies on: open side, reach 10 as displacement, nearest facing partner.
+6. Whether an underground on the other axis inside a tunnel's span blocks it, and whether pipes and underground ends may stand on ore.
+7. Conversion of `Placed` to game positions (centre = x + w / 2), E5's job; wells versus ore in the grid reader (slice E3: wells are passed as `wells` tiles here).
+8. A router end rule for pipes (section 2.2): not a probe but a change in slice H's file; it removes the hop-free fallback in `_connect`.

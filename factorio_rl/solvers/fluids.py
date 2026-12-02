@@ -25,6 +25,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
+from dataclasses import replace as _replace
 from pathlib import Path
 
 import numpy as np
@@ -32,13 +33,13 @@ import numpy as np
 from .. import paths
 from .costs import CostModel, Mover
 from .grid import DIRV, Own, Terrain, WorldGrid
-from .router import Clearing, NoRoute, Piece, Route, _clearings, find_route
+from .router import Clearing, NoRoute, Piece, Route, _clearings, find_route, validate_route
 
 Tile = tuple
 
-# Measured inserter throughput (items/s), copied from docs/MICRO.md section 13.1 (slice A, measured in the game).  Slice J keeps the home of these
-# numbers (solvers/data/rates.json); this copy is only used to check that one fuel inserter feeds one boiler.  Reconcile when J merges.
-MEASURED_ITEMS_PER_S = {"inserter": 0.857, "burner-inserter": 0.790, "long-handed-inserter": 1.250, "fast-inserter": 2.500}
+# Measured inserter throughput (items/s) is data, not code: solvers/data/fluid_inserter_rates.json carries the numbers and their source (docs/MICRO.md
+# section 13.1).  Slice J keeps solvers/data/rates.json; the two files are reconciled when both are merged.  Used only to check one fuel inserter per boiler.
+MEASURED_ITEMS_PER_S = json.loads((Path(__file__).parent / "data" / "fluid_inserter_rates.json").read_text(encoding="utf-8"))["items_per_s"]
 
 
 class FluidError(NoRoute):
@@ -111,10 +112,13 @@ _RAW: dict = {}
 
 
 def load_raw(dump=None) -> dict:
-    """The cached raw dump (``data-raw-dump.json``), read once."""
+    """The cached raw dump (``data-raw-dump.json``), read once.  Without the cache it raises an error that says how to build it."""
     p = Path(dump) if dump else paths.GAMEDATA_CACHE / "data-raw-dump.json"
     key = str(p)
     if key not in _RAW:
+        if not p.exists():
+            raise FileNotFoundError(f"the prototype dump {p} is missing.  Build it once with `GameData.load()` (it runs `factorio --dump-data` with only the base mod "
+                                    f"and caches the result in factorio_rl/gamedata/cache/), or pass the path of a data-raw-dump.json to FluidProtos.load(dump=...).")
         _RAW[key] = json.loads(p.read_text(encoding="utf-8"))
     return _RAW[key]
 
@@ -246,6 +250,8 @@ class FluidProtos:
         rec = self.raw["recipe"].get(recipe)
         if rec is None:
             raise FluidError("recipe", f"no recipe {recipe!r} in the dump")
+        if "optional_fluidbox_indexes" in json.dumps(rec):
+            raise FluidError("recipe", f"{recipe} uses optional_fluidbox_indexes (new in 2.1): its fluid box mapping is not modelled, refused")
         cats = tuple(rec.get("categories") or [rec.get("category", "crafting")])
         if not set(cats) & set(self.crafting_categories(entity)):
             raise FluidError("recipe", f"{entity} cannot craft {recipe} (categories {cats})")
@@ -269,6 +275,21 @@ class FluidProtos:
                     raise FluidError("recipe", f"{recipe}: fluid box {slot[k] + 1} does not exist on {entity}")
                 res[boxes[slot[k]]] = it["name"]
         return res
+
+    def boiler_fluids(self, boiler: str) -> tuple:
+        """``(input fluid, output fluid)`` of a boiler, from the filters of its fluid boxes."""
+        ins = [b.filter for b in self.boxes(boiler) if b.group == "pass" and b.filter]
+        outs = [b.filter for b in self.boxes(boiler) if b.group == "output" and b.filter]
+        if len(ins) != 1 or len(outs) != 1:
+            raise FluidError("layout", f"{boiler}: expected one filtered input box and one filtered output box")
+        return ins[0], outs[0]
+
+    def fluid_heat(self, name: str) -> tuple:
+        """``(heat capacity in J per unit and degree, default temperature)`` of a fluid prototype."""
+        p = self.raw.get("fluid", {}).get(name)
+        if p is None or "heat_capacity" not in p or "default_temperature" not in p:
+            raise FluidError("layout", f"the fluid prototype {name!r} lacks heat_capacity or default_temperature")
+        return _si(p["heat_capacity"]), float(p["default_temperature"])
 
     def water_fluid(self) -> str:
         return self.raw.get("tile", {}).get("water", {}).get("fluid", "water")
@@ -357,11 +378,12 @@ class FluidEnd:
 @dataclass(frozen=True)
 class FluidParams:
     """[designed] parameters.  None means "derived from the dump" (``boilers_per_pump``) or "no rule" (``max_run_tiles``)."""
-    boilers_per_pump: int | None = None   # how many boilers one pump may be assumed to feed
+    boilers_per_pump: int | None = None   # explicit limit on boilers per pump; None: min(derived from the dump, pipe_throughput_cap)
+    pipe_throughput_cap: int | None = 20  # [designed] cap on boilers per pump ONLY because pipe throughput over distance is not modelled (the dump alone allows 200); None: no cap
     max_run_tiles: int | None = None      # longest pump-to-block run (tiles incl. hop gaps); no number is invented: pipe throughput over distance is not settled
-    fuel: str | None = "coal"             # fuel item of the boiler feed; None: no fuel inserter and chest are planned
-    fuel_inserter: str = "burner-inserter"
-    fuel_chest: str = "wooden-chest"
+    fuel: str | None = "coal"             # [designed] choice: fuel item of the boiler feed; None: no fuel inserter and chest are planned
+    fuel_inserter: str = "burner-inserter"  # [designed] choice: needs no power, so a cold start works
+    fuel_chest: str = "wooden-chest"      # [designed] choice
     pump: str | None = None
     boiler: str | None = None
     engine: str | None = None
@@ -465,7 +487,8 @@ def validate_fluid_plan(grid: WorldGrid, plan: FluidPlan, data: FluidProtos, gd=
                 if (eid if eid > 0 else -(y * W + x + 1)) not in cleared:
                     errs.append(f"{p.entity} at {(p.x, p.y)} stands on an uncleared {ter.name.lower()} at {(x, y)}")
             elif ter == Terrain.ORE:
-                if not (t == "mining-drill" and (x, y) in wellset):
+                # pipes and pipe-to-ground may stand on ore (the game allows it; the router prices it); machines may not, except a pumpjack on its well
+                if t not in ("pipe", "pipe-to-ground") and not (t == "mining-drill" and (x, y) in wellset):
                     errs.append(f"{p.entity} at {(p.x, p.y)} stands on ore at {(x, y)}")
             elif ter != Terrain.FREE:
                 errs.append(f"{p.entity} at {(p.x, p.y)} stands on {ter.name.lower()} at {(x, y)}")
@@ -522,6 +545,8 @@ def validate_fluid_plan(grid: WorldGrid, plan: FluidPlan, data: FluidProtos, gd=
     pts: dict = {}
     info: dict = {}
     ug: dict = {}
+    ug_names = sorted(n for n, (tt, _) in data._idx.items() if tt == "pipe-to-ground")
+    grid_reach = data.reach(ug_names[0]) if ug_names else None
     neutral = ("pipe", "pipe-to-ground")
     for i, p in enumerate(P):
         t = data.type_of(p.entity)
@@ -552,7 +577,16 @@ def validate_fluid_plan(grid: WorldGrid, plan: FluidPlan, data: FluidProtos, gd=
         else:
             s = int(grid.own_dir[y, x])
             pts.setdefault(((x, y), s), []).append(key)
-            ug[(x, y)] = (s, key, data.reach("pipe-to-ground") if "pipe-to-ground" in data._idx else 10, False)
+            if grid_reach is None:
+                raise FluidError("layout", "the grid holds a pipe-to-ground but the data has no pipe-to-ground prototype")
+            ug[(x, y)] = (s, key, grid_reach, False)
+    for y, x in np.argwhere((grid.own == int(Own.OTHER)) & (grid.own_fluid != 0)):   # an existing machine's fluid port cell: any pipe beside it joins it
+        y, x = int(y), int(x)
+        key = ("g", x, y)
+        nid = int(grid.own_fluid[y, x])
+        info[key] = {"fluid": inv.get(nid, f"net{nid}"), "group": "ext", "label": f"existing port cell at {(x, y)}", "ext": True}
+        for s in range(4):
+            pts.setdefault(((x, y), s), []).append(key)
     for (tile, side), keys in pts.items():
         nb = (tile[0] + DIRV[side][0], tile[1] + DIRV[side][1])
         for k2 in pts.get((nb, _opp(side)), ()):
@@ -564,6 +598,8 @@ def validate_fluid_plan(grid: WorldGrid, plan: FluidPlan, data: FluidProtos, gd=
         for k in range(1, reach + 1):
             t2 = (tile[0] + k * DIRV[u][0], tile[1] + k * DIRV[u][1])
             if t2 in ug:
+                if ug[t2][0] % 2 != u % 2:     # an underground on the other axis does not look along this line [unverified: probe 6]
+                    continue
                 if ug[t2][0] == u:
                     union(key, ug[t2][1])
                     matched.add(tile)
@@ -730,27 +766,79 @@ def _end_problems(route: Route, a: FluidEnd, b: FluidEnd) -> list:
     return out
 
 
+# Counters of the end rule, for fuzzing (reset by the caller): how many runs had a first route whose underground end did not open towards its neighbour,
+# how many of those the shift in `_fix_ends` repaired, how many were repaired by the hop-free fallback, how many were not.
+STATS = {"runs": 0, "bad_first": 0, "fixed_by_shift": 0, "fixed_by_fallback": 0, "failed": 0}
+
+
+def _fix_ends(grid, route: Route, a: FluidEnd, b: FluidEnd, fid: int, mover: Mover, costs) -> Route | None:
+    """A run whose first or last piece is an underground that does not open towards its neighbour is repaired by moving that underground one tile along its hop
+    and putting a plain pipe on the end tile (a pipe joins on all four sides).  Needs a hop of at least 3 tiles and a tile under the hop that can take the
+    underground; the result is checked by the router's own ``validate_route``.  Returns None when it cannot be done."""
+    ps = list(route.pieces)
+    pipe = mover.entity
+    n_added = 0
+    if ps[0].role == "input" and (a.toward is None or ps[0].direction != a.toward):
+        a0, b0 = ps[0], ps[1]
+        dx, dy = b0.x - a0.x, b0.y - a0.y
+        if abs(dx) + abs(dy) < 3:
+            return None
+        sx, sy = (dx > 0) - (dx < 0), (dy > 0) - (dy < 0)
+        ps[0:1] = [Piece(pipe, a0.x, a0.y, -1, None), Piece(a0.entity, a0.x + sx, a0.y + sy, a0.direction, "input")]
+        n_added += 1
+    if ps[-1].role == "output" and (b.toward is None or ps[-1].direction != b.toward):
+        b0, a0 = ps[-1], ps[-2]
+        dx, dy = b0.x - a0.x, b0.y - a0.y
+        if abs(dx) + abs(dy) < 3:
+            return None
+        sx, sy = (dx > 0) - (dx < 0), (dy > 0) - (dy < 0)
+        ps[-1:] = [Piece(b0.entity, b0.x - sx, b0.y - sy, b0.direction, "output"), Piece(pipe, b0.x, b0.y, -1, None)]
+        n_added += 1
+    needs = dict(route.needs)
+    needs[pipe] = needs.get(pipe, 0) + n_added
+    new = _replace(route, pieces=tuple(ps), cost=route.cost + n_added * costs.piece_price(pipe), needs=needs)
+    if _end_problems(new, a, b) or validate_route(grid, new, mover, costs=costs, fluid=fid):
+        return None
+    return new
+
+
 def _connect(grid, a: FluidEnd, b: FluidEnd, fid: int, mover: Mover, costs, stock, banned, params: FluidParams, label: str) -> Route:
-    """The cheapest pipe run from ``a`` to ``b`` that also satisfies the end rules (a pipe-to-ground at an end must open towards its neighbour); if
-    the cheapest does not, the cheapest without underground pairs is tried.  Raises ``FluidError``."""
-    first = None
+    """The cheapest pipe run from ``a`` to ``b`` that also satisfies the end rules.  A pipe-to-ground connects only through its open side, so an underground at
+    an end must open towards its neighbour; the router has no such rule for pipes, so (1) the cheapest run is repaired by :func:`_fix_ends` where it can be,
+    else (2) the cheapest run without underground pairs is used, else (3) the run is refused with ``no_path`` and a reason that names this limit (the remedy is
+    an end rule in the router, slice H's file).  Raises ``FluidError``."""
+    STATS["runs"] += 1
+    first_np, bad_msgs, counted = None, [], False
     for hops in (None, 0):
         try:
             r = find_route(grid, mover, a.tile, b.tile, costs=costs, stock=stock, banned=banned, fluid=fid, max_hops=hops)
         except NoRoute as e:
-            first = first or e
+            first_np = first_np or e
             if e.code == "blocked_endpoint":
                 break
             continue
         bad = _end_problems(r, a, b)
+        if bad and not counted:
+            STATS["bad_first"] += 1
+            counted = True
         if bad:
-            first = first or FluidError("conflict", "; ".join(bad))
-            continue
+            fixed = _fix_ends(grid, r, a, b, fid, mover, costs) if hops is None else None
+            if fixed is None:
+                bad_msgs = bad_msgs or bad
+                continue
+            r = fixed
+            STATS["fixed_by_shift"] += 1
+        elif counted and hops == 0:
+            STATS["fixed_by_fallback"] += 1
         if params.max_run_tiles is not None and _run_tiles(r) > params.max_run_tiles:
-            first = first or FluidError("capacity", f"the run is {_run_tiles(r)} tiles, more than max_run_tiles={params.max_run_tiles} [designed]")
+            first_np = first_np or FluidError("capacity", f"the run is {_run_tiles(r)} tiles, more than max_run_tiles={params.max_run_tiles} [designed]")
             continue
         return r
-    raise FluidError(first.code, f"{label}: {first.reason}", first.needs)
+    if counted:
+        STATS["failed"] += 1
+    if bad_msgs and (first_np is None or first_np.code == "no_path"):
+        raise FluidError("no_path", f"{label}: the cheapest run {'; '.join(bad_msgs)} and no run without pipe-to-ground exists (the router has no end rule for pipes)")
+    raise FluidError(first_np.code, f"{label}: {first_np.reason}", first_np.needs)
 
 
 def _run_placed(route: Route, tag: str) -> list:
@@ -789,17 +877,39 @@ def _finish(kind, grid, data, gd, placements, clearings, routes, costs, ids, res
 
 
 # ------------------------------------------------------------------------------------------------------------------------------ power
-def boilers_per_pump_default(data: FluidProtos, gd, pump: str, boiler: str) -> int:
-    """How many boilers one pump is assumed to feed: the pump's output per second over a boiler's steam per second at full load
-    (boiler power / ((target temperature - water temperature) x steam heat capacity)), from the dump.  **[designed]** conservative reading
-    (one unit of water per unit of steam: 1200 / 60 = 20); with the dump's water heat capacity of 2 kJ the boiler may use only a tenth of that
-    water.  **[unverified]**: a game test settles it.  Pipe throughput over distance is not part of it."""
-    rate = float(gd.machines[pump].extra["pumping_speed_per_s"])
+def boiler_rates(data: FluidProtos, gd, pump: str, boiler: str, engine: str) -> dict:
+    """What a boiler and a pump do, from the dump (BoilerPrototype: the boiler heats the input fluid to the target temperature, output = input x c_in / c_out):
+
+    water per boiler = power / ((target temperature - input temperature) x c_in)       = 1.8e6 / (150 x 2000)      = 6 per second,
+    steam per boiler = water x c_in / c_out                                           = 6 x 2000 / 200            = 60 per second,
+    engines per boiler = floor(steam per boiler / steam per engine)                   = 60 / 30                   = 2,
+    boilers per pump = pump output per second / water per boiler                       = 1200 / 6                  = 200.
+
+    Every number on the right is read from the dump (fluid heat capacities and temperatures, boiler power and target temperature, the engine's fluid usage,
+    the pump's pumping speed); the right-hand values are what the current dump gives.  The cap that the planners apply on top of 200 is not from the
+    dump (see ``FluidParams.pipe_throughput_cap``)."""
     bm = gd.machines[boiler]
-    water_t = float(data.raw["fluid"]["water"].get("default_temperature", 15))
-    steam_heat = _si(data.raw["fluid"]["steam"]["heat_capacity"])
-    steam_s = bm.energy_w / ((float(bm.extra["target_temperature"]) - water_t) * steam_heat)
-    return max(1, int(rate / steam_s + 1e-9))
+    f_in, f_out = data.boiler_fluids(boiler)
+    c_in, t_in = data.fluid_heat(f_in)
+    c_out, _ = data.fluid_heat(f_out)
+    water_s = bm.energy_w / ((float(bm.extra["target_temperature"]) - t_in) * c_in)
+    steam_s = water_s * c_in / c_out
+    return {"water_per_s": water_s, "steam_per_s": steam_s, "engines_per_boiler": max(1, int(steam_s / float(gd.machines[engine].extra["fluid_per_s"]) + 1e-9)),
+            "boilers_per_pump": max(1, int(float(gd.machines[pump].extra["pumping_speed_per_s"]) / water_s + 1e-9)), "water": f_in, "steam": f_out}
+
+
+def boilers_per_pump_default(data: FluidProtos, gd, pump: str, boiler: str, engine: str | None = None) -> int:
+    """Boilers one pump feeds by the dump alone (200, see :func:`boiler_rates`)."""
+    return boiler_rates(data, gd, pump, boiler, engine or _only(gd, "generator", None))["boilers_per_pump"]
+
+
+def boilers_per_pump_limit(data: FluidProtos, gd, pump: str, boiler: str, engine: str, params: FluidParams) -> int:
+    """The limit the planners hold a block to: ``params.boilers_per_pump`` if given, else the dump's number capped by ``params.pipe_throughput_cap``
+    (**[designed]**, 20: only because pipe throughput over distance is not modelled)."""
+    if params.boilers_per_pump is not None:
+        return params.boilers_per_pump
+    derived = boiler_rates(data, gd, pump, boiler, engine)["boilers_per_pump"]
+    return min(derived, params.pipe_throughput_cap) if params.pipe_throughput_cap is not None else derived
 
 
 def _power_template(data: FluidProtos, boiler: str, engine: str, counts: list, fuel_inserter: str | None, fuel_chest: str, d: int) -> dict:
@@ -849,29 +959,36 @@ def plan_power(grid: WorldGrid, data: FluidProtos, gd, *, demand_w: float | None
                costs: CostModel | None = None, stock=None, banned=(), params: FluidParams | None = None, fluid_ids: dict | None = None) -> FluidPlan:
     """An offshore pump on a shore, a boiler row with its steam engines and the water run between them.
 
-    Size: ``engines`` (or ``ceil(demand_w / engine power)``) steam engines, ``floor(boiler power / engine power)`` per boiler (2 in the dump), steam
-    by direct adjacency (the boiler's steam port faces the engine's end port: no steam pipe).  More boilers than one pump may be assumed to feed
-    (``params.boilers_per_pump``, **[designed]**) is refused (``capacity``): ask for several smaller plans, each with its own pump
-    (:func:`blocks_for_demand`).  Fuel: one inserter and one chest per boiler (``params.fuel``; the inserter is checked against the measured
-    rate), power poles are not planned.  ``near``: where the block is wanted (default the grid centre); the pump candidates and the block
-    position are ranked by the run length and, lightly, by the distance to it.  Raises ``FluidError``."""
+    Size: ``engines`` (or ``ceil(demand_w / engine power)``) steam engines, ``engines_per_boiler`` per boiler from the dump's formula (:func:`boiler_rates`:
+    water = power / ((target - water temperature) x c_water), steam = water x c_water / c_steam, engines = steam / engine usage; 2 in the dump), steam
+    by direct adjacency (the boiler's steam port faces the engine's end port: no steam pipe).  More boilers than the limit
+    (``params.boilers_per_pump``, else the dump's 200 per pump capped at ``params.pipe_throughput_cap`` = 20, a **[designed]** cap for the pipe throughput that is
+    not modelled) is refused (``capacity``): ask for several smaller plans, each with its own pump (:func:`blocks_for_demand`).  Fuel: one inserter and one chest
+    per boiler (``params.fuel``; the inserter is checked against the measured rate), power poles are not planned.  The open ports of the block (the far water
+    port, the top end of each top engine) are banned for pipes and a candidate whose open port faces an existing pipe is skipped.  ``near``: where the block is
+    wanted (default the grid centre); the pump candidates and the block position are ranked by the run length and, lightly, by the distance to it.
+    Raises ``FluidError``."""
     params = params or FluidParams()
     costs = costs or CostModel.from_gamedata(gd)
     mover = Mover.pipe(gd)
     pump_e, boiler_e, engine_e = _only(gd, "offshore-pump", params.pump), _only(gd, "boiler", params.boiler), _only(gd, "generator", params.engine)
+    rates = boiler_rates(data, gd, pump_e, boiler_e, engine_e)
     eng_w, boil_w = gd.machines[engine_e].energy_w, gd.machines[boiler_e].energy_w
-    k = max(1, int(boil_w / eng_w + 1e-9))
+    k = rates["engines_per_boiler"]
+    water, steam = rates["water"], rates["steam"]
+    if data.water_fluid() != water:
+        raise FluidError("layout", f"the pump delivers {data.water_fluid()} but {boiler_e} takes {water}")
     if engines is None:
         if demand_w is None:
             raise ValueError("give demand_w or engines")
         engines = max(1, math.ceil(demand_w / eng_w - 1e-9))
     nboil = math.ceil(engines / k)
-    limit = params.boilers_per_pump if params.boilers_per_pump is not None else boilers_per_pump_default(data, gd, pump_e, boiler_e)
+    limit = boilers_per_pump_limit(data, gd, pump_e, boiler_e, engine_e, params)
     if nboil > limit:
-        raise FluidError("capacity", f"{engines} engines need {nboil} boilers, more than the {limit} that one pump is assumed to feed [designed]; "
-                                     f"plan {math.ceil(nboil / limit)} blocks with blocks_for_demand")
+        raise FluidError("capacity", f"{engines} engines need {nboil} boilers, more than the {limit} that one pump is held to (the dump allows {rates['boilers_per_pump']}; "
+                                     f"the cap is [designed] for unmodelled pipe throughput); plan {math.ceil(nboil / limit)} blocks with blocks_for_demand")
     counts = [min(k, engines - k * i) for i in range(nboil)]
-    warnings = [f"[designed] one pump is assumed to feed {limit} boilers; pipe throughput over the run is not modelled (not settled)",
+    warnings = [f"[designed] one pump is held to {limit} boilers (the dump gives {rates['boilers_per_pump']}); pipe throughput over the run is not modelled (not settled)",
                 "power poles are not planned: the engines (tags 'engine') need a pole in range to deliver"]
     if params.fuel:
         fj = gd.items[params.fuel].fuel_value_j
@@ -882,8 +999,7 @@ def plan_power(grid: WorldGrid, data: FluidProtos, gd, *, demand_w: float | None
         elif need > rate:
             raise FluidError("capacity", f"a boiler burns {need:.3f} {params.fuel}/s, more than one {params.fuel_inserter} moves ({rate}/s)")
         warnings.append(f"fuel: a chest and a {params.fuel_inserter} per boiler; the chest must be filled with {params.fuel} (hauling is the executor's)")
-    ids = _ids_for(grid, [data.water_fluid(), "steam"], fluid_ids)
-    water = data.water_fluid()
+    ids = _ids_for(grid, [water, steam], fluid_ids)
     tems = {d: _power_template(data, boiler_e, engine_e, counts, params.fuel_inserter if params.fuel else None, params.fuel_chest, d) for d in range(4)}
     blocked = _footprint_blocked(grid, costs, params, banned)
     origins = {d: _free_origins(blocked, tems[d]["W"], tems[d]["H"]) for d in range(4)}
@@ -894,7 +1010,8 @@ def plan_power(grid: WorldGrid, data: FluidProtos, gd, *, demand_w: float | None
         raise FluidError("no_site", f"no free rectangle for the boiler block ({tems[0]['W']}x{tems[0]['H']} tiles)")
     nx, ny = near if near is not None else (grid.W // 2, grid.H // 2)
     sites.sort(key=lambda s: (abs(s[0] - nx) + abs(s[1] - ny), s[1], s[0], s[2]))
-    best, best_key, first_err = None, None, None
+    pipe_here = (grid.own == int(Own.PIPE)) | (grid.own == int(Own.PIPE_UG)) | (grid.own_fluid != 0)
+    best, best_key, first_err, skipped_open = None, None, None, 0
     tried = 0
     for (px, py, pd) in sites:
         if tried >= params.pump_candidates:
@@ -919,48 +1036,62 @@ def plan_power(grid: WorldGrid, data: FluidProtos, gd, *, demand_w: float | None
                 ok[inb] &= ~blocked[ey[inb], ex[inb]]
                 dist = np.abs(ex - tx) + np.abs(ey - ty) + params.near_weight * (np.abs(xs + Wd / 2 - nx) + np.abs(ys + Hd / 2 - ny))
                 idx = np.nonzero(ok)[0]
-                idx = idx[np.lexsort((xs[idx], ys[idx], dist[idx]))][:params.block_candidates]
+                idx = idx[np.lexsort((xs[idx], ys[idx], dist[idx]))][:params.block_candidates * 4]
                 cands += [(float(dist[i]), d, e, int(xs[i]), int(ys[i])) for i in idx]
         cands.sort()
-        for (score, d, e, ox, oy) in cands[:params.block_candidates]:
+        usable = 0
+        for (score, d, e, ox, oy) in cands:
+            if usable >= params.block_candidates:
+                break
             tem = tems[d]
             block = [Placed(it.entity, it.x + ox, it.y + oy, it.direction, None, None, it.tag) for it in tem["items"]]
             pump = Placed(pump_e, px, py, pd, None, None, "pump")
             machines = [pump] + block
             tiles = [t for pl in machines for t in data.tiles(pl.entity, pl.direction, pl.x, pl.y)]
+            tileset = set(tiles)
+            rel, toward = tem["ends"][e]
+            inlet = (ox + rel[0], oy + rel[1])
+            # the ports that stay open (the far water port, the top end of each top engine): nothing foreign may face them, and the run may not use them
+            open_tiles = sorted({(pl.x + pt.cell[0] + DIRV[pt.side][0], pl.y + pt.cell[1] + DIRV[pt.side][1]) for pl in block for pt in data.ports(pl.entity, pl.direction)} - tileset - {inlet})
+            if any(grid.in_bounds(*o) and pipe_here[o[1], o[0]] for o in open_tiles):
+                skipped_open += 1
+                continue
+            usable += 1
             clr = _clearings(grid, costs, tiles)
             g = _stamp_entities(grid, data, machines, ids, clr)
-            rel, toward = tem["ends"][e]
             try:
-                route = _connect(g, pend, FluidEnd((ox + rel[0], oy + rel[1]), toward), ids[water], mover, costs, stock, banned, params, "water run")
+                route = _connect(g, pend, FluidEnd(inlet, toward), ids[water], mover, costs, stock, set(banned) | set(open_tiles), params, "water run")
             except NoRoute as err:
                 first_err = first_err or err
                 continue
             placements = [pump] + _run_placed(route, "run") + block
-            key = (route.cost + sum(_price(costs, p.entity) for p in machines) + sum((costs.clearing(c.proto) or (0, 0))[1] for c in clr)
-                   , score, d, e, ox, oy, px, py)
+            key = (route.cost + sum(_price(costs, p.entity) for p in machines) + sum((costs.clearing(c.proto) or (0, 0))[1] for c in clr), score, d, e, ox, oy, px, py)
             if best_key is None or key < best_key:
                 best_key = key
-                best = (placements, clr, route, (ox, oy, ox + tem["W"], oy + tem["H"]), (px, py, pd), d, ox, oy)
+                best = (placements, clr, route, (ox, oy, ox + tem["W"], oy + tem["H"]), (px, py, pd), d, ox, oy, open_tiles)
     if best is None:
         if first_err is not None:
             raise FluidError(first_err.code, f"no pump and boiler block could be connected: {first_err.reason}", first_err.needs)
+        if skipped_open:
+            raise FluidError("no_site", f"every free boiler block faces an existing pipe with an open port ({skipped_open} candidates skipped)")
         raise FluidError("no_site", "no pump site has a free boiler block within reach")
-    placements, clr, route, rect, (px, py, pd), d, ox, oy = best
+    placements, clr, route, rect, (px, py, pd), d, ox, oy, open_tiles = best
     info = {"boilers": nboil, "engines": engines, "engines_per_boiler": k, "power_w": engines * eng_w, "pumps": 1, "boilers_per_pump": limit,
-            "fuel": params.fuel, "run_tiles": _run_tiles(route), "demand_w": demand_w, "direction": d,
+            "boilers_per_pump_dump": rates["boilers_per_pump"], "water_per_boiler_s": rates["water_per_s"], "steam_per_boiler_s": rates["steam_per_s"],
+            "fuel": params.fuel, "run_tiles": _run_tiles(route), "demand_w": demand_w, "direction": d, "open_ports": open_tiles,
             "engine_anchors": [(p.x, p.y) for p in placements if p.tag == "engine"]}
-    return _finish("power", grid, data, gd, placements, clr, [route], costs, ids, [rect, (px, py, px + 1, py + 1)], warnings, info, stock, banned,
+    return _finish("power", grid, data, gd, placements, list(clr) + list(route.clearings), [route], costs, ids,
+                   [rect, (px, py, px + 1, py + 1)] + [(o[0], o[1], o[0] + 1, o[1] + 1) for o in open_tiles], warnings, info, stock, banned,
                    limit=limit, route_fluids=[water])
 
 
 def blocks_for_demand(data: FluidProtos, gd, demand_w: float, params: FluidParams | None = None) -> list:
-    """Engines per block when the demand needs more boilers than one pump may be assumed to feed: ``[n_engines, ...]``, each fit for :func:`plan_power`."""
+    """Engines per block when the demand needs more boilers than one pump is held to: ``[n_engines, ...]``, each fit for :func:`plan_power`."""
     params = params or FluidParams()
     pump_e, boiler_e, engine_e = _only(gd, "offshore-pump", params.pump), _only(gd, "boiler", params.boiler), _only(gd, "generator", params.engine)
-    eng_w, boil_w = gd.machines[engine_e].energy_w, gd.machines[boiler_e].energy_w
-    k = max(1, int(boil_w / eng_w + 1e-9))
-    limit = params.boilers_per_pump if params.boilers_per_pump is not None else boilers_per_pump_default(data, gd, pump_e, boiler_e)
+    eng_w = gd.machines[engine_e].energy_w
+    k = boiler_rates(data, gd, pump_e, boiler_e, engine_e)["engines_per_boiler"]
+    limit = boilers_per_pump_limit(data, gd, pump_e, boiler_e, engine_e, params)
     engines = max(1, math.ceil(demand_w / eng_w - 1e-9))
     per = k * limit
     out = [per] * (engines // per)
@@ -974,6 +1105,16 @@ def _dist(a: Tile, b: Tile) -> int:
     return abs(a[0] - b[0]) + abs(a[1] - b[1])
 
 
+def _end_supported(grid: WorldGrid, end: FluidEnd, fid: int) -> bool:
+    """Something of network ``fid`` (a pipe, a port cell) lies beside the end tile, on the ``toward`` side if given."""
+    sides = [end.toward] if end.toward is not None else range(4)
+    for s in sides:
+        x, y = end.tile[0] + DIRV[s][0], end.tile[1] + DIRV[s][1]
+        if grid.in_bounds(x, y) and int(grid.own_fluid[y, x]) == fid:
+            return True
+    return False
+
+
 def _route_machine(grid, data, gd, machine: Placed, feeds: dict, sinks: dict, ids: dict, mover, costs, stock, banned, params, label: str) -> tuple:
     """Stamp ``machine`` on ``grid`` and run one pipe from the stub tile of every USED port to its end (``feeds`` by fluid for inputs, ``sinks`` for
     outputs).  The stubs of the ports not yet routed are on the grid while a run is searched (so no run passes beside another fluid's stub), the ports
@@ -981,6 +1122,10 @@ def _route_machine(grid, data, gd, machine: Placed, feeds: dict, sinks: dict, id
     ports = data.ports(machine.entity, machine.direction, machine.recipe)
     used = [p for p in ports if p.fluid]
     ban = {(int(x), int(y)) for x, y in banned} | {_port_end(machine, p).tile for p in ports if not p.fluid}
+    for p in (q for q in ports if not q.fluid):
+        x, y = _port_end(machine, p).tile
+        if grid.in_bounds(x, y) and (int(grid.own[y, x]) in (int(Own.PIPE), int(Own.PIPE_UG)) or int(grid.own_fluid[y, x]) != 0):
+            raise FluidError("blocked", f"an existing pipe stands in front of a port of {machine.entity} that {machine.recipe} does not use ({(x, y)}): it would join it")
     starts, ends = [], []
     for p in used:
         s = _port_end(machine, p)
@@ -990,6 +1135,9 @@ def _route_machine(grid, data, gd, machine: Placed, feeds: dict, sinks: dict, id
         if p.fluid not in table:
             raise FluidError("missing_endpoint", f"{machine.entity} with {machine.recipe} {'needs' if p.group == 'input' else 'makes'} {p.fluid} "
                                                  f"but no {'feed' if p.group == 'input' else 'sink'} end was given (it would block)")
+        if not _end_supported(grid, table[p.fluid], ids[p.fluid]):
+            raise FluidError("missing_endpoint", f"nothing of {p.fluid} (network {ids[p.fluid]}) lies beside the end tile {table[p.fluid].tile} that was given for it: "
+                                                 f"the run would end beside nothing")
         starts.append(s)
         ends.append(table[p.fluid])
     for i in range(len(used)):
@@ -1041,6 +1189,7 @@ def find_machine_sites(grid: WorldGrid, data: FluidProtos, gd, entity: str, reci
     params = params or FluidParams()
     costs = costs or CostModel.from_gamedata(gd)
     blocked = _footprint_blocked(grid, costs, params, banned)
+    pipe_here = (grid.own == int(Own.PIPE)) | (grid.own == int(Own.PIPE_UG)) | (grid.own_fluid != 0)
     out = []
     for d in range(4):
         w, h = rot_dims(*data.size(entity), d)
@@ -1053,6 +1202,10 @@ def find_machine_sites(grid: WorldGrid, data: FluidProtos, gd, entity: str, reci
             inb = (tx >= 0) & (tx < grid.W) & (ty >= 0) & (ty < grid.H)
             ok &= inb
             ok[inb] &= ~blocked[ty[inb], tx[inb]]
+        for p in (q for q in data.ports(entity, d, recipe) if not q.fluid):      # a pipe in front of a port the recipe does not use would join it
+            tx, ty = xs + p.cell[0] + DIRV[p.side][0], ys + p.cell[1] + DIRV[p.side][1]
+            inb = (tx >= 0) & (tx < grid.W) & (ty >= 0) & (ty < grid.H)
+            ok[inb] &= ~pipe_here[ty[inb], tx[inb]]
         for i in np.nonzero(ok)[0]:
             out.append((abs(xs[i] + w / 2 - near[0]) + abs(ys[i] + h / 2 - near[1]), d, int(ys[i]), int(xs[i])))
     out.sort()
@@ -1097,21 +1250,23 @@ def plan_fluid_machine(grid: WorldGrid, data: FluidProtos, gd, entity: str, reci
 
 
 # ------------------------------------------------------------------------------------------------------------------------------ pumpjacks and oil
-def _pumpjack_entity(gd, given: str | None) -> str:
+def _pumpjack_entity(gd, data: FluidProtos, given: str | None) -> str:
+    """A mining drill with a fluid output box (the dump's pumpjack)."""
     if given:
         return given
-    names = sorted(n for n, m in gd.machines.items() if m.proto_type == "mining-drill" and "basic-fluid" in m.resource_categories)
+    names = sorted(n for n, m in gd.machines.items() if m.proto_type == "mining-drill" and data.type_of(n) == "mining-drill" and data.boxes(n))
     if not names:
-        raise FluidError("layout", "no pumpjack (a mining drill for basic-fluid resources) in the data")
+        raise FluidError("layout", "no mining drill with a fluid box (pumpjack) in the data")
     return names[0]
 
 
 def pumpjack_rate(gd, pumpjack: str, yield_fraction: float = 1.0) -> float:
     """Fluid per second of one pumpjack on a well of ``yield_fraction`` (1.0 = the resource's normal amount): mining speed x fraction x the
-    resource's amount per cycle / its mining time, all from the dump."""
-    res = sorted((n, r) for n, r in gd.resources.items() if r.category == "basic-fluid")
+    resource's amount per cycle / its mining time, all from the dump; the resource is the first one in the categories the pumpjack mines."""
+    cats = set(gd.machines[pumpjack].resource_categories)
+    res = sorted((n, r) for n, r in gd.resources.items() if r.category in cats)
     if not res:
-        raise FluidError("layout", "no basic-fluid resource in the data")
+        raise FluidError("layout", f"{pumpjack} mines no resource in the data")
     r = res[0][1]
     return gd.machines[pumpjack].mining_speed * yield_fraction * sum(r.products.values()) / r.mining_time
 
@@ -1179,9 +1334,11 @@ def plan_pumpjacks(grid: WorldGrid, data: FluidProtos, gd, wells, dst: FluidEnd,
     params = params or FluidParams()
     costs = costs or CostModel.from_gamedata(gd)
     mover = Mover.pipe(gd)
-    pj = _pumpjack_entity(gd, pumpjack)
+    pj = _pumpjack_entity(gd, data, pumpjack)
     crude = data.well_fluid(pj)
     ids = _ids_for(grid, [crude], fluid_ids)
+    if not _end_supported(grid, dst, ids[crude]):
+        raise FluidError("missing_endpoint", f"nothing of {crude} (network {ids[crude]}) lies beside the destination tile {dst.tile}: the run would end beside nothing")
     blocked = _footprint_blocked(grid, costs, params, banned)
     sel = _select_pumpjacks(grid, data, gd, wells, dst.tile, pj, blocked, count if count is not None else (None if crude_per_s else 1), crude_per_s)
     if not sel:
@@ -1213,7 +1370,7 @@ def plan_pumpjacks(grid: WorldGrid, data: FluidProtos, gd, wells, dst: FluidEnd,
 
 def _oil_field_at(grid, data, gd, wells, entity, recipe, site, feeds, sinks, count, costs, stock, banned, params, fluid_ids, pumpjack) -> FluidPlan:
     mover = Mover.pipe(gd)
-    pj = _pumpjack_entity(gd, pumpjack)
+    pj = _pumpjack_entity(gd, data, pumpjack)
     crude = data.well_fluid(pj)
     x, y, d = site
     machine = Placed(entity, x, y, d, recipe, None, "machine")
@@ -1223,6 +1380,7 @@ def _oil_field_at(grid, data, gd, wells, entity, recipe, site, feeds, sinks, cou
     if not cp:
         raise FluidError("recipe", f"{recipe} does not take {crude} in {entity}")
     anchor = _port_end(machine, cp[0]).tile
+    ban_all = {(int(bx), int(by)) for bx, by in banned} | {_port_end(machine, p).tile for p in ports if not p.fluid}
     blocked = _footprint_blocked(grid, costs, params, banned)
     mt = data.tiles(entity, d, x, y)
     bad = [t for t in mt if not grid.in_bounds(*t) or blocked[t[1], t[0]]]
@@ -1245,7 +1403,7 @@ def _oil_field_at(grid, data, gd, wells, entity, recipe, site, feeds, sinks, cou
     joins = []
     for (p, end, _) in sel[1:]:
         trunk = [(q.x, q.y) for (pt, r) in routed if pt.fluid == crude for q in r.pieces if q.role is None] + [(q.x, q.y) for r in joins for q in r.pieces if q.role is None]
-        r = _join(final, end, trunk, ids[crude], mover, costs, stock, banned, params, "pumpjack join")
+        r = _join(final, end, trunk, ids[crude], mover, costs, stock, ban_all, params, "pumpjack join")
         joins.append(r)
         final = final.with_route(r, fluid=ids[crude])
     placements = [machine] + pjs
@@ -1297,5 +1455,6 @@ def plan_oil_field(grid: WorldGrid, data: FluidProtos, gd, wells, entity: str, r
 
 
 __all__ = ["FluidError", "FluidProtos", "FluidParams", "FluidPlan", "FluidEnd", "Placed", "Port", "validate_fluid_plan", "plan_power", "blocks_for_demand",
-           "plan_pumpjacks", "plan_fluid_machine", "plan_oil_field", "find_machine_sites", "pump_sites", "pumpjack_rate", "boilers_per_pump_default",
+           "plan_pumpjacks", "plan_fluid_machine", "plan_oil_field", "find_machine_sites", "pump_sites", "pumpjack_rate", "boilers_per_pump_default", "boilers_per_pump_limit", "boiler_rates",
            "load_raw", "bill_of", "item_map", "MEASURED_ITEMS_PER_S"]
+

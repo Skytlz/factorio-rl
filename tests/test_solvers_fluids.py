@@ -13,7 +13,7 @@ import pytest
 from factorio_rl import paths
 from factorio_rl.gamedata.model import GameData
 from factorio_rl.solvers import Own, Terrain, WorldGrid
-from factorio_rl.solvers.fluids import (FluidEnd, FluidError, FluidParams, FluidPlan, FluidProtos, Placed, blocks_for_demand, boilers_per_pump_default,
+from factorio_rl.solvers.fluids import (boiler_rates, load_raw, FluidEnd, FluidError, FluidParams, FluidPlan, FluidProtos, Placed, blocks_for_demand, boilers_per_pump_default,
                                         find_machine_sites, plan_fluid_machine, plan_oil_field, plan_power, plan_pumpjacks, pump_sites, pumpjack_rate,
                                         rot_cell, validate_fluid_plan, _port_end)
 
@@ -48,8 +48,9 @@ def runs_of(plan):
 
 
 def never_touch(plan):
-    """No tile of a run of one fluid is the same as, or beside, a tile of a run of another fluid (the conservative form of the adjacency rule)."""
-    items = [(f, t) for f, tiles in runs_of(plan).items() for t in tiles]
+    """No pipe of a run of one fluid is the same as, or beside, a pipe of a run of another fluid (the conservative form of the adjacency rule).  A pipe-to-ground
+    joins only through its open side, so only plain pipes are compared (the validator checks the open sides)."""
+    items = [(f, (x, y)) for f, tiles in plan.info["runs"] for x, y, role in tiles if role is None]
     for i, (f, a) in enumerate(items):
         for g, b in items[i + 1:]:
             if f != g:
@@ -99,7 +100,11 @@ def test_pump_rule_is_read_from_the_prototype(data):
 
 
 def test_boilers_per_pump_default_is_derived(gd, data):
-    assert boilers_per_pump_default(data, gd, "offshore-pump", "boiler") == 20      # 1200 / s over 60 steam / s
+    r = boiler_rates(data, gd, "offshore-pump", "boiler", "steam-engine")
+    # BoilerPrototype: water = 1.8e6 / ((165 - 15) x 2000) = 6 / s, steam = 6 x 2000 / 200 = 60 / s, 2 engines of 30, one 1200 / s pump feeds 200 boilers
+    assert (r["water_per_s"], r["steam_per_s"], r["engines_per_boiler"], r["boilers_per_pump"]) == (6.0, 60.0, 2, 200)
+    assert boilers_per_pump_default(data, gd, "offshore-pump", "boiler") == 200
+    assert FluidParams().pipe_throughput_cap == 20                  # the planners hold a block to 20 only as a designed cap for pipe throughput
 
 
 # ------------------------------------------------------------------------------------------------------------------------------ the pump
@@ -205,6 +210,7 @@ def test_a_block_longer_than_one_pump_can_be_assumed_to_feed_is_refused(gd, data
     ok(g, p, data, gd, boilers_per_pump=3)
     assert validate_fluid_plan(g, p, data, gd, boilers_per_pump=2)               # the validator holds the plan to the limit it is given
     assert blocks_for_demand(data, gd, 2 * 21 * 0.9e6) == [40, 2]
+    assert blocks_for_demand(data, gd, 500 * 0.9e6, FluidParams(pipe_throughput_cap=None)) == [400, 100]      # the dump alone allows 200 boilers a pump
     assert blocks_for_demand(data, gd, 3 * 1.8e6, prm) == [6]
     assert blocks_for_demand(data, gd, 7 * 0.9e6, prm) == [6, 1]
 
@@ -305,7 +311,7 @@ def test_a_sink_with_nothing_behind_it_is_caught_by_the_validator(gd, data):
     with pytest.raises(FluidError) as e:
         plan_fluid_machine(g, data, gd, "oil-refinery", "advanced-oil-processing", (25, 20, 0), feeds={k: fe[k] for k in ("water", "crude-oil")},
                            sinks={k: fe[k] for k in ("heavy-oil", "light-oil", "petroleum-gas")}, fluid_ids=ids)
-    assert e.value.code == "invalid" and "no consumer" in e.value.reason
+    assert e.value.code == "missing_endpoint" and "beside nothing" in e.value.reason
 
 
 def test_an_existing_foreign_pipe_beside_a_port_stub_is_refused_and_one_further_away_is_avoided(gd, data):
@@ -539,7 +545,7 @@ def test_oil_field_advanced_processing_needs_its_water(gd, data):
     with pytest.raises(FluidError) as e:
         plan_oil_field(g, data, gd, wells, "oil-refinery", "advanced-oil-processing", None, sinks=sinks, near=(30, 20), count=2, fluid_ids=ids)
     assert e.value.code == "missing_endpoint"
-    plan = plan_oil_field(g, data, gd, wells, "oil-refinery", "advanced-oil-processing", None, feeds={"water": FluidEnd((5, 37), N_)}, sinks=sinks, near=(30, 20), count=2,
+    plan = plan_oil_field(g, data, gd, wells, "oil-refinery", "advanced-oil-processing", None, feeds={"water": FluidEnd((5, 37), S_)}, sinks=sinks, near=(30, 20), count=2,
                           fluid_ids=ids)
     ok(g, plan, data, gd, wells=plan.info["wells"], fluid_ids=ids)
     never_touch(plan)
@@ -607,6 +613,16 @@ def test_validator_holds_pipe_to_ground_pairs_to_the_prototype_reach(data):
     assert len(validate_fluid_plan(g, same, data)) == 2
 
 
+def test_validator_lets_a_crossing_underground_of_the_other_axis_stand_inside_a_span(data):
+    g = WorldGrid.empty(40, 12)
+    span = (Placed("pipe-to-ground", 5, 5, W_, role="input"), Placed("pipe-to-ground", 9, 5, E_, role="output"))
+    cross = (Placed("pipe-to-ground", 7, 5, N_, role="input"), Placed("pipe-to-ground", 7, 9, S_, role="output"))
+    assert validate_fluid_plan(g, FluidPlan("t", span + cross, {"pipe-to-ground": 4}), data) == []      # [unverified] that the game agrees: probe 6
+    # one on the same axis inside the span does block it
+    blocker = (Placed("pipe-to-ground", 7, 5, W_),)
+    assert validate_fluid_plan(g, FluidPlan("t", span + blocker, {"pipe-to-ground": 3}), data)
+
+
 def test_validator_footprints(gd, data):
     g = WorldGrid.empty(30, 30)
     g.terrain[10, 10] = int(Terrain.WATER)
@@ -635,3 +651,119 @@ def test_random_power_and_oil_plans_always_validate(gd, data):
         p = plan_power(g, data, gd, engines=rnd.randint(1, 12), near=(rnd.randint(15, 49), rnd.randint(12, 36)))
         ok(g, p, data, gd)
         never_touch(p)
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ review fixes
+def test_a_tree_on_the_water_path_is_cleared_and_listed(gd, data):
+    g = sea(70, 50, "W")
+    g.terrain[:, 9] = int(Terrain.TREE)                      # a wall of trees right behind the pumps: every pump's pipe starts on one
+    g.names = ("tree-01",)
+    g.proto[:, 9] = 0
+    g.entity_id[:, 9] = np.arange(1, 51)
+    p = plan_power(g, data, gd, engines=4, near=(35, 25))
+    ok(g, p, data, gd)
+    keys = {c.entity_id for c in p.clearings}
+    first_pipe = next(q for q in p.placements if q.tag == "run")
+    assert g.terrain[first_pipe.y, first_pipe.x] == int(Terrain.TREE) and int(g.entity_id[first_pipe.y, first_pipe.x]) in keys
+    assert p.builder_seconds > 0
+
+
+def test_a_foreign_pipe_facing_an_open_port_of_the_block_makes_that_block_unusable(gd, data):
+    g = sea(70, 50, "W")
+    p0 = plan_power(g, data, gd, engines=4, near=(35, 25))
+    assert p0.info["open_ports"]                                   # the far water port, the top of every top engine
+    g2 = g.copy()
+    for (x, y) in p0.info["open_ports"]:
+        net(g2, x, y, 77)
+    p1 = plan_power(g2, data, gd, engines=4, near=(35, 25))
+    ok(g2, p1, data, gd)
+    assert set(p1.info["open_ports"]) != set(p0.info["open_ports"])            # another block was taken
+    # the open tiles are reserved and no run of the plan uses them
+    res = {(r[0], r[1]) for r in p1.reserved}
+    assert set(p1.info["open_ports"]) <= res
+    assert not ({(x, y) for _, tiles in p1.info["runs"] for x, y, _ in tiles} & set(p1.info["open_ports"]))
+    never_touch(p1)
+
+
+def test_find_machine_sites_refuse_a_pipe_on_an_unused_port_stub(gd, data):
+    g = WorldGrid.empty(40, 30)
+    s0 = find_machine_sites(g, data, gd, "oil-refinery", "basic-oil-processing", (20, 15))[0]
+    m = Placed("oil-refinery", s0[0], s0[1], s0[2], "basic-oil-processing")
+    unused = [_port_end(m, p).tile for p in data.ports("oil-refinery", s0[2], "basic-oil-processing") if not p.fluid]
+    assert len(unused) == 3
+    g2 = g.copy()
+    net(g2, unused[1][0], unused[1][1], 44)
+    assert s0 not in find_machine_sites(g2, data, gd, "oil-refinery", "basic-oil-processing", (20, 15))
+    net(g2, 2, 15, 6)
+    net(g2, 38, 2, 9)
+    with pytest.raises(FluidError) as e:
+        plan_fluid_machine(g2, data, gd, "oil-refinery", "basic-oil-processing", s0, feeds={"crude-oil": FluidEnd((3, 15), W_)}, sinks={"petroleum-gas": FluidEnd((38, 3), N_)},
+                           fluid_ids={"crude-oil": 6, "petroleum-gas": 9})
+    assert e.value.code == "blocked" and "does not use" in e.value.reason
+
+
+def test_pipes_may_cross_ore_and_the_validator_accepts_it(gd, data):
+    g, feeds, sinks, ids = river_world(3)
+    g.terrain[:, 20:23] = int(Terrain.ORE)                     # a full-height ore band instead of water
+    plan = plan_fluid_machine(g, data, gd, "oil-refinery", "basic-oil-processing", (40, 10, 0), feeds=feeds, sinks=sinks, fluid_ids=ids, stock={"pipe-to-ground": 0})
+    ok(g, plan, data, gd, fluid_ids=ids)
+    assert any(g.terrain[y, x] == int(Terrain.ORE) for x, y in runs_of(plan)["crude-oil"])
+    # a machine on ore is still a fault
+    bad = FluidPlan("t", (Placed("chemical-plant", 20, 5, 0, "sulfur"),), {})
+    assert any("stands on ore" in m for m in validate_fluid_plan(g, bad, data))
+
+
+def test_validator_treats_existing_machine_port_cells_as_fluid_nodes(gd, data):
+    g = WorldGrid.empty(30, 10)
+    g.own[5, 10] = int(Own.OTHER)
+    g.own_fluid[5, 10] = 5                                      # a port cell of an existing machine carrying fluid 5
+    net(g, 12, 5, 9)                                            # an existing pipe of fluid 9
+    bridge = FluidPlan("t", (Placed("pipe", 11, 5),), {})
+    assert any("joined into one pipe system" in m for m in validate_fluid_plan(g, bridge, data, fluid_ids={"water": 5, "petroleum-gas": 9}))
+
+
+def test_load_raw_without_a_cache_says_how_to_build_it(tmp_path):
+    with pytest.raises(FileNotFoundError) as e:
+        load_raw(tmp_path / "missing.json")
+    assert "GameData.load()" in str(e.value)
+
+
+def test_a_recipe_with_optional_fluid_boxes_is_refused(data):
+    raw = dict(data.raw)
+    raw["recipe"] = {**data.raw["recipe"], "sulfur": {**data.raw["recipe"]["sulfur"], "optional_fluidbox_indexes": [2]}}
+    with pytest.raises(FluidError) as e:
+        FluidProtos(raw).ports("chemical-plant", 0, "sulfur")
+    assert e.value.code == "recipe" and "optional_fluidbox_indexes" in e.value.reason
+
+
+def test_the_cap_of_20_boilers_is_only_a_designed_cap(gd, data):
+    g = sea(110, 40, "W", depth=6)
+    p = plan_power(g, data, gd, engines=42, near=(60, 20), params=FluidParams(pipe_throughput_cap=None), stock=None)
+    assert p.info["boilers"] == 21 and p.info["boilers_per_pump"] == 200 and p.info["boilers_per_pump_dump"] == 200
+    ok(g, p, data, gd)
+    with pytest.raises(FluidError) as e:
+        plan_power(g, data, gd, engines=42, near=(60, 20))
+    assert e.value.code == "capacity" and "designed" in e.value.reason
+
+
+def test_the_pumpjack_is_found_by_its_fluid_box_and_the_rate_by_its_categories(gd, data):
+    from factorio_rl.solvers.fluids import _pumpjack_entity
+    assert _pumpjack_entity(gd, data, None) == "pumpjack"
+    assert pumpjack_rate(gd, "pumpjack") == 10.0
+
+
+def test_an_end_beside_nothing_is_refused_with_its_own_code(gd, data):
+    g = WorldGrid.empty(30, 20)
+    for x, y in ((10, 10),):
+        g.terrain[y, x] = int(Terrain.ORE)
+    with pytest.raises(FluidError) as e:
+        plan_pumpjacks(g, data, gd, [(10, 10)], FluidEnd((3, 3), W_), count=1, fluid_ids={"crude-oil": 6})
+    assert e.value.code == "missing_endpoint"
+
+
+def test_an_underground_that_cannot_open_towards_its_neighbour_is_repaired_or_the_reason_is_named(gd, data):
+    import factorio_rl.solvers.fluids as F
+    F.STATS.update(runs=0, bad_first=0, fixed_by_shift=0, fixed_by_fallback=0, failed=0)
+    g, feeds, sinks, ids = river_world(5)
+    plan_fluid_machine(g, data, gd, "oil-refinery", "basic-oil-processing", (40, 10, 0), feeds=feeds, sinks=sinks, fluid_ids=ids)
+    assert F.STATS["runs"] == 2 and F.STATS["failed"] == 0
