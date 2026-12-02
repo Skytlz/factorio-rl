@@ -93,9 +93,11 @@ def _audit_main(*paths):
 
 def _short_trace(tmp_path, spec, hours=0.5, name="t.jsonl"):
     from factorio_rl.baselines.scripted import ScriptedStrategist
+    from factorio_rl.sim.durations import DurationTable
 
     codec = MacroCodec(spec)
-    env = MacroVecEnv(FactorySim(spec, 1, "cpu", None, seed=0), codec, EnvConfig(max_game_seconds=hours * 3600.0, max_steps=10**6))
+    table = DurationTable.load() if spec.builder_jobs else None  # the job path needs its table (slice M2)
+    env = MacroVecEnv(FactorySim(spec, 1, "cpu", None, seed=0, duration_table=table), codec, EnvConfig(max_game_seconds=hours * 3600.0, max_steps=10**6))
     strat = ScriptedStrategist(spec)
     tr = record_episode(env, lambda raw, mask, obs: strat.act(raw, mask), backend_name="sim", meta={"policy": "scripted", "seed": 0, "max_hours": hours})
     path = tmp_path / name
@@ -875,7 +877,7 @@ def _eval_dry(tmp_path, *paths):
         sys.argv = old
 
 
-@pytest.mark.parametrize("kw", [dict(remove=True), dict(logistics="inserters", builder_jobs=True, bill=True)])
+@pytest.mark.parametrize("kw", [dict(remove=True, builder_jobs=True), dict(logistics="inserters", builder_jobs=True, bill=True)])
 def test_the_audit_tools_recognise_a_trace_of_a_job_setting_and_refuse_wrong_flags(tmp_path, capsys, kw):
     sp = MacroSpec(**kw)
     tr, path = _short_trace(tmp_path, sp, hours=0.1)
