@@ -23,7 +23,7 @@ from factorio_rl.solvers import (WorldGrid, Terrain, Own, Mover, CostModel, Stoc
 * `CostModel.from_gamedata(gd, lam=1.0, credit_yield=0.0, ore_penalty=3.0, value_overrides=None)` and `CostModel.unit(gd)` (every piece costs 1, trees and rocks
   are walls, ore is ordinary ground: the model of `BeltOracle` at `hop_cost=1`).  Prices must be positive and an underground pair may not cost less than one belt
   (`ValueError`).
-* `find_route(grid, mover, src, dst, *, costs, stock=None, end_heading=None, banned=(), max_hops=None, fluid=1, src_feed=None, allow_fed_dst=False) -> Route`: belts and pipes.
+* `find_route(grid, mover, src, dst, *, costs, stock=None, end_heading=None, banned=(), max_hops=None, fluid=1, src_feed=None, allow_fed_dst=False, src_open=None, dst_open=None) -> Route`: belts and pipes.
   `src_feed` (a heading) says that an own belt already feeds the source tile: the run continues it, and an underground entry at the source may only face that heading;
   `allow_fed_dst=True` lets the sink be a tile that an own belt feeds (a merge).  Both are additive; without them such an endpoint is `blocked_endpoint` with the reason
   "an own belt feeds into it".  A pipe end beside a different fluid is `blocked_endpoint` ("beside a foreign fluid").
