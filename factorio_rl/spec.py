@@ -83,10 +83,11 @@ LOGISTICS_ITEMS = {
 }
 # The technologies of a stage are not listed: they are the technologies of the game's data that unlock its items (their
 # prerequisites follow from the closure), so the list cannot drift from the game.
-# What can be selected today.  "belts" and "robots" have their vocabulary (above) but their waves have not landed
-# (docs/LEARNED_LOGISTICS.md section 8): MacroSpec refuses them, except through the private ``_unlanded`` argument that keeps
-# the nesting of the stages and their closure under test.  Their fingerprints will change when CONNECT arrives.
-LOGISTICS_SELECTABLE = ("inserters",)
+# What can be selected today.  "robots" has its vocabulary (above) but its wave has not landed (docs/LEARNED_LOGISTICS.md section
+# 8): MacroSpec refuses it, except through the private ``_unlanded`` argument that keeps the nesting of the stages and their closure
+# under test.  "belts" is selectable from slice N: it adds the CONNECT(item) actions (docs/MACRO_SPEC.md section 10.4).  Both
+# backends can only report "no connection possible" for them until the executor (slice E3 onwards) and the simulator (slice M) land.
+LOGISTICS_SELECTABLE = ("inserters", "belts")
 # Measured features of the variant (RawObs, appended to the observation): the causes an idle machine is idle for, and
 # the numbers of a kind's skill record over its last jobs (the job count tells a success share of 0 from "no jobs yet").
 IDLE_CAUSES = ("no-ingredients", "output-full", "no-power", "no-fuel")
@@ -99,6 +100,26 @@ SKILL_RECORD = ("success", "placements", "items", "ticks", "jobs")
 LOGISTICS_LAYOUT = 1
 LOGISTICS_FIELDS = ("idle_cause", "flow_eta", "site_dist", "ore_dist", "water_dist", "base_extent", "skill_record",
                     "builder_busy", "link_tiles", "entities_per_pack")
+
+# ---- job settings (slice N of docs/SCRIPTED_EXECUTOR.md section 8; docs/MACRO_SPEC.md sections 10.1 to 10.6) --------------------
+# Opt-in keywords of MacroSpec, all off by default.  Each enters the fingerprint ONLY when set, as "v<version>" under its own key, so
+# the specs without it hash exactly as before.  BUMP A VERSION whenever the meaning of its setting changes (a mask clause, an
+# encoding, a duration, the bill table), also when no shape changes: a checkpoint trained on the old meaning must not load silently.
+# tests/test_spec.py pins the versions.  ``logistics="belts"`` is a setting of its own (CONNECT, version CONNECT_LAYOUT, part of the
+# "logistics" key of the fingerprint).
+JOB_SETTINGS = {"remove": 1, "bill": 1, "builder_jobs": 1, "cliffs": 1, "caps_off": 1}
+CONNECT_LAYOUT = 1
+# The RawObs fields that these settings read (all default to "not reported", see RawObs.__post_init__).
+JOB_FIELDS = ("pending_job", "connect_ok", "connect_need")
+PENDING_NONE, PENDING_HOUSEKEEPING = -1, -2  # RawObs.pending_job: no job on the builder / a job the executor made itself
+DUR_ISSUE = DUR_CRAFT  # builder_jobs: BUILD, REMOVE and CONNECT return after this many ticks; the job runs on beside the strategist
+CAPS_OFF = 1e30  # MacroCodec.caps under caps_off: no stock cap (finite, so that arithmetic on it cannot make NaN)
+# Item NAMES chosen by the design for the bill of a cell and for the pieces of a CONNECT run; everything else (recipes, who makes
+# what, ports, burner or electric) comes from GameData.  One item per role: the clause counts no substitute (iron chest, medium pole).
+BILL_ITEMS = {"inserter": "inserter", "chest": CHEST_PRIORITY[0], "pole": POLE_PRIORITY[0], "belt": "transport-belt", "pipe": "pipe"}
+POWER_TARGET = "power"  # the last CONNECT target: a pole run (the others are items some machine consumes)
+CONNECT_ALWAYS = ("water",)  # CONNECT targets that no recipe names: the boilers' water
+CLIFF_ITEM = "cliff-explosives"  # the capsule of MacroSpec(cliffs=True); its recipe, ingredients and technologies come from GameData
 
 
 @dataclass(frozen=True)
@@ -188,6 +209,21 @@ class RawObs:
     builder_busy: torch.Tensor  # [B] seconds until the builder (the character) is free again
     link_tiles: torch.Tensor  # [B] belt and pipe tiles per machine
     entities_per_pack: torch.Tensor  # [B] entities placed per science pack produced so far
+    # Inputs of the job settings (JOB_FIELDS; MacroSpec(builder_jobs=True) reads pending_job, logistics="belts" the other two).
+    # A backend that does not report them leaves the defaults and __post_init__ makes them "not reported": no job on the builder
+    # and no CONNECT possible (shape [B, 0]; MacroCodec treats a field of size 0 as zeros and refuses any other wrong size).
+    pending_job: torch.Tensor | None = None  # [B] long: the action id (BUILD, REMOVE or CONNECT) of the job on the builder, PENDING_NONE, or PENDING_HOUSEKEEPING
+    connect_ok: torch.Tensor | None = None  # [B, C] bool: a source with measured flow and a starved target exist for the CONNECT target (a route exists)
+    connect_need: torch.Tensor | None = None  # [B, C] pieces of the target's mover (belt, pipe, pole) the minimum run uses
+
+    def __post_init__(self):
+        shape, dev = tuple(self.t.shape), self.t.device
+        if self.pending_job is None:
+            self.pending_job = torch.full(shape, PENDING_NONE, dtype=torch.long, device=dev)
+        if self.connect_ok is None:
+            self.connect_ok = torch.zeros(*shape, 0, dtype=torch.bool, device=dev)
+        if self.connect_need is None:
+            self.connect_need = torch.zeros(*shape, 0, device=dev)
 
     def to(self, device) -> "RawObs":
         return RawObs(**{f.name: getattr(self, f.name).to(device) for f in fields(self)})
@@ -227,7 +263,8 @@ class MacroSpec:
 
     def __init__(self, gd: GameData | None = None, *, goal_tech: str = "rocket-silo",
                  optional_techs: tuple[str, ...] = OPTIONAL_TECHS, defence: bool = False, research_switch: bool = False,
-                 logistics: str | None = None, _unlanded: bool = False):
+                 logistics: str | None = None, remove: bool = False, bill: bool = False, builder_jobs: bool = False,
+                 cliffs: bool = False, caps_off: bool = False, _unlanded: bool = False):
         self.gd = gd or GameData.load()
         gd = self.gd
         self.goal_tech = goal_tech
@@ -252,11 +289,21 @@ class MacroSpec:
                              f"landed (selectable today: {LOGISTICS_SELECTABLE})")
         self.logistics = logistics
         stages = LOGISTICS_STAGES[:LOGISTICS_STAGES.index(logistics) + 1] if logistics else ()
+        # The job settings (docs/MACRO_SPEC.md section 10.1 - 10.6).  remove: REMOVE(kind) actions.  bill: the BUILD mask asks for
+        # the bill of the cell.  builder_jobs: BUILD / REMOVE / CONNECT return at issue and the builder-busy mask.  cliffs: the
+        # cliff capsule joins the vocabulary.  caps_off: no stock caps.  connect: CONNECT(target) actions, from stage "belts" on.
+        # All off by default; the vocabularies, actions, masks and encoding of a spec without them are unchanged by these arguments.
+        self.remove, self.bill, self.builder_jobs = bool(remove), bool(bill), bool(builder_jobs)
+        self.cliffs, self.caps_off = bool(cliffs), bool(caps_off)
+        self.connect = "belts" in stages
         if self.defence:
             optional_techs = tuple(optional_techs) + tuple(t for t in DEFENCE_TECHS if t in gd.techs)
         for stage in stages:  # the technologies that unlock the stage's items (any already in the default list add nothing)
             optional_techs = tuple(optional_techs) + tuple(
                 t for item in LOGISTICS_ITEMS[stage] for t, tech in gd.techs.items() if item in tech.unlocks)
+        if self.cliffs:  # the technologies that unlock the capsule's recipe; their prerequisites (and so what the capsule's recipe needs) follow
+            optional_techs = tuple(optional_techs) + tuple(
+                t for r in gd.recipes_producing(CLIFF_ITEM) for t, tech in gd.techs.items() if r.name in tech.unlocks)
 
         # ---- technologies -------------------------------------------------------------
         closure = gd.tech_closure(goal_tech)
@@ -290,6 +337,10 @@ class MacroSpec:
         if missing:  # the game data has no such recipe or its technology is not in the list: say so instead of dropping it
             raise ValueError(f"logistics={logistics!r}: items {missing} cannot be made in this game (data version {gd.version})")
         need_items |= set(self.logistics_items)
+        if self.cliffs:  # the capsule; the closure below adds its recipe, ingredients (explosives, grenade, barrel) and their makers
+            if CLIFF_ITEM not in avail:
+                raise ValueError(f"cliffs=True: {CLIFF_ITEM!r} cannot be made in this game (data version {gd.version})")
+            need_items.add(CLIFF_ITEM)
         machine_types = _MACHINE_TYPES + (_TURRET_TYPES if self.defence else ())
         need_recipes: set[str] = {"rocket-part"}
         raw_names = {p for r in gd.resources.values() for p in r.products} | {"water", "wood"}
@@ -386,7 +437,24 @@ class MacroSpec:
         self.build_slice = slice(n, n + len(kinds)); n = self.build_slice.stop
         self.research_slice = slice(n, n + len(self.research_techs)); n = self.research_slice.stop
         self.A_LAUNCH = n
-        self.n_actions = n + 1
+        n += 1
+        # Extra actions of the job settings come AFTER launch, so that every id of the default table is the same in every variant.
+        self.remove_slice = slice(n, n + (len(kinds) if self.remove else 0)); n = self.remove_slice.stop
+        # CONNECT targets: every item some machine consumes (recipe ingredients, the packs of labs, fuel of burner machines, the
+        # ammunition and fluids of turrets), the boilers' water, and the power network.  Order: the items' order, then POWER_TARGET.
+        consumed: set[str] = set(CONNECT_ALWAYS)
+        for k in kinds:
+            if k.role in ("crafter", "silo"):
+                consumed |= set(gd.recipes[k.recipe].ingredients)
+            elif k.role == "lab":
+                consumed |= set(gd.lab_inputs)
+            elif k.role == "turret":
+                consumed |= set(AMMO_PRIORITY) | set(TURRET_FLUID_PRIORITY)
+            if gd.machines[k.machine].energy_source == "burner" or k.role == "boiler":
+                consumed |= set(FUEL_PRIORITY)
+        self.connect_items: tuple[str, ...] = (tuple(i for i in self.items if i in consumed) + (POWER_TARGET,)) if self.connect else ()
+        self.connect_slice = slice(n, n + len(self.connect_items)); n = self.connect_slice.stop
+        self.n_actions = n
 
         self._build_tables()
 
@@ -582,6 +650,44 @@ class MacroSpec:
         self.cap_base = np.maximum(base, static).astype(f32)
         self.kind_cons_rate = (self.kind_rate[:, None] * self.kind_in).astype(f32)  # [K, I] per machine per second
 
+        # The bill of a cell (docs/MACRO_SPEC.md section 10.2): what one BUILD of the kind puts into the world, without the electric
+        # poles (RawObs.pole_need, a state of the map).  Static, always built (the simulator returns it on a REMOVE); the BUILD mask reads it
+        # only under ``bill``.  A MINIMUM bill, one piece per port (the cell solvers may use more): the machine; for crafters and the silo one
+        # inserter per solid ingredient, one per solid product and, for a burner crafter, one for its fuel; one depot chest for the
+        # ingredients and one for the products; for a lab and a turret one inserter and one chest; for a miner the chest it drops into.
+        # Fluid ports (pipes) belong to the fluid solvers and are not in it.
+        for role, name in BILL_ITEMS.items():
+            if role in ("inserter", "chest", "pole") and name not in ix:
+                raise ValueError(f"bill: item {name!r} ({role}) is not in the vocabulary of this game (data version {gd.version})")
+        self.hand_final_items = hand_items[depth[hand_items] == 0]  # hand-craftable and used in no hand recipe: the first level of a bill plan
+        self.kind_bill = np.zeros((K, I), f32)
+        for k in self.kinds:
+            n_in = int(((self.kind_in[k.index] > 0) & ~self.is_fluid).sum())
+            n_out = int(((self.kind_out[k.index] > 0) & ~self.is_fluid).sum())
+            ins = chests = 0
+            if k.role in ("crafter", "silo"):
+                ins = n_in + n_out + int(k.role == "crafter" and self.kind_fuel_w[k.index] > 0)
+                chests = int(n_in > 0) + int(n_out > 0)
+            elif k.role in ("lab", "turret"):
+                ins, chests = 1, 1
+            elif self.kind_needs_chest[k.index]:
+                chests = 1
+            self.kind_bill[k.index, self.kind_item[k.index]] += 1.0
+            self.kind_bill[k.index, ix[BILL_ITEMS["inserter"]]] += ins
+            self.kind_bill[k.index, ix[BILL_ITEMS["chest"]]] += chests
+        self.kind_removable = np.array([k.role != "silo" for k in self.kinds], bool)  # a REMOVE of the rocket silo is never offered
+        self.bill_covered = np.zeros(I, bool)  # the items a bill plan can see: the levels of the hand planner and the final-product level
+        for lv in [self.hand_final_items] + self.hand_levels:
+            self.bill_covered[lv] = True
+        # the mover item of a CONNECT target: belts for solids, pipes for fluids, poles for the power network
+        self.connect_mover = np.array([ix[BILL_ITEMS["pole"]] if n == POWER_TARGET else ix[BILL_ITEMS["pipe"] if self.is_fluid[ix[n]] else BILL_ITEMS["belt"]]
+                                       for n in self.connect_items], np.int64)
+        # the planner of a bill only sees the items of its levels: everything a bill or a CONNECT run takes must be one of them
+        seen_by_plan = np.nonzero(self.kind_bill.sum(0) > 0)[0].tolist() + self.connect_mover.tolist()
+        blind = [self.items[i] for i in seen_by_plan if not self.bill_covered[i]]
+        if blind:
+            raise ValueError(f"bill: items {blind} appear in no hand recipe, so the hand planner cannot plan a bill that holds them")
+
     def _item_values(self, time_cost: float = 0.05) -> np.ndarray:
         """Raw-material value of every item: ore, coal, stone and wood count 1, crude oil 0.1 per
         unit, water 0; a product costs its ingredients plus ``time_cost`` per second of crafting,
@@ -636,9 +742,11 @@ class MacroSpec:
         if self.craft_slice.start <= a < self.craft_slice.stop:
             return DUR_CRAFT
         if self.build_slice.start <= a < self.build_slice.stop:
-            return DUR_BUILD
+            return DUR_ISSUE if self.builder_jobs else DUR_BUILD
         if self.research_slice.start <= a < self.research_slice.stop:
             return DUR_RESEARCH
+        if self.remove_slice.start <= a < self.remove_slice.stop or self.connect_slice.start <= a < self.connect_slice.stop:
+            return DUR_ISSUE if self.builder_jobs else DUR_BUILD  # empty slices when the settings are off (never reached then)
         return DUR_LAUNCH
 
     @cached_property
@@ -662,6 +770,10 @@ class MacroSpec:
             return "research", self.techs[self.research_techs[a - self.research_slice.start]]
         if a == self.A_LAUNCH:
             return "launch", None
+        if self.remove_slice.start <= a < self.remove_slice.stop:
+            return "remove", self.kinds[a - self.remove_slice.start].name
+        if self.connect_slice.start <= a < self.connect_slice.stop:
+            return "connect", self.connect_items[a - self.connect_slice.start]
         raise IndexError(a)
 
     def encode_action(self, verb: str, arg: str | None = None) -> int:
@@ -679,6 +791,10 @@ class MacroSpec:
             return self.research_slice.start + self.research_techs.index(self.techs.index(arg))
         if verb == "launch":
             return self.A_LAUNCH
+        if verb == "remove" and self.remove:
+            return self.remove_slice.start + self.kind_index[arg]
+        if verb == "connect" and self.connect:
+            return self.connect_slice.start + self.connect_items.index(arg)
         raise ValueError(verb)
 
     def describe_action(self, a: int) -> str:
@@ -714,6 +830,10 @@ class MacroSpec:
             "defence": self.defence,
             "research_switch": self.research_switch,
             "logistics": self.logistics,
+            "remove": self.remove, "bill": self.bill, "builder_jobs": self.builder_jobs, "cliffs": self.cliffs, "caps_off": self.caps_off,
+            "connect_items": list(self.connect_items),
+            "bill_items": dict(BILL_ITEMS) if self.bill else None,
+            "kind_bill": [sparse(self.kind_bill[k.index]) for k in self.kinds] if self.bill else None,
             "ammo_priority": [a for a in AMMO_PRIORITY if a in self.item_index],
             "turret_fluid_priority": [f for f in TURRET_FLUID_PRIORITY if f in self.item_index],
             "repair_item": REPAIR_ITEM if REPAIR_ITEM in self.item_index else None,
@@ -727,12 +847,18 @@ class MacroSpec:
             parts["research_switch"] = True
         if self.logistics:  # likewise; the stage's own vocabulary is in the lists above, the variant's semantics only here
             parts["logistics"] = f"{self.logistics}/{LOGISTICS_LAYOUT}"  # the layout version: see LOGISTICS_LAYOUT
+            if self.connect:  # CONNECT(target) actions (their number is in n_actions; the semantics only here)
+                parts["logistics"] += f"+connect/{CONNECT_LAYOUT}"
+        for name, version in JOB_SETTINGS.items():  # each job setting under its own key, only when set (versions: see JOB_SETTINGS)
+            if getattr(self, name):
+                parts[name] = f"v{version}"
         blob = json.dumps(parts, sort_keys=True)
         return hashlib.sha1(blob.encode()).hexdigest()[:12]
 
     def summary(self) -> str:
         variant = (" +defence" if self.defence else "") + (" +research-switch" if self.research_switch else "") \
-            + (f" +logistics-{self.logistics}" if self.logistics else "")
+            + (f" +logistics-{self.logistics}" if self.logistics else "") \
+            + "".join(f" +{name.replace('_', '-')}" for name in JOB_SETTINGS if getattr(self, name))
         return (f"MacroSpec[{self.gd.version}{variant}] items={self.n_items} kinds={self.n_kinds} hand={self.n_hand} "
                 f"techs={self.n_techs} (researchable {len(self.research_techs)}) actions={self.n_actions} "
                 f"fingerprint={self.fingerprint}")
@@ -775,6 +901,14 @@ class MacroCodec:
         self.obs_dim = 3 * I + 4 * s.n_kinds + 3 * s.n_techs + 22 + (4 if s.defence else 0) + (s.n_techs if s.research_switch else 0)
         self.logistics_dim = (len(IDLE_CAUSES) * s.n_kinds + s.n_items + s.n_kinds + len(RESOURCES) + 1 + 2 + len(SKILL_RECORD) * s.n_kinds + 3) if s.logistics else 0
         self.obs_dim += self.logistics_dim
+        # job settings (docs/MACRO_SPEC.md section 10): the bill table, the levels of its plan, CONNECT's movers, the removable kinds
+        self.kind_bill, self.kind_removable = t(s.kind_bill), t(s.kind_removable)
+        self.bill_levels = ([t(s.hand_final_items)] if len(s.hand_final_items) else []) + self.hand_levels
+        self.connect_mover = t(s.connect_mover, torch.long)
+        self.bill_pole = int(s.item_index[BILL_ITEMS["pole"]])
+        self.pending_slices = (s.build_slice, s.remove_slice, s.connect_slice)
+        self.jobs_dim = (2 + sum(sl.stop - sl.start for sl in self.pending_slices) + 1) if s.builder_jobs else 0
+        self.obs_dim += self.jobs_dim
 
     def blank_raw(self, batch: int = 1) -> RawObs:
         """A RawObs for the very first tick of an episode (freeplay start inventory, nothing built)."""
@@ -795,6 +929,8 @@ class MacroCodec:
             idle_cause=z(s.n_kinds, len(IDLE_CAUSES)), flow_eta=z(s.n_items), site_dist=z(s.n_kinds), ore_dist=z(len(RESOURCES)),
             water_dist=z(), base_extent=z(2), skill_record=z(s.n_kinds, len(SKILL_RECORD)), builder_busy=z(), link_tiles=z(),
             entities_per_pack=z(),
+            pending_job=torch.full((batch,), PENDING_NONE, dtype=torch.long, device=d),
+            connect_ok=zb(len(s.connect_items)), connect_need=z(len(s.connect_items)),
         )
 
     # ------------------------------------------------------------------ unlock state
@@ -813,15 +949,18 @@ class MacroCodec:
     def caps(self, machines: torch.Tensor) -> torch.Tensor:
         """[B, I] stock level above which machine output of an item stays in the machine."""
         dyn = CAP_SECONDS * (machines.float() @ self.kind_cons_rate)
+        if self.spec.caps_off:  # MacroSpec(caps_off=True): output never stays in a machine for want of room (docs/MACRO_SPEC.md 10.5)
+            return torch.full_like(dyn, CAPS_OFF)
         return torch.maximum(self.cap_base.expand_as(dyn), dyn)
 
     # ------------------------------------------------------------------ hand crafting
-    def hand_plan(self, stock: torch.Tensor, need: torch.Tensor, hand_ok: torch.Tensor, want_flows: bool = True):
+    def hand_plan(self, stock: torch.Tensor, need: torch.Tensor, hand_ok: torch.Tensor, want_flows: bool = True, levels=None):
         """Resolve hand crafts the way the game does: use what is in the inventory first,
         craft missing intermediates (recursively) from what is left.
 
         stock [B, I]; need [B, X, I] direct ingredient needs of X candidate crafts per env
         (candidates are evaluated independently); hand_ok [B, H] unlocked hand recipes.
+        ``levels`` (default: the hand-recipe levels) lets a caller prepend a level for items that no hand recipe uses (the bill plan).
         Returns (feasible [B, X], consume [B, X, I], extra [B, X, I], seconds [B, X]) where
         ``consume`` is what leaves the stockpile immediately, ``extra`` are surplus
         intermediates that come back when the craft completes (e.g. the 4th copper cable).
@@ -837,7 +976,7 @@ class MacroCodec:
         consume = torch.zeros(B, X, I, device=stock.device) if want_flows else None
         extra = torch.zeros(B, X, I, device=stock.device) if want_flows else None
         # depth-0 items are final products only; walk down the DAG level by level
-        for lv in self.hand_levels:
+        for lv in (self.hand_levels if levels is None else levels):
             n = need[:, :, lv]
             use = torch.minimum(n, avail[:, :, lv])
             deficit = n - use
@@ -869,6 +1008,50 @@ class MacroCodec:
         gain = extra[:, 0] + self.hand_out[h]
         return ok, consume[:, 0], gain, seconds[:, 0] + self.hand_time[h]
 
+    # ------------------------------------------------------------------ bill of a cell (MacroSpec(bill=True), docs/MACRO_SPEC.md 10.2)
+    def _bill_plan(self, stock: torch.Tensor, tech_done: torch.Tensor, need: torch.Tensor, want_flows: bool):
+        """The hand planner on a bill: ``need`` [B, X, I] is what each of X candidate builds takes (only items of ``MacroSpec.bill_covered``, a
+        table that is checked at construction).  -> (feasible [B, X], consume, extra, seconds) as :meth:`hand_plan`."""
+        return self.hand_plan(stock, need, self.hand_unlocked(tech_done), want_flows, levels=self.bill_levels)
+
+    def bill_need(self, pole_need: torch.Tensor) -> torch.Tensor:
+        """[B, K, I]: the bill of every kind plus the electric poles its next placement takes (``RawObs.pole_need``: small poles)."""
+        need = self.kind_bill.unsqueeze(0).repeat(pole_need.shape[0], 1, 1)
+        need[:, :, self.bill_pole] += pole_need.clamp(min=0)
+        return need
+
+    def bill_feasible(self, stock: torch.Tensor, tech_done: torch.Tensor, pole_need: torch.Tensor) -> torch.Tensor:
+        """[B, K] bool: the bill of the kind (machine, inserters, chests, poles) is in stock or hand-craftable, planned by :meth:`hand_plan`."""
+        return self._bill_plan(stock, tech_done, self.bill_need(pole_need), False)[0]
+
+    def build_execute(self, stock: torch.Tensor, tech_done: torch.Tensor, kind: torch.Tensor, pole_need: torch.Tensor):
+        """Plan the bill of one BUILD of ``kind`` [B] under ``bill``.  -> (ok [B], consume [B, I], gain [B, I], seconds [B]): what leaves
+        the stockpile now, the surplus intermediates that return when the hand crafts finish, and the hand-craft seconds (the executor
+        crafts what is missing from stock while it walks).  The same planner as the mask, so mask and execution cannot disagree."""
+        need = self.bill_need(pole_need)[torch.arange(kind.shape[0], device=kind.device), kind].unsqueeze(1)
+        ok, consume, extra, seconds = self._bill_plan(stock, tech_done, need, True)
+        return ok[:, 0], consume[:, 0], extra[:, 0], seconds[:, 0]
+
+    def _reported(self, x: torch.Tensor, n: int, name: str) -> torch.Tensor | None:
+        """The [B, n] field ``name`` of RawObs, or None when the backend does not report it (size 0); another size is an error."""
+        if x.shape[-1] == 0:
+            return None
+        if x.shape[-1] != n:
+            raise ValueError(f"RawObs.{name} has {x.shape[-1]} entries per env, the spec has {n}")
+        return x
+
+    def connect_feasible(self, raw: RawObs) -> torch.Tensor:
+        """[B, C] bool: a CONNECT target can be started: a route exists (``connect_ok``) and the pieces of its minimum run (``connect_need`` of
+        the target's mover) are in stock or hand-craftable."""
+        s, B = self.spec, raw.batch
+        C = len(s.connect_items)
+        ok, need_n = self._reported(raw.connect_ok, C, "connect_ok"), self._reported(raw.connect_need, C, "connect_need")
+        if ok is None or need_n is None or C == 0:
+            return torch.zeros(B, C, dtype=torch.bool, device=raw.stock.device)
+        need = torch.zeros(B, C, s.n_items, device=raw.stock.device)
+        need[:, torch.arange(C, device=need.device), self.connect_mover] = need_n.float().clamp(min=0)
+        return ok.bool() & self._bill_plan(raw.stock, raw.tech_done, need, False)[0]
+
     # ------------------------------------------------------------------ action mask
     def action_mask(self, raw: RawObs) -> torch.Tensor:
         s, B = self.spec, raw.batch
@@ -877,11 +1060,14 @@ class MacroCodec:
         mask[:, s.A_WAIT_LONG] = True
         mask[:, s.mine_slice] = raw.mine_ok
         mask[:, s.craft_slice] = self.craft_feasible(raw.stock, raw.tech_done) & (raw.queue_len < CRAFT_QUEUE_MAX).unsqueeze(1)
-        have_item = raw.stock[:, self.kind_item] >= 1.0
-        poles = raw.stock[:, self.pole_idx]  # [B, n_pole_types]
-        pole_ok = (raw.pole_need <= 0) | (poles.unsqueeze(1) >= raw.pole_need.unsqueeze(2)).any(-1)
-        chest_ok = (~self.kind_needs_chest) | (raw.stock[:, self.chest_idx] >= 1.0).any(-1, keepdim=True)
-        build = self.kinds_unlocked(raw.tech_done) & have_item & raw.site_ok & pole_ok & chest_ok
+        if s.bill:  # the bill of the cell (machine, inserters, chests, poles) in stock or hand-craftable replaces the three stock clauses
+            build = self.kinds_unlocked(raw.tech_done) & raw.site_ok & self.bill_feasible(raw.stock, raw.tech_done, raw.pole_need)
+        else:
+            have_item = raw.stock[:, self.kind_item] >= 1.0
+            poles = raw.stock[:, self.pole_idx]  # [B, n_pole_types]
+            pole_ok = (raw.pole_need <= 0) | (poles.unsqueeze(1) >= raw.pole_need.unsqueeze(2)).any(-1)
+            chest_ok = (~self.kind_needs_chest) | (raw.stock[:, self.chest_idx] >= 1.0).any(-1, keepdim=True)
+            build = self.kinds_unlocked(raw.tech_done) & have_item & raw.site_ok & pole_ok & chest_ok
         if len(self.silo_kinds):
             one_silo = raw.machines[:, self.silo_kinds].sum(-1, keepdim=True) < 1
             build[:, self.silo_kinds] &= one_silo
@@ -894,6 +1080,14 @@ class MacroCodec:
             free = (raw.research_cur < 0).unsqueeze(1)
         mask[:, s.research_slice] = can_research & free & labs.unsqueeze(1)
         mask[:, s.A_LAUNCH] = raw.rocket_ready & ~raw.launched
+        if s.remove:  # a machine of the kind stands (the rocket silo is never offered)
+            mask[:, s.remove_slice] = (raw.machines >= 1) & self.kind_removable
+        if s.connect:
+            mask[:, s.connect_slice] = self.connect_feasible(raw)
+        if s.builder_jobs:  # one builder: while it is busy no job starts and no hand mining (WAIT, CRAFT, RESEARCH, LAUNCH go on)
+            idle = (raw.builder_busy <= 0).unsqueeze(1)
+            for sl in (s.mine_slice, s.build_slice, s.remove_slice, s.connect_slice):
+                mask[:, sl] &= idle
         return mask
 
     # ------------------------------------------------------------------ shaping state
@@ -1006,6 +1200,23 @@ class MacroCodec:
                          torch.log1p(f(raw.entities_per_pack)) / 6.0], -1),
         ], -1)
 
+    def _jobs_features(self, raw: RawObs) -> torch.Tensor:
+        """[B, jobs_dim] (``builder_jobs``): seconds until the builder is free (log1p(x) / 6) | busy flag | one-hot of the action on the
+        builder over (BUILD kinds | REMOVE kinds | CONNECT targets) | one-hot of a housekeeping job."""
+        s, B = self.spec, raw.batch
+        busy = raw.builder_busy.float()
+        pj = raw.pending_job.long()
+        width = sum(sl.stop - sl.start for sl in self.pending_slices)
+        onehot = torch.zeros(B, width, device=busy.device)
+        off = 0
+        for sl in self.pending_slices:
+            m = (pj >= sl.start) & (pj < sl.stop)
+            if m.any():
+                onehot[m.nonzero(as_tuple=True)[0], off + pj[m] - sl.start] = 1.0
+            off += sl.stop - sl.start
+        return torch.cat([torch.stack([torch.log1p(busy.clamp(min=0)) / 6.0, (busy > 0).float()], -1), onehot,
+                          (pj == PENDING_HOUSEKEEPING).float().unsqueeze(-1)], -1)
+
     def encode(self, raw: RawObs, st: ShapingState, max_seconds: float = 36000.0) -> torch.Tensor:
         """[B, obs_dim] float32 observation. Layout: items(3I) | kinds(4K) | techs(3T) | globals(22), then
         threat(4) with ``spec.defence``, tech_progress(T) with ``spec.research_switch`` and, last, the measured features of
@@ -1056,6 +1267,8 @@ class MacroCodec:
             parts.append(f(raw.tech_progress))
         if self.spec.logistics:  # measured logistics, appended last for the same reason
             parts.append(self._logistics_features(raw))
+        if self.spec.builder_jobs:  # the builder and its job, appended after everything else
+            parts.append(self._jobs_features(raw))
         out = torch.cat(parts, -1)
         assert out.shape[-1] == self.obs_dim, (out.shape, self.obs_dim)
         return out
