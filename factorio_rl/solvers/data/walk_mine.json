@@ -16,9 +16,9 @@
     "handcraft_extra_ticks_per_queue": 2,
     "handcraft_continues_while_walking": true,
     "mining_ticks": {"tree": 66, "big-rock": 241, "ore_per_unit": 121},
-    "mining_ticks_note": "mining_state with a selected entity, within reach, character mining speed 0.5; mine_entity itself is instant (ignores reach), so these are times the executor charges",
-    "reach_to_entity_centre": {"chest": 10.0, "ore": 2.8, "tree": 3.0, "big-rock": 3.5, "huge-rock": 4.0},
-    "reach_note": "measured to the entity centre, one entity per prototype",
+    "mining_ticks_note": "ore_per_unit is 121 against 120 derived from the dump (1 s ore, speed 0.5); the planner adds that one tick per unit where it models ore mining. mining_state with a selected entity, within reach, character mining speed 0.5; mine_entity itself is instant (ignores reach), so these are times the executor charges",
+    "reach_to_entity_centre_yes_no": {"chest": [10.25, 10.5], "ore": [2.797, 3.0], "tree": [3.0, 3.2], "big-rock": [3.5, 4.0], "huge-rock": [4.0, 5.0]},
+    "reach_note": "E0 probes, verbatim: [farthest distance at which the character could reach, nearest at which it could not], to the entity centre, one entity per prototype; the reach lies between the two",
     "nothing_respawns_by_itself": true
   },
   "dump": {
@@ -34,6 +34,10 @@
   },
   "designed": {
     "note": "[designed]: choices of slice K, labelled in docs/SOLVER_TRIPS.md; a step-time parameter, never a measurement",
+    "reach_used": {"chest": 10.0, "ore": 2.797, "tree": 3.0, "big-rock": 3.5, "huge-rock": 4.0},
+    "reach_used_note": "the reach the planner stands at: the measured 'yes' (for chests the dump's reach_distance 10, below the measured yes 10.25); a distance the character did reach, so no walk is under-charged",
+    "rock_reach_class": {"big-rock": "big-rock", "big-sand-rock": "big-rock", "huge-rock": "huge-rock"},
+    "rock_reach_class_note": "rock prototype -> measured class; a rock not listed is an error (the reach of an unmeasured prototype is not guessed)",
     "place_ticks": 30,
     "place_ticks_note": "game time charged for one placement or pick-up (docs/SCRIPTED_EXECUTOR.md open question 2: the game charges none inside reach, E2 charges 30)",
     "transfer_ticks": 30,

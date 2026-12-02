@@ -65,7 +65,11 @@ def test_facts_have_sources_and_agree_with_the_dump(gd, P):
     assert f["measured"]["walk_tiles_per_tick_straight"] == pytest.approx(V)
     assert P.walk_speed == pytest.approx(V) and P.walk_speed < gd.character["running_speed"]   # 0.1484 against the dump's 0.15
     assert gd.character["running_speed"] == f["dump"]["running_speed"] and gd.character["inventory_size"] == f["dump"]["inventory_size"] == 80
-    assert P.chest_reach == f["measured"]["reach_to_entity_centre"]["chest"] == 10.0
+    yes_no = f["measured"]["reach_to_entity_centre_yes_no"]
+    assert yes_no["chest"] == [10.25, 10.5] and yes_no["huge-rock"] == [4.0, 5.0]
+    assert P.chest_reach == gd.character["reach_distance"] == 10.0 <= yes_no["chest"][0]
+    assert all(yes_no[k][0] >= P.reach_entity[k] for k in P.reach_entity)           # the reach used never exceeds a measured "yes"
+    assert P.facts_hash and P.header()["facts_hash"] == P.facts_hash
     assert P.craft_queue_ticks == f["measured"]["handcraft_extra_ticks_per_queue"] == 2
 
 
@@ -74,15 +78,15 @@ def test_mining_ticks_are_derived_from_gamedata_and_match_the_probe(gd, P):
     assert mine_ticks(gd, "tree-01", P) == 66 == m["tree"]                       # 0.55 s / 0.5 = 1.1 s = 66 ticks
     assert mine_ticks(gd, "big-rock", P) == 240 and abs(240 - m["big-rock"]) <= 1  # 2 s / 0.5 = 4 s; the probe saw 241
     assert mine_ticks(gd, "huge-rock", P) == 360                                  # 3 s / 0.5 = 6 s
-    assert ore_ticks(gd, "iron-ore", 1, P) == 120 and abs(120 - m["ore_per_unit"]) <= 1
-    assert ore_ticks(gd, "iron-ore", 5, P) == 600
+    assert ore_ticks(gd, "iron-ore", 1, P) == 121 == m["ore_per_unit"]            # 120 derived, 121 measured: the extra tick is charged
+    assert ore_ticks(gd, "iron-ore", 5, P) == 605
 
 
 def test_clearing_yields_come_from_the_dump(gd):
     from factorio_rl.solvers.clearing import yields_of
     assert dict(yields_of(gd, "tree-01")) == {"wood": 4}
     assert dict(yields_of(gd, "big-rock")) == {"stone": 20}
-    assert dict(yields_of(gd, "huge-rock")) == {"stone": 37, "coal": 37}   # expected amounts of 24 - 50 each
+    assert dict(yields_of(gd, "huge-rock")) == {"stone": 50, "coal": 50}   # the dump gives 24 to 50 of each: the bound takes the maximum
 
 
 def test_step_durations_by_hand(gd, P):
@@ -240,10 +244,10 @@ def dijkstra(grid, a, b):
 
 def test_grid_walk_equals_an_independent_search_on_random_maps(gd, P):
     rng = random.Random(11)
-    for _ in range(12):
-        rows = ["".join(rng.choice("....~#R") for _ in range(16)) for _ in range(16)]
+    for _ in range(30):
+        rows = ["".join(rng.choice("..~~~#R") for _ in range(16)) for _ in range(16)]
         g = WorldGrid.from_text(rows)
-        m = GridMetric(g, P, margin=3)                       # a small window: the search has to grow it
+        m = GridMetric(g, P, margin=1)                       # a small window: the search has to grow it, and not stop at a longer path inside it
         for _ in range(12):
             a, b = (rng.randrange(16), rng.randrange(16)), (rng.randrange(16), rng.randrange(16))
             want = dijkstra(g, a, b)
@@ -462,3 +466,64 @@ def test_the_planner_never_calls_the_router():
         for node in ast.walk(ast.parse(inspect.getsource(mod))):
             if isinstance(node, ast.ImportFrom):
                 assert not (node.module or "").endswith("router") and not any(a.name in ("find_route", "find_pole_line") for a in node.names)
+
+def test_a_window_does_not_hide_a_shorter_path_outside_it(gd, P):
+    """Inside the window (margin 1: rows 9 to 11) the only way is a zigzag through two gaps; a straight row outside it is shorter.  A search that
+    stops at the first path inside the window returns the zigzag."""
+    rows = ["." * 40 for _ in range(21)]
+    g = [list(r) for r in rows]
+    for x, ys in ((16, (10, 11)), (20, (9, 10)), (24, (10, 11))):
+        for y in ys:
+            g[y][x] = "~"        # walls with their gaps at row 9, 11 and 9
+    grid = WorldGrid.from_text(["".join(r) for r in g])
+    m = GridMetric(grid, P, margin=1)
+    a, b = (10, 10), (30, 10)
+    inside = m._astar(a, b, 9, 9, 31, 11)[1]
+    want = dijkstra(grid, a, b)
+    assert inside > want + 0.5                        # the window's own best is longer than the true shortest
+    assert m.walk(a, b) == pytest.approx(want)
+    assert GridMetric(grid, P, margin=16).walk(a, b) == pytest.approx(want)
+
+
+def test_new_log_fields_and_trip_walks(gd, P):
+    plan = plan_job(job_at(60, {FURN: 4}), gd)
+    lf = plan.log_fields()
+    back = [s for s in plan.steps if s.kind == "walk"][-1]
+    assert lf["return_walk_ticks"] == back.ticks > 0 and lf["wait_ticks"] == 0
+    t = plan.trips[0]
+    assert t.walk_tiles == pytest.approx(lf["walk_tiles"]) and 0 < t.straight_tiles < t.walk_tiles   # path 1.15 times the straight line, less the reach
+    assert t.return_walk_ticks == back.ticks and lf["walk_straight_tiles"] == pytest.approx(t.straight_tiles, abs=1e-3)
+    hand = plan_job(job_at(10, {BELT: 10}, handcraft={BELT: 10}), gd)
+    assert hand.log_fields()["wait_ticks"] > 0
+
+
+def test_unknown_rock_is_refused_and_known_ones_map_to_a_measured_class(gd, P):
+    assert P.reach_of("big-sand-rock", "rock") == P.reach_of("big-rock", "rock") == 3.5 and P.reach_of("huge-rock", "rock") == 4.0
+    with pytest.raises(Infeasible):
+        P.reach_of("mystery-rock", "rock")
+
+
+def test_hand_crafts_over_several_trips_use_the_stores_as_they_are_now(gd, P, codec):
+    """10 gears and 1000 plates in the chest, 150 inserters by hand, 3 slots: the gears are used once, later trips craft their own."""
+    p = Params.load(gd, slots=3)
+    st = {"iron-plate": 1000, "copper-plate": 1000, "iron-gear-wheel": 10}
+    plan = plan_job(JobSpec.from_counts("build", (40, 0), {"inserter": 150}, handcraft={"inserter": 150}, stores=(Store((0, 0), st),)), gd, params=p, codec=codec)
+    taken = {}
+    for s in plan.steps:
+        if s.kind == "take":
+            taken[s.item] = taken.get(s.item, 0) + s.count
+    assert plan.n_trips >= 3 and taken["iron-gear-wheel"] == 10 and taken["iron-plate"] <= 1000 and taken["copper-plate"] <= 1000
+    assert len(kinds(plan, "place")) == 150 and check(plan, gd, p) == {}
+    # two crafted items of one trip share the chest's gears: 7 would be needed, 5 are there, the rest is crafted from plates
+    two = JobSpec.from_counts("build", (40, 0), {BELT: 10, "inserter": 2}, handcraft={BELT: 10, "inserter": 2},
+                              stores=(Store((0, 0), {"iron-plate": 1000, "copper-plate": 1000, "iron-gear-wheel": 5}),))
+    pl2 = plan_job(two, gd, codec=codec)
+    take2 = {s.item: s.count for s in kinds(pl2, "take")}
+    assert take2["iron-gear-wheel"] == 5 and take2["iron-plate"] == 13 and take2["copper-plate"] == 3
+    assert check(pl2, gd, P) == {}
+
+
+def test_the_params_header_carries_a_hash_of_the_facts(gd, P):
+    h = P.header()
+    assert h["place_ticks"] == 30 and h["walk_speed"] == pytest.approx(V) and len(h["facts_hash"]) == 12
+    assert h["rock_class"]["big-sand-rock"] == "big-rock"

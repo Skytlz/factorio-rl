@@ -11,6 +11,7 @@ the belt router (whose per-call cost is proportional to the whole grid).
 """
 from __future__ import annotations
 
+import hashlib
 import heapq
 import json
 import math
@@ -71,9 +72,17 @@ class Params:
     slots: int                   # GameData inventory_size minus the designed reserve
     throw_range: float           # GameData cliff capsule range
     throw_cooldown_ticks: int    # GameData cliff capsule cooldown
-    reach_entity: Mapping = field(default_factory=dict)   # **[measured]** reach by class: tree, big-rock, huge-rock, ore, chest
+    reach_entity: Mapping = field(default_factory=dict)   # reach used by class: tree, big-rock, huge-rock, ore, chest (the measured "yes", data file)
     return_home: bool = True
     source: str = ""
+    rock_class: Mapping = field(default_factory=dict)     # rock prototype -> measured reach class
+    ore_extra_ticks: int = 0                              # measured ore ticks per unit minus the derived ones (121 - 120)
+    facts_hash: str = ""                                  # first 12 hex digits of the sha256 of the data file
+
+    def header(self) -> dict:
+        """Every parameter and the data file's hash: what the simulator's duration table records in its header."""
+        from dataclasses import asdict
+        return asdict(self)
 
     @classmethod
     def load(cls, gd, path=None, **override) -> "Params":
@@ -87,19 +96,21 @@ class Params:
                 tree_tile_cost=float(d["tree_tile_cost"]), build_reach=float(ch["build_distance"]), chest_reach=float(ch["reach_distance"]),
                 mining_speed=float(ch["mining_speed"]), slots=int(ch["inventory_size"]) - int(d["reserve_slots"]),
                 throw_range=float(cliff.get("range", 0.0)), throw_cooldown_ticks=int(math.ceil(float(cliff.get("cooldown_ticks", 0.0)))),
-                reach_entity=dict(m["reach_to_entity_centre"]), return_home=bool(d["return_home"]),
-                source=f"{Path(path or DATA_FILE).name}: {m['source']}")
+                reach_entity=dict(d["reach_used"]), return_home=bool(d["return_home"]),
+                source=f"{Path(path or DATA_FILE).name}: {m['source']}", rock_class=dict(d["rock_reach_class"]),
+                ore_extra_ticks=int(m["mining_ticks"]["ore_per_unit"]) - _ceil(float(f["dump"]["ore_mining_time_s"]) / float(f["dump"]["mining_speed"]) * TICKS_PER_SECOND),
+                facts_hash=hashlib.sha256(Path(path or DATA_FILE).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12])
         return replace(p, **override) if override else p
 
     def reach_of(self, proto: str, kind: str) -> float:
-        """Reach to the centre of a tree or rock: the measured figure of its own prototype, else of its class (a rock whose name says
-        ``huge`` takes the huge-rock figure, any other rock the big-rock figure: **[designed]** mapping of unmeasured prototypes)."""
-        r = self.reach_entity
-        if proto in r:
-            return float(r[proto])
+        """Reach to the centre of a tree or rock: a tree uses the tree figure; a rock uses the figure of its measured class, from the data
+        file's explicit ``rock_reach_class`` table (**[designed]** mapping); a rock that is not in the table raises ``Infeasible``."""
         if kind == "tree":
-            return float(r["tree"])
-        return float(r["huge-rock"] if "huge" in proto else r["big-rock"])
+            return float(self.reach_entity["tree"])
+        cls = self.rock_class.get(proto)
+        if cls is None:
+            raise Infeasible("clearing", f"no measured reach class for the rock {proto!r}: add it to rock_reach_class in the data file")
+        return float(self.reach_entity[cls])
 
 
 @dataclass(frozen=True)
@@ -145,8 +156,8 @@ def mine_ticks(gd, proto: str, params: Params) -> int:
 
 
 def ore_ticks(gd, resource: str, units: int, params: Params) -> int:
-    """Ticks to hand-mine ``units`` of ore: mining time over mining speed, per unit (measured 121 per unit for a 1 s ore; derived 120)."""
-    return int(units) * _ceil(float(gd.resources[resource].mining_time) / params.mining_speed * TICKS_PER_SECOND)
+    """Ticks to hand-mine ``units`` of ore: mining time over mining speed per unit plus the one tick the probe saw on top (measured 121 per unit for a 1 s ore; derived 120)."""
+    return int(units) * (_ceil(float(gd.resources[resource].mining_time) / params.mining_speed * TICKS_PER_SECOND) + params.ore_extra_ticks)
 
 
 def craft_ticks(seconds: float, params: Params) -> int:
@@ -232,12 +243,39 @@ class GridMetric:
             x0, x1 = max(0, min(a[0], b[0]) - margin), min(g.W - 1, max(a[0], b[0]) + margin)
             y0, y1 = max(0, min(a[1], b[1]) - margin), min(g.H - 1, max(a[1], b[1]) + margin)
             full = x0 == 0 and y0 == 0 and x1 == g.W - 1 and y1 == g.H - 1
-            res = self._astar(a, b, x0, y0, x1, y1)
-            if res < math.inf or full:
-                return res
+            cost, geo = self._astar(a, b, x0, y0, x1, y1)
+            if full:
+                return geo
+            # a path inside the window is final only if no path through the ring just outside it can be cheaper: the cheapest possible one is
+            # octile(a, p) + octile(p, b) (every tile costs at least 1), minimised over the ring
+            if cost <= self._ring_bound(a, b, x0, y0, x1, y1) + 1e-9:
+                return geo
             margin *= 2
 
-    def _astar(self, a, b, x0, y0, x1, y1) -> float:
+    def _ring_bound(self, a, b, x0, y0, x1, y1) -> float:
+        g = self.grid
+        xs = np.arange(max(x0 - 1, 0), min(x1 + 1, g.W - 1) + 1)
+        ys = np.arange(max(y0 - 1, 0), min(y1 + 1, g.H - 1) + 1)
+        pts = []
+        if y0 > 0:
+            pts.append((xs, np.full_like(xs, y0 - 1)))
+        if y1 < g.H - 1:
+            pts.append((xs, np.full_like(xs, y1 + 1)))
+        if x0 > 0:
+            pts.append((np.full_like(ys, x0 - 1), ys))
+        if x1 < g.W - 1:
+            pts.append((np.full_like(ys, x1 + 1), ys))
+        if not pts:
+            return math.inf
+        px = np.concatenate([p[0] for p in pts]).astype(float)
+        py = np.concatenate([p[1] for p in pts]).astype(float)
+
+        def octile(qx, qy, tx, ty):
+            dx, dy = np.abs(px - qx), np.abs(py - qy)
+            return np.maximum(dx, dy) + (_SQ2 - 1.0) * np.minimum(dx, dy)
+        return float((octile(a[0], a[1], 0, 0) + octile(b[0], b[1], 0, 0)).min())
+
+    def _astar(self, a, b, x0, y0, x1, y1) -> tuple:
         self.searches += 1
         w, h = x1 - x0 + 1, y1 - y0 + 1
         sub = self.cost[y0:y1 + 1, x0:x1 + 1].tolist()
@@ -255,7 +293,7 @@ class GridMetric:
         while heap:
             f, gc, x, y = heapq.heappop(heap)
             if (x, y) == goal:
-                return geo[y * w + x]
+                return gc, geo[y * w + x]
             if gc > best[y * w + x] + 1e-12:
                 continue
             for dx, dy, ln in _MOVES:
@@ -273,7 +311,7 @@ class GridMetric:
                     best[ni] = g2
                     geo[ni] = geo[y * w + x] + ln
                     heapq.heappush(heap, (g2 + hfun(nx, ny), g2, nx, ny))
-        return inf
+        return inf, inf
 
 
 # ---------------------------------------------------------------------------------------------------------------- the timeline

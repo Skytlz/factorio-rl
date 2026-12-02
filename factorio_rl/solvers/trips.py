@@ -166,6 +166,9 @@ class TripPlan:
     slots: int
     t0: int
     end: int
+    walk_tiles: float = 0.0       # path length walked on this trip, out and back
+    straight_tiles: float = 0.0   # the straight-line distance of the same walks (sum over the walk steps)
+    return_walk_ticks: int = 0    # the walks back to the stockpile
 
 
 @dataclass(frozen=True)
@@ -197,7 +200,10 @@ class JobPlan:
 
     def log_fields(self) -> dict:
         n_clear = int(self.total("mine", "count"))
+        ret = sum(s.ticks for s in self.steps if s.kind == "walk" and s.note == "to the stockpile")
         return {"kind": self.job.kind, "ticks": int(self.ticks), "walk_ticks": self.walk_ticks, "walk_tiles": round(self.walk_tiles, 3),
+                "return_walk_ticks": int(ret), "wait_ticks": int(self.total("wait")),
+                "walk_straight_tiles": round(sum(t.straight_tiles for t in self.trips), 3),
                 "trips": self.n_trips, "placements": int(self.total("place", "count")), "removed": int(self.total("pick", "count")),
                 "clearing": n_clear, "throws": int(self.total("throw", "count"))}
 
@@ -217,21 +223,41 @@ class _Crafts:
             codec = MacroCodec(MacroSpec(gd))
         self.c, self.s = codec, codec.spec
         n = self.s.n_items
-        unlimited = any(st["left"] is None for st in stores_state)
-        stock = torch.zeros(1, n)
+        self.n, self.stores = n, stores_state
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Re-read what the stores hold NOW (call at the start of every trip: earlier trips have taken from them) and drop the cache."""
+        torch = self.torch
+        unlimited = any(st["left"] is None for st in self.stores)
+        stock = torch.zeros(1, self.n)
         for name, i in self.s.item_index.items():
-            leaf = int(codec.item_hand[i]) < 0
-            have = sum(float(st["left"].get(name, 0.0)) for st in stores_state if st["left"] is not None)
+            leaf = int(self.c.item_hand[i]) < 0
+            have = sum(float(st["left"].get(name, 0.0)) for st in self.stores if st["left"] is not None)
             stock[0, i] = 1e9 if (leaf and unlimited) else have
-        self.stock = stock.to(getattr(codec, "device", "cpu"))
+        self.stock = stock.to(getattr(self.c, "device", "cpu"))
         self.cache: dict = {}
 
-    def vec(self, item: str, n: int):
-        """(consume {item: n}, gain {item: n}, seconds, units) of crafting ``n`` of ``item`` by hand with everything it needs."""
-        key = (item, int(n))
+    def trip(self, crafted: dict) -> dict:
+        """{item: (consume, gain, seconds, crafts)} for the hand crafts ``crafted`` ({item: units}) of ONE trip, planned one after the other against
+        the stores' current contents: what an earlier item of the trip uses up is not there for the next."""
+        key = tuple(sorted((k, int(v)) for k, v in crafted.items() if v > 0))
         got = self.cache.get(key)
         if got is not None:
             return got
+        stock = self.stock.clone()
+        out = {}
+        for item, n in key:
+            con, gain, secs, k = self._one(item, n, stock)
+            out[item] = (con, gain, secs, k)
+            for name, c in con.items():
+                i = self.s.item_index[name]
+                stock[0, i] = max(0.0, float(stock[0, i]) - c)
+        self.cache[key] = out
+        return out
+
+    def _one(self, item: str, n: int, stock):
+        """(consume {item: n}, gain {item: n}, seconds, units) of crafting ``n`` of ``item`` by hand with everything it needs, from ``stock``."""
         torch, c, s = self.torch, self.c, self.s
         ix = s.item_index.get(item)
         h = int(c.item_hand[ix]) if ix is not None else -1
@@ -239,13 +265,13 @@ class _Crafts:
             raise Infeasible("handcraft", f"{item!r} has no hand recipe")
         out = float(torch.as_tensor(c.hand_out[h])[ix])
         k = int(math.ceil(n / out - 1e-6))
-        dev = self.stock.device
+        dev = stock.device
         need = (torch.as_tensor(c.hand_in[h]).float().to(dev) * k).view(1, 1, -1)
         ok_h = torch.ones(1, len(s.hand), dtype=torch.bool, device=dev)
-        feas, consume, extra, secs = c.hand_plan(self.stock, need, ok_h)
+        feas, consume, extra, secs = c.hand_plan(stock, need, ok_h)
         if not bool(feas[0, 0]):
             # what is missing: run the plan again with unlimited leaves and compare with what the stores hold
-            free = self.stock.clone()
+            free = stock.clone()
             for name, i in s.item_index.items():
                 if int(c.item_hand[i]) < 0:
                     free[0, i] = 1e9
@@ -253,17 +279,15 @@ class _Crafts:
             if not bool(feas2[0, 0]):
                 raise Infeasible("handcraft", f"cannot hand craft {n} {item}: an ingredient has no recipe")
             names = list(s.items)
-            short = {names[i]: float(cons2[0, 0, i]) - float(self.stock[0, i]) for i in range(len(names))
-                     if int(c.item_hand[i]) < 0 and float(cons2[0, 0, i]) - float(self.stock[0, i]) > 1e-9}
+            short = {names[i]: float(cons2[0, 0, i]) - float(stock[0, i]) for i in range(len(names))
+                     if int(c.item_hand[i]) < 0 and float(cons2[0, 0, i]) - float(stock[0, i]) > 1e-9}
             raise Infeasible("stock", f"the stores lack ingredients to hand craft {n} {item}: " + ", ".join(f"{k} short {v:g}" for k, v in sorted(short.items())), short)
         seconds = float(secs[0, 0]) + k * float(torch.as_tensor(c.hand_time[h]))
         gain_v = extra[0, 0] + k * torch.as_tensor(c.hand_out[h]).float().to(dev)
         names = list(s.items)
         con = {names[i]: float(consume[0, 0, i]) for i in range(len(names)) if float(consume[0, 0, i]) > 1e-9}
         gain = {names[i]: float(gain_v[i]) for i in range(len(names)) if float(gain_v[i]) > 1e-9}
-        got = (con, gain, seconds, k)
-        self.cache[key] = got
-        return got
+        return (con, gain, seconds, k)
 
 
 # ---------------------------------------------------------------------------------------------------------------- the trip fill
@@ -324,10 +348,8 @@ class _Planner:
     def bound(self, T: _Trip) -> int:
         inv = self.inv
         A, B = dict(T.direct), dict(T.direct)
-        for item, n in T.crafted.items():
-            if n <= 0:
-                continue
-            con, gain, _, _ = self.crafts.vec(item, int(n))
+        for item, (con, gain, _, _) in (self.crafts.trip(T.crafted).items() if T.crafted else ()):
+            n = T.crafted[item]
             _bump(A, item, -n)
             for i, c in con.items():
                 _bump(A, i, c)
@@ -371,6 +393,8 @@ class _Planner:
 
     def fill(self, order: list) -> _Trip:
         T, p = _Trip(), self.params
+        if self.crafts is not None:
+            self.crafts.refresh()            # plan this trip's crafts against what the stores hold now
         cap = capsule_item(self.gd) if any(w.caps for w in order) else None
         for w in order:
             if not w.pending():
@@ -466,8 +490,8 @@ class _Planner:
         for k, v in self.craft_left.items():
             if v > demand.get(k, 0.0) + 1e-9:
                 raise ValueError(f"handcraft asks {v} {k} but the bill needs {demand.get(k, 0.0):g}")
-        for k, v in self.craft_left.items():
-            self.crafts.vec(k, v)         # the whole craft against the stores first: a shortage is reported for the whole bill, not for a partial trip
+        if self.craft_left:
+            self.crafts.trip(self.craft_left)   # the whole craft, pooled, against the stores first: a shortage is reported for the whole bill, not for a partial trip
         rh = p.return_home if job.return_home is None else bool(job.return_home)
         if job.stop_order not in ("nearest", "given"):
             raise ValueError("stop_order is 'nearest' or 'given'")
@@ -499,7 +523,12 @@ class _Planner:
             k += 1
         steps = tuple(sorted(tl.steps, key=lambda s: s.t0))
         peaks, _ = replay(steps, gd, p)
-        tps = tuple(TripPlan(index=i, load=load, stops=st, peak_slots=peaks.get(i, 0), slots=self.inv.slots, t0=a, end=b)
+        def walks(i):
+            w = [s for s in steps if s.kind == "walk" and s.trip == i]
+            return (sum(s.tiles for s in w), sum(math.hypot(s.to[0] - s.at[0], s.to[1] - s.at[1]) for s in w),
+                    sum(s.ticks for s in w if s.note == "to the stockpile"))
+        tps = tuple(TripPlan(index=i, load=load, stops=st, peak_slots=peaks.get(i, 0), slots=self.inv.slots, t0=a, end=b,
+                             walk_tiles=walks(i)[0], straight_tiles=walks(i)[1], return_walk_ticks=walks(i)[2])
                     for i, load, st, a, b in trips)
         return JobPlan(job=job, params=p, steps=steps, trips=tps, ticks=tl.t, metric=self.metric, end_pos=tl.pos)
 
@@ -534,10 +563,8 @@ class _Planner:
         taken = {i: n - T.crafted.get(i, 0.0) for i, n in T.direct.items() if n - T.crafted.get(i, 0.0) > 1e-9}
         vecs = {}
         surplus: dict = {}
-        for item, n in T.crafted.items():
-            if n <= 0:
-                continue
-            con, gain, secs, _ = self.crafts.vec(item, int(n))
+        for item, (con, gain, secs, _) in (self.crafts.trip(T.crafted).items() if T.crafted else ()):
+            n = T.crafted[item]
             vecs[item] = (con, gain, secs)
             for i, c in con.items():
                 _bump(taken, i, c)
