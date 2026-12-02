@@ -117,7 +117,7 @@ def load_raw(dump=None) -> dict:
     key = str(p)
     if key not in _RAW:
         if not p.exists():
-            raise FileNotFoundError(f"the prototype dump {p} is missing.  Build it once with `GameData.load()` (it runs `factorio --dump-data` with only the base mod "
+            raise FluidError("layout", f"the prototype dump {p} is missing.  Build it once with `GameData.load()` (it runs `factorio --dump-data` with only the base mod "
                                     f"and caches the result in factorio_rl/gamedata/cache/), or pass the path of a data-raw-dump.json to FluidProtos.load(dump=...).")
         _RAW[key] = json.loads(p.read_text(encoding="utf-8"))
     return _RAW[key]
@@ -626,6 +626,33 @@ def validate_fluid_plan(grid: WorldGrid, plan: FluidPlan, data: FluidProtos, gd=
             if inf["fluid"] and inf["group"] == "output" and not cons:
                 errs.append(f"the {inf['fluid']} of {inf['label']} has no consumer (the machine would block)")
 
+    # ---- the conservative rule: no pipe-to-ground stands orthogonally beside a pipe or port cell of a different fluid
+    # (the game probably accepts it, a pipe-to-ground's sides do not connect, but the router keeps the rule everywhere else; a probe could relax it)
+    comp_fluid = {}
+    for keys in comps.values():
+        fl = sorted({info[k]["fluid"] for k in keys if info[k]["fluid"]})
+        for k in keys:
+            comp_fluid[k] = fl[0] if len(fl) == 1 else None
+    for i, p in enumerate(P):
+        if data.type_of(p.entity) != "pipe-to-ground" or comp_fluid.get((i, 0)) is None:
+            continue
+        mine_f = comp_fluid[(i, 0)]
+        for (x, y) in ptiles[i]:
+            for dx, dy in DIRV:
+                nx, ny = x + dx, y + dy
+                if (nx, ny) in occ and occ[(nx, ny)] != i:
+                    j = occ[(nx, ny)]
+                    other = comp_fluid.get((j, 0)) if data.type_of(P[j].entity) in ("pipe", "pipe-to-ground") else None
+                    what = f"{P[j].entity} at {(nx, ny)}"
+                elif grid.in_bounds(nx, ny) and (nx, ny) not in occ and int(grid.own_fluid[ny, nx]) and int(grid.own[ny, nx]) in (int(Own.PIPE), int(Own.PIPE_UG), int(Own.OTHER)):
+                    nid = int(grid.own_fluid[ny, nx])
+                    other = inv.get(nid, f"net{nid}")
+                    what = f"existing {other} pipe or port cell at {(nx, ny)}"
+                else:
+                    continue
+                if other is not None and other != mine_f:
+                    errs.append(f"pipe-to-ground of {mine_f} at {(x, y)} stands beside {other}: {what} (the conservative rule keeps different fluids apart)")
+
     # ---- capacity and bill
     nb = sum(1 for p in P if data.type_of(p.entity) == "boiler")
     npump = sum(1 for p in P if data.type_of(p.entity) == "offshore-pump")
@@ -778,6 +805,7 @@ def _fix_ends(grid, route: Route, a: FluidEnd, b: FluidEnd, fid: int, mover: Mov
     ps = list(route.pieces)
     pipe = mover.entity
     n_added = 0
+    moved = []
     if ps[0].role == "input" and (a.toward is None or ps[0].direction != a.toward):
         a0, b0 = ps[0], ps[1]
         dx, dy = b0.x - a0.x, b0.y - a0.y
@@ -785,6 +813,7 @@ def _fix_ends(grid, route: Route, a: FluidEnd, b: FluidEnd, fid: int, mover: Mov
             return None
         sx, sy = (dx > 0) - (dx < 0), (dy > 0) - (dy < 0)
         ps[0:1] = [Piece(pipe, a0.x, a0.y, -1, None), Piece(a0.entity, a0.x + sx, a0.y + sy, a0.direction, "input")]
+        moved.append((a0.x + sx, a0.y + sy))
         n_added += 1
     if ps[-1].role == "output" and (b.toward is None or ps[-1].direction != b.toward):
         b0, a0 = ps[-1], ps[-2]
@@ -793,7 +822,13 @@ def _fix_ends(grid, route: Route, a: FluidEnd, b: FluidEnd, fid: int, mover: Mov
             return None
         sx, sy = (dx > 0) - (dx < 0), (dy > 0) - (dy < 0)
         ps[-1:] = [Piece(b0.entity, b0.x - sx, b0.y - sy, b0.direction, "output"), Piece(pipe, b0.x, b0.y, -1, None)]
+        moved.append((b0.x - sx, b0.y - sy))
         n_added += 1
+    for mx, my in moved:     # the conservative rule: a moved underground may not stand beside a different fluid (the router never places one so)
+        for ddx, ddy in DIRV:
+            nx, ny = mx + ddx, my + ddy
+            if grid.in_bounds(nx, ny) and int(grid.own_fluid[ny, nx]) not in (0, fid):
+                return None
     needs = dict(route.needs)
     needs[pipe] = needs.get(pipe, 0) + n_added
     new = _replace(route, pieces=tuple(ps), cost=route.cost + n_added * costs.piece_price(pipe), needs=needs)

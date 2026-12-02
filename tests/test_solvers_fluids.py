@@ -723,7 +723,7 @@ def test_validator_treats_existing_machine_port_cells_as_fluid_nodes(gd, data):
 
 
 def test_load_raw_without_a_cache_says_how_to_build_it(tmp_path):
-    with pytest.raises(FileNotFoundError) as e:
+    with pytest.raises(FluidError) as e:
         load_raw(tmp_path / "missing.json")
     assert "GameData.load()" in str(e.value)
 
@@ -767,3 +767,42 @@ def test_an_underground_that_cannot_open_towards_its_neighbour_is_repaired_or_th
     g, feeds, sinks, ids = river_world(5)
     plan_fluid_machine(g, data, gd, "oil-refinery", "basic-oil-processing", (40, 10, 0), feeds=feeds, sinks=sinks, fluid_ids=ids)
     assert F.STATS["runs"] == 2 and F.STATS["failed"] == 0
+
+
+def test_a_shifted_underground_end_never_lands_beside_another_fluid_and_the_hop_free_fallback_takes_over(gd, data):
+    import factorio_rl.solvers.fluids as F
+    from factorio_rl.solvers.costs import CostModel, Mover
+    costs, mover = CostModel.from_gamedata(gd), Mover.pipe(gd)
+
+    def world(foreign):
+        g = WorldGrid.empty(40, 20)
+        g.terrain[1:, 12:14] = int(Terrain.CLIFF)            # a wall with one gap in the top row
+        if foreign:
+            net(g, 9, 11, 77)                                  # beside the tile that the first underground would be shifted to
+        return g
+    runs = {}
+    for foreign in (False, True):
+        F.STATS.update(runs=0, bad_first=0, fixed_by_shift=0, fixed_by_fallback=0, failed=0)
+        g = world(foreign)
+        r = F._connect(g, F.FluidEnd((8, 10), E_), F.FluidEnd((17, 10), W_), 6, mover, costs, None, (), F.FluidParams(), "t")
+        runs[foreign] = (r, dict(F.STATS))
+    assert any(p.entity == "pipe-to-ground" for p in runs[False][0].pieces) and runs[False][1]["fixed_by_shift"] == 1
+    r, st = runs[True]
+    assert st["bad_first"] == 1 and st["fixed_by_shift"] == 0 and st["fixed_by_fallback"] == 1
+    assert all(p.entity != "pipe-to-ground" for p in r.pieces)
+    for p in r.pieces:                                           # nothing of the run touches the foreign pipe
+        assert abs(p.x - 9) + abs(p.y - 11) > 1
+
+
+def test_validator_flags_a_pipe_to_ground_beside_a_pipe_of_another_fluid(data):
+    g = WorldGrid.empty(30, 12)
+    net(g, 4, 5, 5)
+    pair = (Placed("pipe-to-ground", 5, 5, W_, role="input"), Placed("pipe-to-ground", 9, 5, E_, role="output"))
+    plan = FluidPlan("t", pair, {"pipe-to-ground": 2})
+    assert not any("stands beside" in m for m in validate_fluid_plan(g, plan, data))
+    net(g, 5, 6, 77)                                             # a foreign pipe orthogonally beside the first underground
+    assert any("stands beside" in m for m in validate_fluid_plan(g, plan, data))
+    g2 = WorldGrid.empty(30, 12)
+    net(g2, 4, 5, 5)
+    other = FluidPlan("t", pair + (Placed("pipe", 5, 6),), {"pipe-to-ground": 2, "pipe": 1})      # a plain pipe there joins the underground's neighbour: same system is not foreign, but not a joining side either
+    assert not any("stands beside" in m for m in validate_fluid_plan(g2, other, data))
