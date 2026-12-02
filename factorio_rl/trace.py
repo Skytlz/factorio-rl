@@ -15,9 +15,72 @@ from typing import Callable
 import torch
 
 from .envs.macro_vec import MacroVecEnv
-from .spec import RESOURCES, MacroSpec, RawObs
+from .spec import IDLE_CAUSES, LOGISTICS_SELECTABLE, RESOURCES, SKILL_RECORD, MacroSpec, RawObs
 
 PolicyFn = Callable[[RawObs, torch.Tensor, torch.Tensor], torch.Tensor]  # (raw, mask, obs) -> actions [B]
+
+
+# ---------------------------------------------------------------------------------------------- spec of a trace
+class UnknownFingerprint(ValueError):
+    """A trace names a spec fingerprint that none of the known variants has."""
+
+
+_VARIANTS: dict[str, MacroSpec] = {}
+
+
+def spec_variants(gd=None) -> dict[str, MacroSpec]:
+    """Every MacroSpec a trace can have been recorded with, by fingerprint: the default MDP and each selectable
+    ``logistics`` stage (``LOGISTICS_SELECTABLE``), each with and without ``defence`` and ``research_switch``.  Built once
+    per process (the game data is read once)."""
+    if not _VARIANTS:
+        for logistics in (None, *LOGISTICS_SELECTABLE):
+            for defence in (False, True):
+                for research_switch in (False, True):
+                    sp = MacroSpec(gd, defence=defence, research_switch=research_switch, logistics=logistics)
+                    _VARIANTS[sp.fingerprint], gd = sp, sp.gd
+    return _VARIANTS
+
+
+def spec_for_fingerprint(fingerprint: str, gd=None) -> MacroSpec:
+    """The spec a trace was recorded with.  Raises :class:`UnknownFingerprint` for a fingerprint no variant has (another
+    game version, a variant of a later wave): decoding a trace under the wrong vocabulary reads the wrong item names."""
+    variants = spec_variants(gd)
+    if fingerprint not in variants:
+        known = ", ".join(f"{fp} ({sp.summary().split(']')[0].split('[')[1]})" for fp, sp in variants.items())
+        raise UnknownFingerprint(f"trace fingerprint {fingerprint!r} matches no known MacroSpec variant; known: {known}")
+    return variants[fingerprint]
+
+
+def describe_variant(spec: MacroSpec) -> str:
+    """"default", "defence", "logistics-inserters+defence", ... (the abstraction header names it)."""
+    parts = [f"logistics-{spec.logistics}"] if spec.logistics else []
+    parts += ["defence"] * spec.defence + ["research-switch"] * spec.research_switch
+    return "+".join(parts) or "default"
+
+
+def _logistics_block(spec: MacroSpec, raw: RawObs, i: int) -> dict:
+    """The ten measured RawObs fields of ``MacroSpec(logistics=...)`` (docs/MACRO_SPEC.md section 10), nonzero entries only.
+    **An empty block is "not measured"** (every field reads zero until the executor reports it), never a measurement of zero."""
+    kinds = [k.name for k in spec.kinds]
+    nzv = lambda names, row, d=4: {names[j]: round(float(row[j]), d) for j in torch.nonzero(row).flatten().tolist()}
+    out: dict = {}
+    idle = {kinds[k]: nzv(IDLE_CAUSES, raw.idle_cause[i, k]) for k in range(len(kinds)) if bool(raw.idle_cause[i, k].any())}
+    skill = {kinds[k]: nzv(SKILL_RECORD, raw.skill_record[i, k]) for k in range(len(kinds)) if bool(raw.skill_record[i, k].any())}
+    for key, val in (
+        ("idle_cause", idle), ("flow_eta", nzv(spec.items, raw.flow_eta[i])), ("site_dist", nzv(kinds, raw.site_dist[i], 2)),
+        ("ore_dist", nzv(RESOURCES, raw.ore_dist[i], 2)), ("skill_record", skill),
+    ):
+        if val:
+            out[key] = val
+    if float(raw.water_dist[i]) != 0.0:
+        out["water_dist"] = round(float(raw.water_dist[i]), 2)
+    if bool(raw.base_extent[i].any()):
+        out["base_extent"] = [round(float(x), 2) for x in raw.base_extent[i]]
+    for key in ("builder_busy", "link_tiles", "entities_per_pack"):
+        v = float(getattr(raw, key)[i])
+        if v != 0.0:
+            out[key] = round(v, 4)
+    return out
 
 
 def snapshot(spec: MacroSpec, raw: RawObs, i: int = 0) -> dict:
@@ -49,6 +112,8 @@ def snapshot(spec: MacroSpec, raw: RawObs, i: int = 0) -> dict:
     }
     if spec.research_switch:  # where every technology was left (without switching: "research" and "research_frac" say it all)
         out["tech_progress"] = nz(spec.techs, raw.tech_progress[i], 4)
+    if spec.logistics:  # the measured features of the variant; the key is absent from the default MDP's traces
+        out["logistics"] = _logistics_block(spec, raw, i)
     return out
 
 
@@ -211,3 +276,131 @@ def compare(a: Trace, b: Trace, items: list[str] | None = None) -> dict:
         "end_t": (end_a["t"], end_b["t"]), "produced": prod,
         "launched": (end_a["launched"], end_b["launched"]),
     }
+
+
+# ------------------------------------------------------------------------------ records the executor reports (slice E)
+# docs/LOGI_EVAL.md section 5 is the specification.  Two sidecar files lie next to the trace ``X.jsonl``:
+#   ``X.counters.jsonl``  cumulative counters of what the daemon moved, one JSON line per report, ``t`` increasing
+#   ``X.jobs.jsonl``      one JSON line per finished job
+COUNTERS_FORMAT = "logi-counters/1"
+JOBS_FORMAT = "logi-job/1"
+# What the daemon (macro_logistics.lua) moves, by class: a count of items it inserted into / removed from entities.  A class
+# in a game's ``virtual_scope`` may be nonzero; a class outside it must read zero, or the audit fails.
+FLOW_SCOPES = (
+    "ingredients",        # machine ingredients topped up
+    "products",           # finished products taken out of machines (and output chests) to the stockpile
+    "drill_output",       # drill chests and pumpjack fluid emptied
+    "fuel",               # burner drills, furnaces, boilers
+    "boiler_water",       # water to boilers, including the offshore pump's credit to the stockpile
+    "steam",              # steam passed to engines
+    "lab_packs",          # science packs put into labs
+    "silo_parts",         # rocket-part ingredients put into the silo
+    "ammunition",         # magazines and turret fluid
+    "repairs",            # repair packs used on damaged entities
+    "depot_hauling",      # items carried between depot chests and the stockpile
+)
+# Abstractions that are not item flows and so have no counter; they can only be named in ``virtual_scope``.
+ABSTRACTIONS = (
+    "flat_build_time",           # a BUILD takes a flat 120 ticks wherever the site is
+    "free_clearing",             # trees and rocks cleared for free
+    "free_drill_moves",          # exhausted drills move to fresh slots at no cost
+    "character_indestructible",  # the character cannot die
+    "inventory_bonus",           # the stockpile is the character's enlarged inventory, no walking
+    "hand_mining_bookkeeping",   # MINE as bookkeeping on real entities
+    "hand_craft_from_stockpile", # hand crafting draws on the stockpile at once
+    "stock_caps",                # stock caps stand in for blocked outputs
+    "battery_planner",           # the scripted planner places the turrets
+    "pole_healing",              # destroyed poles are replaced from the stockpile
+    "pole_lattice_wiring",       # the planner's lattice is the only wiring
+)
+VIRTUAL_SCOPE_ALL = FLOW_SCOPES + ABSTRACTIONS  # stage 0 (the default MDP), and every game of wave 1 (docs/MACRO_SPEC.md section 10)
+JOB_STATUSES = ("connected", "partial", "failed", "entity_destroyed", "character_died", "timeout")
+JOB_REQUIRED = ("job", "kind", "t_start", "t_end", "ticks", "placements", "removed", "invalid", "items_spent", "status", "eta")
+
+
+def sidecar_path(trace_path: str | Path, suffix: str) -> Path:
+    p = Path(trace_path)
+    return p.with_name(p.stem + suffix)
+
+
+def _jsonl(path: Path) -> list[dict]:
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            if line.strip():
+                try:
+                    out.append(json.loads(line))
+                except json.JSONDecodeError as e:
+                    raise ValueError(f"{path.name} line {n}: not JSON ({e})") from None
+    return out
+
+
+def _check_counters(rec: dict, where: str) -> None:
+    if rec.get("format") != COUNTERS_FORMAT:
+        raise ValueError(f"{where}: format {rec.get('format')!r}, expected {COUNTERS_FORMAT!r}")
+    for key in ("t", "virtual_scope", "moved", "path"):
+        if key not in rec:
+            raise ValueError(f"{where}: missing {key!r}")
+    bad = [x for x in rec["virtual_scope"] if x not in VIRTUAL_SCOPE_ALL]
+    if bad:
+        raise ValueError(f"{where}: virtual_scope names unknown classes {bad}; known: {list(VIRTUAL_SCOPE_ALL)}")
+    for scope, d in rec["moved"].items():
+        if scope not in FLOW_SCOPES:
+            raise ValueError(f"{where}: moved[{scope!r}] is not a flow scope; known: {list(FLOW_SCOPES)}")
+        if set(d) - {"inserted", "removed"}:
+            raise ValueError(f"{where}: moved[{scope!r}] has keys {sorted(d)}, expected inserted / removed")
+    for item, d in rec["path"].items():
+        if set(d) != {"consumed", "daemon_inserted", "produced", "daemon_removed"}:
+            raise ValueError(f"{where}: path[{item!r}] has keys {sorted(d)}, expected consumed, daemon_inserted, produced, daemon_removed")
+        if any(float(v) < 0 for v in d.values()):
+            raise ValueError(f"{where}: path[{item!r}] has a negative counter")
+
+
+def load_counters(path: str | Path) -> list[dict]:
+    """Parse and validate ``X.counters.jsonl`` (format in docs/LOGI_EVAL.md section 5.1).  Raises ValueError on anything
+    that does not match, including counters that fall from one line to the next (they are cumulative)."""
+    path = Path(path)
+    recs = _jsonl(path)
+    prev = None
+    for n, rec in enumerate(recs, 1):
+        _check_counters(rec, f"{path.name} line {n}")
+        if prev is not None:
+            if rec["t"] < prev["t"]:
+                raise ValueError(f"{path.name} line {n}: t falls from {prev['t']} to {rec['t']}")
+            for item, d in rec["path"].items():
+                for k, v in d.items():
+                    if v + 1e-6 < prev["path"].get(item, {}).get(k, 0.0):
+                        raise ValueError(f"{path.name} line {n}: path[{item!r}][{k!r}] falls (counters are cumulative)")
+        prev = rec
+    return recs
+
+
+def load_jobs(path: str | Path) -> list[dict]:
+    """Parse and validate ``X.jobs.jsonl`` (format in docs/LOGI_EVAL.md section 5.2)."""
+    path = Path(path)
+    recs = _jsonl(path)
+    for n, rec in enumerate(recs, 1):
+        where = f"{path.name} line {n}"
+        if rec.get("format") != JOBS_FORMAT:
+            raise ValueError(f"{where}: format {rec.get('format')!r}, expected {JOBS_FORMAT!r}")
+        missing = [k for k in JOB_REQUIRED if k not in rec]
+        if missing:
+            raise ValueError(f"{where}: missing {missing}")
+        if rec["status"] not in JOB_STATUSES:
+            raise ValueError(f"{where}: status {rec['status']!r}, expected one of {JOB_STATUSES}")
+        if rec["eta"] is not None and not 0.0 <= float(rec["eta"]) <= 2.0:
+            raise ValueError(f"{where}: eta {rec['eta']} outside 0..2 (null when no full window was measured)")
+    return recs
+
+
+def audit_scopes(counters: list[dict]) -> list[str]:
+    """Problems found in the daemon's counters: the daemon moved items in a scope this game declares real (not in
+    ``virtual_scope``).  Empty list: clean.  Checks every report, so a scope that was real at the end but not before fails too."""
+    problems = []
+    for rec in counters:
+        for scope, d in rec["moved"].items():
+            total = sum(float(v) for side in d.values() for v in side.values())
+            if total > 0 and scope not in rec["virtual_scope"]:
+                problems.append(f"t={rec['t']:.0f}s: the daemon moved {total:g} items in scope {scope!r}, which is declared real")
+                break
+    return problems

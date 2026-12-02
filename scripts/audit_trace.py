@@ -11,10 +11,16 @@ Reads the trace written by scripts/play.py (and the entity counts next to its pi
 * the science packs produced cover the research that was completed;
 * the rocket inputs and raw resources are of the expected order of magnitude;
 * no action was invalid;
+* (traces of the executor of docs/LEARNED_LOGISTICS.md slice E, with a ``.counters.jsonl`` next to them) the daemon moved
+  no item in a scope the game declares real (``virtual_scope``): docs/LOGI_EVAL.md section 5.1;
 * (traces recorded with the current play.py) the ore that left the ground, summed over the game's
   own resource entities before and after the episode, is at least the ore the agent reports mining.
 
-Exit status 1 if an item exceeds what was produced.
+The spec is chosen by the fingerprint the trace carries, among every variant (default, defence, research switching and
+``--logistics inserters``, alone and combined: ``factorio_rl.trace.spec_variants``).  A fingerprint none of them has is
+refused with exit status 2: decoding it under another vocabulary would read the wrong items.
+
+Exit status 1 if an item exceeds what was produced (or the daemon moved items in a real scope), 2 if a trace could not be audited.
 """
 from __future__ import annotations
 
@@ -24,8 +30,9 @@ from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from factorio_rl.spec import START_ITEMS, MacroSpec  # noqa: E402
-from factorio_rl.trace import Trace  # noqa: E402
+from factorio_rl.spec import START_ITEMS  # noqa: E402
+from factorio_rl.trace import (Trace, UnknownFingerprint, audit_scopes, describe_variant, load_counters,  # noqa: E402
+                               sidecar_path, spec_for_fingerprint)
 
 NON_MACHINE_ENTITIES = ("wooden-chest", "iron-chest", "small-electric-pole", "medium-electric-pole")
 
@@ -34,16 +41,16 @@ def main() -> int:
     if len(sys.argv) < 2:
         print(__doc__)
         return 2
-    specs, gd = {}, None
-    for defence in (False, True):
-        for research_switch in (False, True):
-            sp = MacroSpec(gd, defence=defence, research_switch=research_switch)
-            specs[sp.fingerprint], gd = sp, sp.gd  # (the game data is read once)
     worst = 0
     for arg in sys.argv[1:]:
         path = Path(arg)
         tr = Trace.load(path)
-        spec = specs.get(tr.spec_fingerprint) or next(iter(specs.values()))  # the variant the trace was recorded with
+        try:
+            spec = spec_for_fingerprint(tr.spec_fingerprint)  # the variant the trace was recorded with
+        except UnknownFingerprint as e:
+            print(f"{path.name}: REFUSED: {e}", file=sys.stderr)
+            worst = max(worst, 2)
+            continue
         # the last snapshot of a finished episode is reconstructed; the one before it is complete
         end = tr.steps[-2]["after"] if len(tr.steps) > 1 else tr.steps[-1]["after"]
         final = tr.steps[-1]["after"]
@@ -90,7 +97,21 @@ def main() -> int:
                 if mined > removed + 5:  # more ore in the factory than left the ground
                     bad_ground = True
             print("  ground truth: " + "; ".join(rows) + ("   MORE MINED THAN REMOVED" if bad_ground else ""))
-        worst = max(worst, 1 if (excess or short or bad_ground) else 0)
+        scope_problems: list[str] = []
+        counters_path = sidecar_path(path, ".counters.jsonl")
+        if counters_path.exists():
+            try:
+                counters = load_counters(counters_path)
+            except ValueError as e:
+                scope_problems = [f"counters unreadable: {e}"]
+            else:
+                scope_problems = audit_scopes(counters)
+                declared = counters[-1]["virtual_scope"] if counters else []
+                print(f"  daemon scopes: {len(counters)} reports, virtual_scope {len(declared)} classes"
+                      + ("   " + "; ".join(scope_problems) if scope_problems else "   no item moved in a real scope"))
+        elif spec.logistics:
+            print(f"  (variant {describe_variant(spec)}: no .counters.jsonl, so the daemon's scopes were not audited)")
+        worst = max(worst, 1 if (excess or short or bad_ground or scope_problems) else 0)
     return worst
 
 
