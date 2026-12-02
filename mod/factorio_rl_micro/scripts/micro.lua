@@ -646,7 +646,10 @@ local function arena_setup(req)
   if gap < 4 then error("arena: gap must be >= 4 tiles") end
   if type(req.types) ~= "table" or #req.types == 0 then error("arena: no entity types given") end
   local nrows = ceil(n / cols)
-  local px, py = W + gap, H + gap
+  local pad = req.margin or 0   -- opt-in: the arena is larger than the observation window by `pad` tiles on every side (docs/MICRO.md 12.11)
+  if type(pad) ~= "number" or pad < 0 or pad > 32 then error("arena: bad margin") end
+  local AW, AH = W + 2 * pad, H + 2 * pad
+  local px, py = AW + gap, AH + gap
 
   local surface = game.create_surface("arena-" .. gen, { width = 0, height = 0 })
   surface.generate_with_lab_tiles = true
@@ -659,10 +662,10 @@ local function arena_setup(req)
 
   local tiles, k = {}, 0
   for ty = -gap, ey - 1 do
-    local row_in = ty >= 0 and (ty % py) < H
+    local row_in = ty >= 0 and (ty % py) < AH
     local base = floor(ty / py) * cols
     for tx = -gap, ex - 1 do
-      local inside = row_in and tx >= 0 and (tx % px) < W and (base + floor(tx / px)) < n
+      local inside = row_in and tx >= 0 and (tx % px) < AW and (base + floor(tx / px)) < n
       if not inside then
         k = k + 1
         tiles[k] = { name = "out-of-map", position = { tx, ty } }
@@ -672,7 +675,7 @@ local function arena_setup(req)
   surface.set_tiles(tiles, false)
 
   local A = {
-    gen = gen, surface = surface, n = n, cols = cols, W = W, H = H, gap = gap, nrows = nrows,
+    gen = gen, surface = surface, n = n, cols = cols, W = W, H = H, gap = gap, nrows = nrows, pad = pad,
     ore_name = req.ore or "iron-ore", ore_unit = req.ore_unit or 40,
     fuel_item = req.fuel_item or "coal", fuel_count = req.fuel_count or 0, free_fuel = req.free_fuel and true or false,
     types = {}, geo = {}, chan_t = {}, chan_d = {}, chan_v = {}, chan_cls = {}, cls = {}, arenas = {},
@@ -742,9 +745,32 @@ local function arena_setup(req)
   local directional = {}
   for _, spec in ipairs(req.types) do directional[spec.name] = spec.dirs > 1 or nil end
   A.rig_every = max(1, req.rig_every or 1)
+  -- recipes: `req.recipes` {entity name -> recipe} is set on every agent-placed entity of that name; `req.recipe_names` (list) names the
+  -- RECIPE planes (docs/MICRO.md 12.11)
+  A.recipes = req.recipes or {}
+  local recipe_index = {}
+  for i, name in ipairs(req.recipe_names or {}) do
+    if not prototypes.recipe[name] then error("arena: unknown recipe '" .. tostring(name) .. "'") end
+    recipe_index[name] = i - 1
+  end
+  for ent, rcp in pairs(A.recipes) do
+    if not prototypes.recipe[rcp] then error("arena: unknown recipe '" .. tostring(rcp) .. "' for " .. tostring(ent)) end
+    local fr = game.forces.player.recipes[rcp]
+    if not (fr and fr.enabled) then error("arena: recipe '" .. rcp .. "' is not enabled for the player force (" .. tostring(ent) .. ")") end
+  end
+  -- per-sink counters (the sink chests in layout order) and the share-of-window source (docs/MICRO.md 12.11)
+  A.n_sinks = req.n_sinks or 0
+  A.share = req.share or {}
+  A.share_types = {}
+  for _, s in ipairs(A.share) do
+    if s[2] ~= "working" and s[2] ~= "fuelled" then error("arena: unknown share condition '" .. tostring(s[2]) .. "'") end
+    A.share_types[s[1]] = s[2]
+  end
+  A.share_every = max(1, req.share_every or 10)
+  A.share_on = false
   A.lane_capacity = req.lane_capacity or lane_capacity_of(A, req.types)
   A.enc_cfg = { types = type_index, items = item_index, fluids = fluid_index, lane_capacity = A.lane_capacity,
-                fluid_volume = req.fluid_volume or {}, directional = directional }
+                fluid_volume = req.fluid_volume or {}, directional = directional, recipes = recipe_index }
   A.open_types = { "transport-belt", "underground-belt", "splitter", "pipe", "pipe-to-ground" }
   ENC = planes.new(A.enc_cfg)
   -- planes cleared before a full re-read: plain numbers, kept in storage so that a saved game still has them
@@ -766,10 +792,11 @@ local function arena_setup(req)
     local rows = {}
     for y = 0, H - 1 do
       local row = 0
-      pos[2] = y + C.hh
+      pos[2] = pad + y + C.hh
       for x = 0, W - 1 do
-        pos[1] = x + C.hw
-        local ok = cp(arg)
+        pos[1] = pad + x + C.hw
+        -- an anchor whose footprint sticks out of the window is never allowed (with a margin the tiles beyond it are ground)
+        local ok = (x + C.w <= W) and (y + C.h <= H) and cp(arg)
         if ok and gr then gr.position[1], gr.position[2] = pos[1], pos[2]; ok = not cfr(gr) end
         if ok then row = row + POW[x] end
       end
@@ -782,11 +809,11 @@ local function arena_setup(req)
   for i = 1, n do
     local c, r = (i - 1) % cols, floor((i - 1) / cols)
     local ar = {
-      ox = c * px, oy = r * py, rows = {}, dirty = {}, dlist = {}, inv = {}, ents = {}, owner = {}, sinks = {},
+      ox = c * px + pad, oy = r * py + pad, rows = {}, dirty = {}, dlist = {}, inv = {}, ents = {}, owner = {}, sinks = {}, share_ents = {},
       feeders = {}, drains = {}, drained = 0, locked = false, steps = 0, water = {}, base_counts = { 0, 0, 0, 0, 0 },
     }
     ar.ctx = { ai = i - 1, ox = ar.ox, oy = ar.oy, W = W, H = H }
-    ar.find_arg = { area = { { ar.ox - 2, ar.oy - 2 }, { ar.ox + W + 2, ar.oy + H + 2 } } }
+    ar.find_arg = { area = { { ar.ox - 2 - pad, ar.oy - 2 - pad }, { ar.ox + W + 2 + pad, ar.oy + H + 2 + pad } } }
     for cl = 1, A.ncls do ar.rows[cl] = { unpack(base[cl]) } end
     for t = 1, A.nt do ar.inv[t] = A.types[t].count end
     A.arenas[i] = ar
@@ -801,7 +828,7 @@ local function arena_setup(req)
   return {
     surface = surface.name, n = n, size = W, gap = gap, types = types, n_actions = A.n_actions, n_chan = A.n_chan_total,
     n_classes = A.ncls, base = concat(hexrows), tick = game.tick, version = script.active_mods["base"],
-    code = CODE, chan_cls = A.chan_cls, lane_capacity = A.lane_capacity, build_check = A.manual and "manual" or "ghost_revive",
+    code = CODE, chan_cls = A.chan_cls, lane_capacity = A.lane_capacity, build_check = A.manual and "manual" or "ghost_revive", margin = pad,
   }
 end
 
@@ -815,13 +842,22 @@ local function put_fuel(A, e)
 end
 
 --- create an entity with its footprint's top-left tile at (x, y); -> entity or nil
-local function a_create(A, ar, name, x, y, d, variant)
+local function a_create(A, ar, name, x, y, d, variant, recipe)
   local g = geo(A, name)
   local w, h = dims(g, d)
   local arg = { name = name, position = { ar.ox + x + w / 2, ar.oy + y + h / 2 }, direction = DIRS[d + 1], force = "player",
                 create_build_effect_smoke = false }
   if variant then arg.type = variant end
-  return A.surface.create_entity(arg)
+  local e = A.surface.create_entity(arg)
+  if e and recipe then
+    -- set_recipe's return value (the items it removed) is ignored: recipes are set on fresh, empty entities
+    e.set_recipe(recipe)
+    local r = e.get_recipe()
+    if not r or r.name ~= recipe then
+      error("arena: " .. name .. " did not take recipe '" .. recipe .. "' (a recipe its crafting categories cannot make)")
+    end
+  end
+  return e
 end
 
 --- register an entity the arena knows about; emits its static planes; -> record
@@ -830,6 +866,8 @@ local function a_register(A, ar, e, agent, out)
   local x0, y0, w, h, d = E(A):_box(e, ctx)
   local rec = { e = e, x = x0, y = y0, w = w, h = h, d = d, agent = agent, t = E(A).types[e.name] }
   ar.ents[#ar.ents + 1] = rec
+  local sc = A.share_types[e.name]
+  if sc then ar.share_ents[#ar.share_ents + 1] = { e = e, cond = sc } end
   if agent then
     for j = 0, h - 1 do
       for i = 0, w - 1 do ar.owner[(y0 + j) * 64 + x0 + i] = rec end
@@ -1008,6 +1046,7 @@ local function reset_arena(A, ar, ore, base_i, blocked, lay, inv, out)
   end
   for t = 1, A.nt do ar.inv[t] = inv and inv[t] or A.types[t].count end
   ar.ents, ar.owner, ar.sinks, ar.feeders, ar.drains = {}, {}, {}, {}, {}
+  ar.share_ents = {}
   ar.drained, ar.locked, ar.steps = 0, false, 0
   ar.base_counts = { 0, 0, 0, 0, 0 }
 
@@ -1015,9 +1054,12 @@ local function reset_arena(A, ar, ore, base_i, blocked, lay, inv, out)
   for _, p in ipairs(lay or {}) do
     -- p = {name, x, y, dir, variant, role, agent, items, watts}
     local name, x, y, d, variant, role, agent, items, watts, lanes = p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10]
+    local recipe = p[11]
+    if recipe == "" then recipe = nil end
+    if recipe == nil and agent == 1 then recipe = A.recipes[name] end
     if variant == "" then variant = nil end
     if items and #items == 0 then items = nil end
-    local e = a_create(A, ar, name, x, y, d, variant)
+    local e = a_create(A, ar, name, x, y, d, variant, recipe)
     if not e then error(fmt("arena: layout entity %s at (%d, %d) could not be created", name, x, y)) end
     put_fuel(A, e)
     item_list(e, items)
@@ -1107,6 +1149,15 @@ local R_INVALID = fmt(R_FMT, 2, NONE, NONE, NONE, NONE, 0)
 
 --- one action per arena (4 hex digits).  Reply: r = 6-byte record per arena (status 0 placed / 1 done /
 --- 2 invalid / 3 removed, type, x, y, direction, aux), m = changed mask rows, s = plane writes
+local function share_start(A)
+  if #A.share == 0 then return end
+  A.share_on = true
+  for i = 1, A.n do
+    local ar = A.arenas[i]
+    ar.share_hits, ar.share_n = 0, 0
+  end
+end
+
 local function arena_step(req)
   local A = astate()
   local s = req.a
@@ -1174,7 +1225,7 @@ local function arena_step(req)
         else
           local d = A.chan_d[ci]
           local v = A.chan_v[ci]
-          local e = a_create(A, ar, T.name, x, y, d, v or nil)
+          local e = a_create(A, ar, T.name, x, y, d, v or nil, A.recipes[T.name])
           if not e then
             rec = R_INVALID
             ar.locked = true
@@ -1208,6 +1259,7 @@ local function arena_step(req)
   if req.mark then
     A.item = req.item
     for i = 1, n do arenas[i].base_counts = measure(A, arenas[i], A.item) end
+    share_start(A)
   end
   return { r = concat(recs), m = concat(mout), s = concat(sout) }
 end
@@ -1231,6 +1283,7 @@ local function arena_sense(req)
   if req and req.mark then
     A.item = req.item
     for i = 1, A.n do A.arenas[i].base_counts = measure(A, A.arenas[i], A.item) end
+    share_start(A)
   end
   return { s = concat(out), m = concat(mout) }
 end
@@ -1254,7 +1307,15 @@ function measure(A, ar, item)
       end
     end
   end
-  return { smelted, produced, stored, sink, ar.drained }
+  local per
+  if A.n_sinks > 0 then   -- the sink chests in layout order (docs/MICRO.md 12.11)
+    per = {}
+    for j = 1, A.n_sinks do
+      local s = ar.sinks[j]
+      per[j] = (s and s.valid) and s.get_item_count(item) or 0
+    end
+  end
+  return { smelted, produced, stored, sink, ar.drained, per }
 end
 
 --- start of the reward window: snapshot every counter.  Request: item (nil: all items)
@@ -1265,6 +1326,7 @@ local function arena_mark(req)
     local ar = A.arenas[i]
     ar.base_counts = measure(A, ar, A.item)
   end
+  share_start(A)
   return { tick = game.tick }
 end
 
@@ -1275,9 +1337,17 @@ local function arena_collect(req)
   for i = 1, A.n do
     local ar = A.arenas[i]
     local m, b = measure(A, ar, A.item), ar.base_counts
-    out[i] = fmt("%06x%06x%06x%06x%06x", min(max(m[1] - b[1], 0), 0xffffff), min(max(m[2] - b[2], 0), 0xffffff),
+    local s = fmt("%06x%06x%06x%06x%06x", min(max(m[1] - b[1], 0), 0xffffff), min(max(m[2] - b[2], 0), 0xffffff),
       min(max(m[3] - b[3], 0), 0xffffff), min(max(m[4] - b[4], 0), 0xffffff), min(max(m[5] - b[5], 0), 0xffffff))
+    if A.n_sinks > 0 then   -- one counter per sink chest, then (below) the share counters: only when the task asks for them
+      for j = 1, A.n_sinks do
+        s = s .. fmt("%06x", min(max(m[6][j] - ((b[6] and b[6][j]) or 0), 0), 0xffffff))
+      end
+    end
+    if #A.share > 0 then s = s .. fmt("%06x%06x", min(ar.share_hits or 0, 0xffffff), min(ar.share_n or 0, 0xffffff)) end
+    out[i] = s
   end
+  A.share_on = false
   local sense
   if req and req.sense then
     local so = {}
@@ -1319,7 +1389,39 @@ local function on_tick_rig()
     end
   end
 end
-micro.events = { [defines.events.on_tick] = on_tick_rig }
+-- share of the window: every `share_every` ticks of an open window, an arena counts a hit when it holds at least one tracked entity and every
+-- tracked entity satisfies its condition ("working": status working; "fuelled": a non-empty fuel inventory or fuel burning)
+local STATUS_WORKING = defines.entity_status.working
+local function share_ok(s)
+  local e = s.e
+  if not e.valid then return nil end
+  if s.cond == "working" then return e.status == STATUS_WORKING end
+  local fi = e.get_fuel_inventory()
+  if fi and not fi.is_empty() then return true end
+  local b = e.burner
+  return b ~= nil and b.remaining_burning_fuel > 0
+end
+
+local function share_tick()
+  local A = storage.arena
+  if not A or not A.share_on or game.tick % A.share_every ~= 0 then return end
+  for i = 1, A.n do
+    local ar = A.arenas[i]
+    local list = ar.share_ents
+    local seen, all = 0, true
+    for j = 1, #list do
+      local r = share_ok(list[j])
+      if r ~= nil then
+        seen = seen + 1
+        if not r then all = false break end
+      end
+    end
+    ar.share_n = (ar.share_n or 0) + 1
+    if seen > 0 and all then ar.share_hits = (ar.share_hits or 0) + 1 end
+  end
+end
+
+micro.events = { [defines.events.on_tick] = function() on_tick_rig(); share_tick() end }
 
 -- ------------------------------------------------------------------------------- ground truth
 
@@ -1380,6 +1482,10 @@ local function arena_dump(req)
         end
         if e.type == "electric-pole" or e.type == "electric-energy-interface" then d.network = e.electric_network_id end
         if e.type == "furnace" or e.type == "assembling-machine" then d.products_finished = e.products_finished end
+        if e.type == "assembling-machine" then
+          local rcp = e.get_recipe()
+          d.recipe = rcp and rcp.name or nil
+        end
         if e.type == "container" then d.items = e.get_item_count() end
         if e.type == "transport-belt" or e.type == "underground-belt" or e.type == "splitter" then
           local total = 0
@@ -1419,7 +1525,7 @@ local function arena_mask_check(req)
         for x = 0, W - 1 do
           arg.position[1] = ar.ox + x + w / 2
           arg.position[2] = ar.oy + y + h / 2
-          local ok = cp(arg)
+          local ok = (x + w <= W) and (y + h <= H) and cp(arg)
           if ok and gr then gr.position[1], gr.position[2] = arg.position[1], arg.position[2]; ok = not cfr(gr) end
           bits[#bits + 1] = ok and "1" or "0"
         end

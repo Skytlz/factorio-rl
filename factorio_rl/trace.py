@@ -16,7 +16,7 @@ from typing import Any, Callable, NamedTuple
 import torch
 
 from .envs.macro_vec import MacroVecEnv
-from .spec import IDLE_CAUSES, LOGISTICS_LAYOUT, LOGISTICS_SELECTABLE, RESOURCES, SKILL_RECORD, MacroSpec, RawObs
+from .spec import IDLE_CAUSES, JOB_SETTINGS, LOGISTICS_LAYOUT, LOGISTICS_SELECTABLE, RESOURCES, SKILL_RECORD, MacroSpec, RawObs
 
 PolicyFn = Callable[[RawObs, torch.Tensor, torch.Tensor], torch.Tensor]  # (raw, mask, obs) -> actions [B]
 
@@ -46,14 +46,26 @@ VARIANT_AXES: tuple[VariantAxis, ...] = (
     VariantAxis("logistics", (None, *LOGISTICS_SELECTABLE), lambda v: f"logistics-{v}" if v else None),
     VariantAxis("defence", (False, True), lambda v: "defence" if v else None),
     VariantAxis("research_switch", (False, True), lambda v: "research-switch" if v else None),
+    # the three mask-only flags (docs/MACRO_SPEC.md section 11; all booleans, so two values each): the recipe of docs/PPO.md section 12
+    # is force_research + force_launch, craft_cap is the variant of its ablations
+    VariantAxis("force_research", (False, True), lambda v: "force-research" if v else None),
+    VariantAxis("force_launch", (False, True), lambda v: "force-launch" if v else None),
+    VariantAxis("craft_cap", (False, True), lambda v: "craft-cap" if v else None),
 )
+
+# THE JOB SETTINGS (slice N, docs/MACRO_SPEC.md section 10): remove, bill, builder_jobs, cliffs, caps_off.  They are NOT rows of the table above (five
+# more booleans would multiply the product by 32: 3,072 specs at every start of an audit).  A trace played with one carries the spec's flags in its
+# header (``meta["spec_flags"]``, written by ``record_episode`` only when a job setting is set, so the traces of every other spec stay what they were)
+# and ``spec_for_fingerprint`` rebuilds the spec from them and checks the fingerprint.  tests/test_trace.py fails for a MacroSpec flag that is in
+# neither this tuple nor ``VARIANT_AXES``.
+JOB_SETTING_FLAGS: tuple[str, ...] = tuple(JOB_SETTINGS)
 
 _VARIANTS: dict[int | None, tuple[Any, dict[str, MacroSpec]]] = {}  # id(game data) (None: the default data) -> (that data, its variants)
 
 
 def spec_variants(gd=None) -> dict[str, MacroSpec]:
     """Every MacroSpec a trace can have been recorded with, by fingerprint: the product of ``VARIANT_AXES`` (the default MDP, each
-    selectable ``logistics`` stage, with and without ``defence`` and ``research_switch``).  Built once per game data object (the
+    selectable ``logistics`` stage, with and without ``defence``, ``research_switch`` and each of the mask-only flags: 64 variants).  Built once per game data object (the
     default data when ``gd`` is None): a different ``gd`` gets its own variants, not the ones of the first call."""
     key = None if gd is None else id(gd)
     if key not in _VARIANTS:
@@ -65,10 +77,34 @@ def spec_variants(gd=None) -> dict[str, MacroSpec]:
     return _VARIANTS[key][1]
 
 
-def spec_for_fingerprint(fingerprint: str, gd=None) -> MacroSpec:
+def spec_flags(spec: MacroSpec) -> dict:
+    """The constructor flags of ``spec`` that differ from the default (the rows of ``VARIANT_AXES`` and the job settings): what a trace header
+    records so that the spec can be rebuilt directly (``spec_for_fingerprint(..., flags=...)``)."""
+    out = {a.flag: getattr(spec, a.flag) for a in VARIANT_AXES if getattr(spec, a.flag) != a.values[0]}
+    out.update({n: True for n in JOB_SETTING_FLAGS if getattr(spec, n)})
+    return out
+
+
+def spec_for_trace(tr: "Trace", gd=None) -> MacroSpec:
+    """:func:`spec_for_fingerprint` for a loaded trace: its fingerprint and, when its header records them, its ``spec_flags``."""
+    return spec_for_fingerprint(tr.spec_fingerprint, gd, (tr.meta or {}).get("spec_flags"))
+
+
+def spec_for_fingerprint(fingerprint: str, gd=None, flags: dict | None = None) -> MacroSpec:
     """The spec a trace was recorded with.  Raises :class:`UnknownFingerprint` for a fingerprint no variant has (another
-    game version, a variant of a later wave): decoding a trace under the wrong vocabulary reads the wrong item names."""
+    game version, a variant of a later wave): decoding a trace under the wrong vocabulary reads the wrong item names.
+    The product of ``VARIANT_AXES`` is tried first.  A trace of a job setting is not in it: with its header's ``flags`` the spec is rebuilt
+    directly, and REFUSED (UnknownFingerprint) unless it has this very fingerprint."""
     variants = spec_variants(gd)
+    if fingerprint not in variants and flags:
+        allowed = {a.flag for a in VARIANT_AXES} | set(JOB_SETTING_FLAGS)
+        if set(flags) - allowed:
+            raise UnknownFingerprint(f"trace fingerprint {fingerprint!r}: its header records the flags {sorted(set(flags) - allowed)}, which this code does not know")
+        sp = MacroSpec(next(iter(variants.values())).gd, **flags)
+        if sp.fingerprint != fingerprint:
+            raise UnknownFingerprint(f"trace fingerprint {fingerprint!r}: the flags of its header {flags} give the spec {sp.fingerprint!r} in this code "
+                                     f"(another game version or layout): refused")
+        return sp
     if fingerprint not in variants:
         sp0 = next(iter(variants.values()))
         known = ", ".join(f"{fp} ({describe_variant(sp)})" for fp, sp in variants.items())
@@ -81,7 +117,7 @@ def spec_for_fingerprint(fingerprint: str, gd=None) -> MacroSpec:
 
 def describe_variant(spec: MacroSpec) -> str:
     """"default", "defence", "logistics-inserters+defence", ... (the abstraction header names it; the words are the rows of ``VARIANT_AXES``)."""
-    parts = [a.label(getattr(spec, a.flag)) for a in VARIANT_AXES]
+    parts = [a.label(getattr(spec, a.flag)) for a in VARIANT_AXES] + [n.replace("_", "-") for n in JOB_SETTING_FLAGS if getattr(spec, n)]
     return "+".join(p for p in parts if p) or "default"
 
 
@@ -168,7 +204,7 @@ class Trace:
         with open(path) as f:
             head = json.loads(f.readline())
             steps = [json.loads(line) for line in f if line.strip()]
-        return cls(head["spec_fingerprint"], head["backend"], head.get("meta", {}), head.get("start", {}), steps, head.get("episode"))
+        return cls(head.get("spec_fingerprint") or "", head["backend"], head.get("meta", {}), head.get("start", {}), steps, head.get("episode"))
 
     # ------------------------------------------------------------------ summaries
     @property
@@ -251,14 +287,38 @@ def record_episode(
     spec = env.spec
     obs, mask = env.reset()
     tr = Trace(spec.fingerprint, backend_name, dict(meta or {}), snapshot(spec, env.raw, env_index))
+    if any(getattr(spec, n) for n in JOB_SETTING_FLAGS):  # the spec is not in the table of variants: its flags go in the header
+        tr.meta["spec_flags"] = spec_flags(spec)
+    # MacroVecEnv resets a finished env inside ``step`` and calls ``on_episode_end`` first, while ``env.raw`` is still the final state:
+    # take the terminal snapshot there (and pass the call on to a hook the caller installed, e.g. play.py's picture of the factory)
+    final_box: dict = {}
+    prev_hook = getattr(env, "on_episode_end", None)
+
+    def _capture_final(ids, episodes) -> None:
+        if env_index in [int(x) for x in ids.tolist()]:
+            final_box["snap"] = snapshot(spec, env.raw, env_index)
+        if prev_hook is not None:
+            prev_hook(ids, episodes)
+
+    env.on_episode_end = _capture_final
+    try:
+        _record_loop(env, policy, spec, tr, obs, mask, final_box, max_steps, env_index, on_step)
+    finally:
+        env.on_episode_end = prev_hook
+    return tr
+
+
+def _record_loop(env, policy, spec, tr, obs, mask, final_box, max_steps, env_index, on_step) -> None:
     for i in range(max_steps):
         actions = policy(env.raw, mask, obs).to(env.device).long()
         a = int(actions[env_index])
         valid = bool(mask[env_index, a])
         prev_raw = env.raw
         obs, mask, reward, done, info = env.step(actions)
-        # after a terminal step env.raw already belongs to the next episode: rebuild the final
-        # snapshot from the episode summary instead
+        # after a terminal step env.raw already belongs to the next episode: the final snapshot is the one taken by the
+        # ``on_episode_end`` hook before the reset (``"final": True`` on the step); only an env without that hook falls back to the
+        # snapshot of the step before, patched with the episode summary, which is STALE in every counter that grew in the last step
+        # (``terminal_is_stale``: the audit does not compare counters against it)
         ended = bool(done[env_index])
         after = snapshot(spec, env.raw, env_index) if not ended else None
         step = {
@@ -268,7 +328,11 @@ def record_episode(
         if ended:
             ep = next(e for e in info["episodes"] if e["env"] == env_index)
             tr.episode = ep
-            last = dict(tr.steps[-1]["after"]) if tr.steps else snapshot(spec, prev_raw, env_index)
+            if "snap" in final_box:
+                last = final_box["snap"]
+                step["final"] = True
+            else:
+                last = dict(tr.steps[-1]["after"]) if tr.steps else snapshot(spec, prev_raw, env_index)
             last = {**last, "t": round(ep["game_hours"] * 3600.0, 2), "launched": ep["launched"], "rocket_parts": ep["rocket_parts"]}
             step["after"] = last
             tr.steps.append(step)
@@ -279,7 +343,15 @@ def record_episode(
         tr.steps.append(step)
         if on_step:
             on_step(i, step)
-    return tr
+
+
+def terminal_is_stale(tr: "Trace") -> bool:
+    """True when the last snapshot of a FINISHED episode is not a real final snapshot: the episode summary is set but the last step
+    lacks ``"final": True``.  Traces recorded before the fix, and envs without the ``on_episode_end`` hook, carry the snapshot of the step
+    before it with only ``t``, ``launched`` and ``rocket_parts`` patched, so every counter that grew in the last decision is too low in it
+    (found 2026-12-02: crude oil 981.5 at t=5387 and at t=5447 while the pumpjack made 764 more).  A trace cut by the step cap has no
+    episode summary and a real last snapshot."""
+    return tr.episode is not None and len(tr.steps) > 1 and not tr.steps[-1].get("final", False)
 
 
 def compare(a: Trace, b: Trace, items: list[str] | None = None) -> dict:
@@ -312,6 +384,11 @@ def compare(a: Trace, b: Trace, items: list[str] | None = None) -> dict:
 # Version 2 of both; nothing emitted version 1, so there is no reader for it.
 COUNTERS_FORMAT = "logi-counters/3"
 JOBS_FORMAT = "logi-job/2"
+# ``logi-job/3`` (proposed in docs/SCRIPTED_EXECUTOR.md section 8, slice P; to be agreed with E3): /2 plus the required ``job_type`` of the job, so that the
+# replacement test can tell a build from the courier's housekeeping.  Nothing emits it yet; the reader accepts both.
+JOBS_FORMAT_3 = "logi-job/3"
+JOB_TYPES = ("build", "connect", "remove", "haul", "refuel", "rebuild")
+HOUSEKEEPING_TYPES = ("haul", "refuel", "rebuild")  # the courier's service jobs (restocking depots is `haul`): their ticks are its housekeeping time
 # What the daemon (macro_logistics.lua) moves, by class: a count of items it inserted into / removed from entities.  A class
 # in a game's ``virtual_scope`` may be nonzero; a class outside it must read zero, or the audit fails.
 FLOW_SCOPES = (
@@ -347,6 +424,16 @@ ABSTRACTIONS = (
     "character_only_courier",    # the character is the only courier and builder
 )
 VIRTUAL_SCOPE_ALL = FLOW_SCOPES + ABSTRACTIONS  # stage 0 (the default MDP), and every game of wave 1 (docs/MACRO_SPEC.md section 10)
+# The 27 classes in the three groups the header prints (docs/SCRIPTED_EXECUTOR.md section 7.1, [designed]): what a scripted executor puts to the list is
+# that a script that CHOOSES is not a daemon that MOVES.  A partition: tests/test_trace.py fails while a class is in none or in two.
+DECIDER_CLASSES = ("planner_site_choice", "port_selection", "oracle_skill_stub", "battery_planner", "pole_lattice_wiring")  # a script chooses, the game runs it
+ACCEPTED_RULE_CLASSES = ("character_only_courier",)  # accepted by the owner: "the character is the courier ... as a human plays the early game"
+PHYSICS_CLASSES = tuple(c for c in VIRTUAL_SCOPE_ALL if c not in DECIDER_CLASSES + ACCEPTED_RULE_CLASSES)  # the game would do it differently (21)
+# The executor's steps (docs/SCRIPTED_EXECUTOR.md section 7.2).  A game's step is the explicit field ``executor_step`` of its settings
+# (``X.logi.json``) or of the trace's ``meta``; absent, the audit keeps its old rule keyed on the spec alone (``min_virtual_scope``).
+EXECUTOR_STEPS = ("R0", "R1", "R2", "R3", "R4", "R5", "R6")
+# The pieces of the executor (docs/SCRIPTED_EXECUTOR.md section 7.1, docs/LEARNED_LOGISTICS.md 3.7.1 rule 6): each is ``scripted`` or ``learned:<hash>``.
+EXECUTOR_PIECES = ("cells", "short_belts", "long_connect", "poles", "fuel_feed", "site_choice", "trips", "clearing", "turret_placement")
 ENTITY_CLASSES = ("machines", "poles", "belts", "inserters", "turrets", "other")
 # Script moves that belong to no flow scope (``other_moves`` of the counters line), and the abstraction each one is an instance of: a
 # positive count of a key whose abstraction the game does not declare is a finding.  ``cheat`` (the test-only macro_cheat op) belongs
@@ -362,7 +449,7 @@ JOB_REQUIRED = ("job", "kind", "t_start", "t_end", "ticks", "placements", "remov
                 "window", "level", "fail_reason", "flow", "ideal")
 
 
-def min_virtual_scope(spec: MacroSpec) -> tuple[str, ...]:
+def _min_by_spec(spec: MacroSpec) -> tuple[str, ...]:
     """The classes a game of this variant MUST declare virtual: what the design leaves abstract in the variant's stage whatever
     the executor does.  A game that declares fewer claims more realism than the stage has, and the audit fails it.
 
@@ -410,10 +497,127 @@ def min_virtual_scope(spec: MacroSpec) -> tuple[str, ...]:
     return tuple(flows + absts)
 
 
-def audit_virtual_scope(spec: MacroSpec, declared: list[str]) -> list[str]:
-    """Classes this variant must declare virtual that the game's ``virtual_scope`` leaves out (empty list: fine)."""
-    missing = [c for c in min_virtual_scope(spec) if c not in declared]
-    return [f"virtual_scope of a {describe_variant(spec)} game lacks {missing}: it claims realism the variant does not have"] if missing else []
+def check_step(step: str | None) -> str | None:
+    if step is not None and step not in EXECUTOR_STEPS:
+        raise ValueError(f"executor step {step!r} is not one of {EXECUTOR_STEPS}")
+    return step
+
+
+def min_virtual_scope(spec: MacroSpec, step: str | None = None, *, caps_off: bool = False, no_repairs: bool = False,
+                      skill_checkpoint: str | None = None) -> tuple[str, ...]:
+    """The classes a game of this variant AND executor step must declare virtual (the audit fails a game that declares fewer; declaring
+    more is always fine).  With ``step=None`` the rule is the old one keyed on the spec alone (``_min_by_spec``: every existing trace audits
+    as before).  With a step it is the table of docs/SCRIPTED_EXECUTOR.md section 7.2 (**[designed]**), the classes the step still
+    leaves to the daemon or the script (the section's 'physics classes still declared' and 'deciders declared' columns):
+
+    * ``R0``: the stage 0 game (the default spec): the old rule; a logistics spec at R0 is an error.
+    * ``R1``: the old rule of the ``logistics`` variants (slice E's stage 1: one cell kind real).  ``ingredients``, ``products``,
+      ``drill_output``, ``flat_build_time``, ``free_drill_moves`` and ``inventory_bonus`` are declared there for every kind not built by a
+      job, which the audit cannot know: not required (as today).  ``oracle_skill_stub``: not required, as today.
+    * ``R2`` (a real builder): R1 without ``free_clearing``, ``hand_craft_from_stockpile``, ``character_indestructible``.
+    * ``R3`` (the first realistic game): ``fuel``, ``boiler_water``, ``steam``, ``hand_mining_bookkeeping``, ``stock_caps``, and
+      ``ingredients``, ``products``, ``drill_output``, ``flat_build_time`` (the fluid kinds stay flat jobs), the deciders
+      ``planner_site_choice``, ``port_selection``, ``pole_lattice_wiring`` and ``character_only_courier``; with ``defence`` also
+      ``ammunition``, ``repairs``, ``pole_healing``, ``battery_planner``.  ``depot_hauling``, ``lab_packs``, ``silo_parts`` and
+      ``stockpile_hub`` are not required any more (the courier walks to chests, cells are real inserter cells).
+    * ``R4``: ``hand_mining_bookkeeping``, ``stock_caps`` unless the SPEC has a caps-off setting that is on (slice N adds it; read from
+      ``spec.caps_off`` when it exists), ``planner_site_choice``, ``port_selection``, ``character_only_courier``; with ``defence``
+      ``repairs``, ``battery_planner``.
+    * ``R5``: as R4 without ``hand_mining_bookkeeping``; with ``defence`` ``repairs`` unless ``no_repairs`` (the executor does not repair
+      and the game is labelled "no repairs": an OPERATOR LABEL until the executor writes it into the counters, so it is printed in the header).
+    * ``R6`` (robots): ``stock_caps`` (a ``MacroCodec`` rule that robots do not remove) unless the spec's caps-off setting is on,
+      ``planner_site_choice``, ``port_selection``; with ``defence`` ``battery_planner``.  The courier rule no longer holds.
+
+    ``caps_off=True`` raises ValueError unless the spec itself has the setting on: an operator flag must not be able to relax the audit.
+    ``skill_checkpoint="none"`` (the run's settings) adds ``oracle_skill_stub`` at R1 to R6: no learned checkpoint plays, so the stub does (**[designed]**);
+    None (not recorded) adds nothing, as before.
+    ``defence`` stands for 'with enemies' as everywhere in the variant table.  A step that does not fit the spec (``R1`` or later with the
+    default spec; ``R0`` with a logistics spec) is a ValueError: the audit refuses the trace (exit 2) instead of guessing."""
+    check_step(step)
+    spec_caps = bool(getattr(spec, "caps_off", False))
+    if caps_off and not spec_caps:
+        raise ValueError("caps_off: the spec has no caps-off setting that is on (spec.py gets it with slice N); an operator flag cannot relax the audit")
+    caps_off = spec_caps
+    if step is None:
+        return _min_by_spec(spec)
+    if step == "R0":
+        if spec.logistics is not None:
+            raise ValueError(f"executor step R0 is the default MDP, but the spec is {describe_variant(spec)}")
+        return _min_by_spec(spec)
+    if spec.logistics is None:
+        raise ValueError(f"executor step {step} needs a logistics variant, but the spec is {describe_variant(spec)}")
+    stub = ("oracle_skill_stub",) if skill_checkpoint == "none" else ()
+    if step == "R1":
+        return _min_by_spec(spec) + stub
+    d = spec.defence
+    if step == "R2":
+        need = {"depot_hauling", "fuel", "boiler_water", "steam", "lab_packs", "silo_parts", "hand_mining_bookkeeping", "stock_caps", "pole_lattice_wiring",
+                "planner_site_choice", "port_selection", "stockpile_hub", "character_only_courier"}
+        if d:
+            need |= {"ammunition", "repairs", "battery_planner", "pole_healing"}
+    elif step == "R3":
+        need = {"fuel", "boiler_water", "steam", "ingredients", "products", "drill_output", "flat_build_time", "hand_mining_bookkeeping", "stock_caps",
+                "pole_lattice_wiring", "planner_site_choice", "port_selection", "character_only_courier"}
+        if d:
+            need |= {"ammunition", "repairs", "battery_planner", "pole_healing"}
+    elif step == "R4":
+        need = {"hand_mining_bookkeeping", "planner_site_choice", "port_selection", "character_only_courier"} | (set() if caps_off else {"stock_caps"})
+        if d:
+            need |= {"repairs", "battery_planner"}
+    elif step == "R5":
+        need = {"planner_site_choice", "port_selection", "character_only_courier"} | (set() if caps_off else {"stock_caps"})
+        if d:
+            need |= {"battery_planner"} | (set() if no_repairs else {"repairs"})
+    else:  # R6
+        need = {"planner_site_choice", "port_selection"} | (set() if caps_off else {"stock_caps"}) | ({"battery_planner"} if d else set())
+    return tuple(c for c in VIRTUAL_SCOPE_ALL if c in need or c in stub)
+
+
+def audit_virtual_scope(spec: MacroSpec, declared: list[str], step: str | None = None, **kw) -> list[str]:
+    """Classes this variant (at this executor step) must declare virtual that the game's ``virtual_scope`` leaves out (empty list: fine)."""
+    missing = [c for c in min_virtual_scope(spec, step, **kw) if c not in declared]
+    where = describe_variant(spec) + (f" game at executor step {step}" if step else " game")
+    return [f"virtual_scope of a {where} lacks {missing}: it claims realism the variant{' and step' if step else ''} does not have"] if missing else []
+
+
+def scope_groups(scope) -> dict[str, list[str]]:
+    """``scope`` (a declared ``virtual_scope``) split into the three groups of the header: ``physics``, ``deciders``, ``accepted_rule``."""
+    s = set(scope)
+    return {"physics": [c for c in PHYSICS_CLASSES if c in s], "deciders": [c for c in DECIDER_CLASSES if c in s],
+            "accepted_rule": [c for c in ACCEPTED_RULE_CLASSES if c in s]}
+
+
+def check_pieces(pieces) -> dict[str, str]:
+    """The executor's piece table as a dict piece -> ``scripted`` or ``learned:<hash>``; unknown pieces and values are an error, a piece left
+    out is simply not in the dict (the header says 'not recorded' for it)."""
+    if not isinstance(pieces, dict):
+        raise ValueError("pieces must map piece names to 'scripted' or 'learned:<hash>'")
+    bad = [k for k in pieces if k not in EXECUTOR_PIECES]
+    if bad:
+        raise ValueError(f"unknown pieces {bad}; the executor's pieces are {EXECUTOR_PIECES}")
+    for k, v in pieces.items():
+        if not (v == "scripted" or (isinstance(v, str) and v.startswith("learned:") and len(v) > len("learned:"))):
+            raise ValueError(f"piece {k!r} is {v!r}, expected 'scripted' or 'learned:<hash>'")
+    return dict(pieces)
+
+
+def executor_info(src: dict) -> dict:
+    """The executor fields of a settings dict (``X.logi.json`` over the trace's ``meta``): ``executor_step`` (None: not recorded, the old rule keyed on
+    the spec), ``pieces`` (None: not recorded), ``no_repairs`` (an operator label), ``skill_checkpoint`` (None: not recorded), and ``caps_off``, which a
+    settings file cannot honour: it is passed on and ``min_virtual_scope`` refuses it (the caps-off setting belongs to the spec).  A malformed value is a
+    ValueError."""
+    return {"executor_step": check_step(src.get("executor_step")), "pieces": check_pieces(src["pieces"]) if src.get("pieces") is not None else None,
+            "caps_off": bool(src.get("caps_off", False)), "no_repairs": bool(src.get("no_repairs", False)), "skill_checkpoint": src.get("skill_checkpoint")}
+
+
+def run_settings(path: str | Path, tr: "Trace | None" = None) -> dict:
+    """How a game was run, from its settings file ``X.logi.json`` (which wins) over the trace's ``meta``: ``executor_step`` (None when not
+    recorded: the old rule), ``pieces`` (None when not recorded), ``caps_off``, ``no_repairs``, ``skill_checkpoint``.  Raises ValueError for a malformed value."""
+    src: dict = dict((tr.meta if tr is not None else {}) or {})
+    lp = sidecar_path(path, ".logi.json")
+    if lp.exists():
+        src.update(json.loads(lp.read_text(encoding="utf-8")))
+    return executor_info(src)
 
 
 def sidecar_path(trace_path: str | Path, suffix: str) -> Path:
@@ -578,9 +782,11 @@ def load_jobs(path: str | Path, items=None, kinds=None) -> list[dict]:
     recs = _jsonl(path)
     for n, rec in enumerate(recs, 1):
         where = f"{path.name} line {n}"
-        if rec.get("format") != JOBS_FORMAT:
-            raise ValueError(f"{where}: format {rec.get('format')!r}, expected {JOBS_FORMAT!r}")
-        missing = [k for k in JOB_REQUIRED if k not in rec]
+        if rec.get("format") not in (JOBS_FORMAT, JOBS_FORMAT_3):
+            raise ValueError(f"{where}: format {rec.get('format')!r}, expected {JOBS_FORMAT!r} or {JOBS_FORMAT_3!r}")
+        missing = [k for k in JOB_REQUIRED if k not in rec] + (["job_type"] if rec["format"] == JOBS_FORMAT_3 and "job_type" not in rec else [])
+        if "job_type" in rec and rec["job_type"] not in JOB_TYPES:
+            raise ValueError(f"{where}: job_type {rec['job_type']!r}, expected one of {JOB_TYPES}")
         if missing:
             raise ValueError(f"{where}: missing {missing}")
         if rec["status"] not in JOB_STATUSES:
@@ -687,15 +893,16 @@ def audit_cannot_occur(spec: MacroSpec, counters: list[dict]) -> list[str]:
     return problems
 
 
-def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[str]:
+def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str | None = None, **kw) -> list[str]:
     """Every audit of a counters file, in one place (``scripts/audit_trace.py`` and LOGI-EVAL's audit status use it): moves in a scope
     declared real, the other keys against the declared abstractions, the minimum ``virtual_scope`` of the variant, and the coverage
-    of the game with the agreement against the trace's statistics."""
+    of the game with the agreement against the trace's statistics.  ``step`` is the executor step the game ran at (``min_virtual_scope``;
+    None: the old rule keyed on the spec); ``caps_off`` and ``no_repairs`` go to it."""
     bad = cannot_occur(spec)
     # a class the variant cannot have is audited by its own rule, declared or not: take it out of the scope rule (no double report)
     declared_plus = [{**r, "virtual_scope": list(r["virtual_scope"]) + sorted(bad)} for r in counters]
     return (audit_scopes(declared_plus) + audit_cannot_occur(spec, counters) + audit_abstractions(counters)
-            + audit_virtual_scope(spec, counters[-1]["virtual_scope"]) + audit_coverage(spec, tr, counters))
+            + audit_virtual_scope(spec, counters[-1]["virtual_scope"], step, **kw) + audit_coverage(spec, tr, counters))
 
 
 # ------------------------------------------------------------------------------------------------ coverage of the game
@@ -719,9 +926,14 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[s
       the game made iron plates fails; ``path.consumed`` at most start inventory + the larger production +10 % (+100); and, for science packs,
       ``path.consumed`` at least 90 % (-100) of what the technologies finished by then needed (labs consume them), which fails
       ``consumed = 0`` everywhere."""
-    snaps = sorted((s for s in [tr.start] + [x["after"] for x in tr.steps] if "produced" in s), key=lambda s: s["t"])
-    end_t = float(snaps[-1]["t"])
+    stale = terminal_is_stale(tr)
+    # the game ended at the last step's time even when its snapshot is stale; a stale snapshot is left out of every comparison below
+    # (its counters are those of the step before: it would make an item that grew in the last step look overproduced by the counters)
+    good = [tr.start] + [x["after"] for x in (tr.steps[:-1] if stale else tr.steps)]
+    snaps = sorted((s for s in good if "produced" in s), key=lambda s: s["t"])
+    end_t = float(max(snaps[-1]["t"], tr.steps[-1]["after"]["t"] if stale else 0.0))
     ts = [float(s["t"]) for s in snaps]
+    last_known_t = ts[-1]  # after it (a report inside a stale terminal step) the game's statistics are not known: no upper bound is checked
     problems: list[str] = []
     prev = 0.0
     for rec in counters:
@@ -737,7 +949,7 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[s
     from .flow import hand_flows
     from .spec import START_ITEMS
     made_by_machines = {spec.items[i] for i in range(spec.n_items) if (spec.kind_out[:, i] > 0).any()}  # wood, clearing yields: no machine makes them
-    order = sorted(range(len(tr.steps)), key=lambda k: tr.steps[k]["after"]["t"])
+    order = sorted(range(len(tr.steps) - (1 if stale else 0)), key=lambda k: tr.steps[k]["after"]["t"])
     hm_total: dict[str, float] = {}  # what the character made or mined in the decisions up to the report (cumulative, reports are in time order)
     hc_total: dict[str, float] = {}  # what its hand crafts consumed
     next_step = 0
@@ -755,6 +967,7 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[s
             for it, v in hc.items():
                 hc_total[it] = hc_total.get(it, 0.0) + v
             next_step += 1
+        blind = stale and t > last_known_t + 1e-6  # the report lies in the last decision, whose final statistics were not recorded
         done = set(lo_s.get("techs", []))
         need = {p: sum(float(spec.tech_packs[k, spec.item_index[p]] * spec.tech_cost[k]) for k in range(spec.n_techs) if spec.techs[k] in done)
                 for p in spec.science_packs}
@@ -764,16 +977,16 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[s
             plo, phi = min(plo, phi), max(plo, phi)
             d = rec["path"].get(it, {})
             pp, pc = float(d.get("produced", 0.0)), float(d.get("consumed", 0.0))
-            if pp > phi * (1 + PRODUCED_UPPER) + COUNT_ABS:
+            if not blind and pp > phi * (1 + PRODUCED_UPPER) + COUNT_ABS:  # blind: an upper bound against an unknown final statistic is skipped
                 bad.append(f"{it}: path.produced {pp:g} exceeds the game's production statistics {phi:g}")
             elif it in made_by_machines and pp < (plo - hm_total.get(it, 0.0)) * PRODUCED_LOWER - COUNT_ABS:
                 bad.append(f"{it}: path.produced {pp:g} is below half of what the game's production statistics {plo:g} leave to the machines "
                            f"(minus {hm_total.get(it, 0.0):g} hand-crafted or mined)")
-            if pc > START_ITEMS.get(it, 0) + phi * (1 + PRODUCED_UPPER) + COUNT_ABS:
+            if not blind and pc > START_ITEMS.get(it, 0) + phi * (1 + PRODUCED_UPPER) + COUNT_ABS:
                 bad.append(f"{it}: path.consumed {pc:g} exceeds start + produced")
             # not circular with ``moved`` = ``path.daemon_*``: what the daemon took OUT of entities was made by them (the game's statistic) or
             # put in before; fluids are left out (their statistics are flows, not stocks)
-            if not spec.is_fluid[spec.item_index[it]] and float(d.get("daemon_removed", 0.0)) > phi * (1 + PRODUCED_UPPER) + float(d.get("daemon_inserted", 0.0)) + COUNT_ABS:
+            if not blind and not spec.is_fluid[spec.item_index[it]] and float(d.get("daemon_removed", 0.0)) > phi * (1 + PRODUCED_UPPER) + float(d.get("daemon_inserted", 0.0)) + COUNT_ABS:
                 bad.append(f"{it}: the daemon removed {float(d['daemon_removed']):g} from entities but the game produced {phi:g} and the daemon put in {float(d.get('daemon_inserted', 0.0)):g}")
             if it in need and pc < 0.9 * need[it] - COUNT_ABS:
                 bad.append(f"{it}: path.consumed {pc:g} is below the {need[it]:g} the finished research needed")

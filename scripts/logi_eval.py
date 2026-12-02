@@ -46,8 +46,9 @@ sys.path.insert(0, str(ROOT))
 from factorio_rl.flow import free_supply, hand_flows, ideal_rates, lab_bonus_of, rocket_part_rate, research_rate  # noqa: E402
 from factorio_rl.spec import LOGISTICS_SELECTABLE, MINE_TARGETS, MacroSpec  # noqa: E402
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
-from factorio_rl.trace import (VIRTUAL_SCOPE_ALL, Trace, UnknownFingerprint, audit_counters, counters_state,  # noqa: E402
-                               describe_variant, load_counters, load_jobs, sidecar_path, spec_for_fingerprint)
+from factorio_rl.trace import (ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
+                               UnknownFingerprint, audit_counters, check_pieces, check_step, counters_state, describe_variant, executor_info,
+                               load_counters, load_jobs, scope_groups, sidecar_path, spec_for_fingerprint)
 
 STANDARD_SEEDS = tuple(range(100, 900, 100))  # the eight maps of DESIGN.md section 7.2
 CAP_HOURS = 20.0  # owner decision of 2026-12-01
@@ -350,18 +351,50 @@ def skill_reliability(jobs: list[dict]) -> dict:
             "by_status": {s: sum(1 for j in jobs if j["status"] == s) for s in sorted({j["status"] for j in jobs})}}
 
 
-def audit_status(spec: MacroSpec, tr: Trace, counters: list[dict] | None, counters_file: str = "missing") -> dict:
+def audit_status(spec: MacroSpec, tr: Trace, counters: list[dict] | None, counters_file: str = "missing", step: str | None = None, **kw) -> dict:
     """The audit of the counters the way ``scripts/audit_trace.py`` does it: ``audited`` (counters present, no problem),
     ``failed`` (problems listed), ``unaudited`` (a logistics variant without counters, or any variant with an EMPTY counters file
     (``counters_file``: "missing", "empty" or "present"): nothing was checked, so no claim of realism can be quoted as audited;
     the same verdict as ``audit_trace.py``) or ``not applicable`` (the default variant, which has no counters to check).  ``refused``
-    (unreadable records) is a ValueError at load time and puts the trace in the REFUSED list instead."""
+    (unreadable records) is a ValueError at load time and puts the trace in the REFUSED list instead.  ``step`` (the executor step the game ran at,
+    None: the old minimum keyed on the spec) and ``no_repairs`` and ``skill_checkpoint`` go to ``audit_counters`` (``caps_off`` too, which it refuses)."""
     if counters:
-        problems = audit_counters(spec, tr, counters)
+        problems = audit_counters(spec, tr, counters, step, **kw)
         return {"status": "failed" if problems else "audited", "problems": problems}
     if spec.logistics or counters_file == "empty":
         return {"status": "unaudited", "problems": [f"the counters file is {'empty' if counters_file == 'empty' else 'missing'}"]}
     return {"status": "not applicable", "problems": []}
+
+
+STEP_NOT_RECORDED = "step not recorded, audited under the R1 rule (it becomes a failure once the executor writes the step into the counters line)"
+
+
+def executor_label(ex: dict, caps_off: bool = False) -> str | None:
+    """How the header names the executor: a game run by scripts is the SCRIPTED EXECUTOR (never 'unassisted'); None when the run recorded neither a step
+    nor a piece table (an old trace: its header stays as it was)."""
+    if ex["executor_step"] is None and ex["pieces"] is None and not caps_off and not ex["no_repairs"]:
+        return None
+    step = f"step {ex['executor_step']}" if ex["executor_step"] else "step not recorded"
+    flags = (", caps off" if caps_off else "") + (", no repairs (operator label)" if ex["no_repairs"] else "")
+    if ex["pieces"] is None:
+        return f"scripted executor, {step}{flags}, PIECE TABLE NOT RECORDED (a result that does not print it is not a result)"
+    learned = sorted(k for k, v in ex["pieces"].items() if v != "scripted")
+    return f"scripted executor, {step}{flags}" + (f" with learned pieces {learned}" if learned else ", every recorded piece scripted")
+
+
+def piece_line(pieces: dict | None) -> str:
+    """The piece table of the header: every piece of ``EXECUTOR_PIECES``, ``scripted`` or ``learned:<hash>``, or 'not recorded'."""
+    if pieces is None:
+        return "piece table: not recorded"
+    return "piece table: " + ", ".join(f"{p} {pieces.get(p, 'not recorded')}" for p in EXECUTOR_PIECES)
+
+
+def groups_text(h: dict) -> list[str]:
+    """The declared ``virtual_scope`` in the three groups of docs/SCRIPTED_EXECUTOR.md section 7.1 (physics, deciders, the accepted rule)."""
+    g = h["scope_groups"]
+    return [f"  virtual_scope in groups: physics classes (the game would do it differently) {len(g['physics'])} of {len(PHYSICS_CLASSES)}: {', '.join(g['physics']) or 'none'}",
+            f"    scripted deciders (a script chooses, the game runs it) {len(g['deciders'])} of {len(DECIDER_CLASSES)}: {', '.join(g['deciders']) or 'none'}",
+            f"    the accepted rule (the character is the courier) {len(g['accepted_rule'])} of {len(ACCEPTED_RULE_CLASSES)}: {', '.join(g['accepted_rule']) or 'none'}"]
 
 
 def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict | None = None, counters: list[dict] | None = None,
@@ -389,13 +422,17 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         enemies, enemies_src = ("on" if tr.meta["enemies"] else "off"), "trace meta"
     else:
         enemies, enemies_src = "unknown", "not recorded: neither X.logi.json nor the trace says"
+    ex = executor_info({**tr.meta, **settings})
+    caps_off = bool(getattr(spec, "caps_off", False))  # the setting is the SPEC's (slice N); no operator flag can say it
+    step_note = (STEP_NOT_RECORDED if counters and spec.logistics and ex["executor_step"] is None else None)
     if counters:
         scope, scope_src = list(counters[-1]["virtual_scope"]), "executor counters"
     else:
         scope, scope_src = list(VIRTUAL_SCOPE_ALL), "assumed: every class (no executor counters; docs/MACRO_SPEC.md section 10)"
     header = {
         "variant": describe_variant(spec), "fingerprint": spec.fingerprint, "logistics": spec.logistics, "defence": spec.defence,
-        "research_switch": spec.research_switch, "backend": tr.backend, "policy": tr.meta.get("policy"), "seed": tr.meta.get("seed"),
+        "research_switch": spec.research_switch,
+        "force_research": spec.force_research, "force_launch": spec.force_launch, "craft_cap": spec.craft_cap, "backend": tr.backend, "policy": tr.meta.get("policy"), "seed": tr.meta.get("seed"),
         "enemies": enemies, "enemies_source": enemies_src, "virtual_scope": scope, "virtual_scope_source": scope_src,
         "skill_checkpoint": settings.get("skill_checkpoint", "none"),
         "caps": {"hours": settings.get("max_hours") or tr.meta.get("max_hours"), "decisions": settings.get("max_steps")},
@@ -403,7 +440,12 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         "logistics_features": ("its measured features are in the trace (a logistics block in %d snapshots)" % sum(1 for a in full if a.get("logistics"))
                                if any(a.get("logistics") for a in full) else
                                "the trace has no logistics block: its features were not measured (the executor fills them when RealConfig.measure_logistics is on)"),
-        "point_result": "one game; not a rate", "audit": audit_status(spec, tr, counters, counters_file),
+        "point_result": "one game; not a rate",
+        "audit": audit_status(spec, tr, counters, counters_file, ex["executor_step"], caps_off=ex["caps_off"], no_repairs=ex["no_repairs"],
+                              skill_checkpoint=ex["skill_checkpoint"]),
+        "executor_step": ex["executor_step"], "pieces": ex["pieces"], "executor_label": executor_label(ex, caps_off), "scope_groups": scope_groups(scope),
+        "show_groups": bool(counters) or executor_label(ex, caps_off) is not None, "caps_off": caps_off, "no_repairs": ex["no_repairs"],
+        "step_note": step_note,
     }
 
     # ---- outcome at the marks
@@ -480,6 +522,8 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
     # distinguishable from "not recorded"; until then the figure is not measured, never zero.
     builds = [s for s in steps if s["action"].startswith("build(")]
     warnings: list[str] = []
+    if step_note:
+        warnings.append("note: " + step_note)
     n_key = sum(1 for s in builds if "refused" in s)
     if 0 < n_key < len(builds):
         # the key is written on every BUILD step or on none: a trace with it on some steps would count the rest as accepted
@@ -605,12 +649,16 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
     for r in results:
         h = r["header"]
         groups.setdefault((h["variant"], h["fingerprint"], str(h["enemies"]), h["backend"], tuple(h["virtual_scope"]),
-                           h["caps"]["hours"], h["caps"]["decisions"], h["audit"]["status"]), []).append(r)
+                           h["caps"]["hours"], h["caps"]["decisions"], h["audit"]["status"], h["executor_step"],
+                           json.dumps(h["pieces"], sort_keys=True), h["executor_label"], h["step_note"]), []).append(r)
     for key, rows in groups.items():
         h0 = rows[0]["header"]
         lines.append(f"== variant {h0['variant']} (spec {h0['fingerprint']}), enemies {h0['enemies']}, backend {h0['backend']}, caps {_caps_text(h0)}, "
                      f"virtual_scope {len(h0['virtual_scope'])}/{len(VIRTUAL_SCOPE_ALL)} classes ({h0['virtual_scope_source']}), "
-                     f"policy {h0['policy']}, skill checkpoint {h0['skill_checkpoint']}, AUDIT {h0['audit']['status'].upper()}"
+                     f"policy {h0['policy']}, skill checkpoint {h0['skill_checkpoint']}, "
+                     + (f"EXECUTOR {h0['executor_label']}; {piece_line(h0['pieces'])}, " if h0["executor_label"] else "")
+                     + (f"{h0['step_note']}, " if h0["step_note"] else "")
+                     + f"AUDIT {h0['audit']['status'].upper()}"
                      + (f" ({'; '.join(h0['audit']['problems'])})" if h0["audit"]["problems"] else ""))
         lines.append(f"{'seed':>5} {'launch':>6} {'h end':>6} {'ended by':<26} {'@14h tech/mach/parts':>21} {'end tech/mach':>14} {'surv h':>7} "
                      f"{'lost':>5} {'sci/h pk':>8} {'evol':>5} {'f_eta 10min':>12} {'f_eta 1h':>12} {'virt share':>12} {'builds refused':>14} {'return':>8}")
@@ -647,7 +695,13 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
         lines.append(f"\n[{Path(r['trace']).name}] seed {h['seed']} {h['variant']} (spec {h['fingerprint']}) enemies={h['enemies']} ({h['enemies_source']}) "
                      f"backend={h['backend']} policy={h['policy']}  caps {_caps_text(h)}  decisions {h['decisions']}  game {h['game_hours']} h  ended by: {h['ended_by']}")
         lines.append(f"  abstraction: virtual_scope {len(h['virtual_scope'])}/{len(VIRTUAL_SCOPE_ALL)} classes [{h['virtual_scope_source']}]; audit {h['audit']['status']}; "
-                     "a launch here is NOT an unassisted win" + ("" if h["logistics"] is None else f"; variant logistics={h['logistics']}, {h['logistics_features']}"))
+                     + (f"a launch here is a result of the {h['executor_label']}, with the classes below still virtual"
+                        if h["executor_label"] else "a launch here is NOT an unassisted win")
+                     + ("" if h["logistics"] is None else f"; variant logistics={h['logistics']}, {h['logistics_features']}"))
+        if h["executor_label"]:
+            lines.append(f"  executor: {h['executor_label']}; {piece_line(h['pieces'])}")
+        if h["show_groups"]:
+            lines += groups_text(h)
         ms = r["milestones_h"]
         lines.append("  hours to: " + ", ".join(f"{k.replace('_', ' ')} {_f(v, none='not reached')}" for k, v in ms.items()))
         for k in ("14h", "20h", "end"):
@@ -871,7 +925,27 @@ def play_cmd(a: argparse.Namespace, seed: int, enemies: bool, name: str, instanc
         cmd += ["--enemies", "--defence"]  # biters from the start, with the defence MDP and the scripted defender
     if a.logistics:
         cmd += ["--logistics", a.logistics]
+    for flag in ("force_research", "force_launch", "craft_cap"):  # the mask-only MDPs of docs/MACRO_SPEC.md section 11 (a policy trained with them)
+        if getattr(a, flag, False):  # a caller that built its own Namespace need not know them
+            cmd.append("--" + flag.replace("_", "-"))
     return cmd
+
+
+def executor_settings(a: argparse.Namespace) -> dict:
+    """The ``executor_step``, ``pieces`` and ``no_repairs`` (an operator label: there is no ``--caps-off``, the setting belongs to the spec) the operator declared for the games of this run (only the ones given), validated.
+    play.py does not know them: they LABEL the run (the executor that plays is what the run's command started), and the audit's minimum follows the label."""
+    out: dict = {}
+    g = lambda name, default=None: getattr(a, name, default)  # a caller that built its own Namespace (tests, other scripts) need not know the options
+    if g("executor_step"):
+        out["executor_step"] = check_step(g("executor_step"))
+    if g("piece"):
+        try:
+            out["pieces"] = check_pieces(dict(p.split("=", 1) for p in g("piece")))
+        except ValueError as e:  # also a piece given without '=' ('dict update sequence element')
+            raise ValueError(f"--piece NAME=VALUE: {e}") from e
+    if g("no_repairs"):
+        out["no_repairs"] = True
+    return out
 
 
 def run_set(a: argparse.Namespace, missing: list[str] | None = None) -> list[Path]:
@@ -922,8 +996,10 @@ def run_set(a: argparse.Namespace, missing: list[str] | None = None) -> list[Pat
                 missing.append(f"{name}: {why}")
             continue
         settings = {"tag": a.tag, "commit": git_commit(), "command": cmd, "enemies": enemies, "defence": enemies, "logistics": a.logistics,
+                    **{f: bool(getattr(a, f, False)) for f in ("force_research", "force_launch", "craft_cap")},
                     "policy": a.policy, "seed": seed, "max_hours": a.max_hours, "max_steps": a.max_steps, "instance": a.instance,
                     "wall_s": round(wall, 1), "exit": code, "tree_kill": killed, "skill_checkpoint": "none", "lock": keeper.info if keeper else {}}
+        settings.update(executor_settings(a))  # the step and piece table of the run: what the header and the audit read back (default: nothing added)
         if a.skill_checkpoint:
             import hashlib
             settings["skill_checkpoint"] = hashlib.sha1(Path(a.skill_checkpoint).read_bytes()).hexdigest()[:12]
@@ -944,6 +1020,14 @@ def main() -> int:
     ap.add_argument("--max-hours", type=float, default=CAP_HOURS)
     ap.add_argument("--max-steps", type=int, default=DECISION_CAPS[0], help=f"decision cap: one of {DECISION_CAPS} (both are in use: DESIGN.md 7.2 and 9)")
     ap.add_argument("--logistics", choices=LOGISTICS_SELECTABLE, default=None, help="play the logistics variant of this stage (as play.py and eval_real.py)")
+    ap.add_argument("--force-research", action="store_true", help="play the MDP with force_research (a policy trained with the owner's recipe, docs/PPO.md section 12)")
+    ap.add_argument("--force-launch", action="store_true", help="play the MDP with force_launch (as play.py and eval_real.py)")
+    ap.add_argument("--craft-cap", action="store_true", help="play the MDP with craft_cap (as play.py and eval_real.py)")
+    ap.add_argument("--executor-step", choices=EXECUTOR_STEPS, default=None,
+                    help="label the games with the executor step they run at (docs/SCRIPTED_EXECUTOR.md section 7.2); the audit's minimum virtual_scope follows it")
+    ap.add_argument("--piece", action="append", default=[], metavar="NAME=VALUE",
+                    help=f"the executor's piece table, repeated: NAME is one of {EXECUTOR_PIECES}, VALUE 'scripted' or 'learned:<hash>'")
+    ap.add_argument("--no-repairs", action="store_true", help="the executor does not repair (R5 with enemies then need not declare repairs; the game is labelled 'no repairs')")
     ap.add_argument("--instance", type=int, default=10, help="Factorio instance id (macro runs use 10 - 29)")
     ap.add_argument("--tag", default="eval")
     ap.add_argument("--no-render", action="store_true")
@@ -955,6 +1039,10 @@ def main() -> int:
                          "find the same file; a lone checkout can ignore it or pass --lock-file ''")
     ap.add_argument("--out", default=None, help="json of the results (default runs/logi_eval_<tag>.json)")
     a = ap.parse_args()
+    try:
+        executor_settings(a)
+    except ValueError as e:
+        ap.error(str(e))
     missing: list[str] = []
     if a.dry:
         paths = [Path(p) for pat in a.traces for p in (sorted(glob.glob(pat)) or [pat])]

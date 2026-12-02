@@ -18,11 +18,12 @@ env = ArenaVecEnv(make_level("level-8a"), ArenaConfig(instance_ids=(30, 31, 32, 
 | `level-3u` | level 3 again, no shaping term | complete | 14 plates: `expected_plates(3600, via_inserter=True)` |
 | `level-4` | inserter geometry in a powered arena | complete | 3600 / 192 = 18.75 plates (smelting ticks from the data dump) |
 | `level-5` | powered cell: drill, furnace, inserter, chest, poles | complete | 3600 / max(192, 120) = 18.75 plates (smelting and mining ticks from the dump) |
-| `level-6` | fuel feed, inserters only; fuel is no longer free | **partial, not gate-ready**: plates smelted only (section 3.4) | 6000 / 192 = 31.25 plates |
+| `level-6` | fuel feed, inserters only; fuel is no longer free | default: **partial, not gate-ready**, plates smelted only; `measure='share'` (opt-in, slice T): **gate-ready**, the share of the window (section 3.4) | 6000 / 192 = 31.25 plates (default); 1.0 (share) |
 | `level-7` | mining onto a belt | complete | 3600 / 120 = 30 ore per minute (the drill's rate from the dump) |
 | `level-8a`, `level-8b` | belt run, band A (3 - 6 tiles) and band B (7 - 10) | complete | 47.4 items per minute (0.790 items/s, a burner inserter, MICRO.md 13.1; 51.42 before the rig ruling of section 6 item 18) |
 | `level-9` | belt run over a barrier of water with an underground hop, bends, walls | complete | 47.4 items per minute |
-| `level-10` ... `level-15`, `level-F1`, `level-F2` | | **stubs**: `make_level` raises `NotImplementedError` with the reason (section 5) | |
+| `level-12a` | insert into an assembler: chest, inserter, assembling machine making gears, inserter, chest (slice T) | complete, gate-ready (section 3.8) | 25.71 gears per 3600 ticks (dump and the measured inserter rate) |
+| `level-10` ... `level-15` except 12a, `level-F1`, `level-F2` | | **stubs**: `make_level` raises `NotImplementedError` with the reason (section 5) | |
 
 The ladder's gates ("90 % of episodes with the complete chain", "80 % of the oracle's flow") are **success rates over episodes**, computed
 with `level.success(value)` / `level.success_rate(values)` on episodes played with `k=None` (section 2, "Success and gates"): wave 1 gates are
@@ -86,7 +87,7 @@ depends on (at level 6 the furnace's coal inserter comes last, so a `k = 1` pref
   `RuntimeError` (1) while `k` is set, (2) when handed a `batch` with any arena `prefix_len > 0`, and (3) without a batch, when either of the
   last two generated batches was prefix-assisted (the one just played and the one the automatic reset has already queued).  `success(value,
   batch=None)` and `success_rate(values, batch=None)` call it.  **Prefer `success_rate(values, batch=batch)`**: it checks the episodes actually
-  scored, however old the batch.  The history check is the fallback and does not know which batch the values came from.  **Recipe for slice D after training with `k`:** `level.set_k(None)`, then call `env.reset()` (it replaces the batch the automatic reset queued under the old `k`), and score only episodes that finished after that reset; prefer `success_rate(values, batch=...)` with the batch (or `level.history` record) the values came from.  To score ONE arena with `batch=`, pass a record that holds that arena's `prefix_len` (for example `types.SimpleNamespace(prefix_len=batch.prefix_len[i:i+1])`), or call `success(value)` without a batch.  The history fallback cannot see values pooled from earlier batches.  With `batch=`, `len(values)` must equal the batch's number of arenas.  *Fallback counter:* without `batch=`, once an assisted batch has ever been generated, `success` and `success_rate` also refuse more values than the **clean count**: the arenas generated (the level sees `generate` calls, not episodes) in unassisted batches after the last assisted batch, minus the most recent batch (which may be the one the automatic reset queued, whose episodes cannot have finished).  The episode-level `assisted` flag in `info["episodes"]` (section 6 item 17, slice A's file) is the real fix; until then a caller who passes the wrong clean batch for assisted values cannot be caught.  The prefix is a scaffold: off by default, removed when the schedule reaches the
+  scored, however old the batch.  The history check is the fallback and does not know which batch the values came from.  **Recipe for slice D after training with `k`:** `level.set_k(None)`, then call `env.reset()` (it replaces the batch the automatic reset queued under the old `k`), and score only episodes that finished after that reset; prefer `success_rate(values, batch=...)` with the batch (or `level.history` record) the values came from.  To score ONE arena with `batch=`, pass a record that holds that arena's `prefix_len` (for example `types.SimpleNamespace(prefix_len=batch.prefix_len[i:i+1])`), or call `success(value)` without a batch.  The history fallback cannot see values pooled from earlier batches.  With `batch=`, `len(values)` must equal the batch's number of arenas.  *Fallback counter:* without `batch=`, once an assisted batch has ever been generated, `success` and `success_rate` also refuse more values than the **clean count**: the arenas generated (the level sees `generate` calls, not episodes) in unassisted batches after the last assisted batch, minus the most recent batch (which may be the one the automatic reset queued, whose episodes cannot have finished).  The episode-level `assisted` flag in `info["episodes"]` (slice T, section 6 item 17) is the real fix: `level.success_rate_of_episodes(info["episodes"])` scores the episodes themselves and raises if any is assisted (an episode without the key raises KeyError, so an old engine cannot slip through), so the wrong-batch case is caught; the batch-based calls remain for callers that hold a batch.  The prefix is a scaffold: off by default, removed when the schedule reaches the
   full task.  It is never the policy and never an evaluation input.  Episodes of a run that had `k` set (any `assisted` batch) are labelled
   prefix-assisted and are not mixed into an evaluation.
 * **Source.**  The generator's own solution (owned by this slice) is the reverse-curriculum source, by the project manager's ruling, instead of
@@ -97,7 +98,7 @@ at level 4, 19 at level 5, 31 at level 6, 30 at level 7 and 47 or 48 of 47.4 on 
 these).  `level.success(value)` is true at or above **`floor(ideal) - 1`**: 13 (3u), 17 (4), 17 (5), 30 (6), 29 (7), 46 (8a, 8b, 9; 50 before the rig ruling); one item of slack for the
 quantisation of the window, so a layout that works always passes and one that loses a third of the window does not.  The wave 1 gates (90 % for 3u, 4, 5;
 80 % for 8 band A) are success **rates** over episodes: `level.success_rate(values)` with `k=None`.  `level.gate_ready` is `False` at level
-6, whose `success_rate` raises (section 3.4).  docs/LEARNED_LOGISTICS.md is not changed here; its sentence on the gate measure (the per-episode "reward >= 0.9 x
+6 with the default measure, whose `success_rate` raises (section 3.4); with `measure='share'` it is `True` and the success floor is **0.95** of the window.  docs/LEARNED_LOGISTICS.md is not changed here; its sentence on the gate measure (the per-episode "reward >= 0.9 x
 ideal" style test, if it states one) should say "success rate with `level.success`, at or above floor(ideal) - 1, `k=None`".
 
 **Generation cost** (this PC, one core, mean of 128 arenas, measured): level 3u 0.00 ms per arena, level 4 0.16, level 5 0.28, level 6 0.23, level 7 0.99, level 8a 0.46, level 8b 0.22, level 9 0.37.  At the engine's 450 - 1500 episodes/s the generators cost well under one core.
@@ -154,17 +155,25 @@ generator checks this), then a window of **6000 ticks** (the ladder: "at least 6
 (48.4 plates at the furnace's pace).
 *What is measured.*  Plates smelted in the window (`smelted`), ideal 6000 / 192 = 31.25.  An episode without a fuel feed scores 0 because the
 pre-loaded coal is gone before the window.
-*What is not.*  The ladder's measure is "the share of the window in which the furnace is working and the boiler's fuel inventory is not
-empty".  `RewardSpec` has no such source (MICRO.md "Left for later"), so (1) **a layout that feeds only the furnace scores like one that
-feeds both**, and (2) the share of the window is not counted: only whether plates were made.  `Level6.share_of_window` is the stub and raises
-`NotImplementedError`.  `Level6.fuel_report(spec, final_obs)` is a diagnostic for evaluation, not a reward: whether the furnace holds coal (the
+*What is not (default measure).*  The ladder's measure is "the share of the window in which the furnace is working and the boiler's fuel inventory is not
+empty".  With the default `measure='smelted'` (unchanged, bit for bit) **a layout that feeds only the furnace scores like one that
+feeds both**, and the share of the window is not counted: only whether plates were made.  `Level6.share_of_window` still raises
+`NotImplementedError` under that measure.
+*The share measure (slice T, opt-in: `Level6(measure='share')`).*  The reward is `RewardSpec("share", None, 1.0, share=(("stone-furnace", "working"), ("boiler", "fuelled")))`
+(MICRO.md 12.11): the game samples every 10 ticks of the 6000-tick window and an arena gets a hit in a sample when it has at least one tracked
+entity and **all** of them satisfy their condition (the furnace is `working`, the boiler holds fuel).  Value = hits / samples, ideal 1.0,
+`gate_ready = True`, `success_floor` **0.95** (a design choice of this slice: the layout works from the first tick of the window when the inserters
+are placed in the first steps, so a working layout reads about 1.0 and one that stops feeding either machine falls well below).  The random policy can no longer score
+by feeding the furnace alone, because the boiler's condition is in the product.  `Level6.fuel_report(spec, final_obs)` is a diagnostic for evaluation, not a reward: whether the furnace holds coal (the
 `item:coal` plane) and whether the boiler is fuelled; the interface has no item plane for boilers, so the boiler's game status stands in
 (`no_fuel` reads in the `st:no_power` group, `no_input_fluid` of a fuelled boiler in `st:waiting`; checked in the game).  *Builds on* 4.
-*Gate readiness: NOT gate-ready* (`Level6.gate_ready = False`; `success_rate` raises).  The measured part is one inserter from the coal chest into
+*Gate readiness.*  Default measure: **NOT gate-ready** (`Level6.gate_ready = False`; `success_rate` raises).  The measured part is one inserter from the coal chest into
 the furnace, mechanically the first inserter of level 4; the new skill, feeding the boiler, is invisible to the reward (a random policy
-scores full in 0.72 % of arenas, and only 2 of those 22 also fed the boiler, Opus review).  What would make it ready: a reward source that
-covers the boiler (the share-of-window source slice A is to add) or a "boiler fuelled at the end of the window" outcome.  The reward is
-not multiplied by anything in the meantime.  The solution lists the boiler's inserter first and the furnace's last (`k = 1` leaves the measured feed to the policy).  Level 6 is the first
+scores full in 0.72 % of arenas in the earlier review, and only 2 of those 22 also fed the boiler; slice T's larger run: 103 of 16384, none of the 103 fed the boiler).
+`measure='share'`: **gate-ready**.  *Measured* (ORACLE ONLY, unassisted, `k=None`, both measures on the same level code, one run, ids 40 to 43, 2048 oracle and 16384 random episodes, seed 1, section 7):
+default measure, oracle 31.0 in 2048 of 2048, random 103 of 16384 (0.63 %) score 31, all 103 fed only the furnace; share measure, oracle 1.0 in 2048 of 2048
+(success 2048), random 0 of 16384 above 0, do nothing 0 of 1024.  The reward is
+not multiplied by anything.  The solution lists the boiler's inserter first and the furnace's last (`k = 1` leaves the measured feed to the policy).  Level 6 is the first
 thing trained in wave 2 and is not a wave 1 gate.
 
 ### 3.5 `level-7`: mining onto a belt
@@ -228,6 +237,28 @@ route itself (the exit of the hop, say), so that items circulate.  `shortest_rou
 B2 produced none in 159 200 arena scans (150 seeds of 1000, then seed 103 with 1200 and seeds 0 to 7 with 1000 again, so 151 200 distinct arenas), so the fix changes no arena of the current generator (levels 3u to 9 hash identically before and after for seeds 0 and 7,
 300 arenas each).  `tests/test_micro_levels.py` scans 5 200 arenas with a structural flow check that is independent of the generator and tests a constructed
 case that looped before the fix.
+### 3.8 `level-12a`: insert into an assembler (slice T)
+
+*Task.*  A scenery chest of 200 iron plates, a free tile for an inserter beside it, then the agent's own 3 x 3 `assembling-machine-1`, an
+output inserter and a chest, in a powered 12 x 12 arena (the level 4 geometry: pole lattice, 0 to 4 obstacles, water with probability 0.25).
+The machine's recipe is **set by the task** (`TaskSpec.recipes = (("assembling-machine-1", "iron-gear-wheel"),)`), so the agent does not pick it;
+`recipe:iron-gear-wheel` shows it over the machine's 9 tiles, which is how a policy sees the machine is a gear assembler.  Inventory:
+2 inserters, 1 machine, 1 chest; 8 steps; the common schedule with a 300-tick warm run (`warm_ticks`), then a window of **3600 ticks**.
+The machine's top row is drawn so that the first inserter's drop tile lies on one of its rows (`fy = rng.integers(1 - h, 1)`), and the output
+inserter and chest are drawn on any free side (`_out_options`); the solution is inserter, machine, inserter, chest.  Goal plane 0: the plate chest.
+*What is measured.*  Gear wheels stored in the agent's chest in the window (`stored`, item `iron-gear-wheel`).
+*Ideal (from the dump and one measured number, no constant of mine).*  `assembler_ideal` = 60 s x min(machine rate, input inserter / 2, output
+inserter): the machine makes 1 gear per 0.5 s / 0.5 crafting speed = 1 gear/s (`assembling-machine-1` crafting_speed 0.5, `iron-gear-wheel` has no
+`energy_required` so the default 0.5 s, 2 plates in, 1 gear out); an inserter moves 0.857 items/s (MICRO.md 13.1), so the input side carries 0.857 / 2
+= 0.43 gear/s and is the bottleneck: ideal = 60 x 0.4286 = **25.71** gears per window of 3600 ticks.  `success_floor` = floor(25.71) - 1 = **24**.
+The recipe is a constructor argument (`recipe`, `machine`); only one-ingredient, one-product recipes are accepted (`ValueError` otherwise), and the
+chest must outlast the episode (checked).  *Builds on* 4.
+*Gate readiness: gate-ready* (`gate_ready = True`).
+*Measured (ORACLE ONLY: the oracle reads the planes and the mask, never `level.solutions`; unassisted, `k=None`; level 12a as shipped; instance ids 40 to 43,
+one run, section 7).*  Oracle 2048 of 2048 arenas score 26 (floor 24, ideal 25.71; whole items; the one above the ideal is a constant offset from the items already buffered in the machine and the inserter at the mark,
+not a rounding effect: the reviewer's 12000-tick run, a point result, gave 86 gears against an ideal of 85.7 in every arena, i.e. the chest-to-machine rate
+is 0.43 gears/s = 0.86 plates/s, the inserter's measured rate), 4 placements each.  Random policy: 0 of 16384 arenas score above 0.  Do nothing: 0 of 1024.
+
 ## 4. What slice C (oracles and baselines) must know
 
 * **Read the observation, not `level.solutions`.**  The solutions are the generator's ground truth for tests and the curriculum.
@@ -243,6 +274,7 @@ case that looped before the fix.
 | 4 | the ore chest | | |
 | 5 | the 2 x 2 free source | | |
 | 6 | the coal chest | the furnace's 4 tiles | the boiler's 6 tiles |
+| 12a | the iron plate chest | | |
 | 7 | the belt tile the sink inserter picks from | | |
 | 8a, 8b, 9 | `P`: the tile the source inserter drops on (the belt starts here) | `T`: the tile the sink inserter picks from (the belt ends here) | |
 
@@ -252,7 +284,7 @@ case that looped before the fix.
   5 x 5 tiles (`supply_area_distance` 2.5), wire reach 7.5 (measure from tile centres), and the source must lie inside a pole's supply area.
 * **The ideal is the same in every arena of a level**; the reward is `scale * value / ideal` and `value` is in `info["episodes"][i]["value"]`.
   Count episodes from `info["episodes"]`, not from steps (an episode ends early when every arena has said `done`).
-* **Level 6:** feeding the furnace alone already scores 1.0; an oracle that also feeds the boiler is scored by the same measure (MICRO_LEVELS
+* **Level 6:** with the default measure feeding the furnace alone already scores 1.0; with `measure='share'` the boiler counts (MICRO_LEVELS
   3.4).  `Level6.fuel_report` is the evaluation-side check.
 * **Free-run layouts:** `level.solutions[i]` lists, in production order, what a perfect episode places: 4 entities (level 3u), 4 (level 4),
   up to 10 by construction, 5 to 8 observed in 1000 arenas (level 5: cell, a cell pole and up to 5 carrying poles; 1 to 4 poles observed), 2 (level 6), 4 to 9 belts plus a drill (level 7), `distance + 1` belts (8), up to
@@ -264,14 +296,14 @@ case that looped before the fix.
 
 | level | missing piece |
 |---|---|
-| `level-10` merge and split | the measure is the *lower* of two flows (two sources into one sink, one source into two sinks) but `RewardSpec` `flow` sums all sink chests, so a layout that connects one source, or fills one sink, scores the same as a complete one; per-sink counters are missing.  The merge also needs per-source attribution (two sources carry the same item into one sink), and one sink inserter caps the flow at about 51 per minute, so the merge's ideal needs a faster sink or two sink inserters |
-| `level-11` CONNECT / EXTEND | an arena up to 64 x 64 seen through a re-centring 32 x 32 window; the arena engine has arena size = window size (at most 32) (MICRO.md 12.10, "Arenas larger than the window") |
-| `level-12`, `level-13`, `level-15` assemblers | no recipe: `Placement` has none, no action carries one and there is no recipe plane, so an assembler cannot be told what to make or be observed making it |
-| `level-14` furnace column | expressible in part (furnaces take no recipe), but it builds on levels 10 and 12 (stubs) and its second measure, the share of furnaces working, has no reward source.  It also lacks a training-level belt source: the feeder rig is excluded from training by design, and one chest inserter at 0.857/s cannot feed 4 to 8 furnaces that need 1.25 to 2.5 ore/s |
+| `level-10` merge and split | **the split is expressible now** (slice T: `TaskSpec.n_sinks` per-sink counters and `RewardSpec` source `flow_min`, MICRO.md 12.11) but the level is not designed in docs/SCRIPTED_EXECUTOR.md section 9.  The merge also needs per-source attribution (two sources carry the same item into one sink), and one sink inserter caps the flow at about 51 per minute, so the merge's ideal needs a faster sink or two sink inserters |
+| `level-11` CONNECT / EXTEND | an arena up to 64 x 64 seen through a re-centring 32 x 32 window; the engine now has an arena larger than a fixed window (slice T, `TaskSpec.margin`: scenery ground around the window, the agent builds inside the window) but **no action that moves the window**, so the agent cannot reach a target outside it (MICRO.md 12.11) |
+| `level-12b` onward, `level-13`, `level-15` assemblers | the recipe interface exists now (slice T: task-set recipe, `recipe:<name>` planes; 12a is built on it) but these levels need several ingredients, a belt feed or an agent that chooses the recipe (no recipe channel or variant in the action space), and are not designed in section 9 |
+| `level-14` furnace column | expressible in part (furnaces take no recipe), but it builds on levels 10 and 12 (stubs) and its second measure, the share of furnaces working, is a `RewardSpec` `share` source now (slice T).  It also lacks a training-level belt source: the feeder rig is excluded from training by design, and one chest inserter at 0.857/s cannot feed 4 to 8 furnaces that need 1.25 to 2.5 ore/s |
 | `level-F1` steam power | the measure is electric energy delivered (kW) to a consumer; `RewardSpec` has no such source.  (The engine can place the pump, boiler, engines and pipes, and the `powered` plane reads real generators; nothing counts delivered energy.) |
-| `level-F2` refinery | no recipe (as above) and "no product backing up for 5 minutes" needs a share-of-window source |
+| `level-F2` refinery | fluid recipes and ports (the recipe plane is for assembling machines only) and "no product backing up for 5 minutes", which a share source could count but no condition for a full output exists (the share conditions are `working` and `fuelled`) |
 
-Level 6's measure is implemented in part (3.4), not stubbed.
+Level 6's measure is implemented in full under `measure='share'` and in part under the default (3.4), not stubbed.
 
 ## 6. Design choices of this slice (where the document was not specific)
 
@@ -311,8 +343,8 @@ Each is the most conservative reading; change them here and in the constructor a
 15. **Level 6 is built but not gate-ready** (project manager's ruling, in the ledger); no reward multiplier is applied.
 16. **Remaining mild hints, documented limits.**  (a) The sink inserter and its chest are still chosen off the sampled route (they sit beside the
     target tile; a weak hint next to `T`).  (b) Levels 4 to 7 still place their obstacles around the placed chain (item 13).
-17. **Requested follow-up for slice A's file:** an episode-level `assisted` flag in `info["episodes"]` (set from the arena's prefix), which would make the
-    history guard of section 2 unnecessary; the generator already knows `prefix_len` per arena.
+17. **Resolved in slice T:** an episode-level `assisted` flag in `info["episodes"]` (true when the arena's reverse-curriculum prefix was non-empty; `prefix` holds its length),
+    scored by `level.success_rate_of_episodes(episodes)`, which refuses assisted episodes.  The history guard of section 2 stays for batch-based callers.
 18. **The fixed rig of levels 8 and 9 is burner** (project manager's ruling, docs/LEDGER.md): the source-side and sink-side inserters are `burner-inserter`
     on the arena's free fuel (`TaskSpec.fuel_entities=("burner-inserter",)`, the same mechanism as level 3u and the demo belt level), with no pole and no
     source in the arena, because every arena with a pole is its own electric network and costs game speed (docs/MICRO.md 13.6: 256 powered arenas run at about 7 000
@@ -400,3 +432,19 @@ placed; levels 8 and 9: 0.  **One network per arena at levels 4, 5, 6 and 7**: e
 Test counts: pure (`-m "not factorio"`) 215 on origin before this change (the tip I branched from collects 254 including later tests of other slices), 254 after; game (`-m factorio`) 96 on origin before, 96 (this slice's 9 game tests pass; the known flaky attack test in test_real_macro.py failed in the full run and alone, unrelated to this slice) after.
 Nothing under `-m "not factorio"` constructs a `FactorioInstance`.  Levels 3u, 4, 5, 6, 7 generate arenas, ideals, goals, blocked planes and solutions identical to
 the previous generator for the same seed (a scratch comparison of 200 arenas at seeds 0 and 5, the previous module loaded from git; not a committed test).
+### 7.1 Slice T: engine opt-ins, level 6 share measure, level 12a (measurements)
+
+All numbers: ORACLE ONLY (planes and mask, never `level.solutions`) or the uniform random policy, unassisted (`k=None`), arena seed 1, instance ids 40 to 43, one run on a loaded PC (a point result, not a rate over runs).
+
+| level | measure | ideal | success floor | oracle (2048 arenas) | random (16384 arenas) | do nothing (1024) |
+|---|---|---|---|---|---|---|
+| `level-6` default | plates smelted | 31.25 | 30 (not gate-ready) | 31 in all 2048 | 103 score 31 (0.629 %), all fed the furnace only | 0 in all |
+| `level-6` `measure='share'` | share of the window | 1.0 | 0.95 | 1.0 in all 2048 (2048 pass) | 0 score above 0 | 0 in all |
+| `level-12a` | gears stored | 25.71 | 24 | 26 in all 2048 (2048 pass), 4 placements | 0 score above 0 | 0 in all |
+
+Level 6 before and after: before, the random policy reached the full score of 31 in 103 of 16384 episodes (feeding the furnace only, the boiler never fed together with it in any of the 103); with the share measure it reaches 0 of 16384 and the oracle (furnace and boiler) 2048 of 2048.  Run time of the three measurements: 139 s, 164 s and 68 s.
+
+**Bit identity of the existing levels** (levels 3u, 4, 5, 6 default, 7, 8a, 8b, 9; seeds 0 and 7; k in None, 1 and 2): sha256 over the ore, layout, blocked, goal, ideal and solutions of every generated batch, over the `TaskSpec` and `ArenaSpec` fingerprints, the plane names and `n_actions`, taken from the previous commit and from this change, are equal in every cell (scratch comparison, not a committed test; the committed tests `test_a_task_that_uses_no_new_feature_keeps_its_spec_and_the_new_features_change_it` and the level 6 share test hold the fingerprint and reward invariants).  In the game, the oracle's and the random policy's episode values (seed 1, 128 arenas, per level) are equal over 96 arrays between the previous code and this change.
+
+Test counts (project venv python, `factorio-rl\.venv`; a first run with the global Python 3.12 and its different torch failed the unrelated simulator fingerprint test `test_peaceful_dynamics_are_unchanged_by_the_attack_model`, which is not this slice's): pure (`-m "not factorio"`) 311 before, 322 passed after (merged with origin/Yunushans_Branch 1c6765a, which adds tests of other slices); game micro set (`tests/test_micro.py tests/test_micro_levels.py tests/test_micro_oracles.py -m factorio`) 57 before, 68 after (11 new, including the two review-fix tests), all 68 passed in one full run (280 s) after all changes, ids 40 to 49.
+

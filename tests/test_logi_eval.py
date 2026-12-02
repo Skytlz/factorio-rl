@@ -52,6 +52,23 @@ def test_the_numbers_of_design_7_2_come_out_of_a_trace(game):
     assert res["header"]["point_result"] == "one game; not a rate"
 
 
+def test_the_mask_only_flags_are_in_the_header_and_in_the_command_of_run_mode():
+    """A checkpoint trained with the owner's recipe (docs/PPO.md section 12) is evaluated in run mode by passing its flags on to play.py,
+    and a game of it reports them in its header."""
+    import argparse
+
+    spec = MacroSpec(SPEC.gd, force_research=True, force_launch=True)
+    res = le.evaluate_trace(_game(spec, 0.3), spec, with_eta=False)
+    h = res["header"]
+    assert (h["force_research"], h["force_launch"], h["craft_cap"]) == (True, True, False) and h["variant"] == "force-research+force-launch"
+    assert res["header"]["fingerprint"] == spec.fingerprint == "ef959eda916d"
+    base = dict(policy="scripted", max_hours=1.0, max_steps=9000, logistics=None, no_render=True)
+    plain = le.play_cmd(argparse.Namespace(**base), 1, False, "n", 10)
+    assert not any(x in plain for x in ("--force-research", "--force-launch", "--craft-cap"))
+    cmd = le.play_cmd(argparse.Namespace(**base, force_research=True, force_launch=True, craft_cap=True), 1, True, "n", 10)
+    assert {"--force-research", "--force-launch", "--craft-cap", "--defence"} <= set(cmd)
+
+
 def test_hours_to_launch_from_a_launch():
     codec = MacroCodec(SPEC)
 
@@ -713,3 +730,70 @@ def test_free_supply_does_not_count_intermediates_a_hand_craft_made_and_used():
     f = flow.free_supply(SPEC, [drill], a0, a1, 600.0)
     assert f["iron-gear-wheel"] == 0.0 and f["electronic-circuit"] == 0.0 and f["iron-plate"] == 0.0  # none of it is supply for the machines
     assert f["electric-mining-drill"] == pytest.approx(1.0 / 600.0)
+
+
+# ---------------------------------------------------------------------------------------------- slice P of wave 2: the header of a scripted-executor game
+PIECES = {"cells": "scripted", "short_belts": "scripted", "long_connect": "scripted", "poles": "scripted", "fuel_feed": "scripted",
+          "site_choice": "scripted", "trips": "scripted", "clearing": "scripted", "turret_placement": "learned:ab12cd"}
+
+
+def test_a_scripted_executor_game_prints_the_three_groups_and_the_piece_table_and_is_never_called_unassisted(game):
+    plain = le.evaluate_trace(game, SPEC, with_eta=False)
+    old = le.format_results([{**plain, "trace": "old.jsonl"}])
+    assert "NOT an unassisted win" in old and "piece table" not in old and "virtual_scope in groups" not in old  # an old trace prints what it printed
+    res = le.evaluate_trace(game, SPEC, with_eta=False, settings={"executor_step": "R3", "pieces": PIECES})
+    h = res["header"]
+    assert h["executor_step"] == "R3" and h["pieces"] == PIECES and h["scope_groups"]["accepted_rule"] == ["character_only_courier"]
+    assert [len(h["scope_groups"][k]) for k in ("physics", "deciders", "accepted_rule")] == [21, 5, 1]  # no counters: all 27 assumed, split 21 + 5 + 1
+    text = le.format_results([{**res, "trace": "x.jsonl"}])
+    assert "scripted executor, step R3 with learned pieces ['turret_placement']" in text
+    assert ("piece table: cells scripted, short_belts scripted, long_connect scripted, poles scripted, fuel_feed scripted, site_choice scripted, "
+            "trips scripted, clearing scripted, turret_placement learned:ab12cd") in text
+    assert "physics classes (the game would do it differently) 21 of 21" in text and "scripted deciders (a script chooses, the game runs it) 5 of 5" in text
+    assert "the accepted rule (the character is the courier) 1 of 1: character_only_courier" in text
+    assert "unassisted" not in text  # a game run by scripts is labelled as such
+    # a step without its piece table is not a result
+    nopieces = le.evaluate_trace(game, SPEC, with_eta=False, settings={"executor_step": "R2"})
+    assert "PIECE TABLE NOT RECORDED" in le.format_results([{**nopieces, "trace": "y.jsonl"}])
+    # games with different piece tables are in different blocks
+    other = le.evaluate_trace(game, SPEC, with_eta=False, settings={"executor_step": "R3", "pieces": {**PIECES, "turret_placement": "scripted"}})
+    assert le.format_results([{**res, "trace": "a"}, {**other, "trace": "b"}]).count("== variant") == 2
+    with pytest.raises(ValueError, match="unknown pieces"):
+        le.evaluate_trace(game, SPEC, with_eta=False, settings={"pieces": {"belts": "scripted"}})
+
+
+def test_the_audit_status_of_a_game_follows_its_executor_step(tmp_path):
+    from test_trace import _honest, _write as write_lines
+    sp = MacroSpec(SPEC.gd, logistics="inserters")
+    tr = _game(sp, 0.6)
+    path = tmp_path / "s.jsonl"
+    tr.save(path)
+    from factorio_rl.trace import min_virtual_scope
+    declared = list(min_virtual_scope(sp, "R3"))
+    write_lines(tmp_path / "s.counters.jsonl", _honest(tr, sp, virtual_scope=declared))
+    r = le.load_game(path)
+    assert r["header"]["audit"]["status"] == "failed" and "claims realism" in " ".join(r["header"]["audit"]["problems"])  # no step: the stage 1 rule
+    assert r["header"]["step_note"] == le.STEP_NOT_RECORDED and "step not recorded, audited under the R1 rule" in le.format_results([r])  # counters but no step: said, not silent
+    (tmp_path / "s.logi.json").write_text(json.dumps({"executor_step": "R3", "pieces": PIECES, "exit": 0, "enemies": False}))
+    r = le.load_game(path)
+    assert r["header"]["audit"]["status"] == "audited" and r["header"]["executor_step"] == "R3"
+    assert r["header"]["scope_groups"]["deciders"] == ["planner_site_choice", "port_selection", "pole_lattice_wiring"]  # R3's declaration, grouped
+    assert "AUDIT AUDITED" in le.format_results([r]) and "virtual_scope in groups" in le.format_results([r])
+    assert r["header"]["step_note"] is None and "step not recorded" not in le.format_results([r])
+    (tmp_path / "s.logi.json").write_text(json.dumps({"executor_step": "R3", "pieces": PIECES, "no_repairs": True}))
+    r = le.load_game(path)
+    text = le.format_results([r])
+    assert r["header"]["no_repairs"] is True and "no repairs (operator label)" in text and "caps off" not in text  # printed whenever used; caps_off is the spec's, off here
+    assert le.executor_label({"executor_step": "R5", "pieces": None, "no_repairs": False}, True).count("caps off") == 1
+
+
+def test_run_mode_labels_the_games_with_the_declared_step_and_pieces():
+    import argparse
+    ns = lambda **kw: argparse.Namespace(**{"executor_step": None, "piece": [], "caps_off": False, "no_repairs": False, **kw})
+    assert le.executor_settings(ns()) == {}  # nothing declared, nothing written: a default run is what it was
+    got = le.executor_settings(ns(executor_step="R4", piece=["cells=scripted", "trips=learned:ff00"]))
+    assert got == {"executor_step": "R4", "pieces": {"cells": "scripted", "trips": "learned:ff00"}}
+    with pytest.raises(ValueError, match="unknown pieces"):
+        le.executor_settings(ns(piece=["roads=scripted"]))
+    with pytest.raises(ValueError, match="expected"):
+        le.executor_settings(ns(piece=["cells=learned"]))

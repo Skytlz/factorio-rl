@@ -187,7 +187,10 @@ actions, observation 952 + mask 243.  Policies are not interchangeable between t
   not count).  The codec adds four threat features to the observation: evolution, kill and
   loss rates, and the total losses.
 * **Reward**: `machine_lost` (0.1) per machine lost.  Optional `decision` cost per decision
-  (default 0; see docs/PPO.md).
+  (default 0; see docs/PPO.md) and, in any variant, `action_cost` per active decision - every
+  action but WAIT and WAIT_LONG (default 0; `MacroCodec.action_cost`, added by `MacroVecEnv`,
+  which knows the actions; part of the recipe of docs/PPO.md section 12 at 0.002).  Evaluation
+  envs leave both out so that returns stay comparable.
 * **Real game**: `RealConfig(enemies=True)` - the map generator's default enemy bases,
   pollution, evolution and expansion on.  **Simulator**: `SimConfig.enemies` (default on for
   the defence spec; docs/SIM.md §12).
@@ -499,6 +502,8 @@ Specs (`spec.to_json()` for the mod; every key below only when its setting is se
 
 What waits for slice E and E3: reading `connect_ok`, `connect_need`, `pending_job` and `builder_busy` in `RealBackend._parse`/`raw()`, the mod's decoding of the `remove` and `connect` verbs, the bill taken from the stock by the executor, `caps_off` in `macro.lua`, the CLI flags of `scripts/play.py`, `eval_real.py` and `train_macro.py` for the settings, and `trace.VARIANT_AXES` rows (slice P) for `remove`, `bill`, `builder_jobs`, `cliffs`, `caps_off`.
 
+**Traces and resumes.**  The five job settings are not rows of `trace.VARIANT_AXES` (five more booleans would multiply the product of variants by 32).  `record_episode` writes the spec's flags into the trace's `meta["spec_flags"]` only when a job setting is set, and `trace.spec_for_fingerprint(fp, flags=...)` / `trace.spec_for_trace(tr)` rebuild the spec from them and REFUSE a trace whose flags do not give its fingerprint; `trace.JOB_SETTING_FLAGS` is the table the guard test accepts as "recorded in the header, not enumerated".  `belts` is a value of the logistics axis (96 variants).  `train_macro._base_of_forced` passes the job settings through, so a run with them plus the mask-only flags of section 11 can be resumed from a checkpoint with fewer of those flags.  The scripts that load a trace (`audit_trace.py`, `logi_eval.py`, `logi_compare.py`) still call `spec_for_fingerprint(tr.spec_fingerprint)`: they need `spec_for_trace(tr)` before a game with a job setting is audited.
+
 ### 10.9 Open questions of the settings
 
 1. **One item per role in the bill.**  Wooden chest and small pole only; an iron chest or a medium pole in stock does not complete a bill, and a medium pole is never planned.  Alternatives would multiply the planner's candidates (chest x pole).  Is that acceptable for the variant?
@@ -506,3 +511,41 @@ What waits for slice E and E3: reading `connect_ok`, `connect_need`, `pending_jo
 3. **REMOVE returns what share of the bill** is the backend's measurement; the silo is never offered.
 4. **CONNECT's minimum run** (`connect_need`) is a backend input; with an empty report CONNECT is never legal, which is what keeps `--logistics belts` playable today.
 5. `caps_off` removes the cap only; whether a game without it is honest also depends on what holds the items back (chests and belts that fill), which is M's and E5's work.
+
+## 11. Mask-only variants: `force_research`, `force_launch`, `craft_cap`
+
+Three opt-in flags of `MacroSpec`, combinable with each other, with `defence` and with
+`research_switch`.  Each changes nothing but the mask: vocabularies, actions and reward stay
+those of the MDP without it, and the observation keeps its size and layout (with
+`EnvConfig.mask_in_obs`, the default, its appended mask bits follow the new mask); without them the MDP of sections 1-10 is unchanged in
+fingerprint, mask, observation, reward and backend behaviour.  The masks are computed in
+`MacroCodec`, so both backends apply them; the bridge mod needs nothing new (`to_json()`
+carries the flags).
+
+* **`force_research`** (`--force-research`): while no research runs and at least one available
+  technology has every science pack it needs in stock (at least one of each), the only valid
+  actions are the RESEARCH actions of such technologies.  The laboratories are never left idle
+  when a research could run; which technology is the policy's choice.  With `research_switch`,
+  switching while a research runs stays optional.  Why: in the policies of the default MDP that
+  collapsed under the first recipe of `docs/PPO.md`, research stopped at about 37 of 47
+  technologies with the packs for the next ones in stock.  The critic rates the state with a
+  research running below the idle state just before (late technologies are mostly seen running
+  while they are stuck), so every start of a late research gets a negative advantage and its
+  probability erodes (`docs/PPO.md` section 12).
+* **`force_launch`** (`--force-launch`): while a rocket is ready, LAUNCH is the only valid
+  action, also when `force_research` would force a research.  A launch ends the game, its advantage is the reward minus the critic's value of the
+  ready rocket, and a critic slightly too high there teaches the policy to wait.
+* **`craft_cap`** (`--craft-cap`): a hand craft is valid only while its product is below the
+  stock cap at which machines stop producing it (`MacroCodec.caps`).  Tested against the drift
+  of `docs/PPO.md` section 12 (policies hand-crafting items the stockpile holds by the hundred);
+  it made the policy busier elsewhere and is not part of the recipe.
+* **Fingerprints**: the hashed blob contains each flag that is set.  `force_research`:
+  `73a7c7d7fb64` peaceful, `86dc2d93fb5d` with `defence`, `cefad6daca3a` with `research_switch`;
+  `force_research` + `force_launch` (the recipe): `ef959eda916d` peaceful, `91479358c4a4` with
+  `research_switch`, `07ab34453fcf` with `defence`.  `summary()` shows `+force-research`,
+  `+craft-cap`, `+force-launch`.
+* **Checkpoints**: a policy of the same MDP with fewer of these flags has the same network and
+  observation, so `train_macro --resume ... --force-research` (or the others) trains it on with
+  more of them (its new checkpoints carry the new fingerprint); any other mismatch is refused.
+* The scripted strategist plays these variants: when the mask forces research and its own rule
+  declines every offered technology, it takes a valid research instead of WAIT.

@@ -266,7 +266,9 @@ class ScriptedStrategist:
         out = np.zeros(mk.shape[0], np.int64)
         for e, v in enumerate(self._views(raw)):
             a = self._act_one(e, v, mk[e])
-            out[e] = a if mk[e, a] else self.spec.A_WAIT  # (never return an invalid action)
+            if not mk[e, a]:  # never return an invalid action: WAIT, or (when the mask forces research) a valid one
+                a = self.spec.A_WAIT if mk[e, self.spec.A_WAIT] else int(np.flatnonzero(mk[e])[0])
+            out[e] = a
         return torch.as_tensor(out, device=device)
 
     @staticmethod
