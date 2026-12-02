@@ -609,3 +609,210 @@ def test_the_variant_axes_are_one_table_that_drives_the_variants_and_their_names
     monkeypatch.setattr(T, "VARIANT_AXES", tuple(a for a in T.VARIANT_AXES if a.flag != "research_switch"))
     fewer = T.spec_variants(copy.copy(spec_variants()["55897a13be6c"].gd))
     assert len(fewer) == 32 and not any(sp.research_switch for sp in fewer.values())  # the table, and nothing else, decides
+
+
+# ---------------------------------------------------------------------------------------------- slice P of wave 2 (docs/SCRIPTED_EXECUTOR.md section 8)
+from factorio_rl.trace import (ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, HOUSEKEEPING_TYPES, JOBS_FORMAT_3,  # noqa: E402
+                               PHYSICS_CLASSES, check_pieces, executor_info, run_settings, scope_groups, terminal_is_stale)
+
+
+class _GrowingBackend(FakeBackend):
+    """The game's production statistic keeps growing: iron plates at 5 per second of game time."""
+
+    def raw(self):
+        raw = super().raw()
+        raw.produced[:, self.codec.spec.item_index["iron-plate"]] = self.t * 5.0
+        return raw
+
+
+def test_the_terminal_snapshot_is_the_final_state_taken_before_the_reset_not_the_step_before():
+    """A real 1.5 h game showed crude oil 981.5 at t=5387 AND t=5447 while the pumpjack made 764 more in the last WAIT_LONG: the terminal ``after`` was
+    the previous snapshot with only ``t`` patched, and the audit called honest counters an overproduction."""
+    codec = MacroCodec(MacroSpec())
+    spec = codec.spec
+
+    def policy(raw, mask, obs):
+        a = torch.full((raw.batch,), spec.A_WAIT_LONG)
+        return torch.where(mask[:, spec.A_LAUNCH], torch.full_like(a, spec.A_LAUNCH), a)
+
+    env = MacroVecEnv(_GrowingBackend(codec, 1), codec, EnvConfig(max_game_seconds=1e9, max_steps=10**9))
+    calls = []
+    hook = lambda ids, episodes: calls.append(len(episodes))  # a hook the caller installed (play.py's picture of the factory) must still run, once
+    env.on_episode_end = hook
+    tr = record_episode(env, policy, backend_name="fake")
+    prev, last = tr.steps[-2]["after"], tr.steps[-1]["after"]
+    assert (prev["t"], last["t"]) == (120.0, 121.0)
+    assert prev["produced"]["iron-plate"] == 600.0 and last["produced"]["iron-plate"] == 605.0  # the old recorder gave 600.0 here
+    assert tr.steps[-1]["final"] is True and not terminal_is_stale(tr)
+    assert calls == [1] and env.on_episode_end is hook  # called once, and the caller's hook is back after the episode
+
+
+def test_a_trace_is_stale_at_the_end_exactly_when_the_episode_ended_without_a_final_snapshot():
+    step = lambda **kw: {"i": 0, "action": "wait", "valid": True, "reward": 0.0, "terms": {}, "after": {"t": 1.0}, **kw}
+    mk = lambda steps, ep: Trace("fp", "real", {}, {}, steps, ep)
+    assert terminal_is_stale(mk([step(), step()], {"launched": True}))  # the old recorder: summary set, last step not marked
+    assert not terminal_is_stale(mk([step(), step(final=True)], {"launched": True}))
+    assert not terminal_is_stale(mk([step(), step()], None))  # cut by the step cap: the last snapshot is a real one
+    assert not terminal_is_stale(mk([step()], {"launched": True}))  # one step: nothing to repeat
+
+
+def test_counters_are_not_compared_with_a_stale_terminal_snapshot_but_earlier_dishonesty_is_still_caught(tmp_path):
+    spec = MacroSpec(MacroSpec().gd, logistics="inserters")
+    tr, path = _short_trace(tmp_path, spec, hours=0.6)
+    assert tr.steps[-1]["final"] is True
+    before = tr.steps[-2]["after"]["produced"].get("iron-plate", 0.0)
+    tr.steps[-1]["after"]["produced"]["iron-plate"] = before + 10 * (before + 100.0)  # the last decision made far more than 10 %: a pumpjack's wait
+    good = _honest(tr, spec)  # honest counters of the REAL game, final report included
+    assert audit_coverage(spec, tr, good) == []
+    # the trace as the old recorder wrote it: the terminal snapshot repeats the step before it
+    old = Trace(tr.spec_fingerprint, tr.backend, tr.meta, tr.start, [dict(s) for s in tr.steps], tr.episode)
+    old.steps[-1] = {k: v for k, v in tr.steps[-1].items() if k != "final"}
+    old.steps[-1]["after"] = {**tr.steps[-2]["after"], "t": tr.steps[-1]["after"]["t"]}
+    assert terminal_is_stale(old)
+    assert audit_coverage(spec, old, good) == []  # the honest counters of the last decision are not called an overproduction (they were, before the fix)
+    inflated = [{**r, "path": {it: {**d, "produced": d["produced"] * 3 + 500.0} for it, d in r["path"].items()}} for r in good]
+    assert any("exceeds the game's production" in p for p in audit_coverage(spec, old, inflated))  # a report in the known part of the game still is
+    short = [r for r in good if r["t"] <= tr.steps[-2]["after"]["t"] - 700.0]
+    assert any("do not cover the game" in p for p in audit_coverage(spec, old, short))  # coverage of the game still follows its true end
+
+
+def test_the_27_classes_are_split_in_three_groups_without_overlap():
+    allc = PHYSICS_CLASSES + DECIDER_CLASSES + ACCEPTED_RULE_CLASSES
+    assert sorted(allc) == sorted(VIRTUAL_SCOPE_ALL) and len(set(allc)) == 27
+    assert (len(PHYSICS_CLASSES), len(DECIDER_CLASSES), len(ACCEPTED_RULE_CLASSES)) == (21, 5, 1)
+    assert set(FLOW_SCOPES) <= set(PHYSICS_CLASSES) and ACCEPTED_RULE_CLASSES == ("character_only_courier",)
+    g = scope_groups(["fuel", "port_selection", "character_only_courier", "stock_caps"])
+    assert g == {"physics": ["fuel", "stock_caps"], "deciders": ["port_selection"], "accepted_rule": ["character_only_courier"]}
+
+
+_S = lambda *names: set(names)
+_R2 = _S("depot_hauling", "fuel", "boiler_water", "steam", "lab_packs", "silo_parts", "hand_mining_bookkeeping", "stock_caps", "pole_lattice_wiring",
+         "planner_site_choice", "port_selection", "stockpile_hub", "character_only_courier")
+_R3 = _S("fuel", "boiler_water", "steam", "ingredients", "products", "drill_output", "flat_build_time", "hand_mining_bookkeeping", "stock_caps",
+         "pole_lattice_wiring", "planner_site_choice", "port_selection", "character_only_courier")
+_R4 = _S("hand_mining_bookkeeping", "stock_caps", "planner_site_choice", "port_selection", "character_only_courier")
+_R5 = _S("stock_caps", "planner_site_choice", "port_selection", "character_only_courier")
+_R6 = _S("planner_site_choice", "port_selection", "stock_caps")
+_DEF = _S("ammunition", "repairs", "battery_planner", "pole_healing")
+STEP_MIN = {  # docs/SCRIPTED_EXECUTOR.md section 7.2 as implemented: without defence, and what defence adds
+    "R2": (_R2, _DEF), "R3": (_R3, _DEF), "R4": (_R4, _S("repairs", "battery_planner")), "R5": (_R5, _S("repairs", "battery_planner")),
+    "R6": (_R6, _S("battery_planner")),
+}
+
+
+def test_the_minimum_virtual_scope_follows_the_executor_step():
+    v = spec_variants()
+    ins = [s for s in v.values() if s.logistics == "inserters"]
+    assert len(ins) == 32
+    for sp in ins:
+        for step, (base, extra) in STEP_MIN.items():
+            got = min_virtual_scope(sp, step)
+            assert set(got) == base | (extra if sp.defence else set()) and len(set(got)) == len(got), (step, describe_variant(sp))
+        # R1 is today's rule and the unset step is today's rule: every existing trace audits as before
+        assert min_virtual_scope(sp, "R1") == min_virtual_scope(sp) == min_virtual_scope(sp, None)
+        for hi, lo in (("R3", "R4"), ("R4", "R5"), ("R5", "R6")):  # from R4 on each step needs no more than the one before it
+            assert set(min_virtual_scope(sp, lo)) <= set(min_virtual_scope(sp, hi))
+    for sp in v.values():
+        if sp.logistics is None:
+            assert min_virtual_scope(sp, "R0") == min_virtual_scope(sp)
+    sizes = [len(min_virtual_scope(v[fp])) for fp in ("55897a13be6c", "b6eec2a0d3cf", "cf2b31eaa26b", "5603e85e514b")]
+    assert sizes == [20, 24, 16, 20]  # section 6 of docs/LOGI_EVAL.md, unchanged
+
+
+class _CapsOff:
+    """The spec with a caps-off setting that is on (spec.py has none yet): everything else is read from the real spec."""
+    caps_off = True
+
+    def __init__(self, sp):
+        self._sp = sp
+
+    def __getattr__(self, name):
+        return getattr(self._sp, name)
+
+
+def test_the_skill_stub_is_required_at_every_step_while_the_settings_say_no_skill_checkpoint():
+    v = spec_variants()
+    for fp in ("cf2b31eaa26b", "5603e85e514b"):
+        for step in ("R1", "R2", "R3", "R4", "R5", "R6"):
+            assert "oracle_skill_stub" in min_virtual_scope(v[fp], step, skill_checkpoint="none"), (fp, step)
+            assert "oracle_skill_stub" not in min_virtual_scope(v[fp], step) and "oracle_skill_stub" not in min_virtual_scope(v[fp], step, skill_checkpoint="x.pt")
+
+
+def test_caps_off_and_no_repairs_relax_exactly_what_the_design_says():
+    sp = spec_variants()["5603e85e514b"]  # inserters + defence
+    capped = _CapsOff(sp)  # caps_off comes from the spec, never from an operator flag
+    assert "stock_caps" in min_virtual_scope(sp, "R4") and "stock_caps" not in min_virtual_scope(capped, "R4")
+    assert "stock_caps" in min_virtual_scope(sp, "R5") and "stock_caps" not in min_virtual_scope(capped, "R5")
+    assert "stock_caps" in min_virtual_scope(sp, "R6") and "stock_caps" not in min_virtual_scope(capped, "R6")  # R6 keeps the caps unless the spec turns them off
+    assert "stock_caps" not in min_virtual_scope(capped, "R6", caps_off=True)  # the flag agrees with the spec: accepted
+    for step in ("R4", "R5", "R6"):
+        with pytest.raises(ValueError, match="caps_off"):
+            min_virtual_scope(sp, step, caps_off=True)  # the flag alone cannot relax the audit while the spec has no caps-off setting
+    assert "repairs" in min_virtual_scope(sp, "R5") and "repairs" not in min_virtual_scope(sp, "R5", no_repairs=True)
+    assert "repairs" in min_virtual_scope(sp, "R4", no_repairs=True)  # the relaxation is R5's only
+    assert "stock_caps" in min_virtual_scope(capped, "R3")  # and R4's, R5's and R6's only
+    assert "repairs" not in min_virtual_scope(spec_variants()["cf2b31eaa26b"], "R5")  # no enemies: no repairs class
+
+
+def test_a_step_that_does_not_fit_the_spec_or_does_not_exist_is_an_error():
+    v = spec_variants()
+    for sp, step in ((v["55897a13be6c"], "R1"), (v["55897a13be6c"], "R3"), (v["cf2b31eaa26b"], "R0"), (v["cf2b31eaa26b"], "R7")):
+        with pytest.raises(ValueError, match="step"):
+            min_virtual_scope(sp, step)
+    assert EXECUTOR_STEPS == ("R0", "R1", "R2", "R3", "R4", "R5", "R6")
+
+def test_an_honest_later_step_game_passes_its_own_minimum_and_fails_the_old_one_through_the_audit(tmp_path, capsys):
+    sp = spec_variants()["cf2b31eaa26b"]
+    tr, path = _short_trace(tmp_path, sp, hours=0.6)
+    declared = list(min_virtual_scope(sp, "R3"))
+    assert set(min_virtual_scope(sp)) - set(declared)  # R3 declares fewer classes than the stage 1 rule asks: the old audit would fail it
+    _write(sidecar_path(path, ".counters.jsonl"), _honest(tr, sp, virtual_scope=declared))
+    assert _audit_main(path) == 1 and "claims realism the variant does not have" in capsys.readouterr().out  # no step recorded: the rule keyed on the spec
+    lp = sidecar_path(path, ".logi.json")
+    lp.write_text(json.dumps({"executor_step": "R3", "pieces": {p: "scripted" for p in EXECUTOR_PIECES}}))
+    assert _audit_main(path) == 0
+    assert "executor step: R3" in capsys.readouterr().out
+    lp.write_text(json.dumps({"executor_step": "R4"}))  # a later step needs no more
+    assert _audit_main(path) == 0
+    capsys.readouterr()
+    _write(sidecar_path(path, ".counters.jsonl"), _honest(tr, sp, virtual_scope=[c for c in declared if c != "steam"]))
+    lp.write_text(json.dumps({"executor_step": "R3"}))  # declares less than R3's minimum
+    assert _audit_main(path) == 1
+    out = capsys.readouterr().out
+    assert "executor step R3" in out and "steam" in out
+    lp.write_text(json.dumps({"executor_step": "R9"}))  # an unknown step is refused, not guessed
+    assert _audit_main(path) == 2
+    assert "R9" in capsys.readouterr().err
+    # a step that does not fit the spec is refused too
+    tr0, path0 = _short_trace(tmp_path, MacroSpec(), hours=0.3, name="d.jsonl")
+    _write(sidecar_path(path0, ".counters.jsonl"), _honest(tr0, MacroSpec()))
+    sidecar_path(path0, ".logi.json").write_text(json.dumps({"executor_step": "R5"}))
+    assert _audit_main(path0) == 2
+    assert "needs a logistics variant" in capsys.readouterr().out
+
+
+def test_the_executor_step_and_piece_table_are_read_from_the_settings_over_the_trace_meta(tmp_path):
+    tr, path = _short_trace(tmp_path, MacroSpec(), hours=0.3)
+    assert run_settings(path, tr) == {"executor_step": None, "pieces": None, "caps_off": False, "no_repairs": False, "skill_checkpoint": None}  # nothing recorded: the old rule
+    tr.meta.update({"executor_step": "R2", "caps_off": True})
+    assert run_settings(path, tr)["executor_step"] == "R2" and run_settings(path, tr)["caps_off"] is True
+    sidecar_path(path, ".logi.json").write_text(json.dumps({"executor_step": "R3", "pieces": {"cells": "scripted", "trips": "learned:ab12"}}))
+    got = run_settings(path, tr)
+    assert got["executor_step"] == "R3" and got["pieces"] == {"cells": "scripted", "trips": "learned:ab12"} and got["caps_off"] is True
+    for bad, why in (({"pieces": {"belts": "scripted"}}, "unknown pieces"), ({"pieces": {"cells": "learned:"}}, "expected"), ({"pieces": {"cells": "script"}}, "expected"),
+                     ({"pieces": ["cells"]}, "must map"), ({"executor_step": "r3"}, "not one of")):
+        with pytest.raises(ValueError, match=why):
+            executor_info(bad)
+    assert len(EXECUTOR_PIECES) == 9 and check_pieces({}) == {}
+
+
+def test_job_records_of_format_3_carry_the_job_type(tmp_path):
+    p = tmp_path / "j.jobs.jsonl"
+    names = MacroSpec().kind_index
+    _write(p, [_job(), _job(format=JOBS_FORMAT_3, job_type="haul"), _job(format=JOBS_FORMAT_3, job_type="build")])
+    jobs = load_jobs(p, ITEMS, names)  # /2 without a type stays valid; /3 with one is accepted
+    assert [j.get("job_type") for j in jobs] == [None, "haul", "build"] and set(HOUSEKEEPING_TYPES) == {"haul", "refuel", "rebuild"}
+    for rec, why in ((_job(format=JOBS_FORMAT_3), "job_type"), (_job(format=JOBS_FORMAT_3, job_type="mine"), "job_type"), (_job(format="logi-job/4"), "format")):
+        _write(p, [rec])
+        with pytest.raises(ValueError, match=why):
+            load_jobs(p, ITEMS, names)
