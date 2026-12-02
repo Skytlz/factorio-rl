@@ -373,6 +373,19 @@ function plan.class(P, w, h)
   return c
 end
 
+--- The footprint class of a job skill's cell (docs/EXECUTOR.md section 14): one slot per block, the whole block but the node column
+--- (PITCH - 1 tiles wide, PITCH tall, right of the pole node), so that the pole node's supply area reaches the left columns.
+function plan.cell_class(P)
+  local key = "cell"
+  local c = P.cls[key]
+  if c then return c end
+  c = { key = key, w = PITCH - 1, h = PITCH, ptr = 1, n = 1, slots = { { 1, 0 } } }
+  P.cls[key] = c
+  P.bad[key] = {}
+  P.hold_slot[key] = {}
+  return c
+end
+
 local function block_available(P, c, i, j)
   for a = i, i + c.n - 1 do
     for b = j, j + c.n - 1 do
@@ -595,6 +608,21 @@ function plan.site_plan(P, fp, base_overlay)
   local out = {}
   if ensure_cover(P, fp, overlay, out) then return out end
   return nil
+end
+
+--- Poles that the cell of block (i, j) needs on top of the base plan: its OWN node, which supplies the cell's left columns (a neighbouring
+--- pole that merely touches the footprint would leave the inserters unpowered).  -> list (possibly empty) or nil.
+function plan.node_plan(P, i, j, base_overlay)
+  local overlay = { nodes = setmetatable({}, { __index = base_overlay.nodes }), list = {}, extra = {}, n = base_overlay.n }
+  for k, n in ipairs(base_overlay.list) do overlay.list[k] = n end
+  for k, ex in ipairs(base_overlay.extra) do overlay.extra[k] = ex end
+  local out = {}
+  local key = nkey(i, j)
+  if P.poles[key] or overlay.nodes[key] then return out end
+  local chain = find_path(P, { { i, j } }, overlay)
+  if not chain then return nil end
+  overlay_add(overlay, chain, out)
+  return out
 end
 
 -- ------------------------------------------------------------------ building
