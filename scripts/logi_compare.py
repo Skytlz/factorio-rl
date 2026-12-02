@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""LOGI-COMPARE: the replacement test of docs/LEARNED_LOGISTICS.md section 3.7.1 (rules 2 to 4 and 7) on two sets of games.
+
+    python scripts/logi_compare.py --piece site_choice \
+        --script runs/play/scripted_*.jsonl --learned runs/play/learned_*.jsonl
+
+Two sets of games of the SAME maps and seeds, the same fixed strategist, enemies on, whose executors differ in ONE row of the piece table
+(``--piece``): the script's set has that piece ``scripted``, the learned set ``learned:<hash>``.  Nothing here starts a game; the traces
+and their sidecars (``X.logi.json``, ``X.jobs.jsonl``, ``X.counters.jsonl``) are read as ``scripts/logi_eval.py`` reads them.
+
+It prints WIN, NO WIN (with the reason of every failed condition) or NO VERDICT (the games do not satisfy the rule's floor, so no verdict is
+given); exit status 0, 1, 3, and 2 when a trace is refused.  Every figure says what it rests on: games, maps, seeds, jobs.  The rule's numbers
+(200 jobs, 8 maps, 2 games, margin 0.02, 20 %, the noise floor 0.1) are [designed] guesses, parameters of ``Rule`` and flags of this script.
+The statistics are in docs/LOGI_EVAL.md section 9.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from statistics import NormalDist
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+from factorio_rl.trace import HOUSEKEEPING_TYPES, Trace, UnknownFingerprint, load_jobs, sidecar_path, spec_for_fingerprint  # noqa: E402
+from logi_eval import ETA_OK, NOT_MEASURED, load_game  # noqa: E402
+
+TICKS_PER_S = 60.0
+
+
+@dataclass(frozen=True)
+class Rule:
+    """The numbers of rule 3.7.1; every one is a [designed] guess, to be revised after the first measured replacement."""
+    min_jobs: int = 200          # rule 2: jobs per executor
+    min_maps: int = 8            # rule 2: maps
+    min_games: int = 2           # rule 2: games per executor and map
+    margin: float = 0.02         # rule 2: the learned Wilson lower bound must reach the script's point estimate minus this
+    cost_margin: float = 0.20    # rule 3: the upper bound of the paired ticks difference must lie below this share of the script's median
+    eta_floor: float = 0.1       # rule 4: factory_eta may not fall below the script's by more than the noise floor
+    spread_k: float = 1.0        # rule 7: 'by more than their spread' = this many standard deviations of the script's per-game values
+    conf: float = 0.95           # two-sided level of the Wilson and bootstrap intervals
+    boots: int = 2000            # bootstrap replicates over games
+    seed: int = 0                # the bootstrap is seeded: a rerun gives the same interval
+    enemies: str = "on"          # rule 2: enemies on
+    min_jobs_per_cell: int = 1   # a (map, job kind) cell with fewer jobs in one executor is left out of the paired cost (counted)
+
+
+# ------------------------------------------------------------------------------------------------ the game record
+# A game is a dict (``load_for_compare`` builds it from files, the tests build it by hand):
+#   name, map (the map seed), enemies ("on"/"off"), policy (the strategist; one value for all games), pieces ({piece: scripted | learned:<hash>} or None),
+#   jobs (the validated records of X.jobs.jsonl), game_ticks, factory_eta ({"w600": x, "w3600": y}, None = not measured),
+#   idle ({cause: time-weighted share} or None), virtual_share (float or None), audit ("audited", "failed", ...).
+def load_for_compare(path: str | Path) -> dict:
+    """One game from its trace and sidecars, through ``logi_eval.load_game`` (the same numbers as the results table)."""
+    path = Path(path)
+    r = load_game(path)
+    tr = Trace.load(path)
+    spec = spec_for_fingerprint(tr.spec_fingerprint)
+    jp = sidecar_path(path, ".jobs.jsonl")
+    h = r["header"]
+    fe = r["factory_eta"]
+    idle = r["idle_machines"]["by_cause"]
+    vs = r["virtual_share"]
+    return {"name": path.name, "map": h["seed"], "enemies": h["enemies"], "policy": h["policy"], "pieces": h.get("pieces"),
+            "jobs": load_jobs(jp, spec.items, spec.kind_index) if jp.exists() else [], "game_ticks": float(tr.steps[-1]["after"]["t"]) * TICKS_PER_S,
+            "factory_eta": None if isinstance(fe, str) else {k: fe[k]["research"].get("eta") for k in ("w600", "w3600")},
+            "idle": None if isinstance(idle, str) else dict(idle), "virtual_share": None if isinstance(vs, str) else vs.get("virtual"),
+            "audit": h["audit"]["status"]}
+
+
+# ------------------------------------------------------------------------------------------------ statistics
+def wilson(k: float, n: float, conf: float = 0.95) -> tuple[float, float] | None:
+    """Wilson score interval of k successes in n trials (None when n = 0)."""
+    if n <= 0:
+        return None
+    z = NormalDist().inv_cdf((1 + conf) / 2)
+    p = k / n
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    h = z * np.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return max(0.0, float(c - h)), min(1.0, float(c + h))
+
+
+def _jobs(g: dict) -> list[dict]:
+    """The jobs the reliability and the cost are about: everything but the courier's housekeeping (haul, refuel), which has its own guards."""
+    return [j for j in g["jobs"] if j.get("job_type") not in HOUSEKEEPING_TYPES]
+
+
+def reliable(j: dict) -> bool:
+    return j["status"] == "connected" and j["job_eta"] is not None and j["job_eta"] > ETA_OK
+
+
+def _by_map(games: list[dict]) -> dict:
+    out: dict = {}
+    for g in games:
+        out.setdefault(g["map"], []).append(g)
+    return out
+
+
+def _interval(xs: np.ndarray, conf: float) -> tuple[float, float]:
+    a = (1 - conf) / 2
+    return float(np.quantile(xs, a)), float(np.quantile(xs, 1 - a))
+
+
+def _blocks(script: list[dict], learned: list[dict]) -> list[tuple[list[dict], list[dict]]]:
+    """The maps both sets played, as blocks (script games on the map, learned games on the map): the pairing by map."""
+    ms, ml = _by_map(script), _by_map(learned)
+    return [(ms[m], ml[m]) for m in sorted(ms.keys() & ml.keys(), key=str)]
+
+
+def _draw(rng, blocks: list) -> list:
+    """One two-stage bootstrap sample over GAMES: the maps are drawn with replacement (the same draw for both executors, so the pairing by map stays), then,
+    inside each drawn map, the games of each executor with replacement.  Resampling games inside a fixed set of maps would leave out the variation between maps;
+    it would also give no spread at all with one game per map."""
+    out = []
+    for i in rng.integers(0, len(blocks), len(blocks)):
+        s, l = blocks[i]
+        out.append(([s[j] for j in rng.integers(0, len(s), len(s))], [l[j] for j in rng.integers(0, len(l), len(l))]))
+    return out
+
+
+def reliability_difference(script: list[dict], learned: list[dict], rule: Rule) -> dict:
+    """Rule 2 and the first primary measure of rule 7: reliable share (connected and ``job_eta`` > ETA_OK) of each executor over its pooled jobs, the Wilson
+    interval of each (jobs treated as independent, as the rule says), and the learned-minus-script difference with a percentile interval from the two-stage
+    bootstrap over games (``_draw``)."""
+    def pool(gs):
+        js = [j for g in gs for j in _jobs(g)]
+        return sum(reliable(j) for j in js), len(js)
+    ks, ns = pool(script)
+    kl, nl = pool(learned)
+    blocks = _blocks(script, learned)
+    if ns == 0 or nl == 0 or not blocks:
+        return {"value": None, "reason": "no jobs in one of the sets, or no map in common"}
+    rng = np.random.default_rng(rule.seed)
+    diffs = []
+    for _ in range(rule.boots):
+        draw = _draw(rng, blocks)
+        a, b = pool([g for s, _ in draw for g in s]), pool([g for _, l in draw for g in l])
+        if a[1] and b[1]:
+            diffs.append(b[0] / b[1] - a[0] / a[1])
+    if not diffs:
+        return {"value": None, "reason": "no bootstrap sample had jobs on both sides"}
+    lo, hi = _interval(np.array(diffs), rule.conf)
+    return {"script": ks / ns, "script_wilson": wilson(ks, ns, rule.conf), "script_jobs": ns, "learned": kl / nl,
+            "learned_wilson": wilson(kl, nl, rule.conf), "learned_jobs": nl, "diff": kl / nl - ks / ns, "diff_ci": (lo, hi)}
+
+
+def _cells(games: list[dict]) -> dict:
+    """{kind: array of ticks} of the games of ONE map, pooled."""
+    out: dict = {}
+    for g in games:
+        for j in _jobs(g):
+            out.setdefault(j["kind"], []).append(j["ticks"])
+    return {k: np.array(v, float) for k, v in out.items()}
+
+
+def _paired(blocks: list, rule: Rule) -> tuple[float, float, int, int] | None:
+    """Per (map, job kind) the median ``ticks`` of each executor, paired by map; -> mean difference (learned - script), the script's mean median, the
+    number of pairs and the number of cells left out (fewer than ``min_jobs_per_cell`` jobs on a side, or a kind only one executor built)."""
+    d, base, dropped = [], [], 0
+    for sg, lg in blocks:
+        cs, cl = _cells(sg), _cells(lg)
+        for k in cs.keys() | cl.keys():
+            a, b = cs.get(k), cl.get(k)
+            if a is None or b is None or len(a) < rule.min_jobs_per_cell or len(b) < rule.min_jobs_per_cell:
+                dropped += 1
+                continue
+            d.append(float(np.median(b) - np.median(a)))
+            base.append(float(np.median(a)))
+    if not d:
+        return None
+    return float(np.mean(d)), float(np.mean(base)), len(d), dropped
+
+
+def cost_difference(script: list[dict], learned: list[dict], rule: Rule) -> dict:
+    """Rule 3 and the second primary measure of rule 7.  The cost of a job is its game time, ``ticks``.  Jobs of different games cannot be paired, so: per
+    (map, job kind) the median ``ticks`` of each executor (over all its games on that map), the two medians paired by map, the statistic is the MEAN over the
+    pairs of (learned median - script median), and its interval comes from the two-stage bootstrap over games (``_draw``).  Non-inferiority: its upper bound is
+    below ``cost_margin`` times the script's median ticks (the mean of the script's medians over the same pairs)."""
+    blocks = _blocks(script, learned)
+    point = _paired(blocks, rule)
+    if point is None:
+        return {"value": None, "reason": "no (map, job kind) cell with jobs from both executors"}
+    rng = np.random.default_rng(rule.seed + 1)
+    diffs = []
+    for _ in range(rule.boots):
+        r = _paired(_draw(rng, blocks), rule)
+        if r is not None:
+            diffs.append(r[0])
+    lo, hi = _interval(np.array(diffs), rule.conf)
+    return {"diff_ticks": point[0], "script_median_ticks": point[1], "pairs": point[2], "cells_left_out": point[3], "diff_ci": (lo, hi),
+            "limit_ticks": rule.cost_margin * point[1], "relative_diff": point[0] / point[1] if point[1] > 0 else None}
+
+
+# ------------------------------------------------------------------------------------------------ guards
+def _mean(xs):
+    return float(np.mean(xs))
+
+
+def _std(xs):
+    return float(np.std(xs, ddof=1)) if len(xs) > 1 else 0.0
+
+
+def _vals(games: list[dict], f) -> list[float] | None:
+    out = [f(g) for g in games]
+    return None if any(v is None for v in out) else [float(v) for v in out]
+
+
+def _hk_ticks(g: dict):
+    if not g["jobs"] or any("job_type" not in j for j in g["jobs"]):
+        return None  # logi-job/2: the log does not say which jobs are the courier's housekeeping
+    return sum(j["ticks"] for j in g["jobs"] if j["job_type"] in HOUSEKEEPING_TYPES)
+
+
+def _busy(g: dict):
+    hk = _hk_ticks(g)
+    if hk is None or not g.get("game_ticks"):
+        return None
+    walk = sum(j["walk_ticks"] for j in g["jobs"] if j["job_type"] not in HOUSEKEEPING_TYPES)
+    return (hk + walk) / g["game_ticks"]
+
+
+def _pooled(games: list[dict], f) -> float | None:
+    js = [j for g in games for j in _jobs(g)]
+    return None if not js else sum(f(j) for j in js) / len(js)
+
+
+def guards(script: list[dict], learned: list[dict], rule: Rule) -> list[dict]:
+    """The guards of rules 4 and 7.  Each row: the two figures, the limit the learned figure must stay inside, ``ok`` (True, False, or None when a figure
+    is not measured: that counts as a failure, because non-inferiority cannot be claimed on what was not measured).
+
+    * courier busy share (courier ticks over game ticks: housekeeping jobs' ticks plus the walking of the other jobs) and housekeeping ticks, per game:
+      the learned mean may exceed the script's by at most ``spread_k`` standard deviations of the script's per-game values;
+    * idle by cause (time-weighted share of machines idle for each cause), per game, the same;
+    * ``items_spent`` per job (all items counted alike) and the share of jobs not ``connected``, pooled over jobs: not higher;
+    * ``factory_eta`` (research, 10 min and 1 h windows), per game mean: not below the script's by more than ``eta_floor``;
+    * the virtual share, per game mean: not higher; the audit: AUDITED for every game of both sets."""
+    rows = []
+
+    def add(name, sv, lv, mode):
+        if sv is None or lv is None:
+            rows.append({"name": name, "script": None, "learned": None, "limit": None, "ok": None, "mode": mode})
+            return
+        s, l = (_mean(sv) if isinstance(sv, list) else sv), (_mean(lv) if isinstance(lv, list) else lv)
+        if mode == "spread":
+            lim = s + rule.spread_k * _std(sv)
+            ok = l <= lim + 1e-12
+        elif mode == "floor":
+            lim = s - rule.eta_floor
+            ok = l >= lim - 1e-12
+        else:  # "strict": not higher
+            lim = s
+            ok = l <= lim + 1e-12
+        rows.append({"name": name, "script": s, "learned": l, "limit": lim, "ok": bool(ok), "mode": mode})
+
+    add("courier busy share", _vals(script, _busy), _vals(learned, _busy), "spread")
+    add("housekeeping ticks per game", _vals(script, _hk_ticks), _vals(learned, _hk_ticks), "spread")
+    spent = lambda j: sum(float(v) for v in j["items_spent"].values())
+    add("items_spent per job", _pooled(script, spent), _pooled(learned, spent), "strict")
+    failed = lambda j: j["status"] != "connected"
+    add("share of failed jobs", _pooled(script, failed), _pooled(learned, failed), "strict")
+    for key, label in (("w600", "factory_eta, 10 min windows"), ("w3600", "factory_eta, 1 h windows")):
+        f = lambda g, key=key: None if g["factory_eta"] is None else g["factory_eta"].get(key)
+        add(label, _vals(script, f), _vals(learned, f), "floor")
+    if any(g["idle"] is None for g in script + learned):
+        add("idle by cause", None, None, "spread")
+    else:
+        for c in sorted(set.intersection(*(set(g["idle"]) for g in script + learned))):
+            f = lambda g, c=c: g["idle"].get(c)
+            add(f"idle by cause: {c}", _vals(script, f), _vals(learned, f), "spread")
+    add("virtual share", _vals(script, lambda g: g["virtual_share"]), _vals(learned, lambda g: g["virtual_share"]), "strict")
+    bad = [g["name"] for g in script + learned if g["audit"] != "audited"]
+    rows.append({"name": "audit", "script": None, "learned": None, "limit": "AUDITED", "ok": not bad, "mode": "audit",
+                 "note": f"not AUDITED: {bad}" if bad else "every game AUDITED"})
+    return rows
+
+# ------------------------------------------------------------------------------------------------ the test
+def floor_problems(script: list[dict], learned: list[dict], piece: str, rule: Rule) -> list[str]:
+    """What the rule asks for before it gives a verdict (rule 2's counts, enemies on, a fixed strategist, one row of the piece table changed).  A
+    non-empty list means NO VERDICT: the games cannot say."""
+    out: list[str] = []
+    if not script or not learned:
+        return ["one of the two sets has no game"]
+    for label, gs in (("script", script), ("learned", learned)):
+        n = sum(len(_jobs(g)) for g in gs)
+        if n < rule.min_jobs:
+            out.append(f"not enough jobs: {n} jobs for the {label} executor, the rule asks for at least {rule.min_jobs}")
+    ms, ml = _by_map(script), _by_map(learned)
+    if set(ms) != set(ml):
+        out.append(f"the two sets are not on the same maps (script {sorted(map(str, ms))}, learned {sorted(map(str, ml))})")
+    maps = set(ms) & set(ml)
+    if len(maps) < rule.min_maps:
+        out.append(f"not enough maps: {len(maps)} maps in both sets, the rule asks for at least {rule.min_maps}")
+    for label, by in (("script", ms), ("learned", ml)):
+        thin = sorted(str(m) for m, gs in by.items() if len(gs) < rule.min_games)
+        if thin:
+            out.append(f"not enough games: maps {thin} have fewer than {rule.min_games} games for the {label} executor")
+    off = [g["name"] for g in script + learned if g["enemies"] != rule.enemies]
+    if off:
+        out.append(f"enemies are not '{rule.enemies}' in {off}")
+    pols = {g["policy"] for g in script + learned}
+    if len(pols) != 1 or None in pols:
+        out.append(f"the strategist is not fixed and recorded: policies {sorted(map(str, pols))}")
+    tables = {label: {json.dumps(g.get("pieces"), sort_keys=True) for g in gs} for label, gs in (("script", script), ("learned", learned))}
+    if any(g.get("pieces") is None for g in script + learned):
+        out.append("the piece table is not recorded for every game (a result that does not print it is not a result)")
+    elif any(len(t) != 1 for t in tables.values()):
+        out.append("the games of one executor do not share one piece table: " + ", ".join(label for label, t in tables.items() if len(t) != 1))
+    else:
+        ts, tl = script[0]["pieces"], learned[0]["pieces"]
+        if piece not in ts or piece not in tl:
+            out.append(f"piece {piece!r} is not in the games' piece tables")
+        else:
+            if ts[piece] != "scripted":
+                out.append(f"in the script's games the piece {piece!r} is {ts[piece]!r}, not 'scripted'")
+            if not str(tl[piece]).startswith("learned:"):
+                out.append(f"in the learned games the piece {piece!r} is {tl[piece]!r}, not 'learned:<hash>'")
+            other = sorted(k for k in set(ts) | set(tl) if k != piece and ts.get(k) != tl.get(k))
+            if other:
+                out.append(f"the executors differ in more than one piece ({[piece] + other}): the result cannot be attributed")
+    return out
+
+
+def compare_sets(script: list[dict], learned: list[dict], piece: str, rule: Rule | None = None) -> dict:
+    """The replacement test.  -> {"verdict": "win" | "no win" | "no verdict", "reasons": [...], figures...}.
+
+    * ``no verdict``: ``floor_problems`` is not empty.  The figures are still computed and printed, labelled as resting on too little.
+    * the conditions of a WIN (rule 7): (a) reliability non-inferior (the learned Wilson lower bound reaches the script's point estimate minus
+      ``margin``); (b) cost non-inferior (the upper bound of the paired ticks difference is below ``cost_margin`` of the script's median); (c) every guard
+      holds and none is unmeasured (``guards``); and (d) superiority on at least one primary measure: the lower bound of the reliability difference is above 0,
+      or the upper bound of the paired ticks difference is below 0.
+    * ``no win`` otherwise, with one reason per failed condition; a learned piece that is non-inferior everywhere but superior nowhere is 'a candidate'."""
+    rule = rule or Rule()
+    floor = floor_problems(script, learned, piece, rule)
+    empty = {"value": None, "reason": "a set is empty"}
+    rel = reliability_difference(script, learned, rule) if script and learned else empty
+    cost = cost_difference(script, learned, rule) if script and learned else empty
+    gd = guards(script, learned, rule) if script and learned else []
+    fails: list[str] = []
+    sup: list[str] = []
+    if rel.get("value", 1) is None:
+        fails.append(f"reliability not measured: {rel['reason']}")
+    else:
+        need = rel["script"] - rule.margin
+        if rel["learned_wilson"][0] < need:
+            fails.append(f"reliability: the learned Wilson lower bound {rel['learned_wilson'][0]:.3f} is below the script's {rel['script']:.3f} minus {rule.margin:g} = {need:.3f}")
+        if rel["diff_ci"][0] > 0:
+            sup.append(f"reliability difference {rel['diff']:+.3f}, lower bound {rel['diff_ci'][0]:+.3f} above 0")
+    if cost.get("value", 1) is None:
+        fails.append(f"cost not measured: {cost['reason']}")
+    else:
+        if cost["diff_ci"][1] >= cost["limit_ticks"]:
+            fails.append(f"cost: the upper bound of the paired ticks difference {cost['diff_ci'][1]:+.0f} is not below {rule.cost_margin:.0%} of the script's median "
+                         f"({cost['limit_ticks']:.0f} ticks)")
+        if cost["diff_ci"][1] < 0:
+            sup.append(f"paired ticks difference {cost['diff_ticks']:+.0f}, upper bound {cost['diff_ci'][1]:+.0f} below 0")
+    for r in gd:
+        if r["ok"] is None:
+            fails.append(f"guard '{r['name']}' not measured (non-inferiority cannot be claimed on what was not measured)")
+        elif not r["ok"]:
+            fails.append(f"guard '{r['name']}' fails: " + (r.get("note") or f"learned {r['learned']:.4g} against the limit {r['limit']:.4g} (script {r['script']:.4g})"))
+    if floor:
+        verdict, reasons = "no verdict", floor
+    elif fails:
+        verdict, reasons = "no win", fails
+    elif not sup:
+        verdict, reasons = "no win", ["non-inferior on every measure but superior on none (a candidate: the reliability difference lower bound "
+                                      f"{rel['diff_ci'][0]:+.3f} is not above 0 and the ticks difference upper bound {cost['diff_ci'][1]:+.0f} is not below 0)"]
+    else:
+        verdict, reasons = "win", sup
+    return {"verdict": verdict, "reasons": reasons, "piece": piece, "rule": asdict(rule), "reliability": rel, "cost": cost, "guards": gd,
+            "floor_problems": floor, "rests_on": {label: {"games": len(gs), "maps": sorted(str(m) for m in {g["map"] for g in gs}),
+                                                         "jobs": sum(len(_jobs(g)) for g in gs), "game_names": [g["name"] for g in gs]}
+                                                  for label, gs in (("script", script), ("learned", learned))}}
+
+def format_compare(res: dict) -> str:
+    r, c, rule = res["reliability"], res["cost"], res["rule"]
+    L = [f"REPLACEMENT TEST of piece {res['piece']!r} (docs/LEARNED_LOGISTICS.md 3.7.1; the rule's numbers are [designed] guesses)", ""]
+    for label in ("script", "learned"):
+        x = res["rests_on"][label]
+        L.append(f"  {label}: {x['games']} games on {len(x['maps'])} maps {x['maps']}, {x['jobs']} jobs (housekeeping jobs not counted)")
+    L.append("")
+    if res["floor_problems"]:
+        L.append("  The figures below rest on too little for a verdict: " + "; ".join(res["floor_problems"]))
+    if r.get("value", 1) is None:
+        L.append(f"  reliability (connected, job_eta > {ETA_OK}): {NOT_MEASURED} ({r['reason']})")
+    else:
+        L.append(f"  reliability (connected, job_eta > {ETA_OK}): script {r['script']:.3f} (Wilson {r['script_wilson'][0]:.3f} to {r['script_wilson'][1]:.3f}, {r['script_jobs']} jobs), "
+                 f"learned {r['learned']:.3f} (Wilson {r['learned_wilson'][0]:.3f} to {r['learned_wilson'][1]:.3f}, {r['learned_jobs']} jobs); difference {r['diff']:+.3f}, "
+                 f"{rule['conf']:.0%} interval {r['diff_ci'][0]:+.3f} to {r['diff_ci'][1]:+.3f} (two-stage bootstrap over maps and games, {rule['boots']} replicates, seed {rule['seed']})")
+    if c.get("value", 1) is None:
+        L.append(f"  job ticks: {NOT_MEASURED} ({c['reason']})")
+    else:
+        L.append(f"  job ticks, paired difference of the medians per (map, job kind), learned minus script: {c['diff_ticks']:+.1f} ticks over {c['pairs']} pairs "
+                 f"({c['cells_left_out']} cells left out), script median {c['script_median_ticks']:.1f}; {rule['conf']:.0%} interval {c['diff_ci'][0]:+.1f} to {c['diff_ci'][1]:+.1f}; "
+                 f"limit {rule['cost_margin']:.0%} of the script's median = {c['limit_ticks']:.1f}")
+    L.append("  guards:")
+    for g in res["guards"]:
+        if g["ok"] is None:
+            L.append(f"    {g['name']}: {NOT_MEASURED}")
+        elif g["mode"] == "audit":
+            L.append(f"    {g['name']}: {'ok' if g['ok'] else 'FAILS'} ({g['note']})")
+        else:
+            L.append(f"    {g['name']}: script {g['script']:.4g}, learned {g['learned']:.4g}, limit {g['limit']:.4g}: {'ok' if g['ok'] else 'FAILS'}")
+    L += ["", f"  VERDICT: {res['verdict'].upper()}"] + [f"    {x}" for x in res["reasons"]]
+    return "\n".join(L)
+
+
+def _expand(pats: list[str]) -> list[Path]:
+    return [Path(p) for pat in pats for p in (sorted(glob.glob(pat)) or [pat])]
+
+
+def main() -> int:
+    d = Rule()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--piece", required=True, help="the one row of the piece table that differs between the sets")
+    ap.add_argument("--script", nargs="+", required=True, help="traces (globs allowed) of the games with the piece scripted")
+    ap.add_argument("--learned", nargs="+", required=True, help="traces of the games with the piece learned")
+    for f in ("min_jobs", "min_maps", "min_games", "boots", "seed", "min_jobs_per_cell"):
+        ap.add_argument("--" + f.replace("_", "-"), type=int, default=getattr(d, f))
+    for f in ("margin", "cost_margin", "eta_floor", "spread_k", "conf"):
+        ap.add_argument("--" + f.replace("_", "-"), type=float, default=getattr(d, f))
+    ap.add_argument("--enemies", default=d.enemies)
+    ap.add_argument("--json", default=None, help="write the result as json")
+    a = ap.parse_args()
+    rule = Rule(**{f: getattr(a, f) for f in asdict(d)})
+    sets, refused = {}, []
+    for label in ("script", "learned"):
+        sets[label] = []
+        for p in _expand(getattr(a, label)):
+            try:
+                sets[label].append(load_for_compare(p))
+            except (UnknownFingerprint, ValueError, OSError) as e:
+                refused.append(f"{p.name}: {e}")
+    if refused:
+        print("REFUSED (no verdict from a set with a hole):\n" + "\n".join(f"  {x}" for x in refused), file=sys.stderr)
+        return 2
+    res = compare_sets(sets["script"], sets["learned"], a.piece, rule)
+    print(format_compare(res))
+    if a.json:
+        Path(a.json).write_text(json.dumps(res, indent=1, default=float))
+    return {"win": 0, "no win": 1, "no verdict": 3}[res["verdict"]]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
