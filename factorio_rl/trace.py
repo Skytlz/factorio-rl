@@ -561,7 +561,7 @@ def audit_scopes(counters: list[dict]) -> list[str]:
 # ------------------------------------------------------------------------------------------------ coverage of the game
 COVER_GAP_S = 600.0       # reports at most this far apart (and the last one this close to the trace end): section 5.1, "every 10 game minutes"
 PRODUCED_UPPER = 0.10     # path.produced may exceed the trace's production statistics by at most this share ...
-PRODUCED_LOWER = 0.50     # ... and must be at least this share below it: cells make most of the items, hand crafts a few percent
+PRODUCED_LOWER = 0.50     # ... and at least this share of what the statistics leave to the machines (statistic minus hand crafts and MINE yields; items no machine makes are exempt)
 COUNT_ABS = 100.0         # absolute slack in items (statistics are sampled at step boundaries, the report at its own time)
 
 
