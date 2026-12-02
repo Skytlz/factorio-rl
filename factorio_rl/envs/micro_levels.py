@@ -253,6 +253,8 @@ class _Ladder:
         self.assisted = False                         # the latest batch has at least one prefix-assisted arena
         self.history: deque = deque(maxlen=8)         # one record per generated batch, oldest first, the latest last
         self._batches = 0
+        self._clean_arenas = 0     # arenas generated in unassisted batches since the last assisted batch
+        self._assisted_seen = False
 
     @staticmethod
     def _check_k(k, allow_full):
@@ -277,35 +279,50 @@ class _Ladder:
         is too fragile; one item of slack for the quantisation of the window."""
         return int(math.floor(self.ideal)) - 1
 
-    def evaluating(self, batch=None) -> None:
+    def evaluating(self, batch=None, n_values: int | None = None) -> None:
         """Guard for every success measure and gate: refuses prefix-assisted episodes.
         * ``k`` set: refuses.
-        * ``batch`` given (the ``EpisodeBatch`` whose episodes are scored): refuses if any of its arenas has ``prefix_len > 0``.  This is the
-          preferred form: it checks the episodes actually scored, however old the batch is.
-        * no ``batch``: the fallback looks at the last two generated batches (the one just played and the one queued by the automatic reset)
-          and refuses if either was prefix-assisted.  After training with ``k`` the caller must ``set_k(None)`` and then generate two fresh
-          batches (two resets, or ``generate`` twice) before evaluating without a ``batch``."""
+        * ``batch`` given (the ``EpisodeBatch`` or ``level.history`` record the values come from): refuses if any of its arenas has
+          ``prefix_len > 0``, and if ``n_values`` differs from its number of arenas.  This is the preferred form: it checks the episodes
+          actually scored, however old the batch.
+        * no ``batch`` (the fallback; it cannot see which batch the values came from): refuses if either of the last two generated batches was
+          prefix-assisted, and, once an assisted batch has ever been generated, if ``n_values`` exceeds the **clean count**: the arenas
+          generated in unassisted batches after the last assisted batch, minus the most recent batch (which may be the one the automatic
+          reset has queued, whose episodes cannot have finished).  The level sees ``generate`` calls, not episodes, so the count is of arenas
+          generated, not played; it cannot see values pooled from earlier batches that happen to fit the count.
+        Recipe after training with ``k``: ``level.set_k(None)``, then call ``env.reset()`` (it replaces the batch the automatic reset queued
+        under the old ``k``), and score only episodes that finished after that reset; prefer ``success_rate(values, batch=...)`` with the
+        batch (or ``level.history`` record) the values came from.  The history fallback cannot see values pooled from earlier batches.
+        (An episode-level ``assisted`` flag in ``info["episodes"]``, slice A's file, would be the real fix.)"""
         if self.k is not None:
             raise RuntimeError(f"{self.task.name}: k={self.k} is set, so episodes may be prefix-assisted; success measures and gates "
                                "are computed only with k=None (set_k(None) and a fresh reset)")
         if batch is not None:
-            if np.asarray(getattr(batch, "prefix_len", np.zeros(0))).any():
+            pl = np.asarray(getattr(batch, "prefix_len", np.zeros(0)))
+            if n_values is not None and n_values != len(pl):
+                raise RuntimeError(f"{self.task.name}: {n_values} values scored against a batch of {len(pl)} arenas")
+            if pl.any():
                 raise RuntimeError(f"{self.task.name}: the batch has prefix-assisted arenas (prefix_len > 0)")
             return
         if any(r.assisted for r in list(self.history)[-2:]):
             raise RuntimeError(f"{self.task.name}: the batch just played or the one queued by the automatic reset is prefix-assisted; "
                                "reset after set_k(None)")
+        if n_values is not None and self._assisted_seen:
+            allowed = self._clean_arenas - (len(self.history[-1].prefix_len) if self.history else 0)
+            if n_values > allowed:
+                raise RuntimeError(f"{self.task.name}: {n_values} values exceed the {allowed} arenas generated unassisted since the last "
+                                   "prefix-assisted batch (excluding the latest batch): values pooled from older batches? score with batch=")
 
     def success(self, value, batch=None):
         """``value`` (an episode's ``value``: items counted by the reward source in the window, scalar or array) is a success.
         Pass the ``batch`` the values come from where you have it (see ``evaluating``)."""
-        self.evaluating(batch)
+        self.evaluating(batch, int(np.size(value)))
         return np.asarray(value, np.float64) >= self.success_floor
 
     def success_rate(self, values, batch=None) -> float:
         """The gate quantity: the share of episodes that succeed (wave 1 gates: 90 % for 3u, 4, 5; 80 % for 8 band A).  Pass ``batch=``
         (the EpisodeBatch the values come from) wherever possible: it is checked arena by arena."""
-        self.evaluating(batch)
+        self.evaluating(batch, int(np.size(values)))
         if not self.gate_ready:
             raise RuntimeError(f"{self.task.name} is not gate-ready: its measure does not cover its new skill (see docs/MICRO_LEVELS.md)")
         return float(np.mean(self.success(values, batch)))
@@ -348,6 +365,10 @@ class _Ladder:
         self.solutions, self.prefix_len = solutions, np.array(prefix, np.int64)
         self.assisted = bool(self.prefix_len.any())
         self._batches += 1
+        if self.assisted:
+            self._clean_arenas, self._assisted_seen = 0, True
+        else:
+            self._clean_arenas += len(arenas)
         rec = SimpleNamespace(batch_id=self._batches, solutions=solutions, prefix_len=self.prefix_len, assisted=self.assisted)
         self.history.append(rec)
         blocked = None

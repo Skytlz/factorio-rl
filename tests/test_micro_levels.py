@@ -934,3 +934,40 @@ def test_the_evaluation_guard_covers_batches_generated_under_an_old_k(no_game):
     assert lv.success_rate([51.0] * 16) == 1.0
     assert lv.success_rate([51.0] * 8 + [0.0] * 8, batch=b2) == 0.5
 
+
+def test_the_guard_refuses_pooled_values_and_mismatched_batches(no_game):
+    lv = make_level("level-8a", k=1, full_fraction=0.0)
+    a = lv.generate(np.random.default_rng(0), 8)
+    lv.set_k(None)
+    c1 = lv.generate(np.random.default_rng(1), 8)
+    c2 = lv.generate(np.random.default_rng(2), 8)
+    c3 = lv.generate(np.random.default_rng(3), 8)
+    pooled = [51.0] * 32  # the assisted batch and three clean ones, pooled
+    with pytest.raises(RuntimeError, match="exceed"):
+        lv.success_rate(pooled)
+    with pytest.raises(RuntimeError, match="exceed"):
+        lv.success_rate([51.0] * 25)  # one more than the clean count: 3 clean batches generated, the latest excluded = 16
+    assert lv.success_rate([51.0] * 16) == 1.0  # c1 and c2: within the clean count (c3 may be the queued batch)
+    with pytest.raises(RuntimeError, match="4 arenas|values scored against"):
+        lv.success_rate([51.0] * 8, batch=type("B", (), {"prefix_len": np.zeros(4, np.int64)})())  # 8 values, a 4-arena batch
+    with pytest.raises(RuntimeError, match="values scored against"):
+        lv.success_rate([51.0] * 16, batch=c1)  # 16 values against an 8-arena batch
+    assert lv.success_rate([51.0] * 8, batch=c1) == 1.0 and lv.success_rate([51.0] * 8, batch=c3) == 1.0
+    with pytest.raises(RuntimeError, match="prefix-assisted"):
+        lv.success_rate([51.0] * 8, batch=a)
+
+
+def test_the_documented_recipe_after_training_with_k_works(no_game):
+    lv = make_level("level-4", k=1, full_fraction=0.5)
+    lv.generate(np.random.default_rng(0), 32)  # training batches
+    lv.generate(np.random.default_rng(1), 32)
+    lv.set_k(None)
+    reset = lv.generate(np.random.default_rng(2), 32)  # env.reset(): replaces the batch queued under the old k
+    queued = lv.generate(np.random.default_rng(3), 32)  # the automatic reset after the batch above has been played
+    assert not reset.prefix_len.any() and not queued.prefix_len.any()
+    vals = [17.0] * 30 + [3.0] * 2  # the episodes of `reset`
+    assert lv.success_rate(vals, batch=reset) == 30 / 32
+    assert lv.success_rate(vals) == 30 / 32  # and without batch=
+    with pytest.raises(RuntimeError, match="exceed"):
+        lv.success_rate(vals + [17.0])  # one episode more than were generated unassisted
+
