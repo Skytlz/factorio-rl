@@ -1,0 +1,45 @@
+# Ledger
+
+Ideas, decisions and open questions for the work on `Yunushans_Branch`, so they are not lost
+between sessions.  One dated row per item.  Status: idea, agreed, in progress, in review,
+done, dropped.
+
+## Direction
+
+| date | item | status | pointer |
+|---|---|---|---|
+| 2026-12-01 | Make the game realistic: replace virtual logistics with real inserters, then belts and pipes, then logistic and construction robots. | agreed | DESIGN.md section 10 (rungs 2 - 3) |
+| 2026-12-01 | Everything is learned.  Layouts and connections come from learned policies, not from scripted templates or a scripted router. | agreed | docs/MICRO.md is the starting point |
+| 2026-12-01 | Fidelity before win rate.  A game that is one to one with real Factorio and launches in 50 % of games is preferred to an abstracted game that launches in 95 %. | agreed | |
+| 2026-12-01 | New MDP semantics are opt-in variants with their own fingerprint; the default spec and its checkpoints stay unchanged. | agreed | CLAUDE.md |
+| 2026-12-01 | How work is run: Sonnet agents build, Opus agents review, Yunushan and the main assistant set direction. | agreed | skill factorio-rl-agent-team |
+| 2026-12-01 | Long-distance layout and routing are learned: a CONNECT skill the strategist calls; learned site choice is judged on how the factory performs, not on agreement with the scripted planner. | agreed | docs/LEARNED_LOGISTICS.md 3.1, 3.4, level 11 |
+| 2026-12-01 | Raise the game-hour cap (today 14 game hours), because real logistics make the game harder.  The new value is not chosen yet; set it from the first games with real logistics. | agreed, value open | DESIGN.md 7.2 |
+| 2026-12-01 | Character inventory is realistic (today inventory_bonus = 20000, macro.lua line 52). | agreed | docs/LEARNED_LOGISTICS.md 3.7 |
+| 2026-12-01 | Hand mining becomes real (the agent should know what to do early on); a small part of the game, so low priority. | agreed, low priority | docs/LEARNED_LOGISTICS.md 3.7 |
+| 2026-12-01 | Clearing trees and rocks is not free. | agreed | docs/LEARNED_LOGISTICS.md 3.7 |
+| 2026-12-01 | The character is the courier in the early stages, with walking and reach enforced, as a human plays the early game. | agreed | docs/LEARNED_LOGISTICS.md section 9 |
+| 2026-12-01 | The pen action for belt runs is an acceptable fallback. | agreed | docs/LEARNED_LOGISTICS.md 3.5 |
+| 2026-12-01 | Biters are in scope. | agreed; when they come in is open | DESIGN.md section 9 |
+
+## Work
+
+| date | item | status | pointer |
+|---|---|---|---|
+| 2026-12-01 | Wave 0, slice 1: run the code and both test suites on Windows (instance.py uses fcntl, symlinks and process groups; paths.py only knows Linux installs).  Linux behaviour must not change. | in progress | |
+| 2026-12-01 | Wave 0, slice 2: design of learned logistics (skills, curriculum, how they sit under the strategist, what the simulator needs, first coding slices). | done: four Opus review passes, all blocking fixes applied | docs/LEARNED_LOGISTICS.md |
+| 2026-12-01 | Model changes, agreed.  Strategist: keep PPO and the feed-forward network, fix the training recipe (seed 2 learns to launch and loses it; policies drift to deciding every one to two game seconds) and test every recipe on more than one seed.  Placement skills: a spatial network with a choice per tile, with demonstrations from the oracles beside PPO. | agreed | DESIGN.md 7.5, docs/PPO.md section 11, docs/LEARNED_LOGISTICS.md slice D |
+| 2026-12-01 | Model track 1 (exploratory): reproduce seeds 1 and 2 on this PC, diagnose the collapse, try remedies that need no code change, propose the code changes. | in progress | docs/STABILITY_NOTES.md |
+| 2026-12-01 | Model track 2: the long unshaped level-3 control run and the skill network (slice D).  Starts when the Windows slice is committed. | agreed | docs/LEARNED_LOGISTICS.md slice D |
+
+## Open questions
+
+| date | question | status |
+|---|---|---|
+| 2026-12-01 | Training recipe is unstable across seeds (DESIGN.md section 7.5): seed 2 learns to launch, then loses it. | idea |
+| 2026-12-01 | No trained checkpoint is in the repo (runs/ is not under version control); train one here or get one from Skytlz. | idea |
+| 2026-12-01 | Builds while the factory runs, or does the strategist wait for each build?  (Recommended: the factory and the strategist keep running.) | open |
+| 2026-12-01 | Free power in the training arenas until the fluid levels teach real steam power? | open |
+| 2026-12-01 | The scripted rule for how the CONNECT skill's window follows a long run: keep it for good? | open |
+| 2026-12-01 | Do biters come in from the first stage, or after belts work? | open |
+| 2026-12-01 | Is PPO with the present networks the right model?  Strategist: keep and fix the seed instability.  Skills: a spatial network is needed. | idea |
