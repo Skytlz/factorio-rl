@@ -28,7 +28,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
-from factorio_rl.trace import HOUSEKEEPING_TYPES, Trace, UnknownFingerprint, load_jobs, sidecar_path, spec_for_fingerprint  # noqa: E402
+from factorio_rl.trace import HOUSEKEEPING_TYPES, Trace, UnknownFingerprint, load_jobs, sidecar_path, spec_for_trace  # noqa: E402
 from logi_eval import ETA_OK, NOT_MEASURED, load_game  # noqa: E402
 
 TICKS_PER_S = 60.0
@@ -66,7 +66,7 @@ def load_for_compare(path: str | Path) -> dict:
     path = Path(path)
     r = load_game(path)
     tr = Trace.load(path)
-    spec = spec_for_fingerprint(tr.spec_fingerprint)
+    spec = spec_for_trace(tr)
     jp = sidecar_path(path, ".jobs.jsonl")
     h = r["header"]
     fe = r["factory_eta"]
@@ -74,7 +74,7 @@ def load_for_compare(path: str | Path) -> dict:
     vs = r["virtual_share"]
     ep, sv, br = r["entities_and_power"], r["survival"], r["builds_refused"]
     return {"name": path.name, "map": h["seed"], "enemies": h["enemies"], "policy": h["policy"], "pieces": h.get("pieces"),
-            "fingerprint": h["fingerprint"], "executor_step": h.get("executor_step"), "caps_off": bool(h.get("caps_off")), "no_repairs": bool(h.get("no_repairs")),
+            "fingerprint": h["fingerprint"], "spec_flags": h.get("spec_flags") or {}, "executor_step": h.get("executor_step"), "caps_off": bool(h.get("caps_off")), "no_repairs": bool(h.get("no_repairs")),
             "entities_per_pack": ep["standing_value_per_pack"], "milestones": dict(r["milestones_h"]), "survival_h": sv["hours"],
             "builds_refused": None if isinstance(br, str) else {"builds": br["builds"], "refused": br["refused"]},
             "jobs": load_jobs(jp, spec.items, spec.kind_index) if jp.exists() else [], "game_ticks": float(tr.steps[-1]["after"]["t"]) * TICKS_PER_S,
@@ -363,7 +363,7 @@ def floor_problems(script: list[dict], learned: list[dict], piece: str, rule: Ru
     pols = {g["policy"] for g in script + learned}
     if len(pols) != 1 or None in pols:
         out.append(f"the strategist is not fixed and recorded: policies {sorted(map(str, pols))}")
-    for field in ("fingerprint", "executor_step", "caps_off", "no_repairs"):  # one game, one abstraction: both sets under the same spec, step and settings
+    for field in ("fingerprint", "spec_flags", "executor_step", "caps_off", "no_repairs"):  # one game, one abstraction: both sets under the same spec, step and settings
         vals = {json.dumps(g.get(field)) for g in script + learned}
         if len(vals) != 1:
             out.append(f"the games do not share {field}: {sorted(vals)} (the sets are not comparable)")

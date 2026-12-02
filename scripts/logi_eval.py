@@ -48,7 +48,7 @@ from factorio_rl.spec import LOGISTICS_SELECTABLE, MINE_TARGETS, MacroSpec  # no
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
 from factorio_rl.trace import (ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
                                UnknownFingerprint, audit_counters, check_pieces, check_step, counters_state, describe_variant, executor_info,
-                               load_counters, load_jobs, scope_groups, sidecar_path, spec_for_fingerprint)
+                               load_counters, load_jobs, scope_groups, sidecar_path, spec_for_trace)
 
 STANDARD_SEEDS = tuple(range(100, 900, 100))  # the eight maps of DESIGN.md section 7.2
 CAP_HOURS = 20.0  # owner decision of 2026-12-01
@@ -401,7 +401,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
                    jobs: list[dict] | None = None, counts: dict | None = None, with_eta: bool = True, counters_file: str = "missing") -> dict:
     """All metrics of section 7.1 that the data allows, for one game.  Values that cannot be computed are the string
     "not measured" (or None inside a structure that says why), never zero."""
-    spec = spec or spec_for_fingerprint(tr.spec_fingerprint)
+    spec = spec or spec_for_trace(tr)
     settings = dict(settings or {})
     steps = tr.steps
     full = [s["after"] for s in (steps[:-1] if len(steps) > 1 else steps)]  # the last snapshot of a finished episode is reconstructed
@@ -430,7 +430,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
     else:
         scope, scope_src = list(VIRTUAL_SCOPE_ALL), "assumed: every class (no executor counters; docs/MACRO_SPEC.md section 10)"
     header = {
-        "variant": describe_variant(spec), "fingerprint": spec.fingerprint, "logistics": spec.logistics, "defence": spec.defence,
+        "variant": describe_variant(spec), "fingerprint": spec.fingerprint, "spec_flags": dict(tr.meta.get("spec_flags") or {}), "logistics": spec.logistics, "defence": spec.defence,
         "research_switch": spec.research_switch,
         "force_research": spec.force_research, "force_launch": spec.force_launch, "craft_cap": spec.craft_cap, "backend": tr.backend, "policy": tr.meta.get("policy"), "seed": tr.meta.get("seed"),
         "enemies": enemies, "enemies_source": enemies_src, "virtual_scope": scope, "virtual_scope_source": scope_src,
@@ -608,7 +608,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
 def load_game(path: Path) -> dict:
     """A trace and every sidecar that is next to it, evaluated."""
     tr = Trace.load(path)
-    spec = spec_for_fingerprint(tr.spec_fingerprint)
+    spec = spec_for_trace(tr)
     lpath = sidecar_path(path, ".logi.json")
     settings = json.loads(lpath.read_text()) if lpath.exists() else {}
     cpath, jpath, kpath = (sidecar_path(path, s) for s in (".counters.jsonl", ".jobs.jsonl", ".counts.json"))
