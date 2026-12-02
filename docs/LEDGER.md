@@ -27,11 +27,13 @@ done, dropped.
 
 | date | item | status | pointer |
 |---|---|---|---|
-| 2026-12-01 | Wave 0, slice 1: run the code and both test suites on Windows (instance.py uses fcntl, symlinks and process groups; paths.py only knows Linux installs).  Linux behaviour must not change. | in progress | |
+| 2026-12-01 | Wave 0, slice 1: run the code and both test suites on Windows.  151 pure and 62 game tests pass on Windows; Linux paths unchanged by reading and a simulated import, not run on Linux. | done, Opus review passed | commit "Windows: run the launcher and both test suites on Windows" |
 | 2026-12-01 | Wave 0, slice 2: design of learned logistics (skills, curriculum, how they sit under the strategist, what the simulator needs, first coding slices). | done: four Opus review passes, all blocking fixes applied | docs/LEARNED_LOGISTICS.md |
 | 2026-12-01 | Model changes, agreed.  Strategist: keep PPO and the feed-forward network, fix the training recipe (seed 2 learns to launch and loses it; policies drift to deciding every one to two game seconds) and test every recipe on more than one seed.  Placement skills: a spatial network with a choice per tile, with demonstrations from the oracles beside PPO. | agreed | DESIGN.md 7.5, docs/PPO.md section 11, docs/LEARNED_LOGISTICS.md slice D |
 | 2026-12-01 | Model track 1 (exploratory): reproduce seeds 1 and 2 on this PC, diagnose the collapse, try remedies that need no code change, propose the code changes. | in progress | docs/STABILITY_NOTES.md |
 | 2026-12-01 | Model track 2: the long unshaped level-3 control run and the skill network (slice D).  Starts when the Windows slice is committed. | agreed | docs/LEARNED_LOGISTICS.md slice D |
+| 2026-12-02 | Follow-up: a real game begins at a tick that depends on wall clock (the server runs unpaused until the first command), so games with biters differ from run to run on one seed.  Fix: the bridge mod pauses at a fixed tick.  Changes behaviour on Linux too and shifts earlier replays; needs the owner's approval and a word to Skytlz. | idea, awaiting approval | docs/EXECUTOR.md, DESIGN.md section 9 |
+| 2026-12-02 | Follow-up before long parallel runs: servers die with their Python owner (Windows Job object); a save that cannot be confirmed warns or raises; utf-8 on the remaining file reads; scripts/real_bench.py reads /proc. | idea | factorio_rl/instance.py |
 
 ## Open questions
 
@@ -41,7 +43,9 @@ done, dropped.
 | 2026-12-01 | No trained checkpoint is in the repo (runs/ is not under version control); train one here or get one from Skytlz. | idea |
 | 2026-12-01 | Builds run beside the factory: while a build is in progress the factory keeps producing and the strategist keeps deciding. | decided |
 | 2026-12-01 | Free power in the training arenas until steam power is taught; after that the agent builds its power and connects it with poles. | decided |
-| 2026-12-01 | The scripted rule for how the CONNECT skill's window follows a long run: keep it for good? | open |
+| 2026-12-02 | The scripted rule that moves the CONNECT skill's window along a long run is accepted and stays. | decided |
 | 2026-12-01 | Biters from the first stage or after belts: from the start (see Direction). | decided |
 | 2026-12-01 | Is PPO with the present networks the right model?  Strategist: keep and fix the seed instability.  Skills: a spatial network is needed. | idea |
-| 2026-12-01 | With biters on from the start: do the small training arenas for placement skills stay free of enemies (recommended), and can the character be killed? | open |
+| 2026-12-02 | The small training arenas have no biters: they are for learning to place builds and make assembly lines.  Every full game has biters. | decided |
+| 2026-12-02 | The character can be killed and respawns, as in the game. | decided |
+| 2026-12-02 | In the training arenas, fuel for burner machines is free until the fuel level is trained. | decided |

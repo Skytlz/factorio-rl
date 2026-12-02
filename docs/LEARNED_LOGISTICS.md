@@ -48,13 +48,13 @@ Two decisions of the owner of this branch bind everything below (`docs/LEDGER.md
   per job against 2 s today (**[guess]**); at most 1 600 jobs fit in 20 hours even if the builder
   never rests (**[derived]**: 72 000 s / 45 s), and learned policies placed 1 400 - 3 500 machines
   under virtual logistics (section 3.3).  Builds run beside the running factory (decided).
-* **Decided by the owner on 2026-12-01** (`docs/LEDGER.md`, section 9.2): a learned `CONNECT` and
+* **Decided by the owner on 2026-12-01 and 2026-12-02** (`docs/LEDGER.md`, section 9.2): a learned `CONNECT` and
   a learned site choice own global layout; the cap is 20 game hours (results also reported at the
   14 h mark); builds run alongside the factory; biters are there from the start, with pollution,
   evolution and expansion as in the game; free power in the arenas until steam is taught; the
   agent makes everything it places; the character's inventory is realistic (from stage 1 is a
   design choice, section 2.3); clearing trees and rocks is not free; hand mining becomes real,
-  later; the character as courier is accepted; the pen is an acceptable fallback.  How and when
+  later; the character as courier is accepted, and it can be killed and respawns; the pen is an acceptable fallback; the camera rule is accepted; the arenas have no biters; fuel is free until the fuel level is trained.  How and when
   each is done is **[designed]**.
 * **Wave 1.**  Seven slices; its end-to-end deliverable is a learned skill that builds a powered
   inserter-fed smelting cell, then a belt run, in the real engine from the game's own outcome,
@@ -242,7 +242,7 @@ The abstractions of the defence mode, and where each goes:
 
 | abstraction in `--defence` | removed by | how |
 |---|---|---|
-| the character is indestructible (in every mode, `macro.lua` line 194) and is the stockpile | stage 1 for the stockpile (it becomes storage chests, section 2.3; **[designed]**); for the character, open question 2 of section 9.2 (recommended: killable from stage 2) | the character is an ordinary entity that can die and respawn, items in the corpse; the stockpile is only depots and mall chests, destroyed with their content (the executor already loses a destroyed chest's items) |
+| the character is indestructible (in every mode, `macro.lua` line 194) and is the stockpile | stage 1 for the stockpile (it becomes storage chests, section 2.3; **[designed]**); for the character, killable with respawn (owner decision of 2026-12-02), from stage 1, built in wave 2 (**[designed]**, paragraph below) | the character is an ordinary entity that can die and respawn, items in the corpse; the stockpile is only depots and mall chests, destroyed with their content (the executor already loses a destroyed chest's items) |
 | ammunition reaches every turret at once | stage 2 | turrets are fed by inserters from a belt or chest; in stage 3 by logistic robots, which fill a turret only through requester or buffer chests (`logistic-system`; a rule not verified against the installed game, section 4.1) |
 | repairs reach every damaged building at once at 120 hp/s | stage 3 | construction robots repair with repair packs in the roboport (wiki: they "automatically repair all damaged structures" in range); until then the character repairs in reach at a rate that must be measured (`docs/EXECUTOR.md` 11.6: the manual rate was never measured) |
 | turrets never move and are placed by the scripted battery planner | stage 2 | turret placement is a learned skill like any other; the battery planner becomes an oracle |
@@ -269,20 +269,67 @@ generator's default enemy bases, pollution kept on, so that nests are fed, evolv
    ammunition reaching every turret at once from the main store; repairs reaching every damaged
    building at once at 120 hp/s; the scripted battery planner that places the turrets; the pole
    network healed from the main store until a repair job exists; the indestructible character,
-   unless the owner decides otherwise (open question 2 of section 9.2).  When each becomes real is
-   the table above: poles within stage 1 once a repair job exists, ammunition and turret placement in stage 2, repairs and the
-   character in stage 3 or earlier by the open question.
+   until the death and respawn of the paragraph below is in.  When each becomes real is
+   the table above: poles within stage 1 once a repair job exists, ammunition and turret placement
+   in stage 2, repairs in stage 3, the character's death and respawn in stage 1, built in wave 2 (**[designed]**).
 3. *The record.*  `DESIGN.md` section 9 measured, under virtual logistics, 3 launches in 14 full
    games of the scripted strategist with defence (1 in 7 with the present executor) and 2 in 48
    games of learned policies.  Real logistics make the strategist build slower and the factory more
    fragile, so the **launch rate will be near zero for a long time** (**[guess]**).  LOGI-EVAL
    therefore cannot rest on launches: section 7.1 adds survival time, machines lost and rebuilt,
    science per hour and evolution at the end, and section 7.2 reports them beside the launch rate.
-4. *Arenas.*  Whether the small training arenas have enemies is open question 3 of section 9.2;
-   the recommendation is that they stay enemy-free while every full game has biters.  The transfer
+4. *Arenas.*  The small training arenas have no biters (owner decision of 2026-12-02: they are for
+   training the actual creation of the factory, getting better at placing builds and making
+   assembly lines), while every full game has biters.  The transfer
    risk this adds (skills that never saw damaged or contested ground) is risk 13 of section 9.1.
 5. *Simulator.*  The attack model (`factorio_rl/sim/threat.py`, `docs/SIM.md` section 12) is in the
    loop from stage 1; section 5.1 says what the overlay and its calibration need.
+
+**The character can be killed and respawns, as in the game** (owner decision of 2026-12-02).  The
+stage is **[designed]**: from stage 1, built in wave 2, together with the real inventory, because what a death can
+lose is what the character carries.  I found no reason in the repo why not: the only places that
+make it indestructible are one flag, `destructible = false` (`macro.lua` line 194,
+`docs/EXECUTOR.md` section 11.1).
+
+*What the game offers* (checked with `tools/apidoc.py` and the dump): the `character` prototype
+names its corpse `character-corpse`, has 250 health and heals 0.15 per tick (**[measured]**);
+`respawn_time` has the prototype default of 10 s, which the dump does not override (**[derived]**
+from the prototype documentation); `character-corpse` has `time_to_live` 0, which the
+documentation calls infinite (**[measured]** in the dump, behaviour not tested); `on_entity_died`
+fires for a character entity with its `cause` and `loot`, and `LuaEntity.die` is documented to
+make a corpse and raise it, while `on_player_died` and `on_pre_player_died` carry a `player_index`
+and so belong to a character that has a player (documentation, not tested).  The repo's character
+has no player (`DESIGN.md` section 3), so the game will not respawn it: the executor does.
+**Not verified**, because no game was started for this document: that a character without a
+player leaves a corpse that holds its inventory, that a second character can pick it up, and how
+respawn timing works for a body without a player (`ticks_to_respawn` exists only on `LuaPlayer`).
+Slice E's first game test settles these (kill the character with `die`, read the corpse and its
+contents); until it passes, the design assumes the conservative case, that everything carried is
+lost.
+
+*The design*, all **[designed]**:
+
+1. The executor handles `on_entity_died` for `S.char` (the handler at `macro.lua` line 1230 ignores
+   it today, since the character is no machine).  After a delay copied from the prototype (10 s,
+   600 ticks) it creates a new `character` at `force.get_spawn_position(surface)` with full
+   health and an empty inventory, without the start items and without the freeplay combat gear, and
+   re-binds `S.char` and `S.inv`, which `macro_reset` caches (`macro.lua` lines 191 and 195); the
+   hand-craft queue is lost with the body.
+2. What is lost: the carried items, which are in the corpse if the check above finds one (the new
+   body may mine it) and lost otherwise.  The main store and the depot chests are untouched.  Death is switched on only together with the real inventory: under `inventory_bonus` the whole stockpile is the character's inventory, so the character stays indestructible there.  While the character is dead the daemon's transfers use the main store only, never `S.inv`.
+3. The strategist sees a dead flag with the ticks to respawn, a death count and the stacks lost, as
+   an extension of the builder-busy feature.  BUILD and CONNECT are masked and hand craft stops
+   while it is dead.  A job in progress ends with the status `character died`; the entities
+   already placed stay, the unplaced items are in the corpse or lost, and the job log records it.
+4. `virtual_scope` carries `character_indestructible` until (1) is in and its tests pass.
+5. Owner: in wave 1, slice E writes only the game test of death and corpse (`tests/test_skill_job.py`: kill the character with `die`, read the corpse and its contents, and see what becomes of the ingredients of the hand-craft queue); the respawn, the dead-flag features (`RawObs` fields, slice F's file) and the job-failure status are the first item of wave 2, so wave 1's macro games keep the character indestructible and named in `virtual_scope` (**[designed]**).  If the corpse check
+   fails and the design needs another approach, that is flagged to the owner.
+6. Simulator: not modelled in wave 1, because there is no data on how often a courier or a builder
+   dies (**[guess]**: rarely while turrets cover the base, often on far sites).  The overlay and
+   `sim/threat.py` get a character-death event in wave 2, fitted from the job logs (rate by
+   distance to a nest and by turret cover, respawn time, items lost); until then the abstraction
+   header says that the simulator's character is indestructible, a named simulator-to-game gap.
+7. The risk is risk 15 of section 9.1.
 
 ### 2.6 Game facts the design depends on
 
@@ -518,8 +565,8 @@ What would make me change my mind, each with the evidence that settles it:
 
 ### 3.7 Scaffolding: what is scripted, why, and when it goes
 
-A scaffold either has a removal condition or is an open question of section 9.2 with a
-recommendation (the re-centring rule).  The condition for anything the planner or an oracle does is judged on the
+A scaffold either has a removal condition or is a rule the owner has accepted as permanent
+(the re-centring rule).  The condition for anything the planner or an oracle does is judged on the
 outcomes of LOGI-EVAL (section 7.2), never on agreement with the scripted piece: a learned piece
 trained to imitate the planner would lock in its layout template.
 
@@ -527,15 +574,16 @@ trained to imitate the planner would lock in its layout template.
 |---|---|---|
 | the lattice planner's site choice (`macro_plan.lua`) | gives the anchor of a job | (owner decision: site choice is learned) a learned anchor head (a coarse-grid policy over buildable cells, trained on the mid-scale environment of wave 3) has equal or better LOGI-EVAL outcomes (real share, `eta`, idle machines, entities per pack, hours to milestones) on the same maps; the planner's anchors are the baseline to beat, not the target to copy |
 | port selection (which source port or starved machine a job takes) | picks the nearest port with measured flow | the port-and-target selection head of wave 3 chooses, judged by outcomes as above |
-| the window re-centring rule of `CONNECT` (the window follows the open end) | a camera rule: it moves the view and decides no placement | **open question 1 of section 9.2**: recommended permanent; a learned "where to look" is not planned |
+| the window re-centring rule of `CONNECT` (the window follows the open end) | a camera rule: it moves the view and decides no placement | owner decision of 2026-12-02: accepted as a permanent rule.  It moves the view and chooses no tile and decides no placement; a learned "where to look" is not planned |
 | the oracles (BFS belt router, furnace column, battery planner) | baselines and demonstration sources | never removed from the repo, never used as the policy; demonstrations are labelled in every result that uses them |
 | the daemon in the scopes not yet replaced | remaining virtual movement | by stage, section 2.2; the `virtual_scope` flag says which classes still use it and is printed with every result |
 | the oracle skill stub in the job protocol | lets the macro plumbing be tested before a checkpoint exists | the checkpoint passes the wave 1 gate; the acceptance run uses the learned one |
 | pole placement by A* over the lattice | power for the base and trunk lines | poles inside a window are learned from level 5; trunk power is `CONNECT(power)`; the A* stays an oracle |
 | the free `electric-energy-interface` in arenas | power for micro levels | owner decision: free power until the agent is taught steam, and from then real power with poles; removed at level F1 (**[designed]**: F1 is extended so that the skill places the offshore pump, boiler, engines, pipes and the poles that carry the power to a consumer, with fuel by inserter as in level 6; connecting poles is learned earlier, at level 5, under the free source) |
-| the environment fuelling burner entities in arenas | levels 1 - 3 and the macro furnaces | level 6 (fuel feed) gate (open question 4 of section 9.2, recommended); until then fuel stays in `virtual_scope` |
+| the environment fuelling burner entities in arenas | levels 1 - 3 and the macro furnaces | the level 6 gate (owner decision of 2026-12-02: fuel is free until the fuel level is trained); until then fuel stays in `virtual_scope` |
 | the minimum bill of materials in the BUILD mask, taken from the oracle's layouts | tells the mask when a job may start; the items still have to be in stock and made by the agent (section 2.2), so it grants nothing | after wave 2 it becomes a percentile of items spent by successful learned jobs in the job log; the skill's own budget is the job inventory taken from stock at the start (**[designed]**: the minimum bill times a slack factor, a guess of 2, capped by what is in stock; unspent items return to stock; the reward's cost term charges what is spent, so the budget is a cap and not a target) |
-| the abstractions of `defence` in stage 1: ammunition and repairs reaching everything at once, the battery planner, pole healing from the store, the indestructible character | the defence mode of `docs/EXECUTOR.md` section 11 | the table of section 2.5, stage by stage; all are named in `virtual_scope` until then |
+| the indestructible character (`destructible = false`, `macro.lua` line 194) | the character as the stockpile and the courier | stage 1 (**[designed]**), when the death and respawn of section 2.5 is in (wave 2) (owner decision of 2026-12-02: the character can be killed and respawns); named in `virtual_scope` until then |
+| the abstractions of `defence` in stage 1: ammunition and repairs reaching everything at once, the battery planner, pole healing from the store | the defence mode of `docs/EXECUTOR.md` section 11 | the table of section 2.5, stage by stage; all are named in `virtual_scope` until then |
 | the enlarged character inventory (`inventory_bonus` 20 000 stacks, `macro.lua` line 52) | the stockpile | **stage 1** (**[designed]**; the owner decided only that the inventory is realistic): the inventory is the game's 80 slots from the first stage 1 run, and the stockpile becomes storage chests that the character walks to (section 2.3) |
 | `MINE` as bookkeeping on real entities | hand mining | owner decision: hand mining becomes real, at low priority; removed in wave 3 or later (**[designed]**), after the stage 2 skills exist, by a learned mining skill (walk to a patch, mine by hand, return); the dump gives `mining_speed` 0.5 and `reach_resource_distance` 2.7 (**[measured]**), so that the agent knows what to do in the early game |
 | free clearing of trees and rocks at the moment of a build | site preparation | owner decision: clearing is not free.  Removed in wave 2, when the skill's action set gets a `mine` step and clears what blocks its footprint; until then the free clearing is counted per job in the job log.  What real clearing costs: the character mines the object by hand within 2.7 tiles (`reach_resource_distance`, **[measured]**; that it applies to trees and rocks is **unverified**); time is the base mining time over the mining speed 0.5 (formula from https://wiki.factorio.com/Mining, not checked in the game), **[derived]**: 0.55 / 0.5 = 1.1 s for `tree-01` and `tree-02` (4 wood each), 4 s for `big-rock` (base time 2, 20 stone), 6 s for `huge-rock` (base time 3, 24 - 50 stone and 24 - 50 coal), 4 s for `big-sand-rock` (19 - 25 stone); the yield goes into the 80-slot inventory (wood stacks to 100, stone to 50) and can fill it.  On wooded maps this adds to the time of BUILD and CONNECT sites (**[guess]**: the number of objects per site is not measured).  In stage 3 deconstruction becomes a robot task |
@@ -971,7 +1019,7 @@ checkpoint (or the oracle stub) and drives the loop; the anchor and area reserva
 planner's site (scaffold); game time charged for walking, placements and runs; the job log; the
 daemon's `virtual_scope` flag **and per-scope counters of what the daemon inserts into and
 removes from every consuming and producing entity** (ingredient feeding, fuel, water, steam, lab
-packs, silo parts, ammunition, repairs), which the metric of section 7.1 needs; and the real inventory of section 2.3 (under `logistics="inserters"` `macro.lua` sets no `inventory_bonus`, the stockpile is held in storage chests that the character walks to, and the trips are charged); and the job protocol under `defence=True` with enemies on (section 2.5), where `macro_defence.lua` and the job registry are shared.  *Why.*  It is
+packs, silo parts, ammunition, repairs), which the metric of section 7.1 needs; and the real inventory of section 2.3 (under `logistics="inserters"` `macro.lua` sets no `inventory_bonus`, the stockpile is held in storage chests that the character walks to, and the trips are charged); and the job protocol under `defence=True` with enemies on (section 2.5), where `macro_defence.lua` and the job registry are shared; and the game test of the character's death and corpse (section 2.5); the respawn itself is wave 2.  *Why.*  It is
 the hand-off of section 3.3 and the source of the data for the simulator's skill model.
 *Files owned.*  `mod/factorio_rl_bridge/scripts/macro_skill.lua` (new), `macro.lua`,
 `macro_defence.lua`, `macro_logistics.lua`, `macro_plan.lua`, `factorio_rl/skills/` (new), `factorio_rl/envs/real_backend.py`
@@ -1011,7 +1059,7 @@ stated, and `eta` measured.  *Out of scope.*  Running new training; changing the
 
 ---
 
-**Wave 2** (belts, pipes, space, CONNECT; **[designed]**).  Level 6 (fuel feed, the last skill of stage 1; its gate, 90 % of the oracle's score, a round number like the others, takes the daemon's fuel out of `virtual_scope`) is the first thing trained in wave 2 and is not a wave 1 gate; levels 7 - 15 and F1 - F2 are learned and
+**Wave 2** (belts, pipes, space, CONNECT; **[designed]**).  The first item is the character's death and respawn (section 2.5): the executor's respawn, the dead-flag features and the job-failure status.  Level 6 (fuel feed, the last skill of stage 1; its gate, 90 % of the oracle's score, a round number like the others, takes the daemon's fuel out of `virtual_scope`) is the first thing trained in wave 2 and is not a wave 1 gate; levels 7 - 15 and F1 - F2 are learned and
 measured against their oracles, with the open-end planes in use from level 8 and the pen action
 set tried on level 8 band B only if the trigger of section 3.6 fires; `CONNECT(item)` in the
 variant spec, the job protocol extended to belts and to `CONNECT` with a re-centring window, with
@@ -1049,7 +1097,7 @@ Recorded for the wave 2 brief, not decided:
    `CONNECT` lines between districts.
 3. The target planes of 3.2 are untested for targets beyond one re-centred window, and the budget
    and game-time accounting of a `CONNECT` that spans several windows is undefined.
-4. The re-centring rule is scripted (3.7) and is an open question for the owner (9.2).
+4. The re-centring rule is scripted and accepted by the owner as permanent (3.7); its details (how far the window moves per step, what happens at the map edge) are design work.
 5. The port-and-target selection head is planned only in wave 3; until then the nearest-port rule
    is the scaffold.
 6. The scheduler of section 3.3 (a job's placements and charged ticks interleaved with the
@@ -1057,6 +1105,8 @@ Recorded for the wave 2 brief, not decided:
    logs settle the details.
 7. Whether a job's entities destroyed by enemies mid-job end the job or let the skill go on, and
    how the job log marks it.
+8. The character's death and respawn (section 2.5): the corpse check is slice E work in wave 1; the executor's respawn, the dead-flag features and
+   the job-failure status are the first item of wave 2, with the simulator's death event.
 
 ## 9. Risks and open questions, ranked
 
@@ -1074,48 +1124,25 @@ Recorded for the wave 2 brief, not decided:
 | 8 | Several numbers are guesses: 0.5 s per placement, belts per machine, 3 000 episodes/s, the gates | game hours and the economy depend on them | sweeps in the simulator; slice A's throughput table; revise the gates after the first runs |
 | 9 | A skill exploits a quirk (items through a chest chain, unlimited power from the interface) | the free power source is a scaffold | the audit; a finite arena power supply; oracles compared |
 | 10 | Real-game speed falls with belts and inserters, measured only to 630 machines | wall-clock for calibration and fine-tuning | ticks/s in slice A's 30-entity arenas and in the first macro games with jobs |
-| 11 | Biters from the start (decided) make the launch rate near zero for a long time: `DESIGN.md` section 9 measured 3 launches in 14 scripted games and 2 in 48 games of learned policies under virtual logistics, and real logistics are slower and more fragile (**[guess]**) | with the character as courier and a real inventory, a stage 1 base is attacked while it is still being learned; a metric that waits for launches would see nothing | survival time, machines lost and rebuilt, science per hour and evolution at the end (section 7.1); open questions 2 and 3 of section 9.2 |
+| 11 | Biters from the start (decided) make the launch rate near zero for a long time: `DESIGN.md` section 9 measured 3 launches in 14 scripted games and 2 in 48 games of learned policies under virtual logistics, and real logistics are slower and more fragile (**[guess]**) | with the character as courier and a real inventory, a stage 1 base is attacked while it is still being learned; a metric that waits for launches would see nothing | survival time, machines lost and rebuilt, science per hour and evolution at the end (section 7.1); the decisions of section 9.2 on the character's death and on the arenas |
 | 12 | The real inventory and real clearing make stage 1 and stage 2 slower than the estimates of 3.3 | trips with at most 80 stacks, mining of trees and rocks and the 20-hour cap interact; a base may grow slower than any strategist trained on a 45 s job expects (**[guess]**) | slice E's job log: trips, stacks per trip, clearing time per site; the overlay fields of 5.1 fitted from it |
-| 13 | Skills trained in enemy-free arenas (the recommendation of open question 3) meet damaged and contested ground in full games: destroyed poles, belts cut in two, biters on the site | the skills never saw it, so a good arena score may not survive the first attack | the share of jobs that end connected in games with enemies against games without, for the same checkpoint; damaged-layout windows cut from real games added to the arenas |
+| 13 | Skills trained in arenas without biters (decided, section 9.2: the arenas are for training the creation of the factory) meet damaged and contested ground in full games: destroyed poles, belts cut in two, biters on the site | the skills never saw it, so a good arena score may not survive the first attack | the share of jobs that end connected in games with enemies against games without, for the same checkpoint; damaged-layout windows cut from real games added to the arenas |
 | 14 | The attack model `sim/threat.py` was fitted to games under virtual logistics and is now in the loop from stage 1 | a strategist trained in the simulator would learn defence against attacks that real logistics change (more fragile entities, repairs by walking); its 2 launches in 48 games were already under a model corrected three times | the re-fit of section 5.1 on real games with enemies; the simulator-to-game comparison of section 5.3 with enemies on |
+| 15 | The character dies (biters at a site, a courier trip, a pole run) and the run loses the carried items, the hand queue and the job in progress | with a real inventory and a courier a death costs real material and builder time, and neither the strategist nor the simulator has seen it (the simulator's character is indestructible until wave 2); the corpse behaviour for a body without a player is unverified | slice E's game test of death and corpse; deaths per game hour, jobs failed by death and items lost per death in the job log |
 
 ### 9.2 Questions for the owner
 
-One question is waiting for the owner's answer (the camera rule, which he asked about) and three
-more have a recommendation; the rest are decided (2026-12-01, recorded in `docs/LEDGER.md`), with
-the options that were considered kept short as the record.  How and when each decision is carried
-out is **[designed]** and is written in the sections named.
+No question waits for the owner.  The four that were open on 2026-12-01 (the camera rule, the
+character's death, enemies in the arenas, fuel) were answered on 2026-12-02 and are decided below,
+recorded in `docs/LEDGER.md`, with the options that were considered kept short as the record.
+What remains is design work, listed under "Open design items for wave 2" in section 8.  How and
+when each decision is carried out is **[designed]** and is written in the sections named.
 
 **Open**
 
-1. **The scripted re-centring ("camera") rule of `CONNECT`.**  What it is: the skill sees a window
-   of up to 32 x 32 tiles, but a `CONNECT` line can be 60 tiles long.  As the line grows toward
-   its target the executor moves the window so that its centre follows the open end of the line.
-   It decides no placement and only changes which part of the map the skill looks at; it is a
-   hand-written rule in the executor, which is why it counts as scripted.  Options: (a) keep it as
-   a camera rule, permanent; (b) a learned "where to look" head that picks the next window centre;
-   (c) no re-centring, the strategist calls `CONNECT` again once per window.  **Recommended: (a)**,
-   because it moves the view and chooses no tile; (b) can be tried later at no cost to the design.
-2. **Can the character be killed, and what happens then?**  A real inventory, a courier that walks
-   and biters from the start make it a question the owner has not answered.  Options: (a) the
-   character stays indestructible through stage 1 and is named in `virtual_scope`, killable from
-   stage 2; (b) killable from the first stage 1 run: the game respawns the player, the items stay
-   in the corpse, a running job fails and its unplaced items are lost until recovered; (c) killable
-   with an instant respawn that costs the inventory.  **Recommended: (a)**, so that the first
-   courier and biter results are not dominated by deaths of a character that has no defence of its
-   own, with (b) from stage 2, when depots replace the main store.
-3. **Do the small training arenas have enemies?**  "Biters from the start, as in the game" is
-   about games; the arenas are training rigs.  Options: (a) enemy-free arenas, every full game with
-   biters; (b) biters in some arenas.  **Recommended: (a)**; the cost is the transfer risk of risk
-   13 (skills that never saw damaged or contested ground), measured by comparing the share of jobs
-   that end connected in games with and without enemies.
-4. **Environment fuelling of burner entities until level 6.**  The owner's answer on free power
-   covers power only; the fuelling of burner entities in arenas and of the macro furnaces by the
-   environment and the daemon was bundled with it in an earlier draft.  **Recommended**
-   (**[designed]**): keep it as a scaffold, named in `virtual_scope`, until the level 6 gate
-   removes it.
+None for the owner.
 
-**Decided** (2026-12-01)
+**Decided** (2026-12-01 and 2026-12-02)
 
 1. **Global layout and routing: a learned `CONNECT` skill called by the strategist, and a learned
    site choice judged on LOGI-EVAL outcomes, not on agreement with the scripted planner.**
@@ -1158,6 +1185,21 @@ out is **[designed]** and is written in the sections named.
     poles in its builds it must make them, by hand craft or with an assembling machine; nothing
     is granted (sections 2.2 and 6).  Considered: requiring assembler production (a mall); the owner allows
     either hand crafting or an assembler.
+12. **The camera rule of `CONNECT` is accepted** (2026-12-02): the scripted re-centring, in which
+    the window follows the open end of the line, stays as a permanent rule; it moves the view and
+    chooses no tile (section 3.7).  Considered: a learned "where to look" head, and no
+    re-centring with one `CONNECT` call per window.
+13. **The character can be killed and respawns, as in the game** (2026-12-02).  From which stage
+    and how are **[designed]**: from stage 1 (wave 2), with the real inventory, in slice E (section 2.5).
+    Considered: indestructible through stage 1 (the earlier recommendation), and a respawn that
+    costs the inventory with no corpse.
+14. **The small training arenas have no biters** (2026-12-02): they are for training the actual
+    creation of the factory, getting better at placing builds and making assembly lines; every
+    full game has biters (item 8).  The transfer risk this adds is risk 13 of section 9.1.
+    Considered: biters in some arenas.
+15. **Fuel is free until the fuel level is trained** (2026-12-02): the environment's and the
+    daemon's fuelling of burner entities stay, named in `virtual_scope`, until the level 6 gate
+    (section 3.7).
 
 ## Sources
 
