@@ -117,6 +117,55 @@ local function collect(S, m, stock, fluid, inv, cap)
   return blocked
 end
 
+--- A cell built by a job (macro_skill.lua) has its machine fed and emptied by real inserters.  The daemon serves only the DEPOT
+--- chests: it fills the input chest with the recipe's ingredients and empties the output chest into the stockpile (depot_hauling),
+--- and it still fuels a burner machine (fuel).  The machine's own ingredients and products are not touched.
+local function cell_ok(m)
+  for _, part in ipairs(m.cell.parts) do
+    if not part.valid then return false end
+  end
+  return m.cell.depot == nil or m.cell.depot.valid
+end
+
+local function serve_cell(S, m, stock, inv, cap)
+  local c = m.cell
+  for _, out_inv in ipairs(c.outs) do -- every chest the skill placed: whatever lies in it goes into the stockpile
+    if out_inv.valid then
+      for _, p in ipairs(m.prod_items or {}) do
+        if (stock[p] or 0) < cap[p] then
+          local n = out_inv.get_item_count(p)
+          if n > 0 then
+            local ins = inv.insert{ name = p, count = n }
+            if ins > 0 then
+              out_inv.remove{ name = p, count = ins }
+              stock[p] = (stock[p] or 0) + ins
+              m.moved = m.moved + ins
+              count(S, "depot_hauling", "removed", p, ins)
+            end
+          end
+        end
+      end
+    end
+  end
+  if m.fuel then refuel(S, m, stock, inv) end
+  if c.in_inv and c.in_inv.valid then
+    for _, g in ipairs(m.ing) do
+      local need = ceil(4 * m.cyc * g[2] - c.in_inv.get_item_count(g[1]) - 1e-9)
+      if need > 0 then
+        local n = min(need, stock[g[1]] or 0)
+        if n > 0 then
+          local ins = c.in_inv.insert{ name = g[1], count = n }
+          if ins > 0 then
+            inv.remove{ name = g[1], count = ins }
+            stock[g[1]] = stock[g[1]] - ins
+            count(S, "depot_hauling", "inserted", g[1], ins)
+          end
+        end
+      end
+    end
+  end
+end
+
 --- Top the ingredient buffer up to `cycles` whole crafts (never a partial craft).
 local function feed(S, m, stock, fluid, inv, cycles)
   local e, ing = m.e, m.ing
@@ -278,8 +327,10 @@ function logistics.run(S)
     local role = m.role
     if m.dead or (run + m.phase) % m.every ~= 0 then
       -- not this machine's turn (slow machines are served every 2nd or 4th run)
-    elseif not m.e.valid or (m.chest_entity and not m.chest_entity.valid) then
+    elseif not m.e.valid or (m.chest_entity and not m.chest_entity.valid) or (m.cell and not cell_ok(m)) then
       logistics.lost(S, m) -- destroyed without the executor having been told
+    elseif role == "crafter" and m.cell then
+      serve_cell(S, m, stock, inv, cap)
     elseif role == "crafter" then
       local blocked = collect(S, m, stock, fluid, inv, cap)
       if m.fuel then refuel(S, m, stock, inv) end

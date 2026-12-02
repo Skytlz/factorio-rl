@@ -23,6 +23,7 @@ local plan = require("scripts.macro_plan")
 local survey = require("scripts.macro_survey")
 local logistics = require("scripts.macro_logistics")
 local defence = require("scripts.macro_defence")
+local skill = require("scripts.macro_skill")
 
 local macro = {}
 
@@ -65,6 +66,10 @@ local DEFAULT_CFG = {
   blocked_hold = 7200, -- ticks a site is left alone after enemies stood on it at a BUILD (two game minutes)
   blocked_radius = 12, -- ... and the free drill slots within this many tiles of it
   blocked_tries = 4, -- sites one BUILD tries before it gives up (nothing happens then)
+  place_ticks = 30, -- game time one placement of a job takes (a guess of docs/LEARNED_LOGISTICS.md section 3.3: 0.5 s)
+  measure_ticks = 1200, -- the last window of a job: the cell's flow is measured while the factory runs
+  job_task = false, -- the arena level's task (factorio_rl/skills/task.py) the job skill works on; false: no kind has a job skill
+  job_timeout = 14400, -- ticks after which a job that is still running ends with status timeout
 }
 
 local function state()
@@ -80,6 +85,7 @@ local function on_period()
   if S and S.active then
     if #S.P.broken > 0 then heal_poles(S) end
     if #S.P.pending > 0 then hook_up_pending(S) end
+    if S.job then skill.advance(S) end
     logistics.run(S)
   end
 end
@@ -190,7 +196,7 @@ local function reset(req)
     damaged = {}, turrets = {}, nests = {}, ammo_rank = {}, turret_site = {},
     mach = {}, engines = {}, boilers = {}, all_entities = {}, n_offshore = 0, rot = 0, runs = 0,
     lab_tech = false, lab_ing = {}, rocket_done = false, launched = false, launching = false,
-    rejects = 0, last_reject = "", site_ok = {}, pole_need = {}, plan_version = -1,
+    rejects = 0, last_reject = "", site_ok = {}, pole_need = {}, cell_ok = {}, cell_need = {}, plan_version = -1,
     recipe_time = {}, relocated = 0, gathered = 0, picked_up = 0, compact = false,
     units = {}, -- [unit number of a machine or of a drill's chest] = machine record
     losses = 0, lost = {}, poles_lost = 0, poles_healed = 0, -- what enemies (or anything else) destroyed
@@ -312,6 +318,7 @@ local function reset(req)
     S.kind_index[kd.name] = k
     S.site_ok[k], S.pole_need[k] = 0, 0
   end
+  skill.setup(S, spec) -- which kinds have a job skill (the logistics variant only)
 
   for rank, a in ipairs(S.ammo_priority) do S.ammo_rank[a] = rank end
   if S.repair_item then
@@ -332,8 +339,9 @@ local function reset(req)
 end
 
 -- ------------------------------------------------------------------ sites and pole plans
-find_site = function(S, K)
+find_site = function(S, K, cell)
   local P = S.P
+  if cell then return plan.district_site(P, K.cell_cls, K.machine, false) end
   if K.role == "miner" then
     if K.site_key == "unsupported" then return nil end
     return plan.ore_site(P, K.resource, K.machine, K.w, K.w == 3 and S.cfg.min_ore_electric or S.cfg.min_ore_burner)
@@ -389,6 +397,27 @@ local function refresh_plans(S)
     end
     S.site_ok[k] = c.site and 1 or 0
     S.pole_need[k] = c.site and #c.poles or 0
+    if S.job_kinds[K.name] then -- the cell of a job kind (its inserters are electric whatever its machine is)
+      local cc = cache[K.cell_key]
+      if cc == nil then
+        cc = { site = false, poles = {} }
+        for _ = 1, 50 do
+          local site = find_site(S, K, true)
+          if not site then break end
+          local extra = plan.node_plan(P, site.i, site.j, overlay) -- the cell's own node: its inserters must be supplied
+          if extra then
+            cc.site = site
+            for _, p in ipairs(base) do cc.poles[#cc.poles + 1] = p end
+            for _, p in ipairs(extra) do cc.poles[#cc.poles + 1] = p end
+            break
+          end
+          plan.reject_site(P, site)
+        end
+        cache[K.cell_key] = cc
+      end
+      S.cell_ok[k] = cc.site and 1 or 0
+      S.cell_need[k] = cc.site and #cc.poles or 0
+    end
   end
   S.site_cache = cache
   S.plan_version = P.version
@@ -565,18 +594,31 @@ hook_up_pending = function(S)
   return placed
 end
 
+--- Does a BUILD of kind `K` run as a job right now?  Only when the cell can be built: a cell site exists, the bill of materials is in
+--- stock and the factory has power (a steam engine stands).  Otherwise it is the flat build (flat_build_time).
+local function use_cell(S, K, k)
+  return S.job_kinds[K.name] and S.cell_ok[k] == 1 and #S.engines > 0 and skill.bill_in_stock(S)
+end
+
 local function do_build(S, name)
   local k = S.kind_index[name]
   if not k then return fail(S, "unknown kind " .. tostring(name)) end
   local K = S.kinds[k]
   local P, inv = S.P, S.inv
   if inv.get_item_count(K.machine) < 1 then return fail(S, "build " .. name .. ": no " .. K.machine .. " in stock") end
+  local job = use_cell(S, K, k)
+  if job and S.job then
+    S.job_stats.blocked = S.job_stats.blocked + 1
+    return blocked(S, "builder_busy: the builder is busy with job " .. S.job.id)
+  end
+  if S.job_kinds[name] and not job then S.job_stats.flat = S.job_stats.flat + 1 end -- the cell cannot be built yet: the flat build
+  local cleared0 = { trees = P.cleared.trees, rocks = P.cleared.rocks } -- before the site is prepared (the job's clearing)
   if K.role == "silo" and S.silo then return fail(S, "build " .. name .. ": only one silo") end
   local site, poles, pole_item, chest_item
   local tries = 0 -- sites of this BUILD that enemies stood on
   while true do
     refresh_plans(S)
-    local c = S.site_cache[K.site_key]
+    local c = S.site_cache[job and K.cell_key or K.site_key]
     if not c.site then
       if tries > 0 then return blocked(S, "build " .. name .. ": enemy units on the site, no other site") end
       return fail(S, "build " .. name .. ": no site")
@@ -605,6 +647,11 @@ local function do_build(S, name)
     S.held = S.held + 1
     tries = tries + 1
     if tries >= S.cfg.blocked_tries then return blocked(S, "build " .. name .. ": enemy units on the site") end
+  end
+  if job then -- a job: the builder does the rest, beside the factory
+    local ok, why = skill.begin(S, K, k, site, poles, pole_item, cleared0)
+    if not ok then return fail(S, why) end
+    return true
   end
   local e = S.surface.create_entity{
     name = K.machine, position = site.pos, direction = site.dir, force = S.force,
@@ -849,6 +896,13 @@ local function lose_machine(S, m, gone, cause)
   for _, part in ipairs({ m.e, m.chest_entity }) do
     if part and part.valid and part ~= gone then part.destroy() end
   end
+  if m.cell then -- a cell is one machine with its inserters and chests
+    for _, part in ipairs(m.cell.parts) do
+      if part.valid and part ~= gone then part.destroy() end
+    end
+    if m.cell.depot and m.cell.depot.valid and m.cell.depot ~= gone then m.cell.depot.destroy() end
+    skill.on_destroyed(S, m, "an entity of the running job was destroyed")
+  end
   S.losses = S.losses + 1
   S.lost[K.name] = (S.lost[K.name] or 0) + 1
   local cls = K.role == "turret" and "turrets" or "machines"
@@ -914,7 +968,10 @@ local function sweep(S)
   local gone
   for _, K in ipairs(S.kinds) do
     for _, m in ipairs(K.recs) do
-      if not m.e.valid or (m.chest_entity and not m.chest_entity.valid) then
+      local broken = not m.e.valid or (m.chest_entity and not m.chest_entity.valid)
+      for _, part in ipairs(m.cell and m.cell.parts or {}) do broken = broken or not part.valid end
+      if m.cell and m.cell.depot then broken = broken or not m.cell.depot.valid end
+      if broken then
         gone = gone or {}
         gone[#gone + 1] = m
       end
@@ -1232,8 +1289,9 @@ local function observe(S)
   local site_ok, pole_need = {}, {}
   for k, K in ipairs(S.kinds) do
     machines[k] = INT[K.n] or num(K.n)
-    site_ok[k] = INT[S.site_ok[k]]
-    pole_need[k] = INT[S.pole_need[k]] or num(S.pole_need[k])
+    local cellk = S.job_kinds[K.name] and use_cell(S, K, k)
+    site_ok[k] = INT[cellk and S.cell_ok[k] or S.site_ok[k]]
+    pole_need[k] = cellk and num(S.cell_need[k]) or INT[S.pole_need[k]] or num(S.pole_need[k])
     local w = 0
     if K.n > 0 then
       if K.role == "offshore" then
@@ -1314,6 +1372,9 @@ local function observe(S)
   }, "|")
 end
 
+skill.hooks.register = register_machine
+skill.hooks.unregister = unregister
+
 -- ------------------------------------------------------------------ events
 macro.events = {
   [defines.events.on_entity_died] = on_removed,
@@ -1387,6 +1448,13 @@ bridge.register("macro_info", function(req)
   end
   out.turrets = #S.turrets
   out.turret_ammo = in_turrets
+  -- the builder (docs/EXECUTOR.md section 14): the running job, the registry's size, the finished jobs
+  local J = S.job
+  out.job = J and { id = J.id, phase = J.phase, placements = J.placements, used = J.used, invalid = J.invalid,
+                    machine = J.m ~= nil, clock = J.clock or J.due, due = J.due, t_measure = J.t_measure, t0 = J.t0, now = game.tick } or false
+  local nu = 0
+  for _ in pairs(S.units) do nu = nu + 1 end
+  out.units, out.job_log = nu, #(S.job_log or {})
   if req.batteries then
     local a = defence.analyse(S)
     out.batteries = a.batteries
@@ -1544,7 +1612,7 @@ bridge.register("macro_logi", function(req)
   end
   local packs = 0
   for _, name in ipairs(S.science_packs or {}) do packs = packs + (S.istats.get_input_count(name) or 0) end
-  return { idle_cause = idle, site_dist = site_dist, ore_dist = ore_dist, water_dist = { water }, base_extent = extent,
+  return { builder_busy = { skill.busy_seconds(S) }, idle_cause = idle, site_dist = site_dist, ore_dist = ore_dist, water_dist = { water }, base_extent = extent,
            entities_per_pack = { packs > 0 and S.placed / packs or 0 } }
 end)
 
