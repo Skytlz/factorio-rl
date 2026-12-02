@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Audit a real-game episode: could everything the agent owned and placed have come from the game?
 
-    .venv/bin/python scripts/audit_trace.py runs/play/real_scripted_s1234.jsonl
+    python scripts/audit_trace.py runs/play/real_scripted_s1234.jsonl
 
 Reads the trace written by scripts/play.py (and the entity counts next to its picture, when
 `--render` was used) and checks, from the game's own production statistics:
@@ -11,10 +11,22 @@ Reads the trace written by scripts/play.py (and the entity counts next to its pi
 * the science packs produced cover the research that was completed;
 * the rocket inputs and raw resources are of the expected order of magnitude;
 * no action was invalid;
+* (traces of the executor of docs/LEARNED_LOGISTICS.md slice E, with a ``.counters.jsonl`` next to them) the daemon moved
+  no item in a scope the game declares real (``virtual_scope``): docs/LOGI_EVAL.md section 5.1;
 * (traces recorded with the current play.py) the ore that left the ground, summed over the game's
   own resource entities before and after the episode, is at least the ore the agent reports mining.
 
-Exit status 1 if an item exceeds what was produced.
+The spec is chosen by the fingerprint the trace carries, among every variant (default, defence, research switching and
+``--logistics inserters``, alone and combined: ``factorio_rl.trace.spec_variants``).  A fingerprint none of them has is
+refused with exit status 2: decoding it under another vocabulary would read the wrong items.
+
+* (with counters) the counters cover the game (reports inside it, at most 600 s apart, the last within 600 s of its end) and agree
+  with the trace's production statistics (``factorio_rl.trace.audit_coverage``).
+
+Exit status (the worst over the traces wins: 2 over 1 over 3 over 0): 1 if an item exceeds what was produced (or the daemon moved
+items in a real scope, the game's virtual_scope lacks a class its variant must declare, or the counters do not cover the game);
+2 if a trace could not be audited (unknown fingerprint, unreadable counters); 3 if a logistics-variant trace has no counters (or
+an empty file): it is UNAUDITED, which is not a pass and must not be quoted as one.
 """
 from __future__ import annotations
 
@@ -24,8 +36,9 @@ from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from factorio_rl.spec import START_ITEMS, MacroSpec  # noqa: E402
-from factorio_rl.trace import Trace  # noqa: E402
+from factorio_rl.spec import START_ITEMS  # noqa: E402
+from factorio_rl.trace import (Trace, UnknownFingerprint, audit_coverage, audit_scopes, audit_virtual_scope, describe_variant, load_counters,  # noqa: E402
+                               sidecar_path, spec_for_fingerprint)
 
 NON_MACHINE_ENTITIES = ("wooden-chest", "iron-chest", "small-electric-pole", "medium-electric-pole")
 
@@ -34,16 +47,18 @@ def main() -> int:
     if len(sys.argv) < 2:
         print(__doc__)
         return 2
-    specs, gd = {}, None
-    for defence in (False, True):
-        for research_switch in (False, True):
-            sp = MacroSpec(gd, defence=defence, research_switch=research_switch)
-            specs[sp.fingerprint], gd = sp, sp.gd  # (the game data is read once)
     worst = 0
+    rank = {0: 0, 3: 1, 1: 2, 2: 3}  # 2 (refused) over 1 (finding) over 3 (unaudited) over 0
+    bump = lambda w, c: c if rank[c] > rank[w] else w
     for arg in sys.argv[1:]:
         path = Path(arg)
         tr = Trace.load(path)
-        spec = specs.get(tr.spec_fingerprint) or next(iter(specs.values()))  # the variant the trace was recorded with
+        try:
+            spec = spec_for_fingerprint(tr.spec_fingerprint)  # the variant the trace was recorded with
+        except UnknownFingerprint as e:
+            print(f"{path.name}: REFUSED: {e}", file=sys.stderr)
+            worst = bump(worst, 2)
+            continue
         # the last snapshot of a finished episode is reconstructed; the one before it is complete
         end = tr.steps[-2]["after"] if len(tr.steps) > 1 else tr.steps[-1]["after"]
         final = tr.steps[-1]["after"]
@@ -90,7 +105,23 @@ def main() -> int:
                 if mined > removed + 5:  # more ore in the factory than left the ground
                     bad_ground = True
             print("  ground truth: " + "; ".join(rows) + ("   MORE MINED THAN REMOVED" if bad_ground else ""))
-        worst = max(worst, 1 if (excess or short or bad_ground) else 0)
+        scope_problems: list[str] = []
+        counters_path = sidecar_path(path, ".counters.jsonl")
+        if counters_path.exists() and counters_path.read_text(encoding="utf-8").strip():
+            try:
+                counters = load_counters(counters_path, spec.items)
+            except ValueError as e:
+                print(f"  daemon scopes: REFUSED: {e}")
+                worst = bump(worst, 2)  # unreadable records are not a pass and not a finding: the trace could not be audited
+                continue
+            scope_problems = audit_scopes(counters) + audit_virtual_scope(spec, counters[-1]["virtual_scope"]) + audit_coverage(spec, tr, counters)
+            print(f"  daemon scopes: {len(counters)} reports, virtual_scope {len(counters[-1]['virtual_scope'])} classes"
+                  + ("   " + "; ".join(scope_problems) if scope_problems else "   no item moved in a real scope, every class the variant must declare virtual is declared, and the counters cover the game"))
+        elif spec.logistics:
+            print(f"  daemon scopes: UNAUDITED (variant {describe_variant(spec)}: the counters file is "
+                  + ("empty" if counters_path.exists() else "missing") + ")")
+            worst = bump(worst, 3)
+        worst = bump(worst, 1 if (excess or short or bad_ground or scope_problems) else 0)
     return worst
 
 
