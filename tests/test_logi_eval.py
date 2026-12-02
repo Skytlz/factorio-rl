@@ -193,7 +193,8 @@ def test_the_table_header_says_whether_the_counters_were_audited(game, tmp_path)
     plain = le.evaluate_trace(game, SPEC, with_eta=False)
     assert plain["header"]["audit"]["status"] == "not applicable"
     bad = le.evaluate_trace(game, SPEC, with_eta=False, counters=[{"format": COUNTERS_FORMAT, "t": 5.0, "virtual_scope": list(VIRTUAL_SCOPE_ALL), "moved": {},
-                                                                   "path": {}, "entities": {"lost": {}, "rebuilt": {}}}])
+                                                                   "path": {}, "entities": {"lost": {}, "rebuilt": {}}, "other_moves": {}, "placed": 0.0,
+                                                                   "cleared": {"trees": 0.0, "rocks": 0.0}}])
     assert bad["header"]["audit"]["status"] == "failed" and "do not cover the game" in " ".join(bad["header"]["audit"]["problems"])
     text = le.format_results([{**plain, "trace": "a"}, {**bad, "trace": "b"}, {**res, "trace": "c"}])
     assert text.count("== variant") == 3  # the audit status is part of the grouping key: an unaudited result never sits in an audited block
@@ -269,12 +270,106 @@ def test_virtual_share_counts_both_ends_of_a_path_and_depot_chests():
     vs = le.virtual_share(SPEC, [rec])
     assert vs["items"]["iron-plate"]["virtual"] == 0.5  # consumer side fully virtual, producer side fully real: NOT scored as 1 or 0
     assert vs["items"]["iron-plate"]["inserted_share"] == 1.0 and vs["items"]["iron-plate"]["removed_share"] == 0.0
-    assert vs["items"]["iron-gear-wheel"]["real"] == 1.0
+    assert vs["items"]["iron-gear-wheel"]["unattributed"] == 1.0 and vs["items"]["iron-gear-wheel"]["real"] is None  # nothing moved by the daemon: NOT "real"
     assert vs["items"]["copper-plate"]["virtual"] == 1.0 and vs["over"] == ["copper-plate"]  # capped at 1, and flagged
     v = lambda i: float(SPEC.item_value[SPEC.item_index[i]])
     w = {"iron-plate": 200 * v("iron-plate"), "iron-gear-wheel": 100 * v("iron-gear-wheel"), "copper-plate": 10 * v("copper-plate")}
+    # per item the through-flow is consumed + produced, and the daemon part min(T, inserted + removed): plate 100/200, gear 0/100, copper 10/10
     assert vs["virtual"] == pytest.approx((0.5 * w["iron-plate"] + 0.0 + 1.0 * w["copper-plate"]) / sum(w.values()))
+    assert vs["real"] is None and vs["real_evidence"] == "not measured"
     assert le.virtual_share(SPEC, [rec], t_max=10.0)["value"] is None  # no report before the mark
+
+
+def test_a_default_game_cannot_print_a_nonzero_real_share(game):
+    """Everything is teleported in a default game: what the daemon did not move is hand work and bookkeeping, never "real"."""
+    from factorio_rl.flow import hand_flows
+    hp, hc = hand_flows(SPEC, game.steps)
+    assert hp, "the scripted game hand crafts or mines"
+    it = max(hp, key=hp.get)
+    thru = 3.0 * hp[it]
+    rec = {"format": COUNTERS_FORMAT, "t": game.steps[-1]["after"]["t"], "virtual_scope": list(VIRTUAL_SCOPE_ALL),
+           "path": {it: {"consumed": 0.0, "daemon_inserted": 0.0, "produced": thru, "daemon_removed": 0.0}}}
+    vs = le.virtual_share(SPEC, [rec], tr=game)
+    row = vs["items"][it]
+    hand = min(thru, hp[it] + hc.get(it, 0.0)) / thru
+    assert row["virtual"] == 0.0 and row["hand"] == pytest.approx(hand) and row["unattributed"] == pytest.approx(1.0 - hand) and row["real"] is None
+    assert vs["real"] is None and vs["hand"] == pytest.approx(hand)
+    # the daemon moves all the rest: nothing is left unattributed, and still nothing is called real
+    rest = thru - min(thru, hp[it] + hc.get(it, 0.0))
+    rec["path"][it].update({"daemon_inserted": rest, "daemon_removed": 0.0})
+    vs = le.virtual_share(SPEC, [rec], tr=game)
+    assert vs["unattributed"] == pytest.approx(0.0, abs=1e-9) and vs["real"] is None and vs["virtual"] + vs["hand"] == pytest.approx(1.0)
+    # positive evidence: real_moves of the counters
+    rec["path"][it].update({"daemon_inserted": 0.0})
+    rec["real_moves"] = {it: 0.25 * thru}
+    vs = le.virtual_share(SPEC, [rec], tr=game)
+    assert vs["items"][it]["real"] == pytest.approx(0.25) and vs["real"] == pytest.approx(0.25) and vs["real_evidence"] == "real_moves of the counters"
+    assert vs["items"][it]["unattributed"] == pytest.approx(1.0 - hand - 0.25) or hand + 0.25 > 1.0
+    res = le.evaluate_trace(game, SPEC, with_eta=False, counters=[{**rec, "other_moves": {}, "placed": 0.0, "cleared": {"trees": 0.0, "rocks": 0.0},
+                                                                   "moved": {}, "entities": {"lost": {}, "rebuilt": {}}}])
+    text = le.format_results([{**res, "trace": "x"}])
+    assert "never called real" in text and "unattributed" in text
+
+
+def test_a_depot_served_item_reads_daemon_one_and_real_zero_even_with_endpoint_inserter_moves_counted(game):
+    """The daemon fills the depot chest and empties the output chest; the inserters make the endpoint moves of the same items: real_moves = the
+    through-flow (consumed 400 + produced 400 = 800; never more), and the table still says daemon 1, real 0, so inserter moves from a daemon-filled
+    chest are not read as real logistics."""
+    it = "iron-plate"
+    rec = {"format": COUNTERS_FORMAT, "t": 3600.0, "virtual_scope": ["depot_hauling"],
+           "path": {it: {"consumed": 400.0, "daemon_inserted": 400.0, "produced": 400.0, "daemon_removed": 400.0}},
+           "real_moves": {it: 800.0}}
+    vs = le.virtual_share(SPEC, [rec])
+    assert vs["items"][it]["virtual"] == 1.0 and vs["items"][it]["real"] == 0.0 and vs["items"][it]["unattributed"] == 0.0
+    assert vs["virtual"] == 1.0 and vs["real"] == 0.0 and vs["real_evidence"] == "real_moves of the counters"
+    half = {**rec, "path": {it: {**rec["path"][it], "daemon_inserted": 400.0, "daemon_removed": 0.0}}}  # the daemon moved half: the swings may be real
+    vs = le.virtual_share(SPEC, [half])
+    assert vs["items"][it]["virtual"] == 0.5 and vs["items"][it]["real"] == pytest.approx(0.5)
+
+
+def test_enemies_are_read_never_inferred():
+    import copy
+    base = _game(SPEC, 0.3)
+    tr = copy.deepcopy(base)
+    tr.backend = "real"
+    for s in [tr.start] + [x["after"] for x in tr.steps]:
+        s["evolution"], s["kills"] = 0.4, 3.0  # evolution rises with time alone: it proves nothing
+    res = le.evaluate_trace(tr, SPEC, with_eta=False)
+    assert res["header"]["enemies"] == "unknown" and "not recorded" in res["header"]["enemies_source"]
+    assert le.evaluate_trace(tr, SPEC, settings={"enemies": True}, with_eta=False)["header"]["enemies"] == "on"
+    tr.meta["enemies"] = False
+    r2 = le.evaluate_trace(tr, SPEC, with_eta=False)
+    assert r2["header"]["enemies"] == "off" and r2["header"]["enemies_source"] == "trace meta"
+    assert le.evaluate_trace(tr, SPEC, settings={"enemies": True}, with_eta=False)["header"]["enemies"] == "on"  # the run's settings file wins
+
+
+def test_the_logistics_feature_text_follows_the_trace_and_refused_builds_are_not_measured_until_recorded():
+    spec = MacroSpec(SPEC.gd, logistics="inserters")
+    tr = _game(spec, 0.4)
+    res = le.evaluate_trace(tr, spec, with_eta=False)
+    assert "no logistics block" in res["header"]["logistics_features"] and "read zero" not in le.format_results([{**res, "trace": "t"}])
+    assert res["builds_refused"] == "not measured" and "builds refused, by reason: not measured" in le.format_results([{**res, "trace": "t"}])
+    k = "stone-furnace:iron-plate"
+    for s in tr.steps:
+        s["after"]["logistics"] = {"idle_cause": {k: {"output-full": 0.5}}}
+    assert "logistics block in" in le.evaluate_trace(tr, spec, with_eta=False)["header"]["logistics_features"]
+    builds = [s for s in tr.steps if s["action"].startswith("build(")]
+    assert len(builds) >= 3
+    for s in builds:
+        s["refused"] = None  # the executor writes the key on every build step: null = accepted
+    builds[0]["refused"], builds[1]["refused"], builds[2]["refused"] = "builder busy", "bill short", "builder busy"
+    res = le.evaluate_trace(tr, spec, with_eta=False)
+    assert res["builds_refused"] == {"builds": len(builds), "refused": 3, "by_reason": {"builder busy": 2, "bill short": 1}}
+    text = le.format_results([{**res, "trace": "t"}])
+    assert f"3/{len(builds)}" in text and "'builder busy': 2" in text
+    for s in builds:
+        s["refused"] = None
+    assert le.evaluate_trace(tr, spec, with_eta=False)["builds_refused"]["refused"] == 0  # recorded and zero: a measurement
+    del builds[-1]["refused"]  # the key on some BUILD steps but not all: the rest would silently count as accepted
+    res = le.evaluate_trace(tr, spec, with_eta=False)
+    assert res["builds_refused"] == "not measured" and res["warnings"] and "BUILD steps" in res["warnings"][0]
+    text = le.format_results([{**res, "trace": "t.jsonl"}])
+    assert "WARNING [t.jsonl]" in text and f"on {len(builds) - 1} of {len(builds)} BUILD steps" in text
 
 
 def test_skill_reliability_from_job_logs():
@@ -289,7 +384,7 @@ def test_skill_reliability_from_job_logs():
 def test_counters_in_the_record_format_make_the_virtual_share_a_measurement(game, tmp_path):
     path = tmp_path / "g.jsonl"
     game.save(path)
-    rec = {"format": COUNTERS_FORMAT, "t": 5000.0, "virtual_scope": ["ingredients", "products"],
+    rec = {"format": COUNTERS_FORMAT, "t": 5000.0, "virtual_scope": ["ingredients", "products"], "other_moves": {}, "placed": 0.0, "cleared": {"trees": 0.0, "rocks": 0.0},
            "moved": {"ingredients": {"inserted": {"iron-plate": 5.0}, "removed": {}}, "products": {"inserted": {}, "removed": {"iron-plate": 5.0}}},
            "path": {"iron-plate": {"consumed": 10.0, "daemon_inserted": 5.0, "produced": 10.0, "daemon_removed": 5.0}},
            "entities": {"lost": {"machines": 3}, "rebuilt": {"machines": 2}}}

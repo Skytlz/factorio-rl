@@ -20,7 +20,8 @@ The spec is chosen by the fingerprint the trace carries, among every variant (de
 ``--logistics inserters``, alone and combined: ``factorio_rl.trace.spec_variants``).  A fingerprint none of them has is
 refused with exit status 2: decoding it under another vocabulary would read the wrong items.
 
-* (with counters) the counters cover the game (reports inside it, at most 600 s apart, the last within 600 s of its end) and agree
+* (with counters) the daemon's other keys against the declared abstractions (``other_moves``, ``cleared``; ``cheat`` always fails), and
+  the counters cover the game (reports inside it, at most 600 s apart, the last within 600 s of its end) and agree
   with the trace's production statistics (``factorio_rl.trace.audit_coverage``).
 
 Exit status (the worst over the traces wins: 2 over 1 over 3 over 0): 1 if an item exceeds what was produced (or the daemon moved
@@ -37,7 +38,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.spec import START_ITEMS  # noqa: E402
-from factorio_rl.trace import (Trace, UnknownFingerprint, audit_coverage, audit_scopes, audit_virtual_scope, describe_variant, load_counters,  # noqa: E402
+from factorio_rl.trace import (Trace, UnknownFingerprint, audit_counters, describe_variant, load_counters,  # noqa: E402
                                sidecar_path, spec_for_fingerprint)
 
 NON_MACHINE_ENTITIES = ("wooden-chest", "iron-chest", "small-electric-pole", "medium-electric-pole")
@@ -109,12 +110,12 @@ def main() -> int:
         counters_path = sidecar_path(path, ".counters.jsonl")
         if counters_path.exists() and counters_path.read_text(encoding="utf-8").strip():
             try:
-                counters = load_counters(counters_path, spec.items)
+                counters = load_counters(counters_path, spec.gd.items)
             except ValueError as e:
                 print(f"  daemon scopes: REFUSED: {e}")
                 worst = bump(worst, 2)  # unreadable records are not a pass and not a finding: the trace could not be audited
                 continue
-            scope_problems = audit_scopes(counters) + audit_virtual_scope(spec, counters[-1]["virtual_scope"]) + audit_coverage(spec, tr, counters)
+            scope_problems = audit_counters(spec, tr, counters)
             print(f"  daemon scopes: {len(counters)} reports, virtual_scope {len(counters[-1]['virtual_scope'])} classes"
                   + ("   " + "; ".join(scope_problems) if scope_problems else "   no item moved in a real scope, every class the variant must declare virtual is declared, and the counters cover the game"))
         elif spec.logistics:

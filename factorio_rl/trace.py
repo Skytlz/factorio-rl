@@ -287,7 +287,7 @@ def compare(a: Trace, b: Trace, items: list[str] | None = None) -> dict:
 #   ``X.counters.jsonl``  cumulative counters of what the daemon moved, one JSON line per report, ``t`` increasing
 #   ``X.jobs.jsonl``      one JSON line per finished job
 # Version 2 of both; nothing emitted version 1, so there is no reader for it.
-COUNTERS_FORMAT = "logi-counters/2"
+COUNTERS_FORMAT = "logi-counters/3"
 JOBS_FORMAT = "logi-job/2"
 # What the daemon (macro_logistics.lua) moves, by class: a count of items it inserted into / removed from entities.  A class
 # in a game's ``virtual_scope`` may be nonzero; a class outside it must read zero, or the audit fails.
@@ -325,6 +325,14 @@ ABSTRACTIONS = (
 )
 VIRTUAL_SCOPE_ALL = FLOW_SCOPES + ABSTRACTIONS  # stage 0 (the default MDP), and every game of wave 1 (docs/MACRO_SPEC.md section 10)
 ENTITY_CLASSES = ("machines", "poles", "belts", "inserters", "turrets", "other")
+# Script moves that belong to no flow scope (``other_moves`` of the counters line), and the abstraction each one is an instance of: a
+# positive count of a key whose abstraction the game does not declare is a finding.  ``cheat`` (the test-only macro_cheat op) belongs
+# to none: it always fails the audit of a real game.
+OTHER_MOVES = {"mine": "hand_mining_bookkeeping", "pickup": "free_drill_moves", "ore_moved": "free_drill_moves",
+               "drill_moved": "free_drill_moves", "cheat": None}
+COUNTERS_REQUIRED = ("t", "virtual_scope", "moved", "path", "entities", "other_moves", "placed", "cleared")
+COUNTERS_OPTIONAL = ("real_moves",)  # items a REAL entity (inserter, belt, pipe) moved: the only positive evidence of real movement
+CLEARED_KEYS = ("trees", "rocks")
 JOB_STATUSES = ("connected", "partial", "failed", "entity_destroyed", "character_died", "timeout")
 JOB_REQUIRED = ("job", "kind", "t_start", "t_end", "ticks", "placements", "removed", "invalid", "items_spent", "status", "job_eta",
                 "anchor", "anchor_dist", "store_dist", "machines_at_start", "walk_ticks", "walk_tiles", "trips", "clearing", "skill_hash",
@@ -339,7 +347,8 @@ def min_virtual_scope(spec: MacroSpec) -> tuple[str, ...]:
     ``spec.py``); it lives here for now because ``spec.py`` is not slice G's.  Sources, all in docs/LEARNED_LOGISTICS.md:
 
     default (stage 0, section 2.2 first column and section 1.1): every class the executor's daemon and planner serve - all
-    flow scopes (``ammunition`` and ``repairs`` only with ``defence``: no turret without it) and the abstractions
+    flow scopes except ``depot_hauling`` (the variant's depot chests: no depot, no count; ``ammunition`` and ``repairs`` only with
+    ``defence``: no turret without it) and the abstractions
     flat_build_time, free_clearing, free_drill_moves, character_indestructible, inventory_bonus, hand_mining_bookkeeping,
     hand_craft_from_stockpile, stock_caps, pole_lattice_wiring, planner_site_choice, stockpile_hub, character_only_courier
     (section 1.1 rows macro.lua, the character, macro_plan.lua, spec.py caps), plus battery_planner and pole_healing with defence
@@ -364,7 +373,9 @@ def min_virtual_scope(spec: MacroSpec) -> tuple[str, ...]:
     mask (grants nothing), and the two arena rows (free power, free fuel: arenas only).  "Lab and silo feeding" have no row of
     their own: they are mapped by the stage 2 "everything between machines" cell."""
     if spec.logistics is None:
-        flows = [s for s in FLOW_SCOPES if spec.defence or s not in ("ammunition", "repairs")]
+        # no depot_hauling: a default game has no depot, its count is always 0 there, and requiring it hid an ingredient feed
+        # mislabelled as depot_hauling from the scope rule (the executor review's mutation)
+        flows = [s for s in FLOW_SCOPES if (spec.defence or s not in ("ammunition", "repairs")) and s != "depot_hauling"]
         absts = ["flat_build_time", "free_clearing", "free_drill_moves", "character_indestructible", "inventory_bonus", "hand_mining_bookkeeping",
                  "hand_craft_from_stockpile", "stock_caps", "pole_lattice_wiring", "planner_site_choice", "stockpile_hub", "character_only_courier"]
     else:
@@ -413,9 +424,13 @@ def _num(v, where: str, *, lo: float | None = 0.0) -> float:
 def _check_counters(rec: dict, where: str, items=None) -> None:
     if rec.get("format") != COUNTERS_FORMAT:
         raise ValueError(f"{where}: format {rec.get('format')!r}, expected {COUNTERS_FORMAT!r}")
-    for key in ("t", "virtual_scope", "moved", "path", "entities"):
+    for key in COUNTERS_REQUIRED:
         if key not in rec:
             raise ValueError(f"{where}: missing {key!r}")
+    extra = sorted(set(rec) - set(COUNTERS_REQUIRED) - set(COUNTERS_OPTIONAL) - {"format"})
+    if extra:  # nothing is accepted and ignored: an unknown key could carry a move the audit never sees
+        hint = " (fluids such as steam are names of `moved` and `path` in logi-counters/3, not a separate key)" if "moved_unlisted" in extra else ""
+        raise ValueError(f"{where}: unknown keys {extra}{hint}")
     _num(rec["t"], f"{where}: t")
     if not isinstance(rec["virtual_scope"], list):
         raise ValueError(f"{where}: virtual_scope must be a list")
@@ -453,6 +468,29 @@ def _check_counters(rec: dict, where: str, items=None) -> None:
         for side, tot, key in (("inserted", ins_sum.get(it, 0.0), "daemon_inserted"), ("removed", rem_sum.get(it, 0.0), "daemon_removed")):
             if abs(tot - float(p[key])) > 1e-6 * max(1.0, abs(tot)):
                 raise ValueError(f"{where}: {it!r}: the scopes' {side} sum to {tot:g} but path[{it!r}][{key!r}] is {float(p[key]):g}")
+    om = rec["other_moves"]
+    if not isinstance(om, dict) or set(om) - set(OTHER_MOVES):
+        raise ValueError(f"{where}: other_moves must map keys from {list(OTHER_MOVES)} to {{item: count}}")
+    for k, tab in om.items():
+        if not isinstance(tab, dict):
+            raise ValueError(f"{where}: other_moves[{k!r}] must map item names to counts")
+        for it, v in tab.items():
+            if unknown_item(it):
+                raise ValueError(f"{where}: other_moves[{k!r}] names an unknown item {it!r}")
+            _num(v, f"{where}: other_moves[{k!r}][{it!r}]")
+    _num(rec["placed"], f"{where}: placed")
+    cl = rec["cleared"]
+    if not isinstance(cl, dict) or set(cl) != set(CLEARED_KEYS):
+        raise ValueError(f"{where}: cleared must be {{'trees': n, 'rocks': n}}")
+    for k, v in cl.items():
+        _num(v, f"{where}: cleared[{k!r}]")
+    if "real_moves" in rec:
+        if not isinstance(rec["real_moves"], dict):
+            raise ValueError(f"{where}: real_moves must map item names to counts")
+        for it, v in rec["real_moves"].items():
+            if unknown_item(it):
+                raise ValueError(f"{where}: real_moves names an unknown item {it!r}")
+            _num(v, f"{where}: real_moves[{it!r}]")
     ent = rec["entities"]
     if not isinstance(ent, dict) or set(ent) != {"lost", "rebuilt"}:
         raise ValueError(f"{where}: entities needs exactly the keys lost and rebuilt")
@@ -464,8 +502,8 @@ def _check_counters(rec: dict, where: str, items=None) -> None:
 
 
 def load_counters(path: str | Path, items=None) -> list[dict]:
-    """Parse and validate ``X.counters.jsonl`` (format in docs/LOGI_EVAL.md section 5.1); ``items`` (the spec's item names)
-    also rejects unknown items.  Raises ValueError, with the line and the field, on anything that does not match: an empty
+    """Parse and validate ``X.counters.jsonl`` (format in docs/LOGI_EVAL.md section 5.1); ``items`` (the names of the game's data,
+    ``spec.gd.items``: items AND fluids, so steam is a name) also rejects unknown names.  Unknown keys of a line are refused.  Raises ValueError, with the line and the field, on anything that does not match: an empty
     file, a negative or non-numeric count, ``moved`` that disagrees with ``path``, counters that fall from one line to the
     next, a ``virtual_scope`` that changes during the game."""
     path = Path(path)
@@ -489,6 +527,11 @@ def load_counters(path: str | Path, items=None) -> list[dict]:
                     falls += [(f"moved[{scope!r}][{side!r}][{it!r}]", v, rec["moved"].get(scope, {}).get(side, {}).get(it, 0.0)) for it, v in tab.items()]
             for side, tab in prev["entities"].items():
                 falls += [(f"entities[{side!r}][{c!r}]", v, rec["entities"][side].get(c, 0.0)) for c, v in tab.items()]
+            for k, tab in prev["other_moves"].items():
+                falls += [(f"other_moves[{k!r}][{it!r}]", v, rec["other_moves"].get(k, {}).get(it, 0.0)) for it, v in tab.items()]
+            falls += [("placed", prev["placed"], rec["placed"])]
+            falls += [(f"cleared[{k!r}]", v, rec["cleared"][k]) for k, v in prev["cleared"].items()]
+            falls += [(f"real_moves[{it!r}]", v, rec.get("real_moves", {}).get(it, 0.0)) for it, v in prev.get("real_moves", {}).items()]
             for name, was, now in falls:
                 if now + 1e-6 < was:
                     raise ValueError(f"{where}: {name} falls from {was:g} to {now:g} (counters are cumulative)")
@@ -558,6 +601,71 @@ def audit_scopes(counters: list[dict]) -> list[str]:
     return problems
 
 
+def audit_abstractions(counters: list[dict]) -> list[str]:
+    """The counters' other keys against the declared ``virtual_scope``: a positive ``other_moves`` count of a key whose abstraction
+    (``OTHER_MOVES``) is not declared; ``cheat`` with any positive count (always, it exists for tests); ``cleared`` trees or rocks
+    without ``free_clearing`` declared (clearing has no real cost yet).  Empty list: clean."""
+    problems = []
+    seen: set[str] = set()
+    for rec in counters:
+        for key, tab in rec["other_moves"].items():
+            tot = sum(float(v) for v in tab.values())
+            if tot <= 0 or key in seen:
+                continue
+            seen.add(key)
+            abst = OTHER_MOVES[key]
+            if abst is None:
+                problems.append(f"t={rec['t']:.0f}s: other_moves[{key!r}] is {tot:g}: a cheat in a real game")
+            elif abst not in rec["virtual_scope"]:
+                problems.append(f"t={rec['t']:.0f}s: other_moves[{key!r}] moved {tot:g} items, an instance of {abst!r}, which is declared real")
+        if "cleared" not in seen and sum(float(v) for v in rec["cleared"].values()) > 0 and "free_clearing" not in rec["virtual_scope"]:
+            seen.add("cleared")
+            problems.append(f"t={rec['t']:.0f}s: trees or rocks were cleared but free_clearing is declared real (clearing has no real cost yet)")
+    return problems
+
+
+def cannot_occur(spec: MacroSpec) -> frozenset[str]:
+    """Classes a game of this variant cannot have at all, whatever it declares: a depot (``depot_hauling``), port selection and the
+    oracle skill stub need the logistics variant's cells and jobs, and turrets (``ammunition``, ``repairs``, ``battery_planner``,
+    ``pole_healing``) need ``defence``.  A move counted in such a flow scope is a finding even when the game declares the class virtual
+    (a declaration alone is not an error): otherwise declaring it would hide an ingredient feed mislabelled into it.  Like
+    ``min_virtual_scope`` this belongs beside the spec's variant constants.  Sources: docs/LEARNED_LOGISTICS.md section 2.2 (the
+    default stage has no depot or cell service), section 2.5 (turrets exist only with ``defence``), section 3.7 (port selection and the
+    skill stub are the logistics variant's); ``derive_virtual`` in the executor gives each of them its own condition (a depot, a depot
+    service, a job kind, a turret)."""
+    out: set[str] = set()
+    if spec.logistics is None:
+        out |= {"depot_hauling", "port_selection", "oracle_skill_stub"}
+    if not spec.defence:
+        out |= {"ammunition", "repairs", "battery_planner", "pole_healing"}
+    return frozenset(out)
+
+
+def audit_cannot_occur(spec: MacroSpec, counters: list[dict]) -> list[str]:
+    """A positive move in a flow scope the variant cannot have (``cannot_occur``), declared virtual or not."""
+    bad = cannot_occur(spec)
+    problems, seen = [], set()
+    for rec in counters:
+        for scope, d in rec["moved"].items():
+            tot = sum(float(v) for side in d.values() for v in side.values() if float(v) > 0)
+            if scope in bad and tot > 0 and scope not in seen:
+                seen.add(scope)
+                problems.append(f"t={rec['t']:.0f}s: the daemon moved {tot:g} items in scope {scope!r}, a class a {describe_variant(spec)} game cannot have "
+                                f"(declaring it virtual does not excuse a move: a mislabelled feed)")
+    return problems
+
+
+def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[str]:
+    """Every audit of a counters file, in one place (``scripts/audit_trace.py`` and LOGI-EVAL's audit status use it): moves in a scope
+    declared real, the other keys against the declared abstractions, the minimum ``virtual_scope`` of the variant, and the coverage
+    of the game with the agreement against the trace's statistics."""
+    bad = cannot_occur(spec)
+    # a class the variant cannot have is audited by its own rule, declared or not: take it out of the scope rule (no double report)
+    declared_plus = [{**r, "virtual_scope": list(r["virtual_scope"]) + sorted(bad)} for r in counters]
+    return (audit_scopes(declared_plus) + audit_cannot_occur(spec, counters) + audit_abstractions(counters)
+            + audit_virtual_scope(spec, counters[-1]["virtual_scope"]) + audit_coverage(spec, tr, counters))
+
+
 # ------------------------------------------------------------------------------------------------ coverage of the game
 COVER_GAP_S = 600.0       # reports at most this far apart (and the last one this close to the trace end): section 5.1, "every 10 game minutes"
 PRODUCED_UPPER = 0.10     # path.produced may exceed the trace's production statistics by at most this share ...
@@ -594,11 +702,12 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[s
     if end_t - prev > COVER_GAP_S:
         problems.append(f"the last report is at t={prev:.0f}s, {end_t - prev:.0f}s before the end of the game ({end_t:.0f}s): the counters do not cover the game")
     import bisect
-    from .flow import hand_and_mined
+    from .flow import hand_flows
     from .spec import START_ITEMS
     made_by_machines = {spec.items[i] for i in range(spec.n_items) if (spec.kind_out[:, i] > 0).any()}  # wood, clearing yields: no machine makes them
     order = sorted(range(len(tr.steps)), key=lambda k: tr.steps[k]["after"]["t"])
     hm_total: dict[str, float] = {}  # what the character made or mined in the decisions up to the report (cumulative, reports are in time order)
+    hc_total: dict[str, float] = {}  # what its hand crafts consumed
     next_step = 0
     for rec in counters:
         t = float(rec["t"])
@@ -608,8 +717,11 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[s
         lo_s = snaps[max(j - 1, 0)]
         hi_s = snaps[min(j, len(snaps) - 1)] if j < len(snaps) else snaps[-1]
         while next_step < len(order) and tr.steps[order[next_step]]["after"]["t"] <= lo_s["t"]:
-            for it, v in hand_and_mined(spec, [tr.steps[order[next_step]]]).items():
+            hp, hc = hand_flows(spec, [tr.steps[order[next_step]]])
+            for it, v in hp.items():
                 hm_total[it] = hm_total.get(it, 0.0) + v
+            for it, v in hc.items():
+                hc_total[it] = hc_total.get(it, 0.0) + v
             next_step += 1
         done = set(lo_s.get("techs", []))
         need = {p: sum(float(spec.tech_packs[k, spec.item_index[p]] * spec.tech_cost[k]) for k in range(spec.n_techs) if spec.techs[k] in done)
@@ -627,8 +739,23 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[s
                            f"(minus {hm_total.get(it, 0.0):g} hand-crafted or mined)")
             if pc > START_ITEMS.get(it, 0) + phi * (1 + PRODUCED_UPPER) + COUNT_ABS:
                 bad.append(f"{it}: path.consumed {pc:g} exceeds start + produced")
+            # not circular with ``moved`` = ``path.daemon_*``: what the daemon took OUT of entities was made by them (the game's statistic) or
+            # put in before; fluids are left out (their statistics are flows, not stocks)
+            if not spec.is_fluid[spec.item_index[it]] and float(d.get("daemon_removed", 0.0)) > phi * (1 + PRODUCED_UPPER) + float(d.get("daemon_inserted", 0.0)) + COUNT_ABS:
+                bad.append(f"{it}: the daemon removed {float(d['daemon_removed']):g} from entities but the game produced {phi:g} and the daemon put in {float(d.get('daemon_inserted', 0.0)):g}")
             if it in need and pc < 0.9 * need[it] - COUNT_ABS:
                 bad.append(f"{it}: path.consumed {pc:g} is below the {need[it]:g} the finished research needed")
+        # real_moves (items a real entity took out of a producer or delivered into a consumer: endpoint moves only) cannot exceed the item's through-flow
+        real_bad = []
+        for it, rm in rec.get("real_moves", {}).items():
+            d = rec["path"].get(it, {})
+            thru = float(d.get("consumed", 0.0)) + float(d.get("produced", 0.0))
+            # a bound on the item's own through-flow only: under the path definition a depot-served cell's depot fill and its endpoint inserter swing are
+            # the same items, so real_moves may equal the through-flow although the daemon moved all of it (the evaluation, not the emitter,
+            # decides how much counts as real: ``virtual_share`` clips it to what the daemon and the character left)
+            if float(rm) > (1 + PRODUCED_UPPER) * thru + COUNT_ABS:
+                real_bad.append(f"{it}: real_moves {float(rm):g} exceeds the item's through-flow {thru:g}")
+        bad = real_bad + bad  # first: the message is cut after four findings
         if bad:
             problems.append(f"t={t:.0f}s: " + "; ".join(bad[:4]) + (f" (and {len(bad) - 4} more)" if len(bad) > 4 else ""))
             break  # one report's worth is evidence enough; the rest would repeat it
