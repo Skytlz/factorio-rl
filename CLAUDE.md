@@ -8,7 +8,7 @@ A hierarchical RL agent (masked PPO) that plays **Factorio 2.1 base game** (Spac
 its victory condition, launching a rocket. It drives real headless Factorio over RCON through a
 bridge mod, and it pre-trains in a vectorised torch simulator that is generated from the game's
 own data. Read `DESIGN.md` first. Each subsystem has a prose doc in `docs/` (`MACRO_SPEC.md` is
-the MDP contract, plus `SIM.md`, `EXECUTOR.md`, `PPO.md`, `MICRO.md`). Keep those docs in sync
+the MDP contract, plus `SIM.md`, `EXECUTOR.md`, `PPO.md`, `MICRO.md`; the logistics direction is `LEARNED_LOGISTICS.md` and `SCRIPTED_EXECUTOR.md`: scripted solvers first, learned skills replace them by rule 3.7.1). Keep those docs in sync
 when semantics change.
 
 ## Commands

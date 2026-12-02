@@ -1,21 +1,31 @@
 # Learned logistics: from virtual item movement to real inserters, belts, pipes and robots
 
-Status: design, written 2026-12-01 on `Yunushans_Branch`.  No code exists for anything in this
+Status: design, written 2026-12-01 on `Yunushans_Branch`; reworded 2026-12-02 for the direction change (scripted solvers first, learned skills replace them piece by piece: sections 3.6, 3.7 and 3.7.1, and `docs/SCRIPTED_EXECUTOR.md`).  No code exists for anything in this
 document except where a section says "exists".  Every claim carries one of four labels:
 **[measured]** (a number from a run or from the installed game's files, with its source),
 **[derived]** (arithmetic on measured numbers, the inputs named), **[designed]** (a decision of
 this document, not yet tested) or **[guess]** (a number or a belief with no measurement behind
 it, which includes every estimate and extrapolation; each has a way to settle it in section 9).
 
-Two decisions of the owner of this branch bind everything below (`docs/LEDGER.md`, 2026-12-01):
+Two decisions of the owner of this branch bind everything below (`docs/LEDGER.md`):
 
-1. **Everything is learned.**  No scripted layout templates and no scripted belt router as the
-   end state.  A scripted piece is allowed as a baseline or oracle to measure against, as a
-   source of demonstrations, or as scaffolding for which this document says how and when it is
-   removed (section 3.7).
-2. **Fidelity before win rate.**  A game that is one to one with real Factorio and launches in
-   50 % of the games is preferred to an abstracted game that launches in 95 %.  Nothing below
+1. **A realistic game first, then the learning** (2026-12-02, Yunushan, accepting the memo of Skytlz).
+   Realistic logistics arrive first through scripted solvers in the executor: real belts, inserters and
+   pipes, a character that walks and carries a real inventory, no daemon moving items for free.  Learned
+   skills then replace scripted pieces one at a time, wherever a skill beats the script on LOGI-EVAL
+   (the rule is section 3.7.1).  This replaces the decision of 2026-12-01 "everything is learned, not
+   from scripted templates or a scripted router" as the rule for the first realistic stages.
+   **Everything learned stays the end goal.**  Scripted pieces are the starting executor and the
+   baselines, not scaffolding that must be argued away: each is replaced when a learned piece beats it,
+   and not before.
+2. **Fidelity before win rate** (2026-12-01).  A game that is one to one with real Factorio and launches
+   in 50 % of the games is preferred to an abstracted game that launches in 95 %.  Nothing below
    trades realism for launch rate, and section 7 therefore measures something other than wins.
+
+What the 2026-12-02 rewording changed: this header, the summary, 2.2, 2.3, the defence table of 2.5,
+3.1, 3.2, 3.3, 3.6, 3.7 (with the new 3.7.1), the gates (4.2, 8), 5.1, 7.2, the wave plan (8), and risks
+and decisions (9).  The new document `docs/SCRIPTED_EXECUTOR.md` inventories the scripted pieces, designs
+the scheduler and the duration table, and cuts the next wave.
 
 ## 0. Summary
 
@@ -29,44 +39,47 @@ Two decisions of the owner of this branch bind everything below (`docs/LEDGER.md
   four-entity chain with an inserter and a chest was learned only with two shaping terms
   (99.5 %, one run); the unshaped run stopped at 250 k episodes, before the shaped run's chain
   caught on (450 k - 540 k, section 4.2).  That is the whole evidence (section 1.2).
-* **Recommendation.**  Goal-conditioned local skill policies on a grid window, acting with
-  primitive absolute placements `(entity, x, y, direction)` as in the micro environment, plus a
-  `remove` action and short scheduled `run` windows so that a skill can look at measured flow.  The
-  strategist's action set keeps `BUILD(kind)`; a BUILD becomes a *job* handed to the skill, which
-  places the machine and connects it to existing ports.  A second job type, `CONNECT(item)`,
-  extends a belt, pipe or power line from a source port toward a starved region, because no
-  local window can own global routing (section 3).  Discovered stamps come later as
-  macro-actions; the pen action set for belts and pipes is the fallback after a cheaper remedy
+* **Recommendation.**  Scripted solvers are the executor first (owner decision of 2026-12-02): a BUILD
+  is a *job* that a solver carries out through a fixed interface, and learned skills replace scripted
+  pieces one at a time, wherever a skill beats the script on LOGI-EVAL (section 3.7.1).  The learned end
+  state is unchanged: goal-conditioned local skill policies on a grid window, acting with primitive
+  absolute placements `(entity, x, y, direction)` as in the micro environment, plus a `remove` action
+  and short scheduled `run` windows so that a skill can look at measured flow.  The strategist's action
+  set keeps `BUILD(kind)`; a BUILD becomes a *job* that places the machine and connects it to existing
+  ports.  A second job type, `CONNECT(item)`, extends a belt, pipe or power line from a source port toward
+  a starved region, because no local window can own global routing (section 3).  Discovered stamps come
+  later as macro-actions; the pen action set for belts and pipes is the fallback after a cheaper remedy
   (game-read planes of unconnected ends) has been tried (section 3.6).
 * **Curriculum.**  A ladder of fifteen numbered levels (the existing 1 to 3, the unshaped rerun
   3u, and new levels 4 to 15, among them fuel feed, mining onto a belt and CONNECT) plus two
-  fluid levels F1 and F2: eighteen rows, ending in a belt-fed red science block (level 15).  Each
-  has a scripted oracle and a random baseline.  Shaping is replaced by reverse curriculum from
+  fluid levels F1 and F2: eighteen rows, ending in a belt-fed red science block (level 15).  Each has a scripted oracle (the solver that starts as the executor's piece, and the demonstration source) and a random baseline.  Shaping is replaced by reverse curriculum from
   oracle prefixes, hindsight relabelling of the sink, demonstrations with a KL leash and
   auxiliary predictions (section 4).
 * **A BUILD job costs game time, and a 20-hour cap has to pay for it.**  About 45 s of game time
   per job against 2 s today (**[guess]**); at most 1 600 jobs fit in 20 hours even if the builder
   never rests (**[derived]**: 72 000 s / 45 s), and learned policies placed 1 400 - 3 500 machines
   under virtual logistics (section 3.3).  Builds run beside the running factory (decided).
-* **Decided by the owner on 2026-12-01 and 2026-12-02** (`docs/LEDGER.md`, section 9.2): a learned `CONNECT` and
-  a learned site choice own global layout; the cap is 20 game hours (results also reported at the
+* **Decided by the owner on 2026-12-01 and 2026-12-02** (`docs/LEDGER.md`, section 9.2): a learned `CONNECT` and a learned site choice own global layout as the end state (scripted solvers do the first realistic stages and learned pieces replace them, section 3.7.1); the cap is 20 game hours (results also reported at the
   14 h mark); builds run alongside the factory; biters are there from the start, with pollution,
   evolution and expansion as in the game; free power in the arenas until steam is taught; the
   agent makes everything it places; the character's inventory is realistic (from stage 1 is a
   design choice, section 2.3); clearing trees and rocks is not free; hand mining becomes real,
   later; the character as courier is accepted, and it can be killed and respawns; the pen is an acceptable fallback; the camera rule is accepted; the arenas have no biters; fuel is free until the fuel level is trained.  How and when
   each is done is **[designed]**.
-* **Wave 1.**  Seven slices; its end-to-end deliverable is a learned skill that builds a powered
-  inserter-fed smelting cell, then a belt run, in the real engine from the game's own outcome,
-  at least 90 % of the oracle's output for the cell and 80 % of the oracle's flow for the belt run
-  (band A), without shaping terms (round-number gates, section 8),
-  and the level-4 checkpoint building one BUILD kind inside a real macro game under an opt-in
-  `MacroSpec(logistics="inserters")`.
+* **Wave 1.**  Seven slices (A to G).  Its end-to-end deliverable, reworded 2026-12-02: the arena engine
+  and the curriculum levels with scripted references and success rates measured in the game (slices A to
+  C), the evaluation (G), the `MacroSpec(logistics="inserters")` variant (F) and the job protocol (E), and
+  the level-4 solver (the oracle stub first, a learned checkpoint later) building one BUILD kind inside a
+  real macro game under that variant.  The learned part of the original deliverable is a success rate over
+  unassisted episodes without shaping terms (at or above floor(ideal) - 1; 90 % for levels 3u, 4 and 5,
+  80 % for level 8 band A; round-number gates, section 4.2); it is a learned skill's entry gate in
+  section 3.7.1 and waits for training to resume, which the owner has paused.
 * **Honest risk.**  The biggest unknown is whether absolute placement can learn a belt run of
-  10 - 40 tiles from sparse reward.  Level 3, four placements, was not learned without shaping
-  in a run of 250 k episodes; that run was too short to call it a failure, and a longer control
-  comes first (section 4.2, section 9 risk 1).  Factorion states that building from markers alone
-  is still open (section 3.5).
+  10 - 40 tiles from sparse reward.  Since 2026-12-02 it no longer decides whether the first realistic
+  game exists (scripted solvers provide it); it decides when a learned piece can replace the scripted
+  router.  Level 3, four placements, was not learned without shaping in a run of 250 k episodes; that run
+  was too short to call it a failure, and a longer control comes first (section 4.2, section 9 risk 1).
+  Factorion states that building from markers alone is still open (section 3.5).
 
 ## 1. Where things stand
 
@@ -161,6 +174,14 @@ inventory is taken from stock (sections 3.3 and 3.7); the audit checks full game
 | still abstracted | everything | movement between cells (daemon, now between depot chests and the stockpile, rate-limited by walking); BUILD and hand craft from the character's real 80-slot inventory and a main store of chests | the character's hands (mining, hand crafting, taking from depots, placing outside robot range) | clearing of trees and rocks; hand mining as bookkeeping |
 | strategist changes | - | extra items in BUILD cost, new vocabulary, measured-flow features, `REMOVE`, `CONNECT` | space features, builder-busy feature | robot kinds, roboport coverage features |
 
+**Who does the work in each stage** (owner decision of 2026-12-02).  The stages say what is real, not who
+makes it real.  Every stage is first played by scripted solvers behind the job interface (inserter
+cells, short and long belts, pipes, poles, fuel feed, walking and carrying, clearing; the inventory is
+`docs/SCRIPTED_EXECUTOR.md` section 3), so the first game with no virtual class does not wait for a
+trained skill; a learned skill replaces a scripted piece when it beats it (section 3.7.1).  The
+abstraction list of each stage is therefore the same whichever executor ran; the executor is named in
+every result besides.
+
 Why this order, from the game's own data (the dump `data-raw-dump.json`, section 2.6): the
 burner inserter, wooden and iron chests and the transport belt need no research; the inserter
 needs `electronics` (trigger: craft 10 copper plates); the long-handed inserter needs
@@ -185,7 +206,7 @@ order; it is the honest remainder, not a stand-in for belts.  The fuel of the fu
 filling of depot chests stay with the daemon in stage 1 and are named in `virtual_scope` (the
 fuel level of the ladder, level 6, removes the first).  What becomes real: the drill's output
 goes by inserter or direct drop into a chest or furnace, plates come out by inserter,
-assemblers are fed by inserters from chests or from each other.  What the skill must discover:
+assemblers are fed by inserters from chests or from each other.  What the solver must handle, scripted first and learned later:
 inserter pickup and drop tiles (the micro environment already reads them from the game), and the
 inserter's real rate.
 
@@ -245,8 +266,8 @@ The abstractions of the defence mode, and where each goes:
 | the character is indestructible (in every mode, `macro.lua` line 194) and is the stockpile | stage 1 for the stockpile (it becomes storage chests, section 2.3; **[designed]**); for the character, killable with respawn (owner decision of 2026-12-02), from stage 1, built in wave 2 (**[designed]**, paragraph below) | the character is an ordinary entity that can die and respawn, items in the corpse; the stockpile is only depots and mall chests, destroyed with their content (the executor already loses a destroyed chest's items) |
 | ammunition reaches every turret at once | stage 2 | turrets are fed by inserters from a belt or chest; in stage 3 by logistic robots, which fill a turret only through requester or buffer chests (`logistic-system`; a rule not verified against the installed game, section 4.1) |
 | repairs reach every damaged building at once at 120 hp/s | stage 3 | construction robots repair with repair packs in the roboport (wiki: they "automatically repair all damaged structures" in range); until then the character repairs in reach at a rate that must be measured (`docs/EXECUTOR.md` 11.6: the manual rate was never measured) |
-| turrets never move and are placed by the scripted battery planner | stage 2 | turret placement is a learned skill like any other; the battery planner becomes an oracle |
-| the pole network is healed from the stockpile | stage 1 | poles are learned placements; a destroyed pole is a hole that a repair job must fix |
+| turrets never move and are placed by the scripted battery planner (`macro_defence.lua`) | stage 2 | turret placement is a job like any other: the scripted battery planner is its first executor and a learned placement replaces it by rule 3.7.1 |
+| the pole network is healed from the stockpile | stage 1 | poles are placements by the scripted pole net first (learned later by rule 3.7.1); a destroyed pole is a hole that a repair job must fix |
 
 **Biters from the start** (owner decision of 2026-12-01: the biters are there from the start,
 depending on the pollution level, with evolution and migrations, just like in the game).  Every
@@ -372,9 +393,9 @@ against the installed game.  Nothing here was measured by running the game.
       |                 + REMOVE(kind) and CONNECT(item) in the logistics variants
       | a job: BUILD(kind) or CONNECT(item), with a budget
       v
- SITE CHOICE (scaffold, then learned)   anchor of the window: where on the map
+  SITE CHOICE (scripted planner, then learned)   anchor of the window: where on the map
       v
- SKILL (new, learned)   goal-conditioned policy on a local window, primitive placements
+  SKILL (scripted solver first, then learned)   policy or solver on a local window, primitive placements
       |   (entity, x, y, direction) | remove | scheduled run windows | done
       |   CONNECT re-centres the window on the growing open end until the target is reached
       v
@@ -399,8 +420,8 @@ inside a block.  It keeps the lattice only as a *reservation*: it hands the skil
 an area of blocks, marks the area as claimed so that two jobs do not collide, and leaves every
 tile in the area to the skill, including the tiles the old packing spent on 2x2 furnace grids and
 four-to-a-block assemblers.  Block packing becomes an oracle layout, measured against.  Poles stay
-with the planner only as scaffolding (section 3.7): inside a window the skill places poles
-itself, and a power line to a far region is a `CONNECT(power)`.
+with the planner as the scripted pole net (section 3.7): inside a window the skill places poles
+itself once a learned skill replaces the net (rule 3.7.1), and a power line to a far region is a `CONNECT(power)`.
 
 ### 3.2 What a skill is
 
@@ -422,7 +443,7 @@ itself, and a power line to a far region is a `CONNECT(power)`.
    poles) are in stock for a minimum job (the minimum bill of materials, a scaffold taken from
    the oracle's layouts, section 3.7, of items the agent has produced, section 2.2), a site exists, and every ingredient of the kind has a
    port, or a `CONNECT` could create one.
-2. The executor (`macro.lua`, a new module `macro_skill.lua`) asks the site choice for an anchor
+2. The executor (`macro.lua`, a new module `macro_skill.lua`; its scripted solvers behind the same interface are in `docs/SCRIPTED_EXECUTOR.md` section 4) asks the site choice for an anchor
    and encodes the window; the game does not advance while Python computes, and game time passes
    as in step 3.  Python runs the loop `job_obs -> policy -> job_step`
    over RCON, the same wire format as the micro environment, until `done` or a budget ends it.
@@ -533,8 +554,11 @@ abstracts only, not the Nature version.
 
 ### 3.6 Recommendation
 
-**A with I now, with open-end planes; III as a layer once there is a corpus; II as a fallback
-after the open-end remedy.**  Reasons, in order of weight:
+**Scripted solvers first behind the job interface (owner decision of 2026-12-02); for the learned end
+state, A with I, with open-end planes; III as a layer once there is a corpus; II as a fallback after the
+open-end remedy.**  The executor that carries out a job is scripted at the start and a learned skill takes
+over a piece when it beats the script (section 3.7.1).  Reasons for the learned end state, in order of
+weight:
 
 1. A is the only option with measured evidence in this project and it keeps the strategist, the
    simulator and every existing checkpoint intact (opt-in variants).
@@ -547,7 +571,7 @@ after the open-end remedy.**  Reasons, in order of weight:
    shorten horizons; no source here shows it works, and a scripted stamp library would be a
    template.
 
-Decided by the owner on 2026-12-01 (`docs/LEDGER.md`): global layout and routing belong to a learned `CONNECT` skill called by the strategist, and site choice is learned and judged on LOGI-EVAL outcomes, not on agreement with the scripted planner; the pen is acceptable as a fallback, after the open-end planes have been tried.
+Decided by the owner on 2026-12-01 (`docs/LEDGER.md`): global layout and routing belong to a learned `CONNECT` skill called by the strategist, and site choice is learned and judged on LOGI-EVAL outcomes, not on agreement with the scripted planner; the pen is acceptable as a fallback, after the open-end planes have been tried.  Decided on 2026-12-02 (memo of Skytlz, accepted by Yunushan): the first realistic stages are played by scripted solvers behind the same job interface, and the learned `CONNECT`, site choice and skills replace them one piece at a time under the rule of section 3.7.1.  The 2026-12-01 text stays as the end state; what changed is the order, and that a scripted piece is the starting executor and the baseline, with no obligation to be argued away before a learned piece exists.  What the scripted executor contains, what is missing and how the work is cut is in `docs/SCRIPTED_EXECUTOR.md`.
 
 What would make me change my mind, each with the evidence that settles it:
 
@@ -563,30 +587,67 @@ What would make me change my mind, each with the evidence that settles it:
 * Drop the local window size from 32 toward 16 if the 34-channel logit map costs more than the
   placements it saves (measure episodes/s).
 
-### 3.7 Scaffolding: what is scripted, why, and when it goes
+### 3.7 Scripted solvers: the starting executor, and the rule that replaces them
 
-A scaffold either has a removal condition or is a rule the owner has accepted as permanent
-(the re-centring rule).  The condition for anything the planner or an oracle does is judged on the
-outcomes of LOGI-EVAL (section 7.2), never on agreement with the scripted piece: a learned piece
-trained to imitate the planner would lock in its layout template.
+Since 2026-12-02 a scripted piece is the starting executor of a job, and also the baseline that a
+learned piece is measured against.  Each piece has either a replacement condition (rule 3.7.1) or is a
+rule the owner has accepted as permanent (the re-centring rule).  The condition is judged on the outcomes
+of LOGI-EVAL (section 7.2), never on agreement with the scripted piece: a learned piece trained to
+imitate the planner would lock in its layout template.  The table lists the pieces as they stood on
+2026-12-01; `docs/SCRIPTED_EXECUTOR.md` section 3 is the inventory of what exists, what is partial and
+what is missing, and it wins where the two differ.  In the column "removed when" read "replaced when" for
+every row that is a solver.
 
 | scripted piece | role | removed when |
 |---|---|---|
-| the lattice planner's site choice (`macro_plan.lua`) | gives the anchor of a job | (owner decision: site choice is learned) a learned anchor head (a coarse-grid policy over buildable cells, trained on the mid-scale environment of wave 3) has equal or better LOGI-EVAL outcomes (real share, `eta`, idle machines, entities per pack, hours to milestones) on the same maps; the planner's anchors are the baseline to beat, not the target to copy |
+| the lattice planner's site choice (`macro_plan.lua`) | gives the anchor of a job | (owner decision: site choice is learned) a learned anchor head (a coarse-grid policy over buildable cells, trained on the mid-scale environment of wave 3) beats the planner's anchors by rule 3.7.1 on the same maps (real share, `factory_eta`, idle by cause, entities per pack, hours to milestones); the planner's anchors are the baseline to beat, not the target to copy |
 | port selection (which source port or starved machine a job takes) | picks the nearest port with measured flow | the port-and-target selection head of wave 3 chooses, judged by outcomes as above |
 | the window re-centring rule of `CONNECT` (the window follows the open end) | a camera rule: it moves the view and decides no placement | owner decision of 2026-12-02: accepted as a permanent rule.  It moves the view and chooses no tile and decides no placement; a learned "where to look" is not planned |
-| the oracles (BFS belt router, furnace column, battery planner) | baselines and demonstration sources | never removed from the repo, never used as the policy; demonstrations are labelled in every result that uses them |
+| the oracles (BFS belt router, furnace column, battery planner) | the first solvers of the executor, the baselines, and demonstration sources | never removed from the repo.  Reworded 2026-12-02: they may be the policy of a job while no learned skill beats them (rule 3.7.1); every result names which executor ran, and demonstrations are labelled in every result that uses them.  Correction: no furnace-column oracle exists (level 14 is a stub) and the battery planner is `macro_defence.lua` (`docs/SCRIPTED_EXECUTOR.md` section 3.3) |
 | the daemon in the scopes not yet replaced | remaining virtual movement | by stage, section 2.2; the `virtual_scope` flag says which classes still use it and is printed with every result |
-| the oracle skill stub in the job protocol | lets the macro plumbing be tested before a checkpoint exists | the checkpoint passes the wave 1 gate; the acceptance run uses the learned one |
-| pole placement by A* over the lattice | power for the base and trunk lines | poles inside a window are learned from level 5; trunk power is `CONNECT(power)`; the A* stays an oracle |
+| the oracle skill stub in the job protocol (`OracleSkillStub`) | the first executor of a job, and the plumbing test before a checkpoint exists | a learned checkpoint beats it by rule 3.7.1 for that kind of job; until then every run names the executor, `oracle-stub` or `learned:<hash>` |
+| pole placement by A* over the lattice | power for the base and trunk lines | scripted first (`PoleNet`, `docs/SCRIPTED_EXECUTOR.md` section 3); poles inside a window are replaced from level 5 by rule 3.7.1; trunk power is `CONNECT(power)`; the A* stays an oracle |
 | the free `electric-energy-interface` in arenas | power for micro levels | owner decision: free power until the agent is taught steam, and from then real power with poles; removed at level F1 (**[designed]**: F1 is extended so that the skill places the offshore pump, boiler, engines, pipes and the poles that carry the power to a consumer, with fuel by inserter as in level 6; connecting poles is learned earlier, at level 5, under the free source) |
 | the environment fuelling burner entities in arenas | levels 1 - 3 and the macro furnaces | the level 6 gate (owner decision of 2026-12-02: fuel is free until the fuel level is trained); until then fuel stays in `virtual_scope` |
 | the minimum bill of materials in the BUILD mask, taken from the oracle's layouts | tells the mask when a job may start; the items still have to be in stock and made by the agent (section 2.2), so it grants nothing | after wave 2 it becomes a percentile of items spent by successful learned jobs in the job log; the skill's own budget is the job inventory taken from stock at the start (**[designed]**: the minimum bill times a slack factor, a guess of 2, capped by what is in stock; unspent items return to stock; the reward's cost term charges what is spent, so the budget is a cap and not a target) |
 | the indestructible character (`destructible = false`, `macro.lua` line 194) | the character as the stockpile and the courier | stage 1 (**[designed]**), when the death and respawn of section 2.5 is in (wave 2) (owner decision of 2026-12-02: the character can be killed and respawns); named in `virtual_scope` until then |
 | the abstractions of `defence` in stage 1: ammunition and repairs reaching everything at once, the battery planner, pole healing from the store | the defence mode of `docs/EXECUTOR.md` section 11 | the table of section 2.5, stage by stage; all are named in `virtual_scope` until then |
 | the enlarged character inventory (`inventory_bonus` 20 000 stacks, `macro.lua` line 52) | the stockpile | **stage 1** (**[designed]**; the owner decided only that the inventory is realistic): the inventory is the game's 80 slots from the first stage 1 run, and the stockpile becomes storage chests that the character walks to (section 2.3) |
-| `MINE` as bookkeeping on real entities | hand mining | owner decision: hand mining becomes real, at low priority; removed in wave 3 or later (**[designed]**), after the stage 2 skills exist, by a learned mining skill (walk to a patch, mine by hand, return); the dump gives `mining_speed` 0.5 and `reach_resource_distance` 2.7 (**[measured]**), so that the agent knows what to do in the early game |
-| free clearing of trees and rocks at the moment of a build | site preparation | owner decision: clearing is not free.  Removed in wave 2, when the skill's action set gets a `mine` step and clears what blocks its footprint; until then the free clearing is counted per job in the job log.  What real clearing costs: the character mines the object by hand within 2.7 tiles (`reach_resource_distance`, **[measured]**; that it applies to trees and rocks is **unverified**); time is the base mining time over the mining speed 0.5 (formula from https://wiki.factorio.com/Mining, not checked in the game), **[derived]**: 0.55 / 0.5 = 1.1 s for `tree-01` and `tree-02` (4 wood each), 4 s for `big-rock` (base time 2, 20 stone), 6 s for `huge-rock` (base time 3, 24 - 50 stone and 24 - 50 coal), 4 s for `big-sand-rock` (19 - 25 stone); the yield goes into the 80-slot inventory (wood stacks to 100, stone to 50) and can fill it.  On wooded maps this adds to the time of BUILD and CONNECT sites (**[guess]**: the number of objects per site is not measured).  In stage 3 deconstruction becomes a robot task |
+| `MINE` as bookkeeping on real entities | hand mining | owner decision: hand mining becomes real, at low priority; made real in the scripted executor first, then replaced by a learned mining skill by rule 3.7.1 (**[designed]**) (walk to a patch, mine by hand, return); the dump gives `mining_speed` 0.5 and `reach_resource_distance` 2.7 (**[measured]**), so that the agent knows what to do in the early game |
+| free clearing of trees and rocks at the moment of a build | site preparation | owner decision: clearing is not free.  Made real in the scripted executor first (step R2 of `docs/SCRIPTED_EXECUTOR.md`), as a scripted `mine` job that clears the footprint; a learned `mine` step in the skill's action set replaces it by rule 3.7.1; until then the free clearing is counted per job in the job log.  What real clearing costs: the character mines the object by hand within 2.7 tiles (`reach_resource_distance`, **[measured]**; that it applies to trees and rocks is **unverified**); time is the base mining time over the mining speed 0.5 (formula from https://wiki.factorio.com/Mining, not checked in the game), **[derived]**: 0.55 / 0.5 = 1.1 s for `tree-01` and `tree-02` (4 wood each), 4 s for `big-rock` (base time 2, 20 stone), 6 s for `huge-rock` (base time 3, 24 - 50 stone and 24 - 50 coal), 4 s for `big-sand-rock` (19 - 25 stone); the yield goes into the 80-slot inventory (wood stacks to 100, stone to 50) and can fill it.  On wooded maps this adds to the time of BUILD and CONNECT sites (**[guess]**: the number of objects per site is not measured).  In stage 3 deconstruction becomes a robot task |
+
+#### 3.7.1 The replacement rule
+
+A learned skill replaces a scripted piece when it beats the script on LOGI-EVAL.  **[designed]** All
+numbers below are round, to be revised after the first measured replacement; each is stated so that a
+result can be checked against it.  "Piece" means one row of the table of `docs/SCRIPTED_EXECUTOR.md`
+section 7.1 (for example the short-belt router, the pole net, site choice).
+
+1. **Entry gate in the arena.**  The skill reaches the success rate of its level over unassisted
+   episodes (`level.success_rate`, `k=None`; success at or above floor(ideal) - 1; 90 % for levels 3u, 4
+   and 5, 80 % for 8 band A, section 4.2).  Without it no game comparison is run.
+2. **Reliability.**  In the macro game the skill's job reliability (`skill_reliability`: connected and
+   `job_eta` above `ETA_OK`, `docs/LOGI_EVAL.md`) has a Wilson lower bound, at 95 %, that is at least the
+   scripted executor's point estimate minus 0.02, over at least 200 jobs per executor, on at least 8 maps
+   with at least 2 games per executor and map, enemies on.
+3. **Cost.**  The job durations (`job_eta`, the measured game time of a job from `logi-job/2`) are
+   compared pairwise, on the same job kind and the same map, as paired differences, with a bootstrap
+   interval clustered by game.  The learned median must not be above the script's median, and the upper
+   bound of the interval of the difference must be below 20 % of the script's median.  Entities per pack
+   (`docs/LOGI_EVAL.md`) is not higher than the script's by more than its spread over seeds.
+4. **Game guard.**  `factory_eta` (10-minute and 1-hour windows) is not below the script's by more than
+   the noise floor 0.1; idle by cause, hours to milestones and survival lie within the script's spread
+   over the same seeds; the virtual share is not higher; the audit (`scripts/audit_trace.py`) is AUDITED.
+5. **Site choice and `CONNECT`** have no job-level reliability that stands alone: they are judged by
+   rule 4 plus entities per pack and the idle share caused by a missing port, over the same maps.
+6. **Switching.**  The executor keeps a piece table that maps each piece to `scripted` or
+   `learned:<hash>`.  A replacement changes one row, so that a result can be attributed, and it is
+   reversible: if a later measurement fails rule 2, 3 or 4 the row returns to `scripted`.  The table is
+   printed with every result (it is part of "names its abstraction").
+7. **No replacement without a measured win.**  A learned piece that is merely as good stays a candidate.
+   One game per cell is a point result (real games are not repeatable from a seed); the rule therefore
+   asks for counts, and a result that rests on fewer games than rule 2 states says so and does not
+   replace anything.
 
 ### 3.8 What the game will expose that this design does not yet handle
 
@@ -654,6 +715,8 @@ Level 15 is the top rung asked for.  A powered block fed by belts is not yet a f
 plant (F1), a smelter column (14), mining with belts (7) and `CONNECT` (11) are parts that wave 2
 must join under one anchor.
 
+Scripted first, learned later (2026-12-02): each rung below has a scripted solver in the arena (the oracles of `micro_oracles.py`) and a scripted piece in the executor, and the learned skill that is trained on the rung is a replacement candidate under rule 3.7.1; the mapping of rungs to what is built is in `docs/SCRIPTED_EXECUTOR.md` section 9.  Training is paused by the owner.
+
 The robot track, for stage 3, starts after level 9: **R1** place roboports so that the ghosts of
 a given entity set are all built (success: share of ghosts built in a window, time to build);
 **R2** before `logistic-system`: logistic robots serve the character's logistic requests from
@@ -690,12 +753,13 @@ task, in this order:
 Honest risk.  If reverse curriculum plus demonstrations do not solve level 3u at several million
 episodes, nothing here predicts that a 24-placement belt run will fall to the same tools.  The
 test is cheap and goes first (section 8, slices B and D).  Gates (**[designed]**, round numbers to
-be revised after the first runs, not derived from data): 90 % of episodes with the complete chain
-for levels 3u and 4, because the shaped level 3 reached 99.5 % and levels 1 and 2 reached 98.6 -
-100 %, so 90 % leaves room for an unshaped first run while still being a clear success; 90 % of
-the oracle's stored plates for level 5, for the same reason; 80 % of the oracle's flow for level
-8 band A, a figure with no data behind it at all (no belt has ever been placed by a learned
-policy here).
+be revised after the first runs, not derived from data), reworded 2026-12-02 to success rates over
+unassisted episodes (`level.success_rate`, `k=None`, as in `docs/MICRO_LEVELS.md`): an episode counts as
+a success when its score is at or above floor(ideal) - 1, and the gate is the share of successes,
+90 % for levels 3u, 4 and 5 (the shaped level 3 reached 99.5 % and levels 1 and 2 reached 98.6 - 100 %, so 90 % leaves room for an unshaped first run while still being a clear success) and 80 % for level 8 band A, a figure with no data behind it at all (no belt has ever been placed by a learned
+policy here).  The gate is a learned skill's entry gate under rule 3.7.1 (section 3.7); it is not a
+precondition of the realistic game, which scripted solvers provide.  An older wording, "at least 90 % of
+the oracle's stored plates" or "reward >= 0.9 x ideal", is replaced by this one.
 
 ## 5. The simulator problem
 
@@ -716,6 +780,8 @@ game), so it needs a *model of their outcomes* and a few physical limits.
 | attack and defence | the attack model (`sim/threat.py`) is in the loop from stage 1 (section 2.5): pollution from the machines the overlay builds, evolution, expansion, attack groups, turret fire, ammunition and repairs.  It was fitted to games under virtual logistics; the overlay needs (**[designed]**) a re-fit of its pollution, absorption and loss parameters on real games with `logistics`, `defence` and enemies on, a loss channel for cheap logistics entities (poles, belts, inserters) and not only machines, and the character's walking time to a repair or a reload | `docs/SIM.md` section 12; job logs of games with enemies |
 | efficiency and failure | each job draws `eta` in `[0, 1]` and a success flag from the empirical distribution of its kind and bucket; failure leaves a machine counted but idle | job log |
 | idle machines by cause | follows from the above: a machine whose ports are capped or unconnected shows as starved or blocked | flow model |
+
+The executor's measured job durations enter the simulator as data (a table fitted from the job logs, drawn in a vectorised way, one pending slot per env), designed in `docs/SCRIPTED_EXECUTOR.md` section 6; the default path stays unchanged, and the overlay below is the learned-skill outcome part of the same mechanism.
 
 All of it must stay vectorised: the outcome tables are tensors indexed by (kind, bucket), a draw
 is `torch.multinomial` over per-bucket weights, no per-env Python loop (CLAUDE.md rule for
@@ -874,7 +940,7 @@ across stages:
    survival time, losses, science per hour and evolution (section 7.1) are reported beside it; an
    enemy-free control on the same maps, reported separately, is the comparison with `DESIGN.md`
    section 7 (**[designed]**), for (a) the scripted strategist
-   with oracle skills, (b) the same with the learned skills, (c) the strategist policy trained in
+   with the scripted executor (the oracle stub first, then the solvers of `docs/SCRIPTED_EXECUTOR.md`), (b) the same with a learned piece replacing a scripted one (rule 3.7.1; the piece table is printed), (c) the strategist policy trained in
    the simulator with the skill overlay.  Each cell is one game per map; the table says so and
    gives no rate from eight games.  With a 20 hour cap the decision cap (9 000 decisions, `DESIGN.md` section 7.2) may bind before the hour cap, to be checked against the first job logs (**[guess]**).
 3. **Audit.**  `scripts/audit_trace.py` extended: production statistics must cover what was
@@ -890,16 +956,20 @@ across stages:
    this PC; it has to be regenerated).  The row is given with enemies on and off: the traces of
    `DESIGN.md` section 7 are on maps without enemies and those of section 9 with them.
 
-## 8. Wave 1: the first thing that is real and learned end to end
+## 8. Wave 1: the first thing that is real, and the waves after it
+
+Status 2026-12-02: wave 1 keeps its slices A to G.  Its learned deliverable (item 1 below) is paused with the training track; items 2 and 3 are
+carried out with the oracle skill stub as the executor.  The wave plan after wave 1 is rewritten for the scripted-first decision (waves 2 to 4 below
+and `docs/SCRIPTED_EXECUTOR.md` sections 7 and 8).
 
 **Deliverable of the wave** (**[designed]** gates, round numbers to be revised after the first
 runs; basis in section 4.2; none is measured yet):
 
-1. In the real engine, from the game's outcome alone, with no shaping term and two training seeds
-   each, with oracle and random numbers beside them: levels 3u and 4 at least 90 % of episodes
-   with the complete chain; level 5 (powered cell) at least 90 % of the oracle's stored plates;
-   level 8 band A (belt run of 3 to 6 tiles) at least 80 % of the oracle's flow.
-2. The **level 4** checkpoint (chest -> inserter -> furnace -> inserter -> chest, powered)
+1. (Learned track, paused by the owner; the gate of a learned skill, rule 3.7.1.)  In the real engine, from the game's outcome alone, with no shaping term and two training seeds
+   each, with oracle and random numbers beside them: a success rate over unassisted episodes
+   (`level.success_rate`, `k=None`; success at or above floor(ideal) - 1, `docs/MICRO_LEVELS.md`) of at
+   least 90 % for levels 3u, 4 and 5 and at least 80 % for level 8 band A (belt run of 3 to 6 tiles).
+2. The **level 4** solver (the oracle stub first; a learned checkpoint takes its place when it passes the entry gate of rule 3.7.1) (chest -> inserter -> furnace -> inserter -> chest, powered)
    builds the smelting cell of one BUILD kind (`stone-furnace:iron-plate`) inside a real macro
    game under `MacroSpec(logistics="inserters", defence=True)` with enemies on (biters from the start, section 2.5; **[designed]**) on eight maps; the deliverable is judged on the jobs (share that end connected, `eta`), not on survival or launch.  It is first run with enemies off as an engineering check and then with enemies on, and only the enemies-on run counts as the deliverable, since full games have biters from the start by the owner's decision (**[designed]**).  The anchor is the planner's
    (supplied tiles, so the electric inserters are powered by the lattice's poles), the depot
@@ -1059,35 +1129,51 @@ stated, and `eta` measured.  *Out of scope.*  Running new training; changing the
 
 ---
 
-**Wave 2** (belts, pipes, space, CONNECT; **[designed]**).  The first item is the character's death and respawn (section 2.5): the executor's respawn, the dead-flag features and the job-failure status.  Level 6 (fuel feed, the last skill of stage 1; its gate, 90 % of the oracle's score, a round number like the others, takes the daemon's fuel out of `virtual_scope`) is the first thing trained in wave 2 and is not a wave 1 gate; levels 7 - 15 and F1 - F2 are learned and
-measured against their oracles, with the open-end planes in use from level 8 and the pen action
-set tried on level 8 band B only if the trigger of section 3.6 fires; `CONNECT(item)` in the
-variant spec, the job protocol extended to belts and to `CONNECT` with a re-centring window, with
-`eta` and idle-by-cause features, the builder-busy feature (section 3.3) and the depot logic of
-stage 2 (the daemon loses its depot hauling and its water and steam rules); the planner's block
-packing replaced by area reservation; real clearing of trees and rocks (a `mine` step in the skill's action set, so the skill clears what blocks its footprint and the time is charged; **[designed]**); the scheduler that interleaves a job's placements with the running factory (section 3.3); the attack model re-fitted on real games with enemies (section 5.1); the simulator overlay of section 5 fitted from the job logs
-of wave 1 and tested against the real-game comparison of section 5.3; the first strategist trained
-under `logistics="inserters"` and then `"belts"` in the simulator with the overlay, evaluated by
-LOGI-EVAL and then fine-tuned in real games; the learned anchor head on a mid-scale environment
-(64x64 windows with several patches, water and obstacles imported from real map dumps) trained
-against the planner's anchors as the baseline to beat.
+**Wave 2: the scripted executor** (rewritten 2026-12-02 for the owner decision; **[designed]**).  The plan,
+its slices (H, J, K, M, P, E3, N, O, E4, Q, R, E5, E6), the steps R0 to R6 and the virtual classes still
+on at each step are in `docs/SCRIPTED_EXECUTOR.md` sections 7 and 8; this is the summary.
 
-**Wave 3** (robots, stamps, the remaining defence abstractions; **[designed]**).  The robot track R1 - R3 and the
-`logistics="robots"` variant: roboports and chests as learned placements, ghost mode for the
-existing skills, repair by construction robots in the defence variant, ammunition by inserters (robots fill
-a turret only through requester or buffer chests, which need `logistic-system`; the first slice of the
-robot track checks this rule in the game, since it is not in the installed files); a port-and-target
-selection head (which source port and which starved machine a job takes: a policy over candidates
-read from the game, judged by LOGI-EVAL outcomes) that replaces the nearest-port rule; discovered stamps mined from the job logs of waves 1 - 2 and
-offered to the skill as macro-actions, compared with entity-by-entity placement on the same
-levels; removal of every scaffold in section 3.7 whose replacement has met its criterion, with
-the owner's decision where it has not; the strategist retrained for the full variant and
-LOGI-EVAL published for all stages side by side.  Hand mining becomes a learned skill in this wave or later (**[designed]**; owner decision, low priority: walk to a patch, mine, return; the character mines at speed 0.5 with `reach_resource_distance` 2.7, **[measured]** in the dump), and its `MINE` bookkeeping is removed then.  Megabase, trains and Space Age stay on the list
-of `DESIGN.md` section 10.
+* Scripted solvers carry out the jobs in the real game: inserter cells (R3, `Level3uOracle` to
+  `Level7Oracle` carried to the macro game), short belts and pipes, poles routed by `PoleNet`, the
+  `CONNECT` solver on the BFS router, real walking and an 80-slot inventory with real trips, clearing as a
+  scripted `mine` job, and the world read as data (`macro_world`).
+* The first item remains the character's death and respawn (section 2.5), and the scripted battery planner
+  of `macro_defence.lua` stays the turret placer.
+* The scheduler becomes simpler, not harder: one queue and one courier in the scripted executor
+  (`docs/SCRIPTED_EXECUTOR.md` section 5).
+* The simulator learns measured job durations as data (a quantile table fitted from the job logs, one
+  pending slot per env, a vectorised draw; section 6 of that document); the default path is unchanged.
+* The first step with no virtual class is R5 without enemies and R6 with enemies (the virtual class
+  `repairs` needs construction robots).  Until then each result prints its classes, as in section 2.2.
+* Learned skills of levels 6 to 15 and F1 and F2 are no longer the first realistic game's gate.  They are
+  replacement candidates for the pieces above: the replacement rule is section 3.7.1, the training track is
+  paused by the owner (it needs the arena gaps of section 4.1 and the long unshaped control of 4.2), and the
+  mapping of levels to scripted pieces is `docs/SCRIPTED_EXECUTOR.md` section 9.  The learned anchor head
+  on a mid-scale environment stays a candidate against the planner's anchors, which are the baseline to
+  beat.
+
+**Wave 3: trains** (**[designed]**; named only, no design here).  Rails, signals and train stops need a
+scripted solver of their own and a variant (`logistics="trains"`); a technology list, a router for
+curved rails and the train scheduler are open design work, and a solver for them is not in the first
+realistic game.  `docs/SCRIPTED_EXECUTOR.md` section 8.3 holds the entry.
+
+**Wave 4: robots, stamps and the remaining abstractions** (**[designed]**; this was wave 3 before
+2026-12-02).  The robot track R1 - R3 and the `logistics="robots"` variant: roboports and chests,
+ghost mode, repair by construction robots in the defence variant (the point where the virtual class
+`repairs` can finally go in a game with enemies), ammunition by inserters (robots fill a turret only
+through requester or buffer chests, which need `logistic-system`; the first slice of the robot track
+checks this rule in the game, since it is not in the installed files); a port-and-target selection head
+that replaces the nearest-port rule if it beats it (rule 3.7.1); discovered stamps mined from the job logs
+and offered to the skill as macro-actions, compared with entity-by-entity placement on the same levels;
+every piece-table row is `scripted` or `learned:<hash>` and the strategist is retrained for the full
+variant, with LOGI-EVAL published for all stages side by side.  Hand mining is real from E6 in
+the scripted executor and becomes a learned skill only by rule 3.7.1.  Megabase and Space Age stay on the list of `DESIGN.md` section 10.
 
 ### Open design items for wave 2
 
-Recorded for the wave 2 brief, not decided:
+Recorded for the wave 2 brief, not decided.  Items that assume learned placement comes first (4, 5) apply
+to the learned replacement of a scripted piece; items 1 to 3 and 6 to 8 apply to the scripted executor as
+well, and `docs/SCRIPTED_EXECUTOR.md` sections 4 to 6 answer parts of them.
 
 1. `CONNECT(item)` has no RawObs feature for `MacroCodec` to compute its mask from, nor has the
    BUILD clause "or a CONNECT could create one": both backends must report, per kind, the starved
@@ -1099,10 +1185,11 @@ Recorded for the wave 2 brief, not decided:
    and game-time accounting of a `CONNECT` that spans several windows is undefined.
 4. The re-centring rule is scripted and accepted by the owner as permanent (3.7); its details (how far the window moves per step, what happens at the map edge) are design work.
 5. The port-and-target selection head is planned only in wave 3; until then the nearest-port rule
-   is the scaffold.
+   is the scripted rule, and the baseline of any learned head.
 6. The scheduler of section 3.3 (a job's placements and charged ticks interleaved with the
-   strategist's steps and the running factory) is designed in outline only; slice E's first job
-   logs settle the details.
+   strategist's steps and the running factory) is designed in outline only; for the scripted executor it
+   reduces to one queue and one courier, proposed in `docs/SCRIPTED_EXECUTOR.md` section 5 (whether one courier saturates is
+   question 6 there); slice E's first job logs settle the details.
 7. Whether a job's entities destroyed by enemies mid-job end the job or let the skill go on, and
    how the job log marks it.
 8. The character's death and respawn (section 2.5): the corpse check is slice E work in wave 1; the executor's respawn, the dead-flag features and
@@ -1114,7 +1201,7 @@ Recorded for the wave 2 brief, not decided:
 
 | # | risk | why it matters | what evidence would settle it |
 |---|---|---|---|
-| 1 | Absolute placement cannot learn runs of 10 - 40 belts or pipes from sparse reward, and the techniques of 4.2 plus open-end planes do not rescue it | the whole of stage 2 rests on it; Factorion lists building from markers alone as open and Factoriax's flat PPO never arranges machines; level 3 was not learned in a 250 k-episode unshaped run, which ended before the shaped run's chain caught on (450 k - 540 k) | the long unshaped control on level 3; level 3u and level 8 curves with and without each technique, two seeds, bands A and B; the pen on the same level |
+| 1 | Absolute placement cannot learn runs of 10 - 40 belts or pipes from sparse reward, and the techniques of 4.2 plus open-end planes do not rescue it | since 2026-12-02 it decides when a learned piece can replace the scripted router (rule 3.7.1), not whether the first realistic game exists; the learned end state of stage 2 rests on it; Factorion lists building from markers alone as open and Factoriax's flat PPO never arranges machines; level 3 was not learned in a 250 k-episode unshaped run, which ended before the shaped run's chain caught on (450 k - 540 k) | the long unshaped control on level 3; level 3u and level 8 curves with and without each technique, two seeds, bands A and B; the pen on the same level |
 | 2 | A BUILD job costs about 45 s of game time (**[guess]**, 22 times today's 2 s), so a 20-hour cap affords at most 1 600 jobs (**[derived]**) and about 1 000 - 1 300 after walking, trips and clearing (**[guess]**), against the 1 400 - 3 500 machines that learned policies placed under virtual logistics | fidelity-first may make the real game's rate of construction the bottleneck, which is true to Factorio and breaks the present reward; builds run beside the factory (decided), so the one builder is the limit | slice E's job log: placements and game time per job; whether jobs need three run windows; the machine count at which strategist games end under the 20 h cap |
 | 3 | The learned `CONNECT` and site choice (decided, section 9.2) may not manage global layout: local skills cannot route between districts and the planner reserves no room | with BUILD masked unless ports are in reach, growth stops once local sources are used up | level 11 (`CONNECT`); the job log's failures by cause (local, no room, no source); free-room and distance features against failure |
 | 4 | Skills trained in clean arenas fail on real map windows (water, trees, ore, power, other entities) | arenas are 12x12 and isolated; the macro map is none of that | the oracle stub and the learned skill on real windows (slice E): share of jobs that end connected against the arena score of the same checkpoint; arenas fed with windows cut from real map dumps |
@@ -1129,13 +1216,17 @@ Recorded for the wave 2 brief, not decided:
 | 13 | Skills trained in arenas without biters (decided, section 9.2: the arenas are for training the creation of the factory) meet damaged and contested ground in full games: destroyed poles, belts cut in two, biters on the site | the skills never saw it, so a good arena score may not survive the first attack | the share of jobs that end connected in games with enemies against games without, for the same checkpoint; damaged-layout windows cut from real games added to the arenas |
 | 14 | The attack model `sim/threat.py` was fitted to games under virtual logistics and is now in the loop from stage 1 | a strategist trained in the simulator would learn defence against attacks that real logistics change (more fragile entities, repairs by walking); its 2 launches in 48 games were already under a model corrected three times | the re-fit of section 5.1 on real games with enemies; the simulator-to-game comparison of section 5.3 with enemies on |
 | 15 | The character dies (biters at a site, a courier trip, a pole run) and the run loses the carried items, the hand queue and the job in progress | with a real inventory and a courier a death costs real material and builder time, and neither the strategist nor the simulator has seen it (the simulator's character is indestructible until wave 2); the corpse behaviour for a body without a player is unverified | slice E's game test of death and corpse; deaths per game hour, jobs failed by death and items lost per death in the job log |
+| 16 | The scripted router (BFS over a world grid) meets real maps: water, trees, rocks, cliffs, ore, other builds and biters on the route, which the arena never had | a router that is perfect in an arena may fail or stall on 15 of 20 sites, and the resulting job log would then be a data point about the router, not about logistics | per-map job reliability and failure cause by status in the first scripted games (`docs/SCRIPTED_EXECUTOR.md` sections 4.3 and 7); the terrain price table is data, so a failing price is a data change |
+| 17 | A scripted result is read as a learned one, or a replaced piece as a lasting gain | the label problem CLAUDE.md warns about, now at the executor level; and one game per cell is a point result | the piece table (`scripted` or `learned:<hash>`) printed with every result; rule 3.7.1 asks for counts and a reversible switch |
+| 18 | A single courier saturates: one character hauling for hundreds of cells is busy the whole game, and the strategist's builds queue behind it | the simplified scheduler (`docs/SCRIPTED_EXECUTOR.md` section 5) charges the courier its walking time; if its busy share is near full, growth is capped by hauling, not by logistics | the courier's busy share in the first scripted games (question 6 there); if it is high, the belt stage runs earlier |
 
 ### 9.2 Questions for the owner
 
 No question waits for the owner.  The four that were open on 2026-12-01 (the camera rule, the
 character's death, enemies in the arenas, fuel) were answered on 2026-12-02 and are decided below,
 recorded in `docs/LEDGER.md`, with the options that were considered kept short as the record.
-What remains is design work, listed under "Open design items for wave 2" in section 8.  How and
+What remains is design work, listed under "Open design items for wave 2" in section 8.  The seven questions that the scripted-first
+direction adds are in `docs/SCRIPTED_EXECUTOR.md` section 10, each with a recommendation; they wait for the owners.  How and
 when each decision is carried out is **[designed]** and is written in the sections named.
 
 **Open**
@@ -1147,7 +1238,8 @@ None for the owner.
 1. **Global layout and routing: a learned `CONNECT` skill called by the strategist, and a learned
    site choice judged on LOGI-EVAL outcomes, not on agreement with the scripted planner.**
    Considered: (a) the scripted planner keeps layout; (b) learned `CONNECT` plus an anchor head;
-   (c) one large spatial policy.  (b) is chosen.  What will show whether it works: level 11 and
+   (c) one large spatial policy.  (b) is chosen as the end state; since 2026-12-02 the scripted planner and the scripted router are the starting
+   executor, and rule 3.7.1 says when (b)'s learned pieces replace them.  What will show whether it works: level 11 and
    risk 3's failure causes; if `CONNECT` cannot reach the oracle's flow within 2x the oracle's
    placements, the decision comes back to the owner (c, for routing only).
 2. **The game-hour cap stays at 20 hours.**  LOGI-EVAL also reports every result at the old 14 h
@@ -1201,6 +1293,14 @@ None for the owner.
     daemon's fuelling of burner entities stay, named in `virtual_scope`, until the level 6 gate
     (section 3.7).
 
+16. **A realistic game first, through scripted solvers; learned skills replace scripted pieces one at a time** (2026-12-02, memo of Skytlz,
+    accepted by Yunushan).  Everything learned stays the end goal.  How (**[designed]**): the scripted executor and its steps R0 to R6 in
+    `docs/SCRIPTED_EXECUTOR.md`; the replacement rule in section 3.7.1 above.  Considered: learned placement first (the decision of
+    2026-12-01), which is kept as the end state.  The first learning comes from small pieces in small ideal environments (section 4.1).
+17. **Gate wording is a success rate over unassisted episodes** (2026-12-02): `level.success_rate`, `k=None`, success at or above
+    floor(ideal) - 1, 90 % for levels 3u, 4 and 5 and 80 % for 8 band A (`docs/MICRO_LEVELS.md`; sections 4.2 and 8).  The older
+    "at least 90 % of the oracle's stored plates" and "reward >= 0.9 x ideal" are replaced.
+
 ## Sources
 
 Every external claim in this document, with where it comes from.  Fetched on 2026-12-01 unless
@@ -1222,6 +1322,7 @@ noted.
 | Starting every episode from a state of a single demonstration | https://arxiv.org/abs/1812.03381 (Salimans and Chen; the abstract page does not say how start points move back over training) |
 | ACCEL, POET, PCGRL | https://arxiv.org/abs/2203.01302 , https://arxiv.org/abs/1901.01753 , https://arxiv.org/abs/2001.09212 |
 | Learned continuous skill priors (related, not a stamp codebook) | https://arxiv.org/abs/2010.11944 |
+| The decision of 2026-12-02 (scripted solvers first, learned skills replace them piece by piece) | the memo of Skytlz "logistics direction" (2026-12-02) and Yunushan's acceptance, as quoted in `docs/SCRIPTED_EXECUTOR.md` section 1; not a web source |
 | Auxiliary tasks | https://arxiv.org/abs/1611.05397 |
 | Inserter throughput table | https://wiki.factorio.com/Inserters |
 | Belt throughput and underground distance | https://wiki.factorio.com/Belt_transport_system |
@@ -1251,4 +1352,5 @@ noted.
   functions in 11 files (`test_micro.py` 22, `test_real_macro.py` 37, `test_sim.py` 61), before
   and after, since only this file was changed.
 * The mining-time formula (base time over the mining speed) is from https://wiki.factorio.com/Mining and was not checked in the game; whether `reach_resource_distance` applies to trees and rocks was not checked (the dump gives `big-rock` 20 stone).  The real-clearing costs of section 3.7 are derived from these.
+* Added 2026-12-02: the replacement rule's numbers (200 jobs, 8 maps, 2 games, a Wilson bound, 0.02, 20 %) are round and **[designed]**, not derived from data.  Nothing was run for this rewording.  What the scripted executor contains is read from the files named in `docs/SCRIPTED_EXECUTOR.md` section 3 and slice E is read from unmerged branches; its section 11 lists what was not verified.
 * The figures taken from `DESIGN.md` section 9 (3 of 14, 1 of 7, 2 of 48 games) were read from that file and not recomputed, and the sizes of the defence spec (69 items, 134 kinds, 61 technologies, 243 actions) are quoted from it; the combined spec `MacroSpec(logistics=..., defence=True)` does not exist yet.
