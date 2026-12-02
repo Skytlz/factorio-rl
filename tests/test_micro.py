@@ -610,6 +610,7 @@ def test_project_ppo_trains_on_it_unchanged(env1):
 # Arena engine v2 (docs/MICRO.md Part II).  Instance ids 43-49 (the tests above use 40-42).
 # ====================================================================================================
 import hashlib  # noqa: E402
+import math  # noqa: E402
 import json  # noqa: E402
 import re  # noqa: E402
 import subprocess  # noqa: E402
@@ -919,7 +920,13 @@ def test_open_end_planes_match_what_the_game_reports(kitchen24):
                 x0, y0 = round(e["x"] - w / 2), round(e["y"] - h / 2)
                 if e["type"] == "underground-belt" and e["variant"] == "input":
                     exp_b[y0, x0] = not e["paired"]
-                elif "belt_out" in e and e["type"] in ("transport-belt", "underground-belt", "splitter"):
+                elif e["type"] == "splitter":  # each output tile is open unless a belt stands in front of it
+                    ux, uy = [(0, -1), (1, 0), (0, 1), (-1, 0)][d]
+                    covered = {(math.floor(bx), math.floor(by)) for bx, by in e["belt_out_at"]}
+                    for j in range(h):
+                        for i in range(w):
+                            exp_b[y0 + j, x0 + i] = (x0 + i + ux, y0 + j + uy) not in covered
+                elif "belt_out" in e and e["type"] in ("transport-belt", "underground-belt"):
                     exp_b[y0:y0 + h, x0:x0 + w] = e["belt_out"] == 0
                 if e["type"] == "pipe":
                     exp_p[y0, x0] = e["fluid_neighbours"] < 2
@@ -927,6 +934,9 @@ def test_open_end_planes_match_what_the_game_reports(kitchen24):
                     exp_p[y0, x0] = e["open_connections"] > 0
             assert np.array_equal(ob > 0.5, exp_b), f"arena {i} step {t}: open_belt\n{ob}\n{exp_b}"
             assert np.array_equal(op > 0.5, exp_p), f"arena {i} step {t}: open_pipe"
+        if t == 3:  # the splitter (5,3)+(5,4) facing east: a belt stands in front of its first tile only
+            ob3 = planes[3, spec.plane("open_belt")]
+            assert ob3[3, 5] == 0 and ob3[4, 5] == 1
         if t < 3:  # the hand-checked cases: the belt line is open at its last tile only
             ys, xs = np.nonzero(planes[0, spec.plane("open_belt")])
             assert xs.tolist() == [3 + t] and ys.tolist() == [3]
@@ -1037,6 +1047,7 @@ def test_a_belt_run_built_by_actions_carries_items_at_the_prototype_speed():
         assert all(0.97 * full <= p <= 1.03 * full for p in per_s[:3]), per_s
         assert eps[0]["drained"] == eps[1]["drained"] == eps[2]["drained"]  # deterministic, identical in every arena
         assert spec.unflatten(info["final_obs"]).numpy()[0, spec.plane("fill"), 3, 3] > 0.9  # a saturated belt tile
+        assert env.game_info[0]["lane_capacity"] == 4  # measured by the mod on a fresh belt: 4 items per lane and tile, 8 per tile
 
 
 @factorio
@@ -1094,3 +1105,216 @@ def test_arena_episodes_are_deterministic_for_a_fixed_seed():
         d3 = episode(other, 7)
         assert d1 == d2 == d3
         assert episode(env, 8) != d1
+
+
+# ====================================================================================================
+# Review fixes: arena isolation, power from real producers, the offshore pump, save and load, speed-ups.
+# Instance ids 36-39.
+# ====================================================================================================
+def _raw(kind, name):
+    return json.loads((_me.paths.GAMEDATA_CACHE / "data-raw-dump.json").read_text())[kind][name]
+
+
+def test_the_arena_gap_is_sized_from_prototype_reach(no_game):
+    def spec_of(*names):
+        return ArenaSpec(TaskSpec(name="gap", size=12, inventory=tuple((n, 1) for n in names)))
+    ug = _raw("underground-belt", "underground-belt")["max_distance"]
+    wire = _raw("electric-pole", "small-electric-pole")["maximum_wire_distance"]
+    p2g = max(c["max_underground_distance"] for c in _raw("pipe-to-ground", "pipe-to-ground")["fluid_box"]["pipe_connections"]
+              if "max_underground_distance" in c)
+    assert spec_of("wooden-chest", "transport-belt").min_gap == 1
+    assert spec_of("transport-belt", "underground-belt").min_gap == math.ceil(ug) + 1
+    assert spec_of("small-electric-pole", "wooden-chest").min_gap == math.ceil(wire) + 1
+    assert spec_of("pipe", "pipe-to-ground").min_gap == math.ceil(p2g) + 1
+    assert spec_of("underground-belt", "small-electric-pole", "pipe-to-ground").min_gap == max(math.ceil(ug), math.ceil(wire), math.ceil(p2g)) + 1
+    # a bigger pole reaches further: the gap follows the prototype, not a constant
+    assert spec_of("substation").min_gap == math.ceil(_raw("electric-pole", "substation")["maximum_wire_distance"]) + 1
+    # a layout entity whose reach is not below the gap is refused; an entity without reach is not
+    spec = spec_of("wooden-chest", "transport-belt")
+    spec.check_layout([Placement("wooden-chest", 1, 1), Placement("transport-belt", 2, 2)], 4)
+    with pytest.raises(ValueError, match="small-electric-pole"):
+        spec.check_layout([Placement("small-electric-pole", 1, 1)], 8)
+    spec.check_layout([Placement("small-electric-pole", 1, 1)], 9)
+    assert ArenaSpec(TaskSpec(name="gap", size=12, inventory=(("wooden-chest", 1),), layout_entities=("underground-belt",))).min_gap == math.ceil(ug) + 1
+
+
+def test_the_offshore_pump_footprint_is_the_prototypes_tile_size(no_game):
+    raw = _raw("offshore-pump", "offshore-pump")
+    inf = entity_info(["offshore-pump", "splitter", "boiler"])
+    assert (inf["offshore-pump"].w, inf["offshore-pump"].h) == (raw["tile_width"], raw["tile_height"]) == (1, 1)
+    assert raw["collision_box"][1][1] - raw["collision_box"][0][1] > 1  # the box alone would give 2 tiles
+    assert (inf["splitter"].w, inf["splitter"].h) == (2, 1) and (inf["boiler"].w, inf["boiler"].h) == (3, 2)
+
+
+def border_level(size=12):
+    names = ("wooden-chest", "inserter", "small-electric-pole", "underground-belt", "pipe-to-ground")
+    task = TaskSpec(name="border", size=size, vocabulary=names, inventory=(("wooden-chest", 1),), placement_steps=1, final_ticks=600,
+                    reward=RewardSpec("stored", "iron-plate", 0.1), items=("iron-plate",), layout_entities=("electric-energy-interface",))
+    e, w = size - 1, 0
+
+    def layout(i):
+        if i % 2 == 0:  # the left arena of a pair: its things stand on the right edge, facing its neighbour
+            return [Placement("small-electric-pole", e, 2), Placement("electric-energy-interface", e - 2, 2, role="source"),
+                    Placement("transport-belt", e - 1, 5, 1, role="feeder", items=(("iron-plate", 1),)),
+                    Placement("underground-belt", e, 5, 1, variant="input"),
+                    Placement("pipe-to-ground", e, 8, 3)]
+        return [Placement("small-electric-pole", w, 2),
+                Placement("wooden-chest", w, 3, items=(("iron-plate", 100),)), Placement("inserter", w + 1, 3, 3),
+                Placement("wooden-chest", w + 2, 3, role="sink"),
+                Placement("underground-belt", w, 5, 1, variant="output"), Placement("transport-belt", w + 1, 5, 1, role="drain"),
+                Placement("pipe-to-ground", w, 8, 1)]
+    return FixedLevel(task, layout)
+
+
+def _border_probe(iid, gap_override=None):
+    cfg = ArenaConfig(instance_ids=(iid,), arenas_per_instance=4, seed=0, arena_gap_override=gap_override)
+    with ArenaVecEnv(border_level(), cfg) as env:
+        spec = env.spec
+        env.reset()
+        info = finish(env)
+        truth = env.ground_truth()
+        fo = spec.unflatten(info["final_obs"]).numpy()
+        assert info["episodes"][0]["length"] == 1
+        side = {}
+        for k in (0, 1):
+            ents = {(e["type"], e["name"]): e for e in truth[k]["entities"] if e["type"] not in ("resource",)}
+            side[k] = ents
+        out = {
+            "gap": env.gap,
+            "network": [side[0][("electric-pole", "small-electric-pole")]["network"], side[1][("electric-pole", "small-electric-pole")]["network"]],
+            "paired": [side[0][("underground-belt", "underground-belt")]["paired"], side[1][("underground-belt", "underground-belt")]["paired"]],
+            "p2g_open": [side[0][("pipe-to-ground", "pipe-to-ground")]["open_connections"], side[1][("pipe-to-ground", "pipe-to-ground")]["open_connections"]],
+            "drained": info["episodes"][1]["drained"],
+            "sink": info["episodes"][1]["sink"],  # plates in the sink chest of arena 1 at the end of the window
+            "powered": float(fo[1, spec.plane("powered")].sum()),
+            "unpowered_inserter": float(fo[1, spec.plane("st:no_power")].sum()),
+            "env": info["episodes"][1],
+        }
+    return out
+
+
+@factorio
+def test_neighbouring_arenas_do_not_connect_across_their_shared_border():
+    """A pole, an underground belt and a pipe to ground on the facing edges of two arenas stay unconnected."""
+    probe = _border_probe(36)
+    spec_gap = ArenaSpec(border_level().task).min_gap
+    assert probe["gap"] == max(4, spec_gap) and probe["gap"] > 4
+    assert probe["network"][0] != probe["network"][1], probe
+    assert probe["paired"] == [False, False], probe
+    assert probe["p2g_open"] == [2, 2], probe  # surface side and underground side both free: the pair did not join
+    assert probe["drained"] == 0 and probe["sink"] == 0, probe  # nothing crossed on the belt, the inserter had no power
+    assert probe["powered"] == 0 and probe["unpowered_inserter"] >= 1, probe  # the plane agrees with the game
+
+
+@factorio
+def test_the_leak_is_real_without_the_computed_gap():
+    """Control for the test above: with the old gap of 4 the same layout does connect, so the probe can fail."""
+    probe = _border_probe(37, gap_override=4)
+    assert probe["gap"] == 4
+    assert probe["network"][0] == probe["network"][1], probe
+    assert probe["paired"] == [True, True] and probe["drained"] > 0, probe
+    assert probe["sink"] > 0 and probe["p2g_open"] == [1, 1], probe
+
+
+def solar_level(size=12):
+    task = TaskSpec(name="solar", size=size, vocabulary=("inserter", "small-electric-pole", "wooden-chest"),
+                    inventory=(("inserter", 1), ("small-electric-pole", 1), ("wooden-chest", 1)), placement_steps=4,
+                    runs=((4, 180),), final_ticks=1200, reward=RewardSpec("stored", "iron-plate", 0.1), items=("iron-plate",),
+                    layout_entities=("solar-panel",))
+
+    def layout(i):
+        return [Placement("wooden-chest", 3, 5, items=(("iron-plate", 100),)), Placement("solar-panel", 7, 1)]
+    return FixedLevel(task, layout)
+
+
+@factorio
+def test_the_powered_plane_counts_a_real_generator_not_only_the_rig_source():
+    level = solar_level()
+    with ArenaVecEnv(level, ArenaConfig(instance_ids=(38,), arenas_per_instance=2, seed=0)) as env:
+        spec = env.spec
+        env.reset()
+        I = spec.encode_action("inserter", 4, 5, 3)
+        C = spec.encode_action("wooden-chest", 5, 5)
+        P = spec.encode_action("small-electric-pole", 6, 3)   # supply area covers the panel's left column and the inserter
+        scripts = [[I, C, P, None], [I, C, None, None]]
+        for t in range(4):
+            obs, mask, r, done, info = env.step(script_actions(spec, scripts, t))
+        eps = info["episodes"]
+        fo = spec.unflatten(info["final_obs"]).numpy()
+        pw = spec.plane("powered")
+        assert fo[0, pw, 5, 4] == 1 and fo[0, pw].sum() > 0 and fo[1, pw].sum() == 0
+        assert eps[0]["stored"] > 5 and eps[1]["stored"] == 0  # the plane and the game agree: only the wired inserter worked
+
+
+class _WaterLevel(FixedLevel):
+    """Water on the two westmost columns of every arena."""
+
+    def generate(self, rng, n):
+        b = super().generate(rng, n)
+        S = self.task.size
+        wet = np.zeros((n, S, S), bool)
+        wet[:, :, :2] = True
+        b.blocked = wet
+        return b
+
+
+@factorio
+def test_the_offshore_pump_mask_follows_the_shore_and_matches_the_game():
+    task = TaskSpec(name="shore", size=12, vocabulary=("offshore-pump", "pipe", "wooden-chest"),
+                    inventory=(("offshore-pump", 2), ("pipe", 2), ("wooden-chest", 2)), placement_steps=2, final_ticks=60)
+    with ArenaVecEnv(_WaterLevel(task), ArenaConfig(instance_ids=(39,), arenas_per_instance=2, seed=0)) as env:
+        spec = env.spec
+        obs, mask = env.reset()
+        assert (spec.unflatten(obs).numpy()[:, spec.plane("blocked"), :, :2] == 1).all()
+        assert np.array_equal(mask.numpy(), env.brute_force_mask())
+        m = mask.numpy()
+        pump = [i for i, c in enumerate(spec.channels) if spec.types[c.entity] == "offshore-pump"]
+        valid = [(c, a) for c in pump for a in np.nonzero(m[0, c * spec.cells:(c + 1) * spec.cells])[0]]
+        assert valid, "no pump anchor is valid on a shore: the mask was computed on dry land"
+        xs = {int(a) % spec.W for _, a in valid}
+        assert min(xs) >= 2, xs  # never on the water itself (columns 0 and 1)
+        c, a = valid[0]
+        chest = spec.channel_index("wooden-chest") * spec.cells
+        assert not m[0, chest + 5 * spec.W + 0] and m[0, chest + 5 * spec.W + 5]  # no chest in the water, one on land
+        obs, mask, r, done, info = env.step(torch.tensor([c * spec.cells + int(a)] * 2))
+        assert info["episodes"] == [] and env.last_records[0]["s"] == 0
+        assert np.array_equal(mask.numpy(), env.brute_force_mask())
+
+
+@factorio
+def test_a_saved_and_reloaded_server_continues_the_episode():
+    level = power_level()
+    with ArenaVecEnv(level, ArenaConfig(instance_ids=(38,), arenas_per_instance=4, seed=0)) as env:
+        spec = env.spec
+        env.reset()
+        I = spec.encode_action("inserter", 4, 5, 3)
+        C = spec.encode_action("wooden-chest", 5, 5)
+        P = spec.encode_action("small-electric-pole", 6, 6)
+        scripts = [[I, C, P, None]] * 4
+        for t in range(3):
+            env.step(script_actions(spec, scripts, t))
+        inst = env._instances[0]
+        before = inst.call("arena_sense")["s"]
+        inst.stop(save=True)
+        inst.start(inst.saves_dir / "micro.zip")
+        after = inst.call("arena_sense")["s"]  # the plane codes live in storage, the encoder is rebuilt on demand
+        assert before == after
+        obs, mask, r, done, info = env.step(script_actions(spec, scripts, 3))
+        assert done.all() and all(e["stored"] > 5 for e in info["episodes"])
+
+
+@factorio
+def test_the_fused_mark_and_the_skipped_final_sense_change_no_result():
+    def episode(iid, **kw):
+        level = belt_run_level(3, final_ticks=600)
+        with ArenaVecEnv(level, ArenaConfig(instance_ids=(iid,), arenas_per_instance=2, seed=0, **kw)) as env:
+            spec = env.spec
+            env.reset()
+            scripts = [[spec.encode_action("transport-belt", 1 + k, 3 + i, 1) for k in range(3)] for i in range(2)]
+            for t in range(3):
+                obs, mask, r, done, info = env.step(script_actions(spec, scripts, t))
+            return r.tolist(), [e["drained"] for e in info["episodes"]], "final_obs" in info, env.wire_bytes["sense"]
+    r1, d1, has1, sense1 = episode(36)
+    r2, d2, has2, sense2 = episode(37, final_obs=False)
+    assert r1 == r2 and d1 == d2 and d1[0] > 0
+    assert has1 and not has2 and sense2 < sense1

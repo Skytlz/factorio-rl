@@ -1082,9 +1082,49 @@ ARENA_OPS = ("arena_setup", "arena_reset", "arena_step", "arena_sense", "arena_m
 TICKS_PER_MINUTE = 3600
 _INFO_KINDS = ("transport-belt", "underground-belt", "splitter", "loader", "inserter", "pipe", "pipe-to-ground", "storage-tank",
                "electric-pole", "container", "logistic-container", "furnace", "assembling-machine", "mining-drill", "lab",
-               "boiler", "generator", "offshore-pump", "electric-energy-interface", "burner-generator")
+               "boiler", "generator", "offshore-pump", "electric-energy-interface", "burner-generator", "solar-panel")
 _BELT_KINDS = ("transport-belt", "underground-belt", "splitter", "loader", "loader-1x1", "linked-belt")
 _info_cache: dict[str, "EntityInfo"] = {}
+_reach_cache: dict[str, float] = {}
+# Prototype fields by which an entity acts beyond its own footprint (tiles, measured from its centre).  Walked
+# generically through the whole prototype (fluid boxes included), so later vocabularies (roboport, beacon, ...) are covered.
+_REACH_KEYS = ("max_distance", "max_underground_distance", "maximum_wire_distance", "supply_area_distance",
+               "resource_searching_radius", "logistics_radius", "construction_radius", "connection_distance")
+_REACH_VECTORS = ("pickup_position", "insert_position", "vector_to_place_result")
+
+
+def _walk_reach(node) -> float:
+    best = 0.0
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k in _REACH_KEYS and isinstance(v, (int, float)) and not isinstance(v, bool):
+                best = max(best, float(v))
+            elif k in _REACH_VECTORS and isinstance(v, (list, tuple)) and len(v) == 2 and all(isinstance(c, (int, float)) for c in v):
+                best = max(best, math.hypot(v[0], v[1]))
+            elif isinstance(v, (dict, list)):
+                best = max(best, _walk_reach(v))
+    elif isinstance(node, list):
+        for v in node:
+            if isinstance(v, (dict, list)):
+                best = max(best, _walk_reach(v))
+    return best
+
+
+def entity_reach(name: str) -> float:
+    """How far (tiles from its centre) the prototype ``name`` connects, powers, picks up or drops beyond itself:
+    the largest of the fields in ``_REACH_KEYS`` and the length of the hand-over vectors.  0 for a chest or a belt."""
+    if name not in _reach_cache:
+        raw = _raw_dump()
+        best = None
+        for kind, protos in raw.items():
+            if isinstance(protos, dict) and isinstance(protos.get(name), dict) and "collision_box" in protos[name]:
+                best = _walk_reach(protos[name])
+                break
+        del raw
+        if best is None:
+            raise KeyError(f"no prototype {name!r} in the data dump")
+        _reach_cache[name] = best
+    return _reach_cache[name]
 
 
 @dataclass(frozen=True)
@@ -1142,6 +1182,8 @@ def entity_info(names) -> dict[str, EntityInfo]:
                 raise KeyError(f"no placeable prototype {name!r} among {_INFO_KINDS}")
             (x0, y0), (x1, y1) = p["collision_box"]
             w, h = max(1, math.ceil(x1 - x0 - 1e-6)), max(1, math.ceil(y1 - y0 - 1e-6))
+            if p.get("tile_width") and p.get("tile_height"):  # the prototype's own tile size (offshore pump: 1 x 1 though its box is larger)
+                w, h = int(p["tile_width"]), int(p["tile_height"])
             drop = p.get("vector_to_place_result") if kind == "mining-drill" else p.get("insert_position") if kind == "inserter" else None
             fluid = _fluid_dirs(p)
             directional = (drop is not None or kind in _BELT_KINDS or w != h or (bool(fluid) and len(fluid) < 4))
@@ -1212,6 +1254,7 @@ class TaskSpec:
     remove: bool = True
     fuel_entities: tuple[str, ...] = ()  # burner entities outside the vocabulary (layout) that need fuel sized
     fuel_count: int = 0  # at least this much fuel in every burner entity (raise it for long windows with burner inserters)
+    layout_entities: tuple[str, ...] = ()  # scenery and rig entities the layout places outside the vocabulary (they set the arena gap)
 
     def __post_init__(self):
         if not 4 <= self.size <= 32:
@@ -1299,6 +1342,10 @@ class ArenaSpec:
         self.chan_type = np.array([c.entity for c in self.channels], np.int64)
         self.chan_dir = np.array([c.direction for c in self.channels], np.int64)
         self.counts = task.counts()
+        self.reach = {n: entity_reach(n) for n in dict.fromkeys(self.types + list(task.fuel_entities) + list(task.layout_entities))}
+        # arenas must not reach into each other: the gap exceeds the longest reach (underground distance, wire distance, supply
+        # area, inserter and drill reach, ...) of every entity that can stand in an arena, plus one tile
+        self.min_gap = 1 + math.ceil(max(self.reach.values(), default=0.0))
         self.placement_steps = task.placement_steps
         self.runs = tuple(sorted(task.runs))
         # ---- planes
@@ -1351,6 +1398,16 @@ class ArenaSpec:
             self.class_of.append(keys.setdefault(key, len(keys)))
         self.n_classes = len(keys)
         self.chan_class = np.array(self.class_of, np.int64)
+
+    def check_layout(self, placements, gap: int) -> None:
+        """Raise if a layout entity reaches as far as the gap between arenas (it would connect to the neighbour)."""
+        for name in {p.entity for p in placements}:
+            r = self.reach.get(name)
+            if r is None:
+                r = self.reach[name] = entity_reach(name)
+            if math.ceil(r) >= gap:
+                raise ValueError(f"layout entity {name!r} reaches {r} tiles, not below the arena gap of {gap}; "
+                                 f"list it in TaskSpec.layout_entities so that the gap is sized for it")
 
     # ---------------------------------------------------------------- planes
     def plane(self, name: str) -> int:
@@ -1457,8 +1514,11 @@ class ArenaSpec:
 @dataclass
 class ArenaConfig:
     instance_ids: tuple[int, ...] = (30, 31, 32, 33)
-    arenas_per_instance: int = 64
-    arena_gap: int = 4
+    arenas_per_instance: int = 256  # measured 25 to 45 % more episodes/s than 64 (docs/MICRO.md 13.2)
+    arena_gap: int = 4  # at least this many out-of-map tiles between arenas; the real gap is max(this, ArenaSpec.min_gap)
+    arena_gap_override: int | None = None  # test only: use exactly this gap and skip the reach checks
+    final_obs: bool = True  # False: info has no final_obs and the end-of-episode sense is skipped
+    rig_every: int = 1  # measurement rigs (feeder, drain) act every this many ticks
     seed: int = 0
     device: str = "cpu"
     game_speed: float = 100000.0
@@ -1466,7 +1526,7 @@ class ArenaConfig:
     single_thread_update: bool = True
     start_timeout: float = 120.0
     mask_deltas: bool = True  # False: every reply carries all mask rows (measurement only)
-    lane_capacity: float = 4.0  # items per belt lane and tile at saturation (measured: docs/MICRO.md section 13)
+    lane_capacity: float | None = None  # items per belt lane and tile; None: the mod measures it on a fresh belt at setup
     reset_chunk_chars: int = 60000  # ore characters per arena_reset request
 
 
@@ -1494,6 +1554,7 @@ class ArenaVecEnv:
         if not 1 <= cfg.arenas_per_instance <= 0xFFFF:
             raise ValueError("arenas_per_instance must be in 1..65535")
         task = self.task
+        self.gap = int(cfg.arena_gap_override) if cfg.arena_gap_override is not None else max(int(cfg.arena_gap), spec.min_gap)
         nums = task_numbers()
         total_ticks = sum(t for _, t in task.runs) + task.final_ticks
         burners = [spec.info[n].burner_w for n in spec.types] + [entity_info([n])[n].burner_w for n in task.fuel_entities]
@@ -1569,10 +1630,12 @@ class ArenaVecEnv:
             inst.start(save, timeout=cfg.start_timeout)
             n = self.arenas_per_instance
             volumes = {nm: i.fluid_volume for nm, i in spec.info.items() if i.fluid_volume}
-            req = {"n": n, "cols": math.ceil(math.sqrt(n)), "size": spec.W, "gap": cfg.arena_gap, "ore": task.resource,
+            req = {"n": n, "cols": math.ceil(math.sqrt(n)), "size": spec.W, "gap": self.gap, "ore": task.resource,
                    "ore_unit": task.ore_unit, "fuel_item": "coal", "fuel_count": self.fuel_count, "free_fuel": task.free_fuel,
                    "remove": task.remove, "types": [], "items": list(task.items), "fluids": list(task.fluids),
-                   "lane_capacity": cfg.lane_capacity, "fluid_volume": volumes}
+                   "fluid_volume": volumes, "rig_every": cfg.rig_every}
+            if cfg.lane_capacity is not None:
+                req["lane_capacity"] = cfg.lane_capacity
             req["types"] = self._types_request()
             info = inst.call("arena_setup", timeout=900.0, **req)
             if info["n_actions"] != spec.n_actions or info["n_classes"] != spec.n_classes:
@@ -1588,6 +1651,8 @@ class ArenaVecEnv:
                     raise FactorioError(f"prototype geometry of {t['name']} differs between the data dump and the game: {t}")
                 if inf.dirs > 1 and not t["supports"]:
                     raise FactorioError(f"{t['name']}: the data dump gives {inf.dirs} directions but the game says supports_direction=false")
+            if info["gap"] != self.gap:
+                raise FactorioError(f"the mod built a gap of {info['gap']}, expected {self.gap}")
             self.game_info.append(info)
             return inst
         except BaseException:
@@ -1675,10 +1740,15 @@ class ArenaVecEnv:
         self._timing[k, 3] += time.perf_counter() - t0
         return np.concatenate(rows), np.concatenate(sense)
 
-    def _inst_step(self, k: int, actions: np.ndarray):
+    def _mark_args(self) -> dict:
+        item = self.task.reward.item
+        return {"mark": True, **({"item": item} if item else {})}
+
+    def _inst_step(self, k: int, actions: np.ndarray, mark: bool = False):
         t0 = time.perf_counter()
         spec = self.spec
-        res = self._instances[k].call("arena_step", a="".join(f"{int(a):04x}" for a in actions), full=not self.cfg.mask_deltas)
+        extra = self._mark_args() if mark else {}
+        res = self._instances[k].call("arena_step", a="".join(f"{int(a):04x}" for a in actions), full=not self.cfg.mask_deltas, **extra)
         n = actions.shape[0]
         self.wire_bytes["records"] += len(res["r"])
         rec = np.frombuffer(bytes.fromhex(res["r"]), _ARECORD).reshape(n)
@@ -1686,14 +1756,17 @@ class ArenaVecEnv:
         self._timing[k, 0] += time.perf_counter() - t0
         return out
 
-    def _inst_runs(self, k: int, ticks: list[int], final: bool):
-        """Scheduled runs for server ``k``, then (``final``) the reward window.  -> counters or None."""
+    def _inst_runs(self, k: int, ticks: list[int], final: bool, marked: bool = False):
+        """Scheduled runs for server ``k``, then (``final``) the reward window.  -> counters or None.
+        ``marked``: the counters were snapshotted by the last ``arena_step`` already (no run came between)."""
         inst, cfg = self._instances[k], self.cfg
         t0 = time.perf_counter()
         for t in ticks:
             inst.run_ticks(t)
+        need_mark = final and not marked
         if ticks:
-            res = inst.call("arena_sense", timeout=300.0)
+            res = inst.call("arena_sense", timeout=300.0, **(self._mark_args() if need_mark else {}))
+            need_mark = False
             self.wire_bytes["sense"] += len(res["s"])
             mid = self._decode_sense(res["s"])
         else:
@@ -1702,15 +1775,18 @@ class ArenaVecEnv:
         self._timing[k, 1] += t1 - t0
         if not final:
             return mid, None, np.zeros(0, _SENSE)
-        inst.call("arena_mark", item=self.task.reward.item)
+        if need_mark:
+            inst.call("arena_mark", item=self.task.reward.item)
         t2 = time.perf_counter()
         inst.run_ticks(self.task.final_ticks)
         t3 = time.perf_counter()
-        col = inst.call("arena_collect", timeout=300.0)
+        col = inst.call("arena_collect", timeout=300.0, sense=bool(cfg.final_obs))
         counters = np.array([[int(col["p"][i:i + 6], 16) for i in range(j, j + 30, 6)] for j in range(0, len(col["p"]), 30)], np.int64)
-        res = inst.call("arena_sense", timeout=300.0)
-        self.wire_bytes["sense"] += len(res["s"])
-        end = self._decode_sense(res["s"])
+        if cfg.final_obs:
+            self.wire_bytes["sense"] += len(col["s"])
+            end = self._decode_sense(col["s"])
+        else:
+            end = np.zeros(0, _SENSE)
         self._timing[k, 1] += t3 - t2 + t2 - t1
         self._timing[k, 2] += time.perf_counter() - t3
         return mid, counters, end
@@ -1724,6 +1800,8 @@ class ArenaVecEnv:
             raise ValueError("EpisodeBatch.ore must be [N, H, W] with levels 0..15")
         if len(b.layout) != N:
             raise ValueError("EpisodeBatch.layout needs one list per arena")
+        if self.cfg.arena_gap_override is None:
+            spec.check_layout([p for lay in b.layout for p in lay], self.gap)
         if self.task.goal_planes and (b.goal is None or b.goal.shape != (N, self.task.goal_planes, H, W)):
             raise ValueError("EpisodeBatch.goal must be [N, goal_planes, H, W]")
         return b
@@ -1824,7 +1902,9 @@ class ArenaVecEnv:
         act[invalid] = spec.A_DONE
         self._ep_invalid += invalid
         s_idx = self._t + 1
-        results = self._map(lambda k: self._inst_step(k, act[self._slices[k]]), range(self.n_instances))
+        # the last placement step also snapshots the reward counters, when no scheduled run comes between it and the window
+        fuse = s_idx >= self.placement_steps and not any(s == s_idx for s, _ in spec.runs)
+        results = self._map(lambda k: self._inst_step(k, act[self._slices[k]], fuse), range(self.n_instances))
         rec = np.concatenate([r[0] for r in results])
         self.last_records = rec
         if np.any((rec["s"] == 2) & ~invalid):
@@ -1851,7 +1931,7 @@ class ArenaVecEnv:
         as_t = lambda a: torch.from_numpy(np.asarray(a, np.float32)).to(self.device)  # noqa: E731
         reward = np.zeros(N)
         if due or finish:
-            res = self._map(lambda k: self._inst_runs(k, due, finish), range(self.n_instances))
+            res = self._map(lambda k: self._inst_runs(k, due, finish, fuse and finish), range(self.n_instances))
             for k, r in enumerate(res):
                 self._apply_sense(r[0], k * self.arenas_per_instance)
         if not finish:
@@ -1870,8 +1950,9 @@ class ArenaVecEnv:
         reward = rw.scale * value / self._ideal - cost
         self._ep_return += reward
         self._t = self.placement_steps
-        final_obs, _ = self._observe()
-        info["final_obs"] = final_obs
+        if self.cfg.final_obs:
+            final_obs, _ = self._observe()
+            info["final_obs"] = final_obs
         info["terminated"] = torch.ones(N, dtype=torch.bool, device=self.device)
         ret, placed, removed, inv_n, steps, spent = (self._ep_return.tolist(), self._ep_placed.tolist(), self._ep_removed.tolist(),
                                                      self._ep_invalid.tolist(), self._ep_steps.tolist(), self._ep_spent.tolist())

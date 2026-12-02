@@ -504,8 +504,8 @@ local CODE = planes.CODE
 
 local TILE_FREE = "lab-dark-1"
 local TILE_BLOCKED = "water"
-local DYNAMIC_CODES -- planes cleared before a full re-read, built at setup
-local ENC             -- the plane encoder (has a metatable, so it is kept out of `storage`)
+local measure         -- counters of an arena (defined with the reward window below)
+local ENC             -- the plane encoder (has a metatable, so it is kept out of `storage`; rebuilt lazily after a load)
 
 local function E(A)
   if not ENC then ENC = planes.new(A.enc_cfg) end
@@ -526,6 +526,11 @@ local function geo(A, name)
     g = { w = p.tile_width, h = p.tile_height, dir = p.supports_direction, kind = p.type }
     g.rot = g.dir and g.w ~= g.h
     g.radius = (p.type == "mining-drill") and p.mining_drill_radius or nil
+    -- tiles by which the collision box sticks out of the tile footprint (an offshore pump: 1 x 1 tile, box 1.35 deep)
+    local cb = p.collision_box
+    local ex, ey = max(math.abs(cb.left_top.x), math.abs(cb.right_bottom.x)), max(math.abs(cb.left_top.y), math.abs(cb.right_bottom.y))
+    g.margin = max(0, ceil(ex - g.w / 2 - 1e-6), ceil(ey - g.h / 2 - 1e-6))
+    A.margin = max(A.margin or 0, g.margin)
     A.geo[name] = g
   end
   return g
@@ -550,13 +555,14 @@ end
 local function a_refresh(A, ar, x0, x1, y0, y1, both)
   local cp = A.surface.can_place_entity
   local W, H = A.W, A.H
+  local m2 = 2 * (A.margin or 0)   -- the box of the changed entity and the box of the anchor may each stick out
   for cl = 1, A.ncls do
     local C = A.cls[cl]
     local rows = ar.rows[cl]
     local arg = C.cp_arg
     local pos = arg.position
-    local ax0, ax1 = max(0, x0 - C.w + 1), min(W - C.w, x1)
-    for y = max(0, y0 - C.h + 1), min(H - C.h, y1) do
+    local ax0, ax1 = max(0, x0 - m2 - C.w + 1), min(W - C.w, x1 + m2)
+    for y = max(0, y0 - m2 - C.h + 1), min(H - C.h, y1 + m2) do
       local row = rows[y + 1]
       local new = row
       pos[2] = ar.oy + y + C.hh
@@ -579,6 +585,37 @@ local function a_refresh(A, ar, x0, x1, y0, y1, both)
 end
 
 -- ------------------------------------------------------------------------------- setup
+
+--- items one lane of one belt tile holds at saturation, found by filling a fresh belt of the vocabulary (or the
+--- first belt prototype of the game) until it takes no more; the belt is destroyed again
+local function lane_capacity_of(A, types)
+  local name
+  for _, spec in ipairs(types) do
+    local p = prototypes.entity[spec.name]
+    if p and p.type == "transport-belt" then name = spec.name break end
+  end
+  if not name then
+    for n, p in pairs(prototypes.entity) do
+      if p.type == "transport-belt" then name = n break end
+    end
+  end
+  if not name then return 4 end
+  local e = A.surface.create_entity({ name = name, position = { 0.5, 0.5 }, direction = defines.direction.east, force = "player" })
+  if not e then return 4 end
+  local line = e.get_transport_line(1)
+  local item
+  for n in pairs(prototypes.item) do item = n break end -- any item
+  local len, pos, last, gap = line.line_length, 1 / 64, nil, 0
+  while pos < len do   -- scan the line: an item goes in wherever the game's item spacing leaves room
+    if line.insert_at(pos, { name = item, count = 1 }) then
+      if last then gap = max(gap, pos - last) end   -- the first items at the very back may sit closer; the widest gap is the spacing
+      last = pos
+    end
+    pos = pos + 1 / 64
+  end
+  e.destroy()
+  return gap > 0 and floor(len / gap + 0.5) or 4
+end
 
 --- Request: n, cols, size, gap, ore, ore_unit, fuel_item, fuel_count, free_fuel, remove,
 ---   types = { {name, dirs, variants = {"input","output"} | nil, count}, ... } (vocabulary order),
@@ -677,15 +714,19 @@ local function arena_setup(req)
   -- the encoder object has a metatable and must not live in `storage`; only its configuration does
   local directional = {}
   for _, spec in ipairs(req.types) do directional[spec.name] = spec.dirs > 1 or nil end
-  A.enc_cfg = { types = type_index, items = item_index, fluids = fluid_index, lane_capacity = req.lane_capacity or 4,
+  A.rig_every = max(1, req.rig_every or 1)
+  A.lane_capacity = req.lane_capacity or lane_capacity_of(A, req.types)
+  A.enc_cfg = { types = type_index, items = item_index, fluids = fluid_index, lane_capacity = A.lane_capacity,
                 fluid_volume = req.fluid_volume or {}, directional = directional }
   A.open_types = { "transport-belt", "underground-belt", "splitter", "pipe", "pipe-to-ground" }
   ENC = planes.new(A.enc_cfg)
-  DYNAMIC_CODES = {}
-  for i = 0, 3 do DYNAMIC_CODES[#DYNAMIC_CODES + 1] = CODE.ST + i end
-  for _, c in ipairs({ CODE.FILL, CODE.OPEN_BELT, CODE.OPEN_PIPE, CODE.POWERED }) do DYNAMIC_CODES[#DYNAMIC_CODES + 1] = c end
-  for i = 0, #(req.items or {}) - 1 do DYNAMIC_CODES[#DYNAMIC_CODES + 1] = CODE.ITEM + i end
-  for i = 0, #(req.fluids or {}) - 1 do DYNAMIC_CODES[#DYNAMIC_CODES + 1] = CODE.FLUID + i end
+  -- planes cleared before a full re-read: plain numbers, kept in storage so that a saved game still has them
+  local dyn = {}
+  for i = 0, 3 do dyn[#dyn + 1] = CODE.ST + i end
+  for _, c in ipairs({ CODE.FILL, CODE.OPEN_BELT, CODE.OPEN_PIPE, CODE.POWERED }) do dyn[#dyn + 1] = c end
+  for i = 0, #(req.items or {}) - 1 do dyn[#dyn + 1] = CODE.ITEM + i end
+  for i = 0, #(req.fluids or {}) - 1 do dyn[#dyn + 1] = CODE.FLUID + i end
+  A.dyn_codes = dyn
 
   -- base rows: the empty arena's real can_place_entity results (identical in every arena)
   local cp = surface.can_place_entity
@@ -729,7 +770,7 @@ local function arena_setup(req)
   return {
     surface = surface.name, n = n, size = W, gap = gap, types = types, n_actions = A.n_actions, n_chan = A.n_chan_total,
     n_classes = A.ncls, base = concat(hexrows), tick = game.tick, version = script.active_mods["base"],
-    code = CODE, chan_cls = A.chan_cls,
+    code = CODE, chan_cls = A.chan_cls, lane_capacity = A.lane_capacity,
   }
 end
 
@@ -817,7 +858,8 @@ end
 
 local function a_sense(A, ar, out)
   local enc, ctx = E(A), ar.ctx
-  for i = 1, #DYNAMIC_CODES do out[#out + 1] = fmt("%04x%02x%02x%02x%02x", ctx.ai, CODE.CLEAR, 0, 0, DYNAMIC_CODES[i]) end
+  local dyn = A.dyn_codes
+  for i = 1, #dyn do out[#out + 1] = fmt("%04x%02x%02x%02x%02x", ctx.ai, CODE.CLEAR, 0, 0, dyn[i]) end
   local list = {}
   for i = 1, #ar.ents do
     local e = ar.ents[i].e
@@ -878,7 +920,8 @@ local function reset_arena(A, ar, ore, base_i, blocked, lay, inv, out)
     local rows, base = ar.rows[cl], A.base[cl]
     for y = 1, H do rows[y] = base[y] end
   end
-  if #ar.water > 0 then a_refresh(A, ar, 0, W - 1, 0, H - 1, false) end
+  -- the base rows were computed on dry land: tiles that became water change in both directions (an offshore pump needs the shore)
+  if #ar.water > 0 then a_refresh(A, ar, 0, W - 1, 0, H - 1, true) end
   for t = 1, A.nt do ar.inv[t] = inv and inv[t] or A.types[t].count end
   ar.ents, ar.owner, ar.sinks, ar.feeders, ar.drains = {}, {}, {}, {}, {}
   ar.drained, ar.locked, ar.steps = 0, false, 0
@@ -1078,20 +1121,28 @@ local function arena_step(req)
     emit_rows(A, ar, full, mout)
   end
   A.steps = A.steps + 1
+  if req.mark then
+    A.item = req.item
+    for i = 1, n do arenas[i].base_counts = measure(A, arenas[i], A.item) end
+  end
   return { r = concat(recs), m = concat(mout), s = concat(sout) }
 end
 
 -- ------------------------------------------------------------------------------- sense, mark, collect
 
 --- the dynamic planes of every arena, re-read from the game (after a run)
-local function arena_sense()
+local function arena_sense(req)
   local A = astate()
   local out = {}
   for i = 1, A.n do a_sense(A, A.arenas[i], out) end
+  if req and req.mark then
+    A.item = req.item
+    for i = 1, A.n do A.arenas[i].base_counts = measure(A, A.arenas[i], A.item) end
+  end
   return { s = concat(out) }
 end
 
-local function measure(A, ar, item)
+function measure(A, ar, item)
   local smelted, produced, stored, sink = 0, 0, 0, 0
   local ents = ar.ents
   for i = 1, #ents do
@@ -1125,7 +1176,7 @@ local function arena_mark(req)
 end
 
 --- counters since the mark: 5 x 6 hex digits per arena (smelted, produced, stored, sink, drained)
-local function arena_collect()
+local function arena_collect(req)
   local A = astate()
   local out = {}
   for i = 1, A.n do
@@ -1134,7 +1185,13 @@ local function arena_collect()
     out[i] = fmt("%06x%06x%06x%06x%06x", min(max(m[1] - b[1], 0), 0xffffff), min(max(m[2] - b[2], 0), 0xffffff),
       min(max(m[3] - b[3], 0), 0xffffff), min(max(m[4] - b[4], 0), 0xffffff), min(max(m[5] - b[5], 0), 0xffffff))
   end
-  return { p = concat(out), tick = game.tick }
+  local sense
+  if req and req.sense then
+    local so = {}
+    for i = 1, A.n do a_sense(A, A.arenas[i], so) end
+    sense = concat(so)
+  end
+  return { p = concat(out), s = sense or "", tick = game.tick }
 end
 
 -- ------------------------------------------------------------------------------- rig (measurement only)
@@ -1142,6 +1199,7 @@ end
 local function on_tick_rig()
   local A = storage.arena
   if not A or not A.rig_list or #A.rig_list == 0 then return end
+  if A.rig_every > 1 and game.tick % A.rig_every ~= 0 then return end
   for k = 1, #A.rig_list do
     local ar = A.rig_list[k]
     for i = 1, #ar.feeders do

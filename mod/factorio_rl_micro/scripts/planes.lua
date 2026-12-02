@@ -159,9 +159,33 @@ local function q(v) -- fraction 0..1 -> byte
   return floor(v * 255 + 0.5)
 end
 
---- open-end flags of one belt-like or pipe-like entity -> boolean or nil (not applicable)
-function Enc:open_flags(e)
+local UNIT = { [0] = { 0, -1 }, [1] = { 1, 0 }, [2] = { 0, 1 }, [3] = { -1, 0 } }
+
+--- open-end flags of one belt-like or pipe-like entity -> "belt" | "pipe", flag, per_tile
+--- (nil when not applicable).  `flag`: the entity has no belt / pipe after it.  A splitter also gets `per_tile`
+--- (tile index j * w + i + 1 -> open) because each of its two outputs ends or continues on its own.
+function Enc:open_flags(e, ctx)
   local kind = e.type
+  if kind == "splitter" and ctx then
+    local x0, y0, w, h = self:_box(e, ctx)
+    local u = UNIT[DIR_INDEX[e.direction]]
+    local covered = {}
+    for _, o in ipairs(e.belt_neighbours.outputs) do
+      local ox, oy, ow, oh = self:_box(o, ctx)
+      for jj = 0, oh - 1 do
+        for ii = 0, ow - 1 do covered[(oy + jj) * 256 + ox + ii] = true end
+      end
+    end
+    local per, any = {}, false
+    for j = 0, h - 1 do
+      for i = 0, w - 1 do
+        local open = not covered[(y0 + j + u[2]) * 256 + x0 + i + u[1]]
+        per[j * w + i + 1] = open
+        if open then any = true end
+      end
+    end
+    return "belt", any, per
+  end
   if kind == "underground-belt" and e.belt_to_ground_type == "input" then
     -- an entrance is open until it has its exit (the pair is not a belt neighbour in the game's data)
     return "belt", e.underground_belt_neighbour == nil
@@ -182,12 +206,15 @@ function Enc:open_flags(e)
 end
 
 function Enc:open(e, ctx, out)
-  local what, flag = self:open_flags(e)
+  local what, flag, per = self:open_flags(e, ctx)
   if not what then return end
   local x0, y0, w, h = self:_box(e, ctx)
   local code = (what == "belt") and CODE.OPEN_BELT or CODE.OPEN_PIPE
   for j = 0, h - 1 do
-    for i = 0, w - 1 do emit(out, ctx, code, x0 + i, y0 + j, flag and 255 or 0) end
+    for i = 0, w - 1 do
+      local f = per and per[j * w + i + 1] or (not per and flag)
+      emit(out, ctx, code, x0 + i, y0 + j, f and 255 or 0)
+    end
   end
 end
 
@@ -236,10 +263,12 @@ function Enc:dynamic(e, ctx, out)
     for name, k in pairs(self.fluids) do vals[#vals + 1] = { CODE.FLUID + k, q(e.get_fluid_count(name) / volume) } end
     fill = min(1, e.get_fluid_count() / volume)
   end
-  local what, flag = self:open_flags(e)
+  local what, flag, per = self:open_flags(e, ctx)
   for j = 0, h - 1 do
     for i = 0, w - 1 do
       local x, y = x0 + i, y0 + j
+      local tile_open = flag
+      if per then tile_open = per[j * w + i + 1] end
       if group then emit(out, ctx, CODE.ST + group, x, y, 255) end
       if fill and fill > 0 then emit(out, ctx, CODE.FILL, x, y, q(fill)) end
       if vals then
@@ -247,7 +276,7 @@ function Enc:dynamic(e, ctx, out)
           if cv[2] > 0 then emit(out, ctx, cv[1], x, y, cv[2]) end
         end
       end
-      if what and flag then emit(out, ctx, what == "belt" and CODE.OPEN_BELT or CODE.OPEN_PIPE, x, y, 255) end
+      if what and tile_open then emit(out, ctx, what == "belt" and CODE.OPEN_BELT or CODE.OPEN_PIPE, x, y, 255) end
     end
   end
 end
@@ -261,19 +290,42 @@ function Enc:_supply(name)
   return d
 end
 
---- powered plane: tiles in the supply area of every pole whose network contains a power source
+--- does the electric network of `e` have anything that can produce power?  LuaEntity.electric_network ->
+--- LuaElectricSubNetwork.parent_network -> LuaElectricNetwork.flow_last_tick.maximum_production (energy per tick that
+--- the producers in the network could supply at the last network update; 0 with an empty network or a generator
+--- without fuel).  The value exists after the first tick that follows the building of a producer.
+local function network_produces(e)
+  local sub = e.electric_network
+  if not sub then return false end
+  local net = sub.parent_network
+  if not net then return false end
+  local f = net.flow_last_tick
+  return f ~= nil and (f.maximum_production or 0) > 0
+end
+
+--- powered plane: tiles in the supply area of every pole whose network has a producer.  A power source interface
+--- of the rig counts at once (it has no last tick yet when it was just built); anything else (steam engine, solar
+--- panel, ...) counts once the network has run a tick (`network_produces`).
 function Enc:power(entities, ctx, out)
-  local nets, any = {}, false
+  local nets = {}
   for _, e in ipairs(entities) do
     if e.type == SOURCE and e.valid then
       local id = e.electric_network_id
-      if id then nets[id] = true; any = true end
+      if id then nets[id] = true end
     end
   end
-  if not any then return end
   local seen = {}
   for _, e in ipairs(entities) do
-    if e.type == POLE and e.valid and nets[e.electric_network_id] then
+    local live = false
+    if e.type == POLE and e.valid then
+      local id = e.electric_network_id
+      live = nets[id]
+      if live == nil then
+        live = network_produces(e)
+        if id then nets[id] = live end
+      end
+    end
+    if live then
       local d = self:_supply(e.name)
       local p = e.position
       for y = floor(p.y - d) - ctx.oy, ceil(p.y + d) - 1 - ctx.oy do
