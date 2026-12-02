@@ -1,4 +1,4 @@
-"""Raw job records of the mod -> ``logi-job/2`` lines, and the strategist's per-kind skill record."""
+"""Raw job records of the mod -> ``logi-job/3`` lines, and the strategist's per-kind skill record."""
 from __future__ import annotations
 
 import numpy as np
@@ -27,11 +27,11 @@ def ideal_flow(spec: MacroSpec, kind: str, product: str | None) -> float:
     return float(flow.ideal_rates(spec, flow.counts_vector(spec, {kind: 1}), [product], free)[product])
 
 
-def job_record(spec: MacroSpec, raw: dict, skill_hash: str = ORACLE_SKILL_HASH) -> dict:
-    """The ``logi-job/2`` line of one finished job from the mod's raw record (docs/LOGI_EVAL.md section 5.2).  ``flow`` is the measured
+def job_record(spec: MacroSpec, raw: dict, skill_hash: str = ORACLE_SKILL_HASH, window: int = SKILL_WINDOW, level: int = SKILL_LEVEL) -> dict:
+    """The ``logi-job/3`` line of one finished job from the mod's raw record (docs/LOGI_EVAL.md section 5.2).  ``flow`` is the measured
     items per game second of the cell's product over the last window; ``ideal`` the reference's; ``job_eta`` their ratio (null when no
     full window was measured)."""
-    from ..trace import JOBS_FORMAT
+    from ..trace import JOBS_FORMAT_3
 
     measured = raw.get("flow")
     ideal = ideal_flow(spec, raw["kind"], raw.get("product")) if measured is not None else None
@@ -40,16 +40,18 @@ def job_record(spec: MacroSpec, raw: dict, skill_hash: str = ORACLE_SKILL_HASH) 
         eta = float(np.clip(float(measured) / ideal, 0.0, 2.0))
     clearing = _dict(raw.get("clearing"))
     rec = {
-        "format": JOBS_FORMAT, "job": int(raw["job"]), "kind": raw["kind"], "t_start": float(raw["t_start"]), "t_end": float(raw["t_end"]),
+        "format": JOBS_FORMAT_3, "job_type": "build", "job": int(raw["job"]), "kind": raw["kind"], "t_start": float(raw["t_start"]), "t_end": float(raw["t_end"]),
         "ticks": int(raw["ticks"]), "anchor": [float(x) for x in raw["anchor"]], "anchor_dist": float(raw["anchor_dist"]),
         "store_dist": float(raw["store_dist"]), "machines_at_start": int(raw["machines_at_start"]), "walk_ticks": int(raw["walk_ticks"]),
         "walk_tiles": float(raw["walk_tiles"]), "trips": int(raw["trips"]), "placements": int(raw["placements"]),
         "removed": int(raw["removed"]), "invalid": int(raw["invalid"]),
         "items_spent": {k: float(v) for k, v in _dict(raw.get("items_spent")).items()},
         "clearing": {"trees": float(clearing.get("trees", 0)), "rocks": float(clearing.get("rocks", 0))},
-        "skill_hash": skill_hash, "window": SKILL_WINDOW, "level": SKILL_LEVEL, "status": raw["status"],
+        "skill_hash": skill_hash, "window": window, "level": level, "status": raw["status"],
         "fail_reason": raw.get("fail_reason"), "job_eta": eta,
         "flow": None if measured is None else float(measured), "ideal": ideal,
+        # beyond the format: how long the measure window really was (game seconds) and how many actions the skill took
+        "window_s": None if raw.get("window_s") is None else float(raw["window_s"]), "actions": int(raw.get("actions") or 0),
     }
     status = _dict(raw.get("machine_status"))
     if status:

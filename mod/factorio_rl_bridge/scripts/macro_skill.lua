@@ -77,7 +77,8 @@ local function dist(a, b) return math.sqrt((a[1] - b[1]) ^ 2 + (a[2] - b[2]) ^ 2
 --- kind when its machine is in the vocabulary with a count of one and its recipe takes solid ingredients; every other kind keeps the
 --- flat build.
 function skill.setup(S, spec)
-  S.job, S.job_id, S.job_log, S.job_stats = nil, 0, {}, { started = 0, blocked = 0, flat = 0 }
+  S.job, S.job_id, S.job_log, S.job_stats = nil, 0, {}, { started = 0, blocked = 0, flat = 0, depots = 0 }
+  S.real_banked, S.real_cells = {}, 0 -- real_moves of cells that are gone, and how many cells ever stood (docs/EXECUTOR.md 14.3)
   S.task, enc, geo_cache = nil, nil, {}
   local T = S.cfg.job_task
   if not (spec.logistics and type(T) == "table" and prototypes.entity["inserter"] and #S.chest_priority > 0) then return end
@@ -105,6 +106,9 @@ function skill.setup(S, spec)
   end
   if next(S.job_kinds) then
     S.task, S.task_chest, S.task_bill = T, chest, bill
+    -- the depot is the level's SCENERY chest (the arena's ore chest, not a vocabulary type: the agent's own chests stay distinguishable)
+    local sc = T.scenery and prototypes.entity[T.scenery]
+    S.task_scenery = (sc and sc.type == "container" and not inv_types[T.scenery]) and T.scenery or chest
   end
 end
 
@@ -229,7 +233,7 @@ local function finish(S, J, status, reason)
     J.pending = {}
     if J.depot and J.depot.valid then J.depot.destroy() end
     plan.free_site(S.P, J.site)
-  elseif status ~= "connected" and status ~= "partial" then
+  elseif status ~= "connected" and status ~= "partial" and not J.keep then
     undo(S, J)
   end
   give_back(S, J)
@@ -260,6 +264,68 @@ function skill.on_destroyed(S, m, why)
 end
 
 
+-- ------------------------------------------------------------------ real moves of the cells (logi-counters/3 `real_moves`)
+--- What the cell's inserters moved at its ends, exact from the furnace: the ingredients delivered into it are the crafts it started times
+--- the recipe's amounts plus what still sits in its input slot, the products taken out are the crafts it finished times the product
+--- amounts less what still sits in its output slot (docs/LOGI_EVAL.md 5.1: one move per unit consumed and one per unit produced, no hops).
+--- A machine that is gone keeps the last values read (a snapshot per report), so the counts never fall.
+function skill.real_of(S, m)
+  local c = m.cell
+  if not c then return nil end
+  local e = m.e
+  if e and e.valid then
+    local r = prototypes.recipe[S.kinds[m.k].recipe]
+    local fin = e.products_finished
+    local started = fin + (e.is_crafting() and 1 or 0)
+    local inp, outp = e.get_inventory(defines.inventory.crafter_input), e.get_inventory(defines.inventory.crafter_output)
+    local out = {}
+    for _, ing in ipairs(r.ingredients) do
+      if ing.type == "item" then
+        out[ing.name] = (out[ing.name] or 0) + started * ing.amount + (inp and inp.get_item_count(ing.name) or 0)
+      end
+    end
+    for _, p in ipairs(r.products) do
+      if p.type == "item" then
+        local amt = (p.amount or ((p.amount_min + p.amount_max) / 2)) * (p.probability or 1)
+        out[p.name] = max(0, (out[p.name] or 0) + fin * amt - (outp and outp.get_item_count(p.name) or 0))
+      end
+    end
+    c.real_snap = out
+  end
+  return c.real_snap
+end
+
+--- A cell leaves the registry: its last counts are kept.
+function skill.bank_real(S, m)
+  local c = m.cell
+  if not c or c.banked then return end
+  local r = skill.real_of(S, m)
+  c.banked = true
+  for name, n in pairs(r or {}) do S.real_banked[name] = (S.real_banked[name] or 0) + n end
+end
+
+--- Cumulative real moves of all cells: those gone and those standing.
+function skill.real_moves(S)
+  local out = {}
+  for name, n in pairs(S.real_banked or {}) do out[name] = n end
+  for _, K in ipairs(S.kinds) do
+    for _, m in ipairs(K.recs) do
+      if m.cell and not m.cell.banked and not m.dead then
+        for name, n in pairs(skill.real_of(S, m) or {}) do out[name] = (out[name] or 0) + n end
+      end
+    end
+  end
+  return out
+end
+
+--- The game ends while a job runs: the job ends with status `timeout` (the record's formats have no status for this), its parts stay.
+function skill.abort(S)
+  local J = S.job
+  if not J then return end
+  J.keep = true
+  finish(S, J, "timeout", "the game ended while the job was running")
+end
+
 -- ------------------------------------------------------------------ begin
 --- Start a job for kind `K` on `site` (the planner's choice: the cell's block), `poles` placed with `pole_item`; `cleared0` is the
 --- planner's clearing count from before the site was prepared.  -> true | false, why  (macro.do_build has checked that the builder is
@@ -268,12 +334,13 @@ function skill.begin(S, K, k, site, poles, pole_item, cleared0)
   local inv, P, T = S.inv, S.P, S.task
   local fp = site.fp -- {x0, y0, x1, y1}: the block without the node column
   -- the job's source: the depot chest, a fixed tile of the block (the executor's scaffolding: port_selection)
-  local depot = S.surface.create_entity{ name = S.task_chest, position = { fp[1] + 0.5, fp[2] + 0.5 }, force = S.force }
+  local depot = S.surface.create_entity{ name = S.task_scenery, position = { fp[1] + 0.5, fp[2] + 0.5 }, force = S.force }
   if not depot then
     plan.reject_site(P, site)
     return false, "build " .. K.name .. ": the depot chest of the cell cannot be placed"
   end
   S.job_id = S.job_id + 1
+  S.job_stats.depots = S.job_stats.depots + 1 -- the grant: a free chest of the scenery type (port_selection, docs/EXECUTOR.md 14.3)
   local J = { id = S.job_id, K = K, k = k, site = site, t0 = game.tick, phase = "walk", hold = {}, taken = {}, returned = {}, pending = {},
               owner = {}, depot = depot, placements = 0, removed = 0, invalid = 0, used = 0, cleared0 = cleared0 }
   J.machines_at_start = 0
@@ -485,6 +552,7 @@ function skill.step(S, req)
   if name == J.K.machine then
     local m = skill.hooks.register(S, J.K, J.k, e, nil)
     m.site = J.site
+    S.real_cells = S.real_cells + 1
     m.cell = { job = J, parts = { e }, outs = {}, depot = J.depot, in_inv = J.depot.get_inventory(defines.inventory.chest) }
     S.units[e.unit_number] = m
     S.units[J.depot.unit_number] = m
@@ -600,12 +668,13 @@ end)
 bridge.register("macro_jobs", function(req)
   local S = storage.macro
   if not S then error("macro: no episode") end
+  if req.abort then skill.abort(S) end
   local new = {}
   for k = (req.since or 0) + 1, #(S.job_log or {}) do new[#new + 1] = S.job_log[k] end
   local st = S.job_stats or {}
   return { n = #(S.job_log or {}), new = new, busy = skill.busy_seconds(S), running = S.job ~= nil,
            phase = S.job and S.job.phase or "", clock = S.job and (S.job.clock or S.job.due) or 0, now = game.tick,
-           started = st.started or 0, blocked = st.blocked or 0, flat = st.flat or 0 }
+           started = st.started or 0, blocked = st.blocked or 0, flat = st.flat or 0, depots = st.depots or 0 }
 end)
 
 return skill

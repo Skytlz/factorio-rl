@@ -380,7 +380,7 @@ class RealBackend:
             try:
                 self.counters_report(i, force=True)
                 if self.spec.logistics:
-                    self._poll_jobs(i)
+                    self._poll_jobs(i, abort=self._job_running[i])  # a job still running when the game ends gets its record (status timeout)
             except Exception:  # the server may be gone already: the reports taken so far stay
                 pass
         drv = self._drivers[i]
@@ -421,20 +421,28 @@ class RealBackend:
         inst = self.instances[i]
         return drv.advance(inst, inst.call("macro_jobs", since=self._jobs_seen[i]))
 
-    def _poll_jobs(self, i: int) -> None:
+    def _job_geometry(self) -> tuple[int, int]:
+        """(window, level) of the job task the skill works on: the side of its window and its micro level number."""
+        import re
+
+        jt = self._jt
+        m = re.search(r"(\d+)$", jt.name)
+        return int(jt.task.size), int(m.group(1)) if m else 0
+
+    def _poll_jobs(self, i: int, abort: bool = False) -> None:
         """Take the jobs the mod has finished since the last call (``macro_jobs``) as logi-job/2 lines, and note how long the builder
         is busy (what ``RawObs.builder_busy`` reports)."""
         from ..skills import ORACLE_SKILL_HASH, job_record
 
         inst = self.instances[i]
         drv = self._drivers[i]
-        res = inst.call("macro_jobs", since=self._jobs_seen[i])
+        res = inst.call("macro_jobs", since=self._jobs_seen[i], **({"abort": True} if abort else {}))
         self._job_running[i] = bool(res.get("running"))
-        self.job_stats[i] = {k: int(res.get(k) or 0) for k in ("started", "blocked", "flat")}
+        self.job_stats[i] = {k: int(res.get(k) or 0) for k in ("started", "blocked", "flat", "depots")}
         self._jobs_seen[i] = int(res["n"])
         self._builder_busy[i] = float(res.get("busy") or 0.0)
         for raw in res["new"] if isinstance(res.get("new"), list) else []:
-            self.job_records[i].append(job_record(self.spec, raw, drv.skill_hash if drv is not None else ORACLE_SKILL_HASH))
+            self.job_records[i].append(job_record(self.spec, raw, drv.skill_hash if drv is not None else ORACLE_SKILL_HASH, *self._job_geometry()))
 
     def counters_report(self, i: int = 0, force: bool = False, obs: dict | None = None) -> dict | None:
         """Ask the game for its counters and append one logi-counters/3 line to the env's list (always when the list is empty or
@@ -487,9 +495,13 @@ class RealBackend:
             raise FactorioError(f"the game's virtual_scope changed during the game: {first_scope} -> {scope}")
         rec = {"format": COUNTERS_FORMAT, "t": float(res["t"]), "virtual_scope": scope, "moved": moved, "path": path, "entities": ent}
         # script moves that belong to no flow scope (the keys of trace.OTHER_MOVES, all cumulative gross counts), and what was placed and
-        # cleared (docs/EXECUTOR.md section 14).  `real_moves` (optional) is omitted: no real entity is counted yet.
+        # cleared (docs/EXECUTOR.md section 14).  `real_moves` (optional) is emitted only once a cell has stood
+        # (the furnace's ends, exact: docs/EXECUTOR.md 14.3).
         om = res.get("other") if isinstance(res.get("other"), dict) else {}
         rec["other_moves"] = {k: tab(om.get(k)) for k in OTHER_MOVES}
+        rr = res.get("real")  # the cells' endpoint moves, exact from their furnaces (mod: skill.real_moves); only when a cell ever stood
+        if isinstance(rr, dict) and rr:
+            rec["real_moves"] = tab(rr)
         rec["placed"] = float(res.get("placed") or 0)
         cl = res.get("cleared") if isinstance(res.get("cleared"), dict) else {}
         rec["cleared"] = {"trees": float(cl.get("trees", 0)), "rocks": float(cl.get("rocks", 0))}
@@ -516,6 +528,8 @@ class RealBackend:
         from ..trace import sidecar_path
 
         out = {"counters": None, "jobs": None}
+        if self.spec.logistics and self._job_running[env]:  # the game is still on: a running job ends with its record
+            self._poll_jobs(env, abort=True)
         recs = self.episode_counters(env, episode)
         if recs:
             p = sidecar_path(trace_path, ".counters.jsonl")

@@ -171,6 +171,11 @@ def main() -> int:
                                  "defence": bool(getattr(a, "defence", False)), "logistics": a.logistics}, on_step=on_step)
         if ground:
             tr.meta["ground_ore"] = ground
+        if a.logistics:  # the executor step and its pieces (docs/SCRIPTED_EXECUTOR.md 7.2: R1, slice E); nothing for the default game
+            from factorio_rl.trace import EXECUTOR_PIECES
+
+            tr.meta["executor_step"] = "R1"
+            tr.meta["pieces"] = {p: "scripted" for p in EXECUTOR_PIECES}  # the cell skill is the scripted oracle (oracle_skill_stub)
         if a.backend == "real" and a.logistics:  # how many furnace BUILDs ran as jobs and how many fell back to the flat build
             tr.meta["job_stats"] = dict(backend.job_stats_archive[0][-1] if backend.job_stats_archive[0] else backend.job_stats[0])
         tr.save(out)

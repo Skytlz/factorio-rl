@@ -33,7 +33,7 @@ def task_request(jt: JobTask) -> dict:
         "name": t.name, "size": t.size, "steps": t.placement_steps,
         "types": [{"name": n, "dirs": sp.info[n].dirs} for n in sp.types],
         "inventory": {n: int(c) for n, c in t.inventory if c > 0},
-        "items": list(t.items), "fluids": list(t.fluids), "resource": t.resource, "ore_unit": t.ore_unit,
+        "items": list(t.items), "fluids": list(t.fluids), "scenery": t.layout_entities[0] if t.layout_entities else None, "resource": t.resource, "ore_unit": t.ore_unit,
     }
 
 

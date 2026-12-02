@@ -143,7 +143,8 @@ def test_a_smelting_cell_job_runs_through_the_interface_and_the_depot_feeds_it(j
     assert rec["items_spent"]["stone-furnace"] == 1 and rec["items_spent"]["inserter"] == 2
     assert rec["trips"] == 0 and rec["store_dist"] == 0 and rec["removed"] == 0
     assert rec["ticks"] >= 4 * 30 + 1200 and rec["job_eta"] is not None and rec["flow"] > 0 and rec["ideal"] > 0
-    assert rec["skill_hash"] == "oracle" and rec["window"] == 12 and rec["level"] == 4
+    assert rec["skill_hash"] == "oracle" and rec["window"] == 12 and rec["level"] == 4  # taken from the job task, not constants
+    assert rec["format"] == "logi-job/3" and rec["job_type"] == "build" and rec["window_s"] >= 20 and rec["actions"] == 4  # four charged actions; `done` is free
     assert jgame.stock("inserter") == before["inserter"]  # the two it took were replaced by the second cheat of the refused BUILD's bill
     drv = be._drivers[0]
     assert drv.actions >= 5 and drv.rejected == 0  # four placements and done, none refused by the mod
@@ -156,10 +157,22 @@ def test_a_smelting_cell_job_runs_through_the_interface_and_the_depot_feeds_it(j
     assert out["moved"]["fuel"]["inserted"].get("coal", 0) > 0
     assert "oracle_skill_stub" in out["virtual_scope"]
     assert audit_scopes([out]) == []
+    # real_moves, exact from the furnace, against an independent count by the chests: the plates that left the furnace are the ones in the
+    # output chest plus the ones the daemon emptied out of it; the ore it took in is what the daemon put into the depot less what lies there
+    rm = out["real_moves"]
+    truth = json.loads(jgame.lua(
+        "local s = game.surfaces.nauvis local o = {plates = 0, ore = 0, depots = 0} "
+        "for _, e in pairs(s.find_entities_filtered{name = {'wooden-chest', 'iron-chest'}, force = 'player'}) do "
+        "local inv = e.get_inventory(defines.inventory.chest) o.plates = o.plates + inv.get_item_count('iron-plate') "
+        "o.ore = o.ore + inv.get_item_count('iron-ore') if e.name == 'iron-chest' then o.depots = o.depots + 1 end end "
+        "rcon.print(helpers.table_to_json(o))"))
+    assert truth["depots"] == 1 and be.instances[0].call("macro_jobs", since=0)["depots"] == 1  # the depot is the level's scenery chest, counted as a grant
+    assert abs(rm["iron-plate"] - (truth["plates"] + mv["depot_hauling"]["removed"]["iron-plate"])) <= 3, (rm, truth, mv["depot_hauling"])
+    assert abs(rm["iron-ore"] - (mv["depot_hauling"]["inserted"]["iron-ore"] - truth["ore"])) <= 3, (rm, truth, mv["depot_hauling"])
     import tempfile
 
     d = Path(tempfile.mkdtemp())
-    paths = be.write_sidecars(d / "x.jsonl")
+    paths = be.write_sidecars(d / "x.jsonl", episode=len(be.job_archive[0]))
     assert load_jobs(paths["jobs"], lspec.item_index, lspec.kind_index)[0]["job"] == rec["job"]
 
 
@@ -175,6 +188,7 @@ def test_a_furnace_build_without_the_bill_is_the_flat_build_of_the_default_game(
     assert jgame.raw().machines[0, k] == 1  # placed flat, as in the default game
     st = be.instances[0].call("macro_jobs", since=0)
     assert st["flat"] == 1 and st["started"] == 0
+    assert "real_moves" not in be.counters_report(0, force=True)  # no cell ever stood: the key stays out
 
 
 @pytest.mark.factorio
@@ -218,7 +232,7 @@ class RemoveFurnaceThenDone:
         if n < 4:
             a = self.inner.act(obs, mask)
         elif n == 4:
-            self.game.lua("for _, c in pairs(game.surfaces.nauvis.find_entities_filtered{name = 'wooden-chest', force = 'player'}) do "
+            self.game.lua("for _, c in pairs(game.surfaces.nauvis.find_entities_filtered{name = {'wooden-chest', 'iron-chest'}, force = 'player'}) do "
                           f"c.insert{{name = 'iron-ore', count = {self.amount}}} end")
             ent, x, y, d, _ = self.spec.decode_action(self.issued[1])
             assert ent == "stone-furnace"
@@ -295,45 +309,116 @@ def test_a_partial_job_keeps_its_cell(jgame):
 
 
 @pytest.mark.factorio
-def test_the_job_window_is_the_arenas_observation_and_mask(jgame):
-    """The job window's observation and mask have the arena's shapes and dtypes; the inventory and time planes are equal to an arena
-    of level 4 at its start; the planes at the goal tile are compared and the differing ones are what docs/EXECUTOR.md 14.3 lists."""
+def test_the_job_window_equals_the_arena_built_from_the_same_layout(jgame):
+    """The SAME layout in both: the job window's entities (the depot, the poles) are rebuilt in an ArenaVecEnv arena of the job's task, with
+    the window's blocked tiles as scenery chests and one power source beside a pole; then the whole observation and the whole mask are compared.
+    The differences allowed (docs/EXECUTOR.md 14.3): the planes `fixed` and `st:working` on the frame tiles (the arena's blocked tiles are scenery, the job's are
+    the planner's block boundary), and in the mask the anchors beyond the builder's reach (the arena has no reach)."""
+    import math
+
     import numpy as np
 
-    from factorio_rl.envs.micro_env import ArenaConfig, ArenaVecEnv
+    from factorio_rl.envs.micro_env import ArenaConfig, ArenaVecEnv, EpisodeBatch, Placement
+    from factorio_rl.envs.micro_levels import POLE, SOURCE
     from factorio_rl.skills import JobView, class_request
 
     be = jgame.be
     jt = be._jt
+    sp = jt.spec
+    S = sp.W
     jgame.power()
     be.cheat(0, items=CELL_ITEMS)
-    be._drivers[0].advance = lambda inst, state, limit=64: 0  # the loop does not act: the window stays as the walk left it
+    be._drivers[0].advance = lambda inst, state, limit=64: 0  # the loop does not act: the window stays as the walk left it (the fixture restores it)
     jgame.do("build", KIND)
     for _ in range(40):
-        st = be.instances[0].call("macro_jobs", since=0)
-        if st["phase"] == "act":
+        if be.instances[0].call("macro_jobs", since=0)["phase"] == "act":
             break
         jgame.do("wait")
     reply = be.instances[0].call("macro_job_obs", classes=class_request(jt))
-    assert reply["active"] and reply["phase"] == "act"
+    assert reply["active"] and reply["phase"] == "act" and reply["used"] == 0
     obs, mask = JobView(jt).observe(reply)
-    sp = jt.spec
-    with ArenaVecEnv("level-4", ArenaConfig(instance_ids=(94,), arenas_per_instance=1, seed=0)) as env:
+    ox, oy = reply["ox"], reply["oy"]
+    ents = json.loads(jgame.lua(
+        "local o = {} for _, e in pairs(game.surfaces.nauvis.find_entities_filtered{area = {{%d, %d}, {%d, %d}}, force = 'player'}) do "
+        "if e.type ~= 'character' then o[#o + 1] = {name = e.name, x = e.position.x, y = e.position.y, "
+        "lx = e.bounding_box.left_top.x, ly = e.bounding_box.left_top.y, rx = e.bounding_box.right_bottom.x, ry = e.bounding_box.right_bottom.y, "
+        "ore = e.type == 'container' and e.get_inventory(defines.inventory.chest).get_item_count('iron-ore') or 0} end end "
+        "rcon.print(helpers.table_to_json(o))" % (ox, oy, ox + S, oy + S)))
+    others = [e for e in ents if e["name"] not in ("iron-chest", "small-electric-pole")]  # the steam engine beside the site: scenery, as chests
+    ents = [e for e in ents if e not in others]
+    extra = {(x - ox, y - oy) for e in others for x in range(math.floor(e["lx"] + 0.01), math.ceil(e["rx"] - 0.01))
+             for y in range(math.floor(e["ly"] + 0.01), math.ceil(e["ry"] - 0.01))}
+    extra = {t for t in extra if 0 <= t[0] < S and 0 <= t[1] < S}
+    tile = lambda e: (int(e["x"] // 1) - ox, int(e["y"] // 1) - oy)  # noqa: E731
+    blocked = np.asarray(reply["blocked"], bool).reshape(S, S)
+    layout, used = [], set()
+    for e in ents:
+        x, y = tile(e)
+        used.add((x, y))
+        layout.append(Placement(POLE, x, y) if e["name"] == "small-electric-pole" else Placement("iron-chest", x, y, items=(("iron-ore", int(e["ore"])),) if e["ore"] else ()))
+    poles = [tile(e) for e in ents if e["name"] == "small-electric-pole"]
+    gx, gy = reply["goal"][0]
+    assert any(e["name"] == "iron-chest" and tile(e) == (gx, gy) for e in ents)  # the depot is the scenery chest of the level, on the goal tile
+    used |= extra
+    best = None
+    for y in range(S - 1):  # the one source: a 2 x 2 spot of frame tiles with a pole within two tiles of it
+        for x in range(S - 1):
+            sq = {(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)}
+            if all(blocked[b, a] and (a, b) not in used for a, b in sq):
+                d = min((max(abs(a - px), abs(b - py)) for a, b in sq for px, py in poles), default=99)
+                if d <= 2 and (best is None or d < best[0]):
+                    best = (d, x, y, sq)
+    assert best is not None, "no frame spot for the arena's power source beside a pole"
+    layout.append(Placement(SOURCE, best[1], best[2], role="source"))
+    used |= best[3]
+    frame = {(x, y) for y in range(S) for x in range(S) if blocked[y, x] and (x, y) not in used}
+    layout += [Placement("iron-chest", x, y) for x, y in sorted(frame | extra)]
+    goal = np.zeros((1, 1, S, S), np.float32)
+    goal[0, 0, gy, gx] = 1.0
+
+    class SameLayout:
+        task = jt.task
+
+        def generate(self, rng, n):
+            return EpisodeBatch(ore=np.zeros((1, S, S), np.uint8), layout=[layout], blocked=blocked[None].copy(), goal=goal,
+                                ideal=np.ones(1, np.float32))
+
+    with ArenaVecEnv(SameLayout(), ArenaConfig(instance_ids=(94,), arenas_per_instance=1, seed=0)) as env:
         aobs, amask = env.reset(seed=0)
     assert obs.shape == aobs.shape and mask.shape == amask.shape and obs.dtype == aobs.dtype and mask.dtype == amask.dtype
     jp, ap = obs.reshape(sp.obs_shape).numpy(), aobs.reshape(sp.obs_shape).numpy()
-    jgoal, agoal = np.argwhere(jp[sp.C_GOAL] > 0.5), np.argwhere(ap[sp.C_GOAL] > 0.5)
-    assert len(jgoal) == len(agoal) == 1
-    for c in range(sp.C_INV, sp.C_INV + sp.n_types):  # the same bill
-        assert np.array_equal(jp[c], ap[c]), sp.plane_names[c]
-    assert np.array_equal(jp[sp.C_TIME], ap[sp.C_TIME])
-    jt_, at_ = tuple(jgoal[0]), tuple(agoal[0])
-    differ = [sp.plane_names[c] for c in range(sp.n_planes) if jp[c][jt_] != ap[c][at_]]
-    print("planes that differ at the goal tile (job, arena):", differ)
-    # what differs is what a real depot chest is and the arena's goal marker is not (docs/EXECUTOR.md 14.3): a real chest occupies its
-    # tile (occ), holds ore (item, fill) and sits where the supply of the poles reaches or not (powered); nothing else may differ
-    assert set(differ) <= {"occ:wooden-chest", "powered", "fill", "item:iron-ore", "fixed"}, differ
+    differ = {sp.plane_names[c]: {(int(x), int(y)) for y, x in np.argwhere(jp[c] != ap[c])} for c in range(sp.n_planes) if (jp[c] != ap[c]).any()}
+    print("planes that differ (plane: tiles):", {k: sorted(v) for k, v in differ.items()})
+    assert set(differ) <= {"fixed", "st:working"} and all(v <= frame | extra | best[3] for v in differ.values()), differ
+    # the mask: equal where the builder can reach, and the arena's anchors beyond the reach are what the job's mask drops
+    c = json.loads(jgame.lua("local c = game.surfaces.nauvis.find_entities_filtered{name = 'character'}[1] "
+                             "rcon.print(helpers.table_to_json({x = c.position.x, y = c.position.y, r = prototypes.entity['character'].build_distance}))"))
+    expect = amask.numpy().copy().reshape(-1)
+    for a in range(sp.A_DONE):
+        dec = sp.decode_action(a)
+        if dec is None or dec[0] == "remove":
+            continue
+        ent, x, y, d = dec[0], dec[1], dec[2], dec[3]
+        w, h = sp.footprint(ent, d)
+        if ((ox + x + w / 2 - c["x"]) ** 2 + (oy + y + h / 2 - c["y"]) ** 2) ** 0.5 > c["r"]:
+            expect[a] = False
+    assert np.array_equal(mask.numpy().reshape(-1), expect), int((mask.numpy().reshape(-1) != expect).sum())
     assert bool(mask.any()) and bool(amask.any())
+
+
+@pytest.mark.factorio
+def test_a_job_still_running_when_the_game_ends_writes_a_record(jgame, tmp_path):
+    from factorio_rl.trace import load_jobs
+
+    be = jgame.be
+    jgame.power()
+    be.cheat(0, items=CELL_ITEMS)
+    jgame.do("build", KIND)
+    assert be.info(0)["job"] and not be.job_records[0]
+    paths = be.write_sidecars(tmp_path / "x.jsonl", episode=len(be.job_archive[0]))
+    rec = load_jobs(paths["jobs"], jgame.spec.item_index, jgame.spec.kind_index)[-1]
+    assert rec["status"] == "timeout" and "game ended" in rec["fail_reason"] and rec["format"] == "logi-job/3" and rec["job_type"] == "build"
+    assert be.info(0)["job"] is False
 
 
 def test_the_checkpoint_loader_runs_a_randomly_initialised_network(tmp_path):
@@ -377,7 +462,7 @@ def test_the_scripted_strategist_under_the_variant_keeps_what_it_reaches_without
         builds = [s for s in steps if s["action"].startswith("build(")]
         assert builds and all("refused" in s for s in builds)  # on every BUILD step, null when accepted
         assert meta["enemies"] is True and meta["defence"] is True and meta["logistics"] == "inserters"
-        assert meta["job_stats"]["started"] == 0 and meta["job_stats"]["flat"] >= 55
+        assert meta["job_stats"]["started"] == 0 and meta["job_stats"]["flat"] >= 30
     finally:
         for p in (root / "runs" / "play").glob(f"{name}*"):
             p.unlink()

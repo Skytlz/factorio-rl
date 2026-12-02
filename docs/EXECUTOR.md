@@ -813,8 +813,8 @@ Moves that belong to no scope are kept apart in `other_moves` (required, five ke
 (below), `cheat` (the test-only `macro_cheat` op).  Counts of what was placed and cleared (`placed`, `cleared`) are required too.  **Steam is
 a name of `moved` and `path` like any item**: the names are those of the game data (`spec.gd.items`, which has steam; the spec's own item list
 does not, and `spec.py` is unchanged), so the steam the daemon hands from boilers to engines is in the `steam` scope and in `path["steam"]`;
-`moved_unlisted` is gone.  `real_moves` (optional) is omitted by this stage: no real entity is counted (a job's inserters are counted in
-the job stage, section 14.3 of the job branch).
+`moved_unlisted` is gone.  `real_moves` (optional) is omitted by this stage: no real entity exists yet (the job stage, 14.3, emits it
+once a cell stands).
 
 Per item, `path` takes `consumed` and `produced` from the game's own production statistics at the time of the report (the same numbers as the
 observation's `consumed` and `produced`) and `daemon_inserted` and `daemon_removed` as the sums over the scopes, so the format's own check
@@ -875,7 +875,7 @@ not "derived from nothing": the DECLARED entries are constants and say so.
 | `hand_mining_bookkeeping` | DERIVED | the spec has mine targets | `#S.mine_targets` |
 | `stock_caps` | DERIVED | the spec has stock caps | `S.cap_base` |
 | `battery_planner` | DERIVED | the spec has a turret kind | roles |
-| `port_selection` | DERIVED | the spec is a logistics variant | `S.depot_service` |
+| `port_selection` | DERIVED | the spec is a logistics variant; it also names the executor's grant of a free depot chest of the arena level's scenery type at every job (14.3), counted in `job_stats.depots` | `S.depot_service` |
 | `oracle_skill_stub` | DERIVED | a kind has a job skill (the oracle stub) | `S.job_kinds` |
 | `free_clearing` | DECLARED | clearing trees and rocks costs nothing (and gives nothing) | `P.clear_cost`, a field that is always false |
 | `free_drill_moves` | DECLARED | the daemon relocates an exhausted drill at no cost, and moves its ore (`other_moves.ore_moved`) | `logistics.relocate` is always set |
@@ -911,9 +911,10 @@ the default game (a fallback `flat_build_time` already declares), with the flat 
 not be built; the scripted strategist crafts neither inserters nor chests, so it built no furnace at all and reached 0 of 62 technologies
 (reviewer's finding, replacing the earlier remark that the stall was the policy's and not the executor's: it was the executor's).  The bill
 is the inventory of the arena level the skill is trained on (`factorio_rl/envs/micro_levels.py`, level 4): 2 inserters, 1 stone furnace,
-1 wooden chest.  Nothing is granted: it is taken from the stockpile at the start and what the job does not use goes back.  The DEPOT chest (the
-cell's source, the arena's ore chest) is put at a fixed tile of the block by the executor, not from the bill: scaffolding named by
-`port_selection`.  One builder (the character) runs one job at a time: a second BUILD of a job kind while a job runs is refused as
+1 wooden chest.  Nothing of the bill is granted: it is taken from the stockpile at the start and what the job does not use goes back.  The DEPOT chest (the
+cell's source, the arena's ore chest) is a **grant**: the executor creates, free, at a fixed tile of the block, a chest of the level's SCENERY type
+(`TaskSpec.layout_entities[0]`, the arena's iron chest: not a vocabulary type, so the agent's own wooden chests stay distinguishable, exactly as in
+the arena).  It is not in the bill and costs nothing; it is scaffolding named under `port_selection` and counted in `job_stats.depots` (one per job).  One builder (the character) runs one job at a time: a second BUILD of a job kind while a job runs is refused as
 `builder_busy` and nothing happens (its own `refused` reason and counter, not an enemy block).
 
 **Lifecycle.**  `begin`: the planner chooses the cell's block (`planner_site_choice`), the trees and rocks on it are cleared
@@ -965,24 +966,51 @@ job is in `act` and the game has reached the job clock, issues actions.  The clo
 `wait` buys 20 actions, a 120-tick BUILD one or two.  The observation the strategist sees afterwards is read AFTER the skill acted.  The
 cost per job of the level-4 cell (4 placements and `done`): 2 bridge calls per action (10), plus one extra `macro_jobs` and one extra
 `macro_obs` per strategist step while a job runs; nothing at all when no job runs (the `macro_jobs` poll per step is the variant's anyway).
-Measured in the 20 h games below: exactly 2 bridge calls per action (16 calls for the 8 actions of two jobs; `job_stats` in the trace meta carries `actions`, `driver_calls`, `rejected`, `masked`); a game without a running job pays no driver call at all.
+Measured in a 3 h game with the bill crafted by a wrapper (14.4): 9 jobs, 45 actions, 90 driver calls (exactly 2 per action), 0 rejected, 0 masked
+(`job_stats` in the trace meta carries `actions`, `driver_calls`, `rejected`, `masked`); a game without a running job pays no driver call at all (the
+20 h games of 14.4 ran no job).
 
-**Arena against job: what is equal and what must differ** (`test_the_job_window_is_the_arenas_observation_and_mask`).  Equal: shapes and
-dtypes of the observation and the mask, the plane names, the inventory planes (the same bill) and the time plane (a full budget) at the
-start, the encoding of every action.  Different, by construction of a real game: (1) at the goal tile the job window has a real chest, so
-the occupancy plane of the chest, the item plane of iron ore and the fill plane are set, and the powered plane reads the real poles (the
-arena has a marker); (2) every tile of the window outside the cell's block is `blocked` (and so absent from the mask), which the arena has
-only where its layout says so; (3) the mask also drops anchors the builder cannot reach (`build_distance` from where the character stands)
-and the arena has no reach; (4) the run plane and the time plane are emulated from the actions used (there is no arena evaluation run: the
-measure window follows `done`); (5) entities of the factory that lie partly outside the window show only their tiles inside it;
-(6) ore appears only where the real map has it under the block (usually none: the depot is the source, the ore plane stays 0).  A policy
-trained only on arenas has seen none of (2) and (3): that is what its first real job will test.
+**Arena against job: what is equal and what must differ** (`test_the_job_window_equals_the_arena_built_from_the_same_layout`).  The test
+rebuilds the SAME layout in an `ArenaVecEnv` arena of the job's task: the entities of the job window (the depot, the poles), a lone power source
+beside a pole, every other entity of the window (the steam engine beside the site) and every blocked tile of the window as a scenery chest (the
+arena's own way of blocking a tile); then the whole observation and the whole mask are compared.  Equal: the shapes and dtypes, every plane except
+the two below (the inventory planes of the same bill, the time plane, the goal plane, the depot's occupancy and fill, the powered plane), and the
+encoding of every action.  The differences, exactly: (1) the planes `fixed` and `st:working` on the frame tiles (the tiles of the window outside
+the cell's block): the arena's blocked tiles are scenery entities, the job's are the planner's block boundary with nothing standing on them;
+(2) in the mask, the anchors beyond the builder's reach (`build_distance` from where the character stands), which the arena has not (the test
+computes them: the job mask equals the arena mask less exactly those anchors).  Not in the test, because the arena has no real counterpart:
+(3) the run and time planes are emulated from the actions used (there is no arena evaluation run: the measure window follows `done`);
+(4) entities of the factory that lie partly outside the window show only their tiles inside it; (5) ore appears only where the real map has it
+under the block (usually none: the depot is the source, the ore plane stays 0); (6) a window with water or cliffs in it blocks those tiles for
+the job (the mod writes them to `blocked`), where the arena has its ponds as scenery.  A policy trained only on arenas has seen none of
+(1) in this form, (2) and (6): that is what its first real job will test.
 
 **Counters.**  A cell's depot chest and output chest are served by the daemon (`serve_cell`): ore into the depot, products out of the
 output chest, fuel into the furnace; those moves are counted in `depot_hauling` (declared real by the variant) and the cell's own
-inserters carry the ore into the furnace and the plates out of it.  `real_moves` stays OMITTED: the furnace has `products_finished` and the
-chests have contents, but no inserter has a per-entity counter of what it swung, so a count of real endpoint moves cannot be written without
-inventing it (not counted: the inserters' swings, the items on the way; countable: the furnace's finished crafts and the chests' contents).
+inserters carry the ore into the furnace and the plates out of it.  **`real_moves`** (logi-counters/3, docs/LOGI_EVAL.md 5.1) is emitted
+once a cell has stood and omitted in a game with none.  It is exact per cell from the furnace, with the API's own fields (`products_finished`,
+`is_crafting()`, the input and output inventories) and the recipe prototype's amounts: the ingredients delivered into the furnace are
+`(finished crafts + the craft in progress) x the ingredient amount + what still sits in the input slot`; the products taken out are
+`finished crafts x the product amount - what still sits in the output slot`.  A cell that is gone keeps its last values (a snapshot per
+report), so the counts never fall.  The test compares them with an independent count by the chests (the plates in the output chest plus the
+ones the daemon emptied from it; the ore the daemon put into the depot less what lies there), within three items.  Only the inserters move
+items into or out of the furnace's slots, so these are the endpoint moves of real entities; the evaluation decides how much of it counts as
+real, and it clips the share to what the daemon left: a depot-served item reads daemon 1, real 0 (14.4).
+
+**The record's format.**  `logi-job/3` (`factorio_rl.trace.JOBS_FORMAT_3`): the `/2` record plus `job_type` ("build"), with `window` and
+`level` taken from the job task (side of its window, level number), and beyond the format `window_s` (the measure window in game seconds)
+and `actions` (the charged actions).  A job still running when the game ends (`write_sidecars`, or the backend closing or resetting the game)
+ends with status `timeout` and the reason "the game ended while the job was running": the format has no status for it; its parts stay.
+
+**`builder_busy`** is seconds until the builder is free, estimated with the full step budget of the task (8 actions) for what the running
+job has still to act, so it overstates for a job that ends early (the level-4 cell is 4 charged actions: about 120 ticks of the estimate are
+never spent); it drops to 0 when the job ends.
+
+**Executor step and pieces.**  `scripts/play.py` writes `executor_step` "R1" and a piece table (all nine pieces `scripted`; the cell skill is
+the scripted oracle, `oracle_skill_stub`) into the trace meta under `--logistics inserters`, where `trace.run_settings` reads them, and nothing
+for the default game.  A difference with the design: docs/SCRIPTED_EXECUTOR.md 7.2 names one cell kind (`stone-furnace:iron-plate`) for R1;
+the code makes every kind whose machine is the bill's stone furnace a job kind (iron, copper, steel plate and stone brick: four).  The code is
+kept, the design is to be corrected.
 
 ### 14.4 What an inserters game is today
 
@@ -1018,9 +1046,17 @@ code of this branch, measured on seed 100 with enemies and defence: default game
 the variant gave 17 and 36 (the real game is not deterministic under load), hence the loose thresholds, which only separate this from the refusing version
 (0 of 62).
 
-**The job's real duration** is in every job record: `ticks` (start to end, the walk, the actions and the measure window), `walk_ticks`,
-`walk_tiles`, `window_s` and `actions`; `job_stats` in the trace meta adds the driver's counts (`actions`, `driver_calls`, `rejected`,
-`masked`, `flat`, `why`).
+**The job's real duration** is in every job record (`logi-job/3`): `ticks` (start to end: the walk, the actions and the measure window),
+`walk_ticks`, `walk_tiles`, `window_s` and `actions`; `job_stats` in the trace meta adds the driver's counts (`actions`, `driver_calls`,
+`rejected`, `masked`, `started`, `blocked`, `flat`, `depots`, `why`).  In the 3 h game with the bill crafted by a wrapper (the scratch script
+wraps the scripted strategist: from 0.5 h it crafts 2 inserters and 1 wooden chest whenever the stock is short; seed 100, enemies on):
+9 jobs, 8 connected and 1 partial, durations 1425 to 1635 ticks (24 to 27 game seconds) for copper, brick and iron cells and 3135 to 3675
+ticks (52 to 61 s) for steel cells, whose window is three crafts (48 s); `logi_eval` reports 35.1 game seconds per job on average.  The
+builder was busy for 72 of the game's furnace BUILD refusals (`builder_busy`), which is what a strategist that builds a furnace per decision
+meets: it has no notion of the builder (a task for the strategist, not for the executor).  The audit passes (`depot_hauling` and
+`oracle_skill_stub` declared, executor step R1).  `real_moves` of the game: copper ore 6370, copper plate 6359, iron ore 1562, iron plate 5238
+(steel cells take iron plates in), steel 733, stone 2213, stone brick 1106.  The shares of `logi_eval --dry`: moved by the daemon 0.96, hand
+crafted or mined 0.04, real 0.00 (clipped to what the daemon left: every item of a depot-served cell reads daemon share 1).
 
 **If `RealConfig.measure_logistics` is switched on by default** (it is off so that the variant's measured features read zero, as the spec of
 the wave-1 variant says), `tests/test_real_macro.py::test_the_logistics_variant_plays_in_the_real_game_with_unmeasured_features` asserts that

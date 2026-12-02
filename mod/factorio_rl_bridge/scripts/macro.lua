@@ -726,6 +726,7 @@ end
 --- business).  With `free`, its site can be built on again.
 local function unregister(S, m, free)
   local K = S.kinds[m.k]
+  if m.cell then skill.bank_real(S, m) end
   m.dead = true -- the daemon drops the record after its current run
   S.compact = true
   for i, r in ipairs(K.recs) do
@@ -1525,7 +1526,8 @@ bridge.register("macro_counters", function(req)
   for k, v in pairs(S.ent.rebuilt) do rebuilt[k] = v end
   lost.poles, rebuilt.poles = S.poles_lost, S.poles_healed
   return { t = (game.tick - S.tick0) / 60, virtual_scope = derive_virtual(S), moved = S.mv, produced = produced, consumed = consumed,
-           lost = lost, rebuilt = rebuilt, other = S.other, placed = S.placed, cleared = S.P.cleared }
+           lost = lost, rebuilt = rebuilt, other = S.other, placed = S.placed, cleared = S.P.cleared,
+           real = (S.real_cells or 0) > 0 and skill.real_moves(S) or nil }
 end)
 
 --- Measured features of the logistics variant that the planner and the entities know (RawObs.idle_cause, site_dist, ore_dist,
