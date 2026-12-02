@@ -14,7 +14,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Optional
 
-from .steps import (GridMetric, Infeasible, Params, Step, StraightMetric, Tile, Timeline, Unreachable)
+from .clearing import as_clear, capsule_item, capsule_steps, clearing_steps, nearest_first
+from .steps import GridMetric, Infeasible, Params, Step, StraightMetric, Tile, Timeline, Unreachable
 
 JOB_KINDS = ("build", "connect", "remove", "haul", "refuel", "rebuild")   # the row classes of the simulator's duration table
 
@@ -134,6 +135,8 @@ class JobSpec:
     stores: tuple = ()
     handcraft: Mapping = field(default_factory=dict)
     return_home: Optional[bool] = None
+    reorder: bool = False         # order each stop's placements nearest first (default: keep the order given)
+    stop_order: str = "nearest"   # "nearest": stops visited nearest first from the stores (straight lines); "given": in the order of ``stops``
 
     @classmethod
     def build(cls, site: Tile, placements, *, kind: str = "build", **kw) -> "JobSpec":
@@ -175,6 +178,7 @@ class JobPlan:
     trips: tuple
     ticks: int
     metric: object = None
+    end_pos: Tile = (0.0, 0.0)     # where the character stands when the job ends (the next job starts here)
 
     def total(self, kind: str, what: str = "ticks", track: str = "builder") -> float:
         return sum(getattr(s, what) for s in self.steps if s.kind == kind and s.track == track)
@@ -198,13 +202,465 @@ class JobPlan:
                 "clearing": n_clear, "throws": int(self.total("throw", "count"))}
 
 
+
+
+# ---------------------------------------------------------------------------------------------------------------- hand crafts
+class _Crafts:
+    """Hand-craft arithmetic.  The planner is ``MacroCodec.hand_plan`` (factorio_rl/spec.py): called, never copied.  Intermediates are crafted
+    when the stores do not hold them; the leaves (items with no hand recipe) come from the stores."""
+
+    def __init__(self, gd, codec, stores_state: list):
+        import torch
+        self.torch = torch
+        if codec is None:
+            from ..spec import MacroCodec, MacroSpec
+            codec = MacroCodec(MacroSpec(gd))
+        self.c, self.s = codec, codec.spec
+        n = self.s.n_items
+        unlimited = any(st["left"] is None for st in stores_state)
+        stock = torch.zeros(1, n)
+        for name, i in self.s.item_index.items():
+            leaf = int(codec.item_hand[i]) < 0
+            have = sum(float(st["left"].get(name, 0.0)) for st in stores_state if st["left"] is not None)
+            stock[0, i] = 1e9 if (leaf and unlimited) else have
+        self.stock = stock.to(getattr(codec, "device", "cpu"))
+        self.cache: dict = {}
+
+    def vec(self, item: str, n: int):
+        """(consume {item: n}, gain {item: n}, seconds, units) of crafting ``n`` of ``item`` by hand with everything it needs."""
+        key = (item, int(n))
+        got = self.cache.get(key)
+        if got is not None:
+            return got
+        torch, c, s = self.torch, self.c, self.s
+        ix = s.item_index.get(item)
+        h = int(c.item_hand[ix]) if ix is not None else -1
+        if h < 0:
+            raise Infeasible("handcraft", f"{item!r} has no hand recipe")
+        out = float(torch.as_tensor(c.hand_out[h])[ix])
+        k = int(math.ceil(n / out - 1e-6))
+        dev = self.stock.device
+        need = (torch.as_tensor(c.hand_in[h]).float().to(dev) * k).view(1, 1, -1)
+        ok_h = torch.ones(1, len(s.hand), dtype=torch.bool, device=dev)
+        feas, consume, extra, secs = c.hand_plan(self.stock, need, ok_h)
+        if not bool(feas[0, 0]):
+            # what is missing: run the plan again with unlimited leaves and compare with what the stores hold
+            free = self.stock.clone()
+            for name, i in s.item_index.items():
+                if int(c.item_hand[i]) < 0:
+                    free[0, i] = 1e9
+            feas2, cons2, _, _ = c.hand_plan(free, need, ok_h)
+            if not bool(feas2[0, 0]):
+                raise Infeasible("handcraft", f"cannot hand craft {n} {item}: an ingredient has no recipe")
+            names = list(s.items)
+            short = {names[i]: float(cons2[0, 0, i]) - float(self.stock[0, i]) for i in range(len(names))
+                     if int(c.item_hand[i]) < 0 and float(cons2[0, 0, i]) - float(self.stock[0, i]) > 1e-9}
+            raise Infeasible("stock", f"the stores lack ingredients to hand craft {n} {item}: " + ", ".join(f"{k} short {v:g}" for k, v in sorted(short.items())), short)
+        seconds = float(secs[0, 0]) + k * float(torch.as_tensor(c.hand_time[h]))
+        gain_v = extra[0, 0] + k * torch.as_tensor(c.hand_out[h]).float().to(dev)
+        names = list(s.items)
+        con = {names[i]: float(consume[0, 0, i]) for i in range(len(names)) if float(consume[0, 0, i]) > 1e-9}
+        gain = {names[i]: float(gain_v[i]) for i in range(len(names)) if float(gain_v[i]) > 1e-9}
+        got = (con, gain, seconds, k)
+        self.cache[key] = got
+        return got
+
+
+# ---------------------------------------------------------------------------------------------------------------- the trip fill
+class _Work:
+    """The work left at one stop."""
+
+    def __init__(self, stop: Stop, idx: int, gd, params: Params, reorder: bool, origin: Tile):
+        self.stop, self.idx = stop, idx
+        self.x, self.y = float(stop.tile[0]), float(stop.tile[1])
+        pl = list(stop.placements)
+        self.pl = nearest_first(pl, origin) if reorder else pl
+        self.give = {k: float(v) for k, v in stop.give.items() if v > 0}
+        self.take = {k: float(v) for k, v in stop.take.items() if v > 0}
+        self.clears = [as_clear(c, gd, params) for c in stop.clearings]
+        self.caps = [tuple(t) for t in stop.capsule_tiles]
+        self.cleared, self.thrown = not self.clears, not self.caps
+
+    def pending(self) -> bool:
+        return bool(self.pl or self.give or self.take or not self.cleared or not self.thrown)
+
+
+class _Act:
+    """What one trip does at one stop."""
+
+    def __init__(self, work: _Work):
+        self.w, self.pl, self.give, self.take, self.clear, self.throw = work, [], {}, {}, False, False
+
+
+class _Trip:
+    def __init__(self):
+        self.direct, self.crafted, self.yields, self.picks, self.acts = {}, {}, {}, {}, []
+
+    def snap(self):
+        return (dict(self.direct), dict(self.crafted), dict(self.yields), dict(self.picks))
+
+    def restore(self, s):
+        self.direct, self.crafted, self.yields, self.picks = (dict(x) for x in s)
+
+
+def _bump(d: dict, k: str, n: float) -> None:
+    d[k] = d.get(k, 0.0) + n
+
+
+class _Planner:
+    def __init__(self, job: JobSpec, gd, params: Params, metric, codec):
+        self.job, self.gd, self.params, self.metric = job, gd, params, metric
+        self.inv = Inventory.for_character(gd, params)
+        stores = job.stores or (Store(job.home, None),)
+        self.stores = [{"store": st, "left": None if st.contents is None else {k: float(v) for k, v in st.contents.items()}} for st in stores]
+        self.remove = job.kind == "remove"
+        self.crafts: Optional[_Crafts] = None
+        self.codec = codec
+        self.craft_left = {k: int(v) for k, v in job.handcraft.items() if v > 0}
+        if self.craft_left:
+            self.crafts = _Crafts(gd, codec, self.stores)
+
+    # ---- slot bound of a partly filled trip (an upper bound of the peak; the replay verifies the real peak)
+    def bound(self, T: _Trip) -> int:
+        inv = self.inv
+        A, B = dict(T.direct), dict(T.direct)
+        for item, n in T.crafted.items():
+            if n <= 0:
+                continue
+            con, gain, _, _ = self.crafts.vec(item, int(n))
+            _bump(A, item, -n)
+            for i, c in con.items():
+                _bump(A, i, c)
+            for i, g in gain.items():
+                _bump(B, i, g - (n if i == item else 0.0))   # surplus and by-products stay; the n crafted units are already in direct
+        for i, v in T.yields.items():
+            _bump(B, i, v)
+        for i, v in T.picks.items():
+            _bump(B, i, v)
+        return max(inv.used(A), inv.used(B))
+
+    def fits(self, T: _Trip) -> bool:
+        return self.bound(T) <= self.inv.slots
+
+    def add_unit(self, T: _Trip, item: str, n: float = 1.0) -> bool:
+        snap = T.snap()
+        if self.remove:
+            _bump(T.picks, item, n)
+        else:
+            _bump(T.direct, item, n)
+            can = self.craft_left.get(item, 0) - T.crafted.get(item, 0)
+            if can > 0:
+                _bump(T.crafted, item, min(n, can))
+        if self.fits(T):
+            return True
+        T.restore(snap)
+        return False
+
+    def add_many(self, T: _Trip, item: str, n: float) -> float:
+        """Add up to ``n`` units of a divisible item (largest count that fits, by bisection); returns how many went in."""
+        lo, hi = 0, int(math.ceil(n - 1e-9))
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            snap = T.snap()
+            ok = self.add_unit(T, item, mid)
+            T.restore(snap)
+            lo, hi = (mid, hi) if ok else (lo, mid - 1)
+        if lo > 0:
+            self.add_unit(T, item, lo)
+        return float(min(lo, n))
+
+    def fill(self, order: list) -> _Trip:
+        T, p = _Trip(), self.params
+        cap = capsule_item(self.gd) if any(w.caps for w in order) else None
+        for w in order:
+            if not w.pending():
+                continue
+            act = _Act(w)
+            snap0 = T.snap()
+            done = True
+            if not w.cleared:
+                for c in w.clears:
+                    for item, n in c.yields:
+                        _bump(T.yields, item, n)
+                if not self.fits(T):
+                    T.restore(snap0)
+                    if not T.acts:
+                        raise Infeasible("capacity", "the yield of one stop's clearing does not fit the inventory")
+                    return T
+                act.clear = True
+                w.cleared = True
+            if not w.thrown:
+                snap = T.snap()
+                _bump(T.direct, cap, float(len(w.caps)))
+                if not self.fits(T):
+                    T.restore(snap)
+                    if not T.acts and not act.clear:
+                        raise Infeasible("capacity", "the capsules of one stop do not fit the inventory")
+                    done = False
+                else:
+                    act.throw = True
+                    w.thrown = True
+            if done:
+                while w.pl:
+                    pl = w.pl[0]
+                    if not self.add_unit(T, pl.item, 1.0):
+                        done = False
+                        break
+                    act.pl.append(pl)
+                    w.pl.pop(0)
+            if done:
+                for item, n in list(w.give.items()):
+                    got = self.add_many(T, item, n)
+                    if got > 0:
+                        act.give[item] = got
+                        w.give[item] = n - got
+                        if w.give[item] <= 1e-9:
+                            del w.give[item]
+                    if got < n - 1e-9:
+                        done = False
+                        break
+            if done:
+                for item, n in list(w.take.items()):
+                    snap = T.snap()
+                    _bump(T.picks, item, n)
+                    if self.fits(T):
+                        act.take[item] = n
+                        del w.take[item]
+                    else:
+                        T.restore(snap)
+                        lo, hi = 0, int(math.ceil(n - 1e-9))
+                        while lo < hi:
+                            mid = (lo + hi + 1) // 2
+                            s2 = T.snap()
+                            _bump(T.picks, item, mid)
+                            ok = self.fits(T)
+                            T.restore(s2)
+                            lo, hi = (mid, hi) if ok else (lo, mid - 1)
+                        if lo > 0:
+                            _bump(T.picks, item, lo)
+                            act.take[item] = float(lo)
+                            w.take[item] = n - lo
+                        done = False
+                        break
+            if act.pl or act.give or act.take or act.clear or act.throw:
+                T.acts.append(act)
+            if not done:
+                return T
+        return T
+
+
+    # ---- the job
+    def run(self) -> JobPlan:
+        job, p, gd = self.job, self.params, self.gd
+        if job.kind == "remove" and job.handcraft:
+            raise ValueError("a remove job crafts nothing")
+        start = job.start if job.start is not None else job.home
+        tl = Timeline(p, self.metric, start)
+        works = [_Work(s, i, gd, p, job.reorder, self.stores[0]["store"].tile) for i, s in enumerate(job.stops)]
+        demand: dict = {}
+        for w in works:
+            for pl in w.pl:
+                _bump(demand, pl.item, 1.0)
+            for k, v in w.give.items():
+                _bump(demand, k, v)
+        for k, v in self.craft_left.items():
+            if v > demand.get(k, 0.0) + 1e-9:
+                raise ValueError(f"handcraft asks {v} {k} but the bill needs {demand.get(k, 0.0):g}")
+        for k, v in self.craft_left.items():
+            self.crafts.vec(k, v)         # the whole craft against the stores first: a shortage is reported for the whole bill, not for a partial trip
+        rh = p.return_home if job.return_home is None else bool(job.return_home)
+        if job.stop_order not in ("nearest", "given"):
+            raise ValueError("stop_order is 'nearest' or 'given'")
+        order = nearest_first(works, self.stores[0]["store"].tile) if job.stop_order == "nearest" else list(works)
+        trips: list = []
+        k = 0
+        while any(w.pending() for w in order):
+            tl.trip = k
+            T = self.fill(order)
+            if not T.acts:
+                raise Infeasible("capacity", "no unit of the remaining work fits the inventory")
+            t_start = tl.t
+            loaded = self.execute(tl, T)
+            more = any(w.pending() for w in order)
+            dump = dict(T.yields)
+            for i, v in T.picks.items():
+                _bump(dump, i, v)
+            for i, v in loaded["surplus"].items():
+                _bump(dump, i, v)
+            if more or rh:
+                if dump or rh:
+                    tl.walk_to(job.home, p.chest_reach, note="to the stockpile")
+                if dump:
+                    first = True
+                    for i, v in sorted(dump.items()):
+                        tl.add("give", p.transfer_ticks if first else 0, item=i, count=v, to=job.home, note="to the stockpile")
+                        first = False
+            trips.append((k, loaded["taken"], tuple(a.w.idx for a in T.acts), t_start, tl.t))
+            k += 1
+        steps = tuple(sorted(tl.steps, key=lambda s: s.t0))
+        peaks, _ = replay(steps, gd, p)
+        tps = tuple(TripPlan(index=i, load=load, stops=st, peak_slots=peaks.get(i, 0), slots=self.inv.slots, t0=a, end=b)
+                    for i, load, st, a, b in trips)
+        return JobPlan(job=job, params=p, steps=steps, trips=tps, ticks=tl.t, metric=self.metric, end_pos=tl.pos)
+
+    def allocate(self, taken: dict, pos: Tile) -> list:
+        """Split ``taken`` over the stores: nearest store first (straight lines).  Returns [(store index, {item: n})]; raises ``Infeasible('stock')``."""
+        order = sorted(range(len(self.stores)), key=lambda i: (math.hypot(self.stores[i]["store"].tile[0] - pos[0],
+                                                                         self.stores[i]["store"].tile[1] - pos[1]), i))
+        got: dict = {}
+        short: dict = {}
+        for item, n in sorted(taken.items()):
+            left = n
+            for i in order:
+                if left <= 1e-9:
+                    break
+                have = self.stores[i]["left"]
+                take = left if have is None else min(left, have.get(item, 0.0))
+                if take > 1e-9:
+                    got.setdefault(i, {})[item] = got.get(i, {}).get(item, 0.0) + take
+                    left -= take
+            if left > 1e-9:
+                short[item] = left
+        if short:
+            raise Infeasible("stock", "the stores do not hold the bill: " + ", ".join(f"{k} short {v:g}" for k, v in sorted(short.items())), short)
+        for i, d in got.items():
+            have = self.stores[i]["left"]
+            if have is not None:
+                for item, n in d.items():
+                    have[item] = have.get(item, 0.0) - n
+        return sorted(got.items())
+    def execute(self, tl: Timeline, T: _Trip) -> dict:
+        p, gd = self.params, self.gd
+        taken = {i: n - T.crafted.get(i, 0.0) for i, n in T.direct.items() if n - T.crafted.get(i, 0.0) > 1e-9}
+        vecs = {}
+        surplus: dict = {}
+        for item, n in T.crafted.items():
+            if n <= 0:
+                continue
+            con, gain, secs, _ = self.crafts.vec(item, int(n))
+            vecs[item] = (con, gain, secs)
+            for i, c in con.items():
+                _bump(taken, i, c)
+            for i, g in gain.items():
+                if g - (n if i == item else 0.0) > 1e-9:
+                    _bump(surplus, i, g - (n if i == item else 0.0))
+        visits = list(self.allocate(taken, tl.pos))
+        while visits:
+            j = min(range(len(visits)), key=lambda q: (math.hypot(self.stores[visits[q][0]]["store"].tile[0] - tl.pos[0],
+                                                                  self.stores[visits[q][0]]["store"].tile[1] - tl.pos[1]), visits[q][0]))
+            si, items = visits.pop(j)
+            st = self.stores[si]["store"]
+            tl.walk_to(st.tile, p.chest_reach, note="to a store")
+            first = True
+            for item, n in sorted(items.items()):
+                tl.add("take", p.transfer_ticks if first else 0, item=item, count=n, to=st.tile)
+                first = False
+        ready: dict = {}
+        for item, (con, gain, secs) in vecs.items():
+            ready[item] = tl.craft(item, secs, tuple(sorted(con.items())), tuple(sorted(gain.items())))
+        cu = dict(T.crafted)
+
+        def use_crafted(item: str, n: float) -> None:
+            if cu.get(item, 0.0) > 1e-9:
+                tl.wait_until(ready[item])
+                cu[item] = cu[item] - n
+        for a in T.acts:
+            w = a.w
+            if a.clear:
+                clearing_steps(tl, w.clears, gd, p)
+            if a.throw:
+                capsule_steps(tl, w.caps, gd, p)
+            for pl in a.pl:
+                tl.walk_to((pl.x, pl.y), p.build_reach, note="to a placement")
+                if self.remove:
+                    tl.add("pick", p.place_ticks, item=pl.item, count=1, entity=pl.entity or pl.item, to=(pl.x, pl.y))
+                else:
+                    use_crafted(pl.item, 1.0)
+                    tl.add("place", p.place_ticks, item=pl.item, count=1, entity=pl.entity or pl.item, to=(pl.x, pl.y))
+            if a.give:
+                tl.walk_to(w.stop.tile, p.chest_reach, note="to a chest")
+                first = True
+                for item, n in sorted(a.give.items()):
+                    use_crafted(item, n)
+                    tl.add("give", p.transfer_ticks if first else 0, item=item, count=n, to=w.stop.tile)
+                    first = False
+            if a.take:
+                tl.walk_to(w.stop.tile, p.chest_reach, note="to a chest")
+                first = True
+                for item, n in sorted(a.take.items()):
+                    tl.add("take", p.transfer_ticks if first else 0, item=item, count=n, to=w.stop.tile, note="pickup")
+                    first = False
+        return {"taken": taken, "surplus": surplus}
+
+
+# ---------------------------------------------------------------------------------------------------------------- replay
+def replay(steps, gd, params: Params, *, slots: Optional[int] = None):
+    """Play ``steps`` through an independent ``Inventory`` in time order and check them: it raises ``InventoryError`` when the inventory overflows
+    or an item is used that is not held.  Returns ({trip index: peak slots in use}, final contents).  Effects: ``take``, ``mine`` and ``pick``
+    add at the step's end, ``give``, ``place`` and ``throw`` remove at its end, a ``craft`` removes its ingredients when queued and adds its
+    products when it ends."""
+    inv = Inventory.for_character(gd, params)
+    if slots is not None:
+        inv.slots = int(slots)
+    ev = []
+    for k, s in enumerate(steps):
+        if s.kind in ("take", "pick"):
+            ev.append((s.end, k, +1, ((s.item, s.count),), s.trip))
+        elif s.kind in ("give", "place", "throw"):
+            ev.append((s.end, k, -1, ((s.item, s.count),), s.trip))
+        elif s.kind == "mine":
+            ev.append((s.end, k, +1, s.gain, s.trip))
+        elif s.kind == "craft":
+            ev.append((s.queued, k, -1, s.consume, s.trip))
+            ev.append((s.end, k, +1, s.gain, s.trip))
+    ev.sort(key=lambda e: (e[0], e[1], e[2]))
+    peaks: dict = {}
+    for _, _, sign, items, trip in ev:
+        for item, n in items:
+            if sign > 0:
+                inv.add(item, n)
+            else:
+                inv.remove(item, n)
+        peaks[trip] = max(peaks.get(trip, 0), inv.used())
+    return peaks, dict(inv.contents)
+
+# ---------------------------------------------------------------------------------------------------------------- entry points
 def plan_job(job: JobSpec, gd, *, params: Optional[Params] = None, metric=None, codec=None, grid=None) -> JobPlan:
     """Plan ``job``: trips, steps, times.  ``metric`` (anything with ``walk(a, b) -> tiles``) wins over ``grid``; with neither, walks are
     ``Params.path_ratio`` times the straight line.  ``codec`` is a ``MacroCodec`` (built from the default spec when hand crafts are asked and
     none is given).  Raises ``Infeasible`` or ``steps.Unreachable``."""
-    raise NotImplementedError("slice K: plan_job is filled in by the next commit")
+    if job.kind not in JOB_KINDS:
+        raise ValueError(f"unknown job kind {job.kind!r}; one of {JOB_KINDS}")
+    params = params or Params.load(gd)
+    if metric is None:
+        metric = GridMetric(grid, params) if grid is not None else StraightMetric(params.path_ratio)
+    return _Planner(job, gd, params, metric, codec).run()
 
 
 def duration(job: JobSpec, gd, *, params: Optional[Params] = None, metric=None, codec=None, grid=None) -> int:
     """The job's length in game ticks (see ``plan_job``): the number the scheduler's ``builder_busy`` and the simulator's duration table use."""
     return plan_job(job, gd, params=params, metric=metric, codec=codec, grid=grid).ticks
+
+
+def estimate_duration(gd, kind: str, bill: Mapping, distance: float, *, params: Optional[Params] = None, clearings=(), **kw) -> int:
+    """Ticks of a one-site job from counts and a distance only (what the simulator's prior has): ``bill`` (item -> count, all placed at the site),
+    the site ``distance`` tiles (straight line) from the stockpile, ``clearings`` (trees and rocks on the site, ``clearing.Clear`` or anything with
+    x, y, proto).  Walks use ``Params.path_ratio`` times the straight line."""
+    job = JobSpec.from_counts(kind, (float(distance), 0.0), bill, clearings=clearings, **kw)
+    return duration(job, gd, params=params)
+
+
+def housekeeping_job(kind: str, gives, *, home: Tile = (0.0, 0.0), takes=(), **kw) -> JobSpec:
+    """A hauling, refuelling or restocking batch: ``gives`` is [(tile, {item: n})] deliveries and ``takes`` [(tile, {item: n})] pick-ups.  The
+    planner visits the stops nearest first from the stockpile and splits the batch into trips of at most the inventory."""
+    stops = [Stop(tile=t, give=dict(g)) for t, g in gives] + [Stop(tile=t, take=dict(g)) for t, g in takes]
+    return JobSpec(kind=kind, stops=tuple(stops), home=home, **kw)
+
+
+def job_from_route(route, *, kind: str = "connect", home: Tile = (0.0, 0.0), **kw) -> JobSpec:
+    """A ``JobSpec`` for a ``router.Route``: its pieces are the placements (the item is the entity), its clearings and capsule tiles ride along.
+    The stop tile is the first piece; the placements keep the route's building order."""
+    pl = tuple(Placement(item=pc.entity, x=float(pc.x), y=float(pc.y), entity=pc.entity) for pc in route.pieces)
+    first = (float(route.pieces[0].x), float(route.pieces[0].y)) if route.pieces else home
+    return JobSpec(kind=kind, stops=(Stop(tile=first, placements=pl, clearings=tuple(route.clearings),
+                                          capsule_tiles=tuple(route.capsules)),), home=home, **kw)

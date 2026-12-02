@@ -416,7 +416,7 @@ the prior table of section 6 also uses); clearing steps for the trees and rocks 
 character stays within reach 10; a housekeeping batch nearest first within 80 slots.  *Done means.*  Property tests: no trip carries more than
 80 slots; everything taken is placed or given back; clearing of one tree is 1.1 s, a `big-rock` 4 s, a `huge-rock` 6 s with the dump's yields
 (hand-worked in the test); durations are monotone in distance and in the bill; deterministic; the gap of nearest-first to the best order is
-measured on 200 random cases of at most 7 stops and reported, not asserted.  *Out of scope.*  The game's pathfinder (E3); optimising the route.
+measured on 200 random cases of at most 7 stops and reported, not asserted.  *Out of scope.*  The game's pathfinder (E3); optimising the route.  *Status (wave 2):* built on branch `wave2-slice-K`; the step model, its numbers and their sources, the examples and the measured gap are in `docs/SOLVER_TRIPS.md`; the walking and mining facts of the E0 probes are in `factorio_rl/solvers/data/walk_mine.json`; `duration(job)` is `factorio_rl/solvers/trips.py`; no game test is written.
 
 **M, durations in the simulator.**  As section 6.  *Done means.*  With `duration_table=None` the default simulator is bit for bit as before:
 `PEACEFUL_FINGERPRINT` of `tests/test_sim.py` is equal and a stored batch of `RawObs` is identical; with a hand-made table the sampled

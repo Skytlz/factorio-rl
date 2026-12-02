@@ -1,0 +1,464 @@
+"""Trips, inventory, clearing and step durations of the scripted executor (factorio_rl/solvers/{steps,trips,clearing}.py, docs/SOLVER_TRIPS.md, slice K).
+
+Pure tests, no game.  Prototypes come from the real data dump (skipped when the local cache is missing); maps are built here from text.  Every number
+that a test expects is worked by hand in the test from the dump's figures (tree 0.55 s, big rock 2 s, huge rock 3 s at mining speed 0.5, walking
+38/256 tiles per tick), never read back from the module under test.
+"""
+import itertools
+import math
+import random
+
+import numpy as np
+import pytest
+
+from factorio_rl import paths
+from factorio_rl.gamedata.model import GameData
+from factorio_rl.solvers import Mover, CostModel, Terrain, WorldGrid, find_route
+from factorio_rl.solvers.clearing import Clear, clearings_in
+from factorio_rl.solvers.steps import (GridMetric, Infeasible, Params, StraightMetric, Unreachable, load_facts, mine_ticks, ore_ticks, step_ticks,
+                                       walk_ticks)
+from factorio_rl.solvers.trips import (Inventory, InventoryError, JobSpec, Placement, Stop, Store, duration, estimate_duration, housekeeping_job,
+                                       job_from_route, plan_job, replay)
+
+V = 38 / 256            # measured walking speed, tiles per tick (E0)
+FURN, BELT, IRON = "stone-furnace", "transport-belt", "iron-plate"
+
+
+@pytest.fixture(scope="module")
+def gd():
+    if not (paths.GAMEDATA_CACHE / "data-raw-dump.json").exists():
+        pytest.skip("no local data dump")
+    return GameData.load()
+
+
+@pytest.fixture(scope="module")
+def P(gd):
+    return Params.load(gd)
+
+
+@pytest.fixture(scope="module")
+def codec(gd):
+    from factorio_rl.spec import MacroCodec, MacroSpec
+    return MacroCodec(MacroSpec(gd))
+
+
+def job_at(dist, bill, kind="build", **kw):
+    return JobSpec.from_counts(kind, (dist, 0.0), bill, **kw)
+
+
+def kinds(plan, kind, track="builder"):
+    return [s for s in plan.steps if s.kind == kind and s.track == track]
+
+
+def check(plan, gd, P):
+    """The independent replay: no overflow, nothing used that is not held; every trip's recorded peak equals the replay's and is within the slots."""
+    peaks, final = replay(plan.steps, gd, P)
+    for t in plan.trips:
+        assert t.peak_slots == peaks[t.index] <= P.slots
+    return final
+
+
+# ------------------------------------------------------------------------------------------------------------------- the facts
+def test_facts_have_sources_and_agree_with_the_dump(gd, P):
+    f = load_facts()
+    assert "tests/test_probes_real.py" in f["measured"]["source"] and "2.1.25" in f["measured"]["conditions"]
+    assert f["measured"]["walk_tiles_per_tick_straight"] == pytest.approx(V)
+    assert P.walk_speed == pytest.approx(V) and P.walk_speed < gd.character["running_speed"]   # 0.1484 against the dump's 0.15
+    assert gd.character["running_speed"] == f["dump"]["running_speed"] and gd.character["inventory_size"] == f["dump"]["inventory_size"] == 80
+    assert P.chest_reach == f["measured"]["reach_to_entity_centre"]["chest"] == 10.0
+    assert P.craft_queue_ticks == f["measured"]["handcraft_extra_ticks_per_queue"] == 2
+
+
+def test_mining_ticks_are_derived_from_gamedata_and_match_the_probe(gd, P):
+    m = load_facts()["measured"]["mining_ticks"]
+    assert mine_ticks(gd, "tree-01", P) == 66 == m["tree"]                       # 0.55 s / 0.5 = 1.1 s = 66 ticks
+    assert mine_ticks(gd, "big-rock", P) == 240 and abs(240 - m["big-rock"]) <= 1  # 2 s / 0.5 = 4 s; the probe saw 241
+    assert mine_ticks(gd, "huge-rock", P) == 360                                  # 3 s / 0.5 = 6 s
+    assert ore_ticks(gd, "iron-ore", 1, P) == 120 and abs(120 - m["ore_per_unit"]) <= 1
+    assert ore_ticks(gd, "iron-ore", 5, P) == 600
+
+
+def test_clearing_yields_come_from_the_dump(gd):
+    from factorio_rl.solvers.clearing import yields_of
+    assert dict(yields_of(gd, "tree-01")) == {"wood": 4}
+    assert dict(yields_of(gd, "big-rock")) == {"stone": 20}
+    assert dict(yields_of(gd, "huge-rock")) == {"stone": 37, "coal": 37}   # expected amounts of 24 - 50 each
+
+
+def test_step_durations_by_hand(gd, P):
+    assert walk_ticks(0, P) == 0
+    assert walk_ticks(38, P) == 256                                          # 38 tiles at 38/256 per tick
+    assert walk_ticks(10, P) == math.ceil(10 / V)
+    assert step_ticks("walk", P, tiles=38) == 256
+    assert step_ticks("mine", P, gd=gd, proto="tree-01", count=3) == 198
+    assert step_ticks("place", P, count=4) == 4 * P.place_ticks == 120
+    assert step_ticks("take", P) == step_ticks("give", P) == 30
+    assert step_ticks("throw", P) == 30 + 60                                  # capsule cooldown 30 ticks (dump) plus settling
+    assert step_ticks("craft", P, seconds=1.0) == 62                          # 1 s = 60 ticks plus the measured 2 per queue entry
+    assert walk_ticks(100, P) > walk_ticks(99, P) >= walk_ticks(50, P)
+
+
+# ------------------------------------------------------------------------------------------------------------------- inventory
+def test_inventory_stack_boundaries(gd, P):
+    inv = Inventory.for_character(gd, P)
+    assert inv.slots == 80
+    assert gd.items[IRON].stack_size == 100 and gd.items[FURN].stack_size == 50
+    inv.add(IRON, 100)
+    assert inv.used() == 1
+    inv.add(IRON, 1)
+    assert inv.used() == 2                                                     # the 101st plate opens a second slot
+    inv.add(FURN, 50)
+    assert inv.used() == 3
+    inv.remove(IRON, 101)
+    assert inv.used() == 1 and inv.free == 79
+    assert inv.max_fit(FURN) == 79 * 50
+    with pytest.raises(InventoryError):
+        inv.add(FURN, 79 * 50 + 1)
+    with pytest.raises(InventoryError):
+        inv.remove(IRON, 1)
+    with pytest.raises(Infeasible):                                            # a fluid cannot be carried
+        Inventory.for_character(gd, P).add("water", 1)
+
+# ------------------------------------------------------------------------------------------------------------------- one trip, by hand
+def tk(tiles):
+    return math.ceil(tiles / V - 1e-9)
+
+
+def test_a_single_trip_worked_by_hand(gd, P):
+    """4 furnaces at 30 tiles, walks 1.15 times the straight line, reach 10: take 30; out (34.5 - 10) tiles; 4 placements; back to 10 tiles of the chest."""
+    plan = plan_job(job_at(30, {FURN: 4}), gd)
+    out = tk(34.5 - 10)                                    # the character stops 10 tiles before the site
+    x = 30 * (34.5 - 10) / 34.5                            # where it stands: 21.3 tiles out; the placements (30 tiles) are within reach
+    back = tk(1.15 * x - 10)
+    assert [s.kind for s in plan.steps] == ["take", "walk", "place", "place", "place", "place", "walk"]
+    assert plan.ticks == 30 + out + 4 * 30 + back == 414
+    assert plan.n_trips == 1 and check(plan, gd, P) == {}
+    assert plan.log_fields()["placements"] == 4 and plan.log_fields()["trips"] == 1
+
+
+def test_a_bill_beyond_one_inventory_takes_two_trips(gd, P):
+    p = Params.load(gd, slots=10)                          # 10 slots of 50 furnaces = 500: a small inventory keeps the test fast
+    one = plan_job(job_at(40, {FURN: 500}), gd, params=p)
+    two = plan_job(job_at(40, {FURN: 501}), gd, params=p)
+    assert one.n_trips == 1 and two.n_trips == 2           # the 501st furnace opens an 11th slot: the stack-size boundary
+    assert [t.load for t in two.trips] == [{FURN: 500}, {FURN: 1}]
+    assert all(t.peak_slots <= 10 for t in two.trips) and two.trips[0].peak_slots == 10
+    assert sum(t.load[FURN] for t in two.trips) == 501 and len(kinds(two, "place")) == 501
+    assert two.ticks > one.ticks + 30 + 2 * 30            # a second take, a second walk out and back, one more placement
+    assert check(two, gd, p) == {}
+
+
+def test_the_real_inventory_is_80_slots(gd, P):
+    j = lambda n: housekeeping_job("haul", [((30, 0), {IRON: n})])
+    assert plan_job(j(8000), gd).n_trips == 1              # 80 stacks of 100 plates
+    assert plan_job(j(8001), gd).n_trips == 2
+    plan = plan_job(j(20000), gd)
+    assert [t.load[IRON] for t in plan.trips] == [8000, 8000, 4000] and max(t.peak_slots for t in plan.trips) == 80
+    assert check(plan, gd, P) == {}
+    with pytest.raises(Infeasible):                        # a stop that wants an item that cannot be carried
+        plan_job(housekeeping_job("refuel", [((5, 5), {"water": 10})]), gd)
+
+
+def test_a_job_with_nothing_to_carry_takes_no_trip_to_the_store(gd, P):
+    j = JobSpec(kind="rebuild", stops=(Stop(tile=(50, 0), clearings=(Clear(-1, 50, 0, "tree-01", "tree", 66, (("wood", 4),), 3.0),)),))
+    plan = plan_job(j, gd)
+    assert not kinds(plan, "take") and plan.n_trips == 1
+    out = tk(57.5 - 3)                                     # to within 3 tiles of the tree
+    x = 50 * (57.5 - 3) / 57.5
+    back = tk(1.15 * x - 10)
+    assert plan.ticks == out + 66 + back + 30              # walk, one tree, walk back, one give of the wood
+    assert kinds(plan, "give")[0].item == "wood" and check(plan, gd, P) == {}
+    empty = plan_job(JobSpec(kind="build", stops=()), gd)
+    assert empty.ticks == 0 and empty.n_trips == 0
+
+
+def test_durations_grow_with_distance_and_with_the_bill(gd):
+    rng = random.Random(7)
+    base = duration(job_at(20, {FURN: 3, BELT: 20}), gd)
+    prev = 0
+    for d in range(0, 400, 17):
+        cur = duration(job_at(d, {FURN: 3, BELT: 20}), gd)
+        assert cur >= prev
+        prev = cur
+    for _ in range(25):
+        a = {FURN: rng.randint(0, 6), BELT: rng.randint(0, 30), "inserter": rng.randint(0, 8)}
+        b = {k: v + rng.randint(0, 4) for k, v in a.items()}
+        d = rng.uniform(5, 150)
+        assert duration(job_at(d, b), gd) >= duration(job_at(d, a), gd)
+    assert duration(job_at(20, {FURN: 3, BELT: 20}), gd) == base
+
+
+def test_plans_are_deterministic_and_the_parameters_move_the_time(gd):
+    j = job_at(35, {FURN: 5, "inserter": 4})
+    a, b = plan_job(j, gd), plan_job(j, gd)
+    assert a.steps == b.steps and a.trips == b.trips and a.ticks == b.ticks
+    t = {pt: duration(j, gd, params=Params.load(gd, place_ticks=pt)) for pt in (0, 30, 60)}
+    assert t[30] - t[0] == 9 * 30 and t[60] - t[30] == 9 * 30     # 9 placements, nothing else depends on the placement time
+
+
+def test_yields_take_inventory_slots_and_go_home(gd, P):
+    tree = Clear(-1, 30, 1, "tree-01", "tree", 66, (("wood", 4),), 3.0)
+    full = housekeeping_job("haul", [((30, 0), {IRON: 8000})])
+    assert plan_job(full, gd).n_trips == 1
+    j2 = JobSpec(kind="haul", stops=(Stop(tile=(30, 0), give={IRON: 8000}, clearings=(tree,)),))
+    plan = plan_job(j2, gd)
+    assert plan.n_trips == 2                               # 80 slots of plates and a slot for the wood do not fit together
+    assert [t.load for t in plan.trips] == [{IRON: 7900}, {IRON: 100}] and max(t.peak_slots for t in plan.trips) <= 80
+    assert kinds(plan, "mine")[0].ticks == 66 and plan.log_fields()["clearing"] == 1
+    assert check(plan, gd, P) == {}                        # everything taken was given or placed; the wood went to the stockpile
+    assert any(s.kind == "give" and s.item == "wood" and s.count == 4 for s in plan.steps)
+    j3 = JobSpec(kind="haul", stops=(Stop(tile=(30, 0), give={IRON: 100}, clearings=(tree,)),), return_home=False)
+    stay = plan_job(j3, gd)
+    assert check(stay, gd, P) == {"wood": 4.0}             # a job that does not return keeps the yield, and nothing else
+    assert check(plan_job(JobSpec(kind="haul", stops=j3.stops), gd), gd, P) == {}
+
+# ------------------------------------------------------------------------------------------------------------------- the grid walk
+def dijkstra(grid, a, b):
+    """An independent whole-grid search with the same rules as ``GridMetric`` on a grid without trees: 8 neighbours, no corner cutting, the goal always allowed."""
+    import heapq
+    blocked = np.isin(grid.terrain, [int(Terrain.WATER), int(Terrain.CLIFF), int(Terrain.ROCK), int(Terrain.FOREIGN)]) | (grid.own >= 3)
+    best, heap = {a: 0.0}, [(0.0, a)]
+    while heap:
+        d, (x, y) = heapq.heappop(heap)
+        if (x, y) == b:
+            return d
+        if d > best[(x, y)]:
+            continue
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                nx, ny = x + dx, y + dy
+                if (dx, dy) == (0, 0) or not (0 <= nx < grid.W and 0 <= ny < grid.H) or (blocked[ny, nx] and (nx, ny) != b):
+                    continue
+                if dx and dy and (blocked[y, nx] or blocked[ny, x]):
+                    continue
+                nd = d + (math.sqrt(2) if dx and dy else 1.0)
+                if nd < best.get((nx, ny), 1e18):
+                    best[(nx, ny)] = nd
+                    heapq.heappush(heap, (nd, (nx, ny)))
+    return math.inf
+
+
+def test_grid_walk_equals_an_independent_search_on_random_maps(gd, P):
+    rng = random.Random(11)
+    for _ in range(12):
+        rows = ["".join(rng.choice("....~#R") for _ in range(16)) for _ in range(16)]
+        g = WorldGrid.from_text(rows)
+        m = GridMetric(g, P, margin=3)                       # a small window: the search has to grow it
+        for _ in range(12):
+            a, b = (rng.randrange(16), rng.randrange(16)), (rng.randrange(16), rng.randrange(16))
+            want = dijkstra(g, a, b)
+            if math.isinf(want):
+                with pytest.raises(Unreachable):
+                    m.walk(a, b)
+            else:
+                assert m.walk(a, b) == pytest.approx(want)
+                assert m.walk(b, a) == pytest.approx(want)   # symmetric, and answered from the cache
+
+
+def test_a_wall_of_water_lengthens_the_trip(gd, P):
+    rows = ["." * 60 for _ in range(20)]
+    wall = [list(r) for r in rows]
+    for y in range(18):
+        wall[y][25] = "~"
+    open_g, wall_g = WorldGrid.from_text(rows), WorldGrid.from_text(["".join(r) for r in wall])
+    m = GridMetric(wall_g, P)
+    leg = math.sqrt(2) - 1
+    by_hand = (22 + 8 * leg) + 1 + 1 + (24 + 8 * leg)       # along the diagonal to (24, 18), through the gap tile (25, 18), on to (50, 10); no corner cutting past the water
+    assert m.walk((2, 10), (50, 10)) == pytest.approx(by_hand, abs=1e-6) == pytest.approx(dijkstra(wall_g, (2, 10), (50, 10)))
+    assert GridMetric(open_g, P).walk((2, 10), (50, 10)) == pytest.approx(48.0)
+    job = JobSpec.build((50.0, 10.0), [Placement(FURN, 50, 10)] * 3, home=(2.0, 10.0))
+    near, far = plan_job(job, gd, grid=open_g), plan_job(job, gd, grid=wall_g)
+    assert far.walk_tiles > near.walk_tiles + 10 and far.ticks > near.ticks
+    sealed = [list(r) for r in rows]
+    for y in range(20):
+        sealed[y][25] = "~"
+    with pytest.raises(Unreachable):
+        plan_job(job, gd, grid=WorldGrid.from_text(["".join(r) for r in sealed]))
+
+
+def test_trees_cost_a_weight_but_not_length_in_a_forest(gd, P):
+    g = WorldGrid.from_text(["T" * 20] * 3)
+    assert GridMetric(g, P).walk((0, 1), (19, 1)) == pytest.approx(19.0)
+
+
+# ------------------------------------------------------------------------------------------------------------------- clearing
+def test_trees_and_a_big_rock_on_the_site(gd, P):
+    rows = ["..............",
+            "..TT..........",
+            "..T..RR.......",
+            "..............",
+            "........T....."]
+    g = WorldGrid.from_text(rows)
+    g.entity_id[2, 6] = g.entity_id[2, 5]                  # the rock covers two tiles: one entity
+    tiles = [(x, y) for y in range(5) for x in range(14)]
+    cl = clearings_in(g, tiles, gd, P)
+    assert sorted(c.proto for c in cl) == ["big-rock"] + ["tree-01"] * 4 and sum(c.ticks for c in cl) == 4 * 66 + 240
+    bare = JobSpec.build((6.0, 2.0), [Placement(FURN, 6, 2)] * 2, home=(0.0, 0.0))
+    cleared = JobSpec.build((6.0, 2.0), [Placement(FURN, 6, 2)] * 2, home=(0.0, 0.0), clearings=cl)
+    a, b = plan_job(bare, gd), plan_job(cleared, gd)
+    assert len(kinds(b, "mine")) == 5 and sum(s.ticks for s in kinds(b, "mine")) == 4 * 66 + 240
+    assert b.ticks >= a.ticks + 4 * 66 + 240 + 30            # mining, and one give of the yield at the stockpile
+    fin = check(b, gd, P)
+    assert fin == {}                                       # wood 16 and stone 20 went home
+    gives = {s.item: s.count for s in kinds(b, "give")}
+    assert gives == {"wood": 16, "stone": 20}
+    assert a.ticks == 30 + 2 * 30 and max(t.peak_slots for t in b.trips) == 3   # one slot of furnaces, one of wood, one of stone
+
+
+def test_clearing_walks_to_the_entity_reach_not_to_its_centre(gd, P):
+    for proto, reach in (("tree-01", 3.0), ("big-rock", 3.5), ("huge-rock", 4.0)):
+        c = Clear(-1, 40, 0, proto, "tree" if "tree" in proto else "rock", mine_ticks(gd, proto, P), (), reach)
+        plan = plan_job(JobSpec(kind="rebuild", stops=(Stop(tile=(40, 0), clearings=(c,)),), return_home=False), gd)
+        assert kinds(plan, "walk")[0].ticks == tk(1.15 * 40 - reach)
+        assert plan.ticks == tk(1.15 * 40 - reach) + c.ticks
+
+# ------------------------------------------------------------------------------------------------------------------- cliffs, with and without capsules
+def cliff_routes(gd):
+    """A cliff wall with one far gap: the router detours when it has no capsules and crosses when it has them."""
+    rows = ["." * 14 + "##" + "." * 24 for _ in range(40)] + ["." * 40]
+    g = WorldGrid.from_text(rows)
+    cm, belt = CostModel.from_gamedata(gd), Mover.belt(gd)
+    ex = gd.cliff["explosive"]
+    noug = "underground-belt"                              # no undergrounds in stock: they would hop the wall by themselves
+    detour = find_route(g, belt, (2, 5), (30, 5), costs=cm, stock={noug: 0})
+    cross = find_route(g, belt, (2, 5), (30, 5), costs=cm, stock={noug: 0, ex: 10})
+    return g, ex, detour, cross
+
+
+def test_a_cliff_crossing_with_and_without_capsules(gd, P):
+    g, ex, detour, cross = cliff_routes(gd)
+    assert not detour.capsules and len(detour.pieces) > len(cross.pieces) + 20      # the detour is long, the crossing short
+    assert len(cross.capsules) >= 1 and cross.needs[ex] == len(cross.capsules)
+    k = len(cross.capsules)
+    far = lambda r, st: job_from_route(r, home=(2.0, 5.0), stores=(Store((2.0, 5.0), st),))
+    belts = {BELT: 1000}
+    p_detour = plan_job(far(detour, belts), gd)
+    assert not kinds(p_detour, "throw")
+    with pytest.raises(Infeasible) as e:                                            # the crossing needs capsules the store does not hold
+        plan_job(far(cross, belts), gd)
+    assert e.value.code == "stock" and e.value.needs == {ex: k}
+    p_cross = plan_job(far(cross, {**belts, ex: 3 * k}), gd)
+    th = kinds(p_cross, "throw")
+    assert len(th) == k and all(s.ticks == 30 + 60 and s.item == ex for s in th)
+    assert gd.items[ex].stack_size == 20 and p_cross.trips[0].load[ex] == k
+    assert check(p_cross, gd, P) == {} and check(p_detour, gd, P) == {}
+    assert p_cross.ticks < p_detour.ticks                                           # the capsule is cheaper in builder time than 70 more belts
+    assert sum(1 for s in p_cross.steps if s.kind == "place") == len(cross.pieces)
+
+
+def test_capsule_steps_stand_within_range_of_the_cliff(gd, P):
+    ex = gd.cliff["explosive"]
+    j = JobSpec(kind="connect", stops=(Stop(tile=(30, 0), capsule_tiles=((30, 0), (30, 4))),), stores=(Store((0, 0), {ex: 2}),))
+    plan = plan_job(j, gd)
+    assert kinds(plan, "walk")[0].ticks == tk(1.15 * 30 - 10)                      # range 10 from the dump, not the tile itself
+    assert len(kinds(plan, "throw")) == 2 and plan.trips[0].load == {ex: 2}
+
+
+# ------------------------------------------------------------------------------------------------------------------- hand crafting on the way
+def test_hand_crafting_runs_beside_the_walk(gd, P, codec):
+    bill = {BELT: 10}
+    near = job_at(40, bill, handcraft={BELT: 10})
+    plan = plan_job(near, gd, codec=codec)
+    craft = kinds(plan, "craft", "hand")
+    assert len(craft) == 1 and craft[0].ticks == 5 * (30 + 30) + 2                  # 5 crafts of 2 belts, each 0.5 s plus its gear 0.5 s, plus 2 ticks per queue
+    take = {s.item: s.count for s in kinds(plan, "take")}
+    assert take == {IRON: 15} and BELT not in take                                  # 5 x (1 plate + 1 gear of 2 plates): the plates are carried, not the belts
+    assert craft[0].t0 == 30 and dict(craft[0].gain) == {BELT: 10}
+    first_place = kinds(plan, "place")[0]
+    assert first_place.t0 == craft[0].end                                           # the walk is shorter than the craft: the builder waits for the last belt
+    assert kinds(plan, "wait") and check(plan, gd, P) == {}
+    plain = plan_job(job_at(40, bill), gd)
+    assert plan.ticks == plain.ticks + (craft[0].end - (30 + tk(1.15 * 40 - 10)))   # exactly the waiting time on top of the plain job
+    assert plan.ticks < plain.ticks + craft[0].ticks                                # and less than doing the two one after the other
+    far = plan_job(job_at(400, bill, handcraft={BELT: 10}), gd, codec=codec)         # a long walk hides the whole craft
+    assert not kinds(far, "wait") and far.ticks == plan_job(job_at(400, bill), gd).ticks
+
+
+def test_hand_crafting_uses_the_stores_intermediates_and_checks_stock(gd, P, codec):
+    gear = "iron-gear-wheel"
+    with_gears = JobSpec.from_counts("build", (40, 0), {BELT: 10}, handcraft={BELT: 10}, stores=(Store((0, 0), {IRON: 100, gear: 100}),))
+    plan = plan_job(with_gears, gd, codec=codec)
+    assert {s.item: s.count for s in kinds(plan, "take")} == {IRON: 5, gear: 5}     # the gears in the chest are used, not crafted
+    assert kinds(plan, "craft", "hand")[0].ticks == 5 * 30 + 2
+    short = JobSpec.from_counts("build", (40, 0), {BELT: 10}, handcraft={BELT: 10}, stores=(Store((0, 0), {IRON: 4}),))
+    with pytest.raises(Infeasible) as e:
+        plan_job(short, gd, codec=codec)
+    assert e.value.code == "stock" and e.value.needs[IRON] == 11
+    with pytest.raises(Infeasible) as e:
+        plan_job(job_at(40, {"coal": 5}, handcraft={"coal": 5}), gd, codec=codec)    # coal has no hand recipe
+    assert e.value.code == "handcraft"
+    with pytest.raises(ValueError):
+        plan_job(job_at(40, {BELT: 4}, handcraft={BELT: 6}), gd, codec=codec)        # crafts more than the bill needs
+
+
+# ------------------------------------------------------------------------------------------------------------------- housekeeping, removal, orders
+def test_a_housekeeping_batch_goes_nearest_first_within_80_slots(gd, P):
+    xs = [120, 10, 90, 40, 70, 20, 110, 60, 30, 100, 50, 80]
+    job = housekeeping_job("refuel", [((x, 3), {"coal": 400}) for x in xs])        # 400 coal = 8 slots of 50: ten stops fill 80 slots
+    plan = plan_job(job, gd)
+    assert plan.n_trips == 2
+    near = sorted(range(len(xs)), key=lambda i: xs[i])
+    assert list(plan.trips[0].stops) == near[:10] or sorted(plan.trips[0].stops) == sorted(near[:10])
+    assert sorted(plan.trips[1].stops) == sorted(near[10:])
+    gives = [s for s in kinds(plan, "give") if s.note == "" and s.item == "coal"]
+    assert [s.to[0] for s in gives] == sorted(xs)                                  # delivered in order of distance
+    assert plan.trips[0].peak_slots == 80 and check(plan, gd, P) == {}
+
+
+def test_a_remove_job_picks_up_and_brings_the_items_home(gd, P):
+    job = JobSpec.build((30.0, 0.0), [Placement(FURN, 30 + i, 0) for i in range(5)], kind="remove")
+    plan = plan_job(job, gd)
+    assert len(kinds(plan, "pick")) == 5 and not kinds(plan, "take") and not kinds(plan, "place")
+    assert sum(s.ticks for s in kinds(plan, "pick")) == 150
+    assert [s.count for s in kinds(plan, "give")] == [5] and check(plan, gd, P) == {}
+
+
+def test_stop_order_nearest_first_is_never_better_than_the_best_order(gd):
+    rng = random.Random(3)
+    gaps = []
+    for _ in range(20):
+        pts = [(rng.uniform(5, 90), rng.uniform(-40, 40)) for _ in range(rng.randint(2, 4))]
+        stops = tuple(Stop(tile=pt, give={"coal": 50}) for pt in pts)
+        near = duration(JobSpec(kind="refuel", stops=stops), gd)
+        best = min(duration(JobSpec(kind="refuel", stops=tuple(stops[i] for i in perm), stop_order="given"), gd)
+                   for perm in itertools.permutations(range(len(pts))))
+        assert best <= near
+        gaps.append(near / best - 1)
+    assert max(gaps) < 0.5                                                          # the gap is measured and reported (docs/SOLVER_TRIPS.md), this only guards a broken order
+
+
+def test_placements_can_be_ordered_to_stay_in_reach(gd):
+    pl = [Placement(BELT, x, 0) for x in (60, 0, 50, 10, 40, 20, 30)]
+    given = JobSpec.build((30.0, 0.0), pl, home=(0.0, 0.0))
+    sorted_ = JobSpec.build((30.0, 0.0), pl, home=(0.0, 0.0), reorder=True)
+    assert duration(sorted_, gd) < duration(given, gd)
+    assert [s.to[0] for s in kinds(plan_job(sorted_, gd), "place")] == [0, 10, 20, 30, 40, 50, 60]
+
+
+# ------------------------------------------------------------------------------------------------------------------- the simulator's call, errors, structure
+def test_estimate_duration_is_the_job_duration(gd):
+    assert estimate_duration(gd, "build", {FURN: 3, "inserter": 6}, 45.0) == duration(job_at(45, {FURN: 3, "inserter": 6}), gd)
+    assert estimate_duration(gd, "build", {FURN: 3}, 90.0) > estimate_duration(gd, "build", {FURN: 3}, 30.0)
+    tree = Clear(-1, 45, 0, "tree-01", "tree", 66, (("wood", 4),), 3.0)
+    assert estimate_duration(gd, "build", {FURN: 3}, 45.0, clearings=(tree,)) > estimate_duration(gd, "build", {FURN: 3}, 45.0) + 66
+
+
+def test_bad_jobs_are_refused(gd):
+    with pytest.raises(ValueError):
+        plan_job(JobSpec(kind="dance", stops=()), gd)
+    with pytest.raises(ValueError):
+        plan_job(JobSpec(kind="build", stops=(), stop_order="random"), gd)
+    stock = JobSpec.from_counts("build", (10, 0), {FURN: 5}, stores=(Store((0, 0), {FURN: 4}),))
+    with pytest.raises(Infeasible) as e:
+        plan_job(stock, gd)
+    assert e.value.code == "stock" and e.value.needs == {FURN: 1}
+
+
+def test_the_planner_never_calls_the_router():
+    import ast
+    import inspect
+    from factorio_rl.solvers import clearing, steps, trips
+    for mod in (steps, trips, clearing):
+        for node in ast.walk(ast.parse(inspect.getsource(mod))):
+            if isinstance(node, ast.ImportFrom):
+                assert not (node.module or "").endswith("router") and not any(a.name in ("find_route", "find_pole_line") for a in node.names)
