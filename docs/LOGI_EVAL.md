@@ -83,7 +83,11 @@ the detail per game, per-pack values labelled as per-pack.
   the virtual share).  In stage 1 it can fall for reasons that are logistics (inserter throughput, machines left unconnected by failed
   jobs, depot hauling) and for reasons that are not (brownouts, missing fuel, research-switch gaps), so read it beside the idle causes.
   With one game per cell, and games that do not repeat from a seed (section 7), **differences under about 0.1 between rows mean nothing**.
-* A value above 1.05 of any eta is printed with `^` and "above ideal: supply outside the machine model" and is **never capped**.
+* A value above 1.05 of any eta is printed with `^` and "above ideal: supply outside the machine model, or packs already loaded into the labs
+  from the previous window" and is **never capped**.  The second cause is the reviewer's diagnosis of the two largest single windows
+  (seed 100 enemies on at 3.0 h, 1.327; seed 100 enemies off at 0.33 h, 1.319): research consumed 48 to 67 packs that were neither
+  made in the window nor drawn from the stockpile, because they were already in the labs.  The buffers inside machines are bounded, so
+  this cancels over a game and does not affect the game-level figure.
 
 ## 3. The metrics: where each number comes from
 
@@ -116,7 +120,7 @@ reading of the game.  The numbers matter only as the baseline of the enemies-on 
 **What `factory_eta` is, and is not.**  It is a capacity reference: what these machine counts could do if items moved perfectly,
 with the window's free supply added and the labs' research-speed bonus included.  It is not an upper bound in a strict sense, so a
 single window above 1 is possible and means supply outside the model: clearing yields of trees and rocks (not in the trace), items
-the production statistics count that no machine made, and timing (a window starts and ends mid-craft and mid-research).  Such values
+the production statistics count that no machine made, and packs already loaded into the labs from the previous window (timing: a window starts and ends mid-craft and mid-research).  Such values
 are flagged, never capped.
 
 ## 4. Design choices of this slice (the document was not specific)
@@ -185,13 +189,18 @@ JSON **number** (not a string), never negative.
   every `t` lies inside the game (`0 <= t <= the trace's end`); the first report is at most 600 s from the start, consecutive reports at
   most 600 s apart, the last at most 600 s before the end of the trace.  A single report at t = 10 s for a one-hour game fails.
 * **Agreement with the trace's own production statistics, checked per report and per item** against the snapshots on both sides of the
-  report's `t` (the statistics are sampled at decision boundaries).  Tolerance: `path.produced` at most **10 %** (+100 items) above the
-  game's production statistic and at least **50 %** (-100 items) of it; `path.consumed` at most start inventory + the statistic + 10 % (+100);
-  for science packs `path.consumed` at least **90 %** (-100) of what the technologies finished by then needed (the labs consume them).
-  Why these numbers: the statistic counts everything crafted anywhere, hand crafts included, and the path counts what the cells made,
-  so the cells must account for most of it and may not exceed it; the 10 % and 100 items absorb sampling, the 50 % absorbs hand crafts
-  (a few percent in the stage 0 games).  They are deliberately loose: they stop invented counters (consumed = 0 everywhere; an empty
-  `path` for a game that made iron plates; a count above what the game produced), not honest ones.  Tighten them when real counters exist.
+  report's `t` (the statistics are sampled at decision boundaries).  The game's statistic counts everything made anywhere, **including
+  what the character hand crafted and mined, and items no machine makes** (wood from clearing), so the rule takes those out first.
+  Let `S` be the statistic, `H` the character's hand-crafted products and MINE yields in the trace's decisions up to the report (gross,
+  the accounting of `factorio_rl.flow.free_supply`, one implementation shared with `factory_eta`).  Tolerance:
+  `path.produced` at most **10 %** (+100 items) above `S`; at least **50 %** (-100 items) of **`S - H`**, and this lower bound is **not applied
+  to items no machine kind produces** (wood and other clearing yields); `path.consumed` at most start inventory + `S` + 10 % (+100); for
+  science packs `path.consumed` at least **90 %** (-100) of what the technologies finished by then needed (the labs consume them).
+  Why: the cells must account for most of what the machines can make and may not exceed the game's total; the 10 % and 100 items absorb
+  sampling, the 50 % absorbs what the accounting misses.  The first version compared the cells with `S` alone and failed honest
+  counters built from all four stage 0 traces (wood from clearing, small poles and automation packs made by hand): that was the
+  reviewer's finding.  The tolerances are deliberately loose: they stop invented counters (consumed = 0 everywhere; an empty `path` for
+  a game that made iron plates; a count above what the game produced), not honest ones.  Tighten them when real counters exist.
 * `entities`: cumulative `lost` and `rebuilt` counts by class (`machines`, `poles`, `belts`, `inserters`, `turrets`, `other`).
 
 ### 5.2 `X.jobs.jsonl`: one line per finished job
@@ -341,4 +350,8 @@ is noise**; differences between rows, and between these rows and `DESIGN.md`, ar
 * The wall-clock start tick (ledger follow-up) decides whether a row of this table can be reproduced; until fixed every row is one draw.
 * Relax `lab_packs` and `silo_parts` in the stage 1 minimum `virtual_scope` once the executor makes lab and silo feeding real (they are
   required virtual today because stage 2 is where the design removes them).
+* `kill_tree` cannot reach the orphaned server of a `play.py` that has already died; record the server's PID in `X.logi.json` if that
+  becomes a problem.
+* The executor slice's game test on a known layout is the only defence against mislabelled scopes (an ingredient feed counted as
+  `depot_hauling` passes the audit).
 * The audit's tolerances (section 5.1) are loose by design; tighten them when real counters exist.

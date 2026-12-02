@@ -572,9 +572,11 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[s
       most 600 s apart, the last at most 600 s before the trace end (a single report at t = 10 s for a one-hour game fails);
     * per report and item, against the trace's own production statistics (``produced``, the game's counter) of the snapshots on both
       sides of the report's ``t`` (so a report between two steps is compared with both):
-      ``path.produced`` at most 10 % (+100 items) above the larger and at least 50 % (-100) of the smaller (a report with an empty
-      ``path`` while the game made iron plates fails; the cells make most items and hand crafts are a few percent, hence the
-      asymmetry); ``path.consumed`` at most start inventory + the larger production +10 % (+100); and, for science packs,
+      ``path.produced`` at most 10 % (+100 items) above the larger and at least 50 % (-100) of the smaller **after taking out what
+      the character made**: the statistic counts hand crafts and MINE yields too, which no cell makes, so the lower bound is
+      ``(statistic - hand-crafted products - mined, up to that time) * 0.5 - 100`` (the accounting of ``factorio_rl.flow.free_supply``),
+      and it is not applied to items no machine kind produces (wood and other clearing yields).  A report with an empty ``path`` while
+      the game made iron plates fails; ``path.consumed`` at most start inventory + the larger production +10 % (+100); and, for science packs,
       ``path.consumed`` at least 90 % (-100) of what the technologies finished by then needed (labs consume them), which fails
       ``consumed = 0`` everywhere."""
     snaps = sorted((s for s in [tr.start] + [x["after"] for x in tr.steps] if "produced" in s), key=lambda s: s["t"])
@@ -592,7 +594,12 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[s
     if end_t - prev > COVER_GAP_S:
         problems.append(f"the last report is at t={prev:.0f}s, {end_t - prev:.0f}s before the end of the game ({end_t:.0f}s): the counters do not cover the game")
     import bisect
+    from .flow import hand_and_mined
     from .spec import START_ITEMS
+    made_by_machines = {spec.items[i] for i in range(spec.n_items) if (spec.kind_out[:, i] > 0).any()}  # wood, clearing yields: no machine makes them
+    order = sorted(range(len(tr.steps)), key=lambda k: tr.steps[k]["after"]["t"])
+    hm_total: dict[str, float] = {}  # what the character made or mined in the decisions up to the report (cumulative, reports are in time order)
+    next_step = 0
     for rec in counters:
         t = float(rec["t"])
         if t > end_t + 1.0:
@@ -600,6 +607,10 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[s
         j = bisect.bisect_right(ts, t)
         lo_s = snaps[max(j - 1, 0)]
         hi_s = snaps[min(j, len(snaps) - 1)] if j < len(snaps) else snaps[-1]
+        while next_step < len(order) and tr.steps[order[next_step]]["after"]["t"] <= lo_s["t"]:
+            for it, v in hand_and_mined(spec, [tr.steps[order[next_step]]]).items():
+                hm_total[it] = hm_total.get(it, 0.0) + v
+            next_step += 1
         done = set(lo_s.get("techs", []))
         need = {p: sum(float(spec.tech_packs[k, spec.item_index[p]] * spec.tech_cost[k]) for k in range(spec.n_techs) if spec.techs[k] in done)
                 for p in spec.science_packs}
@@ -611,8 +622,9 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[s
             pp, pc = float(d.get("produced", 0.0)), float(d.get("consumed", 0.0))
             if pp > phi * (1 + PRODUCED_UPPER) + COUNT_ABS:
                 bad.append(f"{it}: path.produced {pp:g} exceeds the game's production statistics {phi:g}")
-            elif pp < plo * PRODUCED_LOWER - COUNT_ABS:
-                bad.append(f"{it}: path.produced {pp:g} is below half of the game's production statistics {plo:g}")
+            elif it in made_by_machines and pp < (plo - hm_total.get(it, 0.0)) * PRODUCED_LOWER - COUNT_ABS:
+                bad.append(f"{it}: path.produced {pp:g} is below half of what the game's production statistics {plo:g} leave to the machines "
+                           f"(minus {hm_total.get(it, 0.0):g} hand-crafted or mined)")
             if pc > START_ITEMS.get(it, 0) + phi * (1 + PRODUCED_UPPER) + COUNT_ABS:
                 bad.append(f"{it}: path.consumed {pc:g} exceeds start + produced")
             if it in need and pc < 0.9 * need[it] - COUNT_ABS:

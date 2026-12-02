@@ -38,7 +38,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from factorio_rl.flow import ideal_rates, lab_bonus_of, rocket_part_rate, research_rate  # noqa: E402
+from factorio_rl.flow import free_supply, ideal_rates, lab_bonus_of, rocket_part_rate, research_rate  # noqa: E402
 from factorio_rl.spec import MINE_TARGETS, MacroSpec  # noqa: E402
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
 from factorio_rl.trace import (VIRTUAL_SCOPE_ALL, Trace, UnknownFingerprint, audit_coverage, audit_scopes, audit_virtual_scope,  # noqa: E402
@@ -186,27 +186,6 @@ def _units(spec: MacroSpec, a: dict, tech_i: dict) -> float:
     return u
 
 
-def free_supply(spec: MacroSpec, steps: list[dict], a0: dict, a1: dict, window_s: float) -> dict[str, float]:
-    """Items per game second the machines did not make but could use, over one window (snapshots ``a0`` at its start and ``a1`` at
-    its end, the decisions ``steps`` taken inside it): per item what left the stock (signed), plus the products of the window's hand
-    crafts NET of their ingredients (the plates a hand craft takes out of the stock are in the drawdown but are not supply for the
-    machines, so they are subtracted), plus the yield of its MINE actions; negative totals count as zero."""
-    gd = spec.gd
-    sig = {it: a0["stock"].get(it, 0.0) - a1["stock"].get(it, 0.0) for it in spec.items}
-    for st in steps:
-        act, valid = st["action"], st.get("valid", True)
-        if valid and act.startswith("craft(") and act[6:-1] in gd.recipes:
-            rec = gd.recipes[act[6:-1]]
-            for it, amt in rec.products.items():
-                sig[it] = sig.get(it, 0.0) + amt
-            for it, amt in rec.ingredients.items():
-                sig[it] = sig.get(it, 0.0) - amt
-        elif valid and act.startswith("mine(") and act[5:-1] in MINE_TARGETS:
-            it = act[5:-1]
-            sig[it] = sig.get(it, 0.0) + float(spec.mine_yield[MINE_TARGETS.index(it)])
-    return {it: max(0.0, v) / window_s for it, v in sig.items()}
-
-
 def factory_eta(spec: MacroSpec, tr: Trace, full: list[dict], T: np.ndarray, window_s: float, last_research_t: float | None) -> dict:
     """``factory_eta``: the factory's research output (units per window) / what the machine counts could do with perfect
     movement of items (``flow.research_rate``), per window of ``window_s`` game seconds.
@@ -214,7 +193,7 @@ def factory_eta(spec: MacroSpec, tr: Trace, full: list[dict], T: np.ndarray, win
     The reference maximises the research rate of the technologies that ran in the window (their pack ratios, time-weighted),
     with the labs as the other limit, and adds to the supply what the machines did not make: the stock drawn down over the
     window, the products of the window's hand crafts and the yield of its MINE actions.  Tree and rock clearing yields are not in
-    the trace, so the figure can exceed 1: a value above 1.05 is "above ideal: supply outside the machine model" and is never
+    the trace, so the figure can exceed 1: a value above 1.05 is "above ideal: supply outside the machine model, or packs already loaded into the labs from the previous window" and is never
     capped.  The labs' research-speed bonus (the technologies finished, time-weighted over the window) multiplies their capacity.  Windows in which research ran for less than half the
     time are skipped (counted); once the last technology is done, windows with a silo are scored on rocket parts instead
     (``parts``, a separate figure)."""
@@ -577,7 +556,7 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
         n = len(rows)
         lines.append(f"   launched {sum(r['launch_rate']['launched'] for r in rows)} of {n} game(s) (n={n}, one game per map: a count, not a rate); "
                      f"'*' = the game ended before the 14 h mark; 'surv h +' = alive at the end; sci/h pk = best hour, packs of every colour; "
-                     f"f_eta = factory_eta, research units made / perfect-movement reference, '^' = above ideal: supply outside the machine model "
+                     f"f_eta = factory_eta, research units made / perfect-movement reference, '^' = above ideal: supply outside the machine model, or packs already loaded into the labs from the previous window "
                      f"(never capped)")
         lines.append("")
     if len({k[0] for k in groups}) > 1:
@@ -618,9 +597,9 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
                              f"{rs['skipped_idle']} skipped: research idle, {rs['dropped_ideal0']} dropped: ideal 0), "
                              f"rocket parts {_eta_cell(pt) if pt['windows'] else 'not reached (no window after the last research)'}"
                              + (f" ({pt['dropped_ideal0']} dropped: ideal 0)" if pt["dropped_ideal0"] else "")
-                             + ("; ABOVE IDEAL: supply outside the machine model" if rs["above_ideal"] or pt["above_ideal"] else ""))
+                             + ("; ABOVE IDEAL: supply outside the machine model, or packs already loaded into the labs from the previous window" if rs["above_ideal"] or pt["above_ideal"] else ""))
             lines.append("  mix_eta (machine mix against use, each pack maximised on its own, 1 h windows; one game's per-pack values are noise): overall "
-                         + _f(mx["overall"]) + "; per pack " + ", ".join(f"{p.replace('-science-pack', '')} {_f(v, none='not measured')}" + ("^ above ideal: supply outside the machine model" if v is not None and v > ABOVE_IDEAL else "")
+                         + _f(mx["overall"]) + "; per pack " + ", ".join(f"{p.replace('-science-pack', '')} {_f(v, none='not measured')}" + ("^ above ideal: supply outside the machine model, or packs already loaded into the labs from the previous window" if v is not None and v > ABOVE_IDEAL else "")
                                                                          for p, v in mx["per_pack"].items()))
         vs = r["virtual_share"]
         if isinstance(vs, str):

@@ -166,8 +166,9 @@ def _counters(t, moved, virtual_scope=VIRTUAL_SCOPE_ALL, lost=None):
 
 
 def _honest(tr, spec, virtual_scope=VIRTUAL_SCOPE_ALL, moved=None, step=300.0):
-    """Counters that cover the trace and agree with its production statistics: a report every ``step`` s up to the end of the game,
-    ``path.produced`` = the game's counter, ``path.consumed`` = the packs the finished research needed (labs consume them), and the
+    """Counters that cover the trace and agree with its production statistics, built the way an honest executor's would be: a report
+    every ``step`` s up to the end of the game, ``path.produced`` = the game's counter MINUS what the character made (the trace's own
+    hand-crafted products and MINE yields up to then: no cell made them), ``path.consumed`` = the packs the finished research needed (labs consume them), and the
     daemon moves ``moved`` = {scope: (inserted, removed)} of iron-plate (cumulative: the same in every report)."""
     snaps = [tr.start] + [s["after"] for s in tr.steps]
     end = max(s["t"] for s in snaps)
@@ -180,7 +181,10 @@ def _honest(tr, spec, virtual_scope=VIRTUAL_SCOPE_ALL, moved=None, step=300.0):
         r = _counters(tt, moved or {}, virtual_scope)
         ins = sum(i for i, _ in (moved or {}).values())
         rem = sum(x for _, x in (moved or {}).values())
-        path = {it: {"consumed": need.get(it, 0.0), "daemon_inserted": 0.0, "produced": float(v), "daemon_removed": 0.0} for it, v in s["produced"].items()}
+        from factorio_rl.flow import hand_and_mined
+        hm = hand_and_mined(spec, [x for x in tr.steps if x["after"]["t"] <= s["t"]])
+        path = {it: {"consumed": need.get(it, 0.0), "daemon_inserted": 0.0, "produced": max(0.0, float(v) - hm.get(it, 0.0)), "daemon_removed": 0.0}
+                for it, v in s["produced"].items()}
         ip = path.setdefault("iron-plate", {"consumed": 0.0, "daemon_inserted": 0.0, "produced": 0.0, "daemon_removed": 0.0})
         ip["daemon_inserted"], ip["daemon_removed"] = float(ins), float(rem)
         r["path"] = path
@@ -325,7 +329,7 @@ def test_counters_must_cover_the_game_and_agree_with_its_production_statistics(t
     consumed0 = [{**r, "path": {it: {**d, "consumed": 0.0} for it, d in r["path"].items()}} for r in good]
     assert any("finished research needed" in p for p in audit_coverage(spec, tr, consumed0))  # consumed = 0 everywhere
     empty = [{**r, "path": {}} for r in good]
-    assert any("below half of the game's production" in p for p in audit_coverage(spec, tr, empty))  # empty moved and path
+    assert any("below half of what the game's production" in p for p in audit_coverage(spec, tr, empty))  # empty moved and path
     inflated = [{**r, "path": {it: {**d, "produced": d["produced"] * 3 + 500.0} for it, d in r["path"].items()}} for r in good]
     assert any("exceeds the game's production" in p for p in audit_coverage(spec, tr, inflated))
     over = [{**r, "path": {**r["path"], "iron-plate": {**r["path"]["iron-plate"], "consumed": 1e9}}} for r in good]
@@ -337,6 +341,28 @@ def test_counters_must_cover_the_game_and_agree_with_its_production_statistics(t
     _write(cp, good)
     assert _audit_main(path) == 0
     assert "counters cover the game" in capsys.readouterr().out
+
+
+def test_honest_counters_pass_when_the_character_made_items_and_clearing_yields_are_not_made_by_machines(tmp_path):
+    """The lower bound compares the cells with the statistic MINUS the character's hand crafts and mining, and skips items no machine makes."""
+    from factorio_rl.flow import hand_and_mined
+    spec = MacroSpec()
+    tr, path = _short_trace(tmp_path, spec, hours=0.6)
+    assert hand_and_mined(spec, tr.steps)  # the scripted game does hand craft or mine early on: the case that failed the first version
+    assert audit_coverage(spec, tr, _honest(tr, spec)) == []
+    # wood comes from clearing: the statistic counts it, no cell makes it, the honest path says 0
+    for s in [tr.start] + [x["after"] for x in tr.steps]:
+        s["produced"]["wood"] = s["produced"].get("wood", 0.0) + 5000.0
+    honest = _honest(tr, spec)
+    for r in honest:
+        r["path"]["wood"] = {"consumed": 0.0, "daemon_inserted": 0.0, "produced": 0.0, "daemon_removed": 0.0}
+    assert audit_coverage(spec, tr, honest) == []
+    # but the same shortfall on an item the machines do make is a finding
+    for r in honest:
+        r["path"]["iron-plate"] = {**r["path"]["iron-plate"], "produced": 0.0}
+    for s in [tr.start] + [x["after"] for x in tr.steps]:
+        s["produced"]["iron-plate"] = s["produced"].get("iron-plate", 0.0) + 5000.0
+    assert any("iron-plate" in p and "leave to the machines" in p for p in audit_coverage(spec, tr, honest))
 
 
 def test_the_exit_status_ranks_refused_over_findings_over_unaudited(tmp_path):

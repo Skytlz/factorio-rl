@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .spec import MacroSpec
+from .spec import MINE_TARGETS, MacroSpec
 
 
 def lp_max(c: np.ndarray, M: np.ndarray, b: np.ndarray, u: np.ndarray, tol: float = 1e-9, max_iter: int = 100_000):
@@ -138,3 +138,43 @@ def rocket_part_rate(spec: MacroSpec, machines: np.ndarray, free: dict[str, floa
     c = np.zeros(len(ks))
     c[silo] = 1.0  # one part per cycle
     return max(0.0, lp_max(c, -A, _free_vector(spec, free), ub[ks])[0])
+
+
+def _hand_flows(spec: MacroSpec, steps: list[dict]) -> tuple[dict[str, float], dict[str, float]]:
+    """(products, ingredients) of the valid hand crafts in ``steps`` plus, added to the products, the yield of its MINE actions."""
+    prod: dict[str, float] = {}
+    ing: dict[str, float] = {}
+    recipes = spec.gd.recipes
+    for st in steps:
+        act, valid = st["action"], st.get("valid", True)
+        if valid and act.startswith("craft(") and act[6:-1] in recipes:
+            rec = recipes[act[6:-1]]
+            for it, amt in rec.products.items():
+                prod[it] = prod.get(it, 0.0) + amt
+            for it, amt in rec.ingredients.items():
+                ing[it] = ing.get(it, 0.0) + amt
+        elif valid and act.startswith("mine(") and act[5:-1] in MINE_TARGETS:
+            it = act[5:-1]
+            prod[it] = prod.get(it, 0.0) + float(spec.mine_yield[MINE_TARGETS.index(it)])
+    return prod, ing
+
+
+def hand_and_mined(spec: MacroSpec, steps: list[dict]) -> dict[str, float]:
+    """Items the character made or mined in ``steps`` (decisions of a trace: ``{"action": ..., "valid": ...}``): the products of its
+    valid hand crafts and the yield of its MINE actions, gross (no machine made them, but the game's production statistics count them)."""
+    return _hand_flows(spec, steps)[0]
+
+
+def free_supply(spec: MacroSpec, steps: list[dict], a0: dict, a1: dict, window_s: float) -> dict[str, float]:
+    """Items per game second the machines did not make but could use, over one window (snapshots ``a0`` at its start and ``a1`` at
+    its end, the decisions ``steps`` taken inside it): per item what left the stock (signed), plus the products of the window's hand
+    crafts NET of their ingredients (the plates a hand craft takes out of the stock are in the drawdown but are not supply for the
+    machines, so they are subtracted), plus the yield of its MINE actions; negative totals count as zero.  The one implementation
+    behind LOGI-EVAL's ``factory_eta`` and the audit's coverage check (``factorio_rl.trace.audit_coverage``)."""
+    prod, ing = _hand_flows(spec, steps)
+    sig = {it: a0["stock"].get(it, 0.0) - a1["stock"].get(it, 0.0) for it in spec.items}
+    for it, v in prod.items():
+        sig[it] = sig.get(it, 0.0) + v
+    for it, v in ing.items():
+        sig[it] = sig.get(it, 0.0) - v
+    return {it: max(0.0, v) / window_s for it, v in sig.items()}
