@@ -55,7 +55,7 @@ def main() -> int:
                  "running research at almost every decision.  Its baseline is the evaluation without --research-switch.")
 
     seeds = a.seeds if a.seeds else [a.first_seed + 2 * i for i in range(a.n)]  # seeds 2n and 2n+1 are the same map
-    py = str(ROOT / ".venv" / "bin" / "python")
+    py = sys.executable  # the interpreter that runs this script (not a hardcoded .venv/bin/python, which does not exist on Windows)
     pending = list(seeds)
     running: dict[int, tuple[subprocess.Popen, int, float]] = {}
     free = list(range(a.instance_base, a.instance_base + a.parallel))
