@@ -133,6 +133,17 @@ def test_an_unknown_fingerprint_is_refused_not_decoded_under_another_vocabulary(
     assert "REFUSED" in err and "55897a13be6c" in err and "41ddec34a675" in err  # it names what it does know
 
 
+def test_a_header_without_a_spec_fingerprint_is_refused_with_exit_2_not_a_crash(tmp_path, capsys):
+    tr, path = _short_trace(tmp_path, MacroSpec(), hours=0.1)
+    lines = path.read_text().splitlines()
+    head = json.loads(lines[0])
+    assert "spec_fingerprint" in head
+    del head["spec_fingerprint"]
+    path.write_text("\n".join([json.dumps(head), *lines[1:]]) + "\n")
+    assert _audit_main(path) == 2
+    assert "REFUSED" in capsys.readouterr().err
+
+
 def test_audit_picks_the_spec_by_fingerprint_among_all_variants(tmp_path, capsys):
     """Before slice G a trace of any other variant was audited under the first default spec."""
     for stage, defence, switch in [(None, True, False), ("inserters", False, False), ("inserters", True, False)]:

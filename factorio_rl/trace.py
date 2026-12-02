@@ -173,7 +173,7 @@ class Trace:
         with open(path) as f:
             head = json.loads(f.readline())
             steps = [json.loads(line) for line in f if line.strip()]
-        return cls(head["spec_fingerprint"], head["backend"], head.get("meta", {}), head.get("start", {}), steps, head.get("episode"))
+        return cls(head.get("spec_fingerprint") or "", head["backend"], head.get("meta", {}), head.get("start", {}), steps, head.get("episode"))
 
     # ------------------------------------------------------------------ summaries
     @property
