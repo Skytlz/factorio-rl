@@ -1598,7 +1598,7 @@ class ArenaVecEnv:
         self._inv = np.zeros((N, nt), np.int64)
         self._inv0 = np.ones((N, nt), np.int64)
         self._own = np.zeros((N, H, W), bool)
-        self._prefix = np.zeros((N, nt), np.int64)  # pre-placed (reverse-curriculum) entities of each type still standing: never charged
+        self._prefix = np.zeros((N, H, W), bool)  # tiles of pre-placed (reverse-curriculum) entities still standing: never charged
         self._locked = np.zeros(N, bool)
         self._mask_np = np.zeros((N, spec.n_actions), bool)
         self._ideal = np.ones(N)
@@ -1852,13 +1852,13 @@ class ArenaVecEnv:
             self._apply_sense(s, off)
         inv = (batch.inventory if batch.inventory is not None else np.broadcast_to(spec.counts, (self.num_envs, spec.n_types))).copy()
         own = np.zeros_like(self._own)
-        prefix = np.zeros_like(self._prefix)
+        prefix = np.zeros_like(self._prefix)  # per tile: a policy entity of the same type elsewhere is still charged and refunded
         for i, lay in enumerate(batch.layout):
             for p in lay:
                 if p.agent and p.entity in spec.types:  # (_validate refuses agent entities outside the vocabulary)
-                    prefix[i, spec.type_index(p.entity)] += 1
                     for (x, y) in spec.tiles(p.entity, p.x, p.y, p.direction):
                         own[i, y, x] = True
+                        prefix[i, y, x] = True
         self._own[:] = own
         self._prefix[:] = prefix
         # layout entities "placed by the agent" already left the inventory in the mod; mirror it here
@@ -2023,12 +2023,11 @@ class ArenaVecEnv:
                 else:
                     self._inv[i, k] += 1
                     self._ep_removed[i] += 1
-                    if self._prefix[i, k] > 0:
-                        self._prefix[i, k] -= 1  # a pre-placed entity was never charged: nothing to refund
-                    else:
+                    if not any(self._prefix[i, ty, tx] for tx, ty in tiles):  # a pre-placed entity was never charged: nothing to refund
                         self._ep_spent[i] -= self._cost[k]
                     for tx, ty in tiles:
                         self._own[i, ty, tx] = False
+                        self._prefix[i, ty, tx] = False
                         planes[i, spec.entity_planes, ty, tx] = 0.0
 
     def pop_stats(self) -> dict[str, float]:

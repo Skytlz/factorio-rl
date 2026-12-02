@@ -607,7 +607,7 @@ def test_project_ppo_trains_on_it_unchanged(env1):
 
 
 # ====================================================================================================
-# Arena engine v2 (docs/MICRO.md Part II).  Instance ids 43-49 (the module fixtures above hold 40-42 until the file ends; one server at a time, except the pairs that run side by side).
+# Arena engine v2 (docs/MICRO.md Part II).  Instance ids 44-49 (the module fixtures hold 40-42, and kitchen24 holds 43 from its first use until the file ends; one server at a time, except the pairs that run side by side).
 # ====================================================================================================
 import hashlib  # noqa: E402
 import math  # noqa: E402
@@ -1068,9 +1068,9 @@ def test_scheduled_runs_and_the_reward_window():
                     assert env.server_status()[0]["tick"] - tick0 == runs[0][1]  # the mid-episode run happened after this step
                     assert not done.any()
             return info["episodes"][0]["drained"], env.server_status()[0]["tick"] - tick0
-    first, t1 = go((), 600, 43)
-    late, t2 = go(((3, 600),), 1200, 44)
-    both, t3 = go((), 1800, 45)
+    first, t1 = go((), 600, 44)
+    late, t2 = go(((3, 600),), 1200, 45)
+    both, t3 = go((), 1800, 46)
     assert (t1, t2, t3) == (600, 1800, 1800)
     assert first > 0 and late > 0 and first + late == both
 
@@ -1079,7 +1079,7 @@ def test_scheduled_runs_and_the_reward_window():
 def test_all_arenas_done_early_still_runs_the_scheduled_windows():
     task = TaskSpec(name="early", size=8, vocabulary=("wooden-chest",), inventory=(("wooden-chest", 1),), placement_steps=4,
                     runs=((2, 100), (4, 300)), final_ticks=200)
-    with ArenaVecEnv(FixedLevel(task), ArenaConfig(instance_ids=(43,), arenas_per_instance=3)) as env:
+    with ArenaVecEnv(FixedLevel(task), ArenaConfig(instance_ids=(47,), arenas_per_instance=3)) as env:
         spec = env.spec
         obs, mask = env.reset()
         tick0 = env.server_status()[0]["tick"]
@@ -1682,6 +1682,14 @@ def test_the_cost_term_charges_only_what_the_policy_placed(offline):
     assert env._ep_spent.tolist() == [2.0, 2.0] and (reward.cost_weight * env._ep_spent).tolist() == [1.0, 1.0]
     record(0, 3, 3, 3)  # its own chest comes back out: refunded
     assert env._ep_spent.tolist() == [0.0, 2.0]
+    # a pre-placed chest of the same type still stands in another arena: place an own one and remove it, it is refunded all the same
+    env._begin_episode(env._validate(env._generate()), [np.zeros(0)], [np.zeros(0)])
+    record(0, 0, 3, 3)
+    assert env._ep_spent[0] == 2.0 and env._own[0, 1, 1]
+    record(0, 3, 3, 3)
+    assert env._ep_spent.tolist() == [0.0, 0.0] and env._own[0, 1, 1] and env._prefix[0, 1, 1]
+    record(0, 3, 1, 1)  # now the prefix chest goes: no refund, the flag is cleared
+    assert env._ep_spent[0] == 0.0 and not env._prefix[0].any()
     plain = RewardSpec("stored", "iron-plate", 1.0, cost=(("wooden-chest", 2.0),))  # cost_weight 0 (the default): the term is always 0
     assert plain.cost_weight * env._ep_spent.max() == 0.0
 

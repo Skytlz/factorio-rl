@@ -60,7 +60,7 @@ as the first three entries, 7 (the belt channels have the same indices in 7, 8 a
 **Scenery that is not in a vocabulary.**  Sources and obstacles are `iron-chest` (the agent's chests are `wooden-chest`, so the
 `occ:wooden-chest` plane shows only what the agent built); poles, the free source, inserters of the sink side and the boiler are listed in
 `TaskSpec.layout_entities` (the burner inserters of levels 8 and 9 in `fuel_entities`), which sets the arena gap (a small pole reaches 7.5 tiles: gap 9 for levels 4 to 7; 6 for levels 8 and 9 now that no pole stands there, set by the underground belt's reach; 3u as before).  Every scenery entity shows in
-the `fixed` plane (`a_register` writes it for every non-agent entity and never for an agent one); scenery whose type is in the vocabulary (the pole lattice of levels 4, 6 and 7, level 6's furnace) shows in its `occ:` plane as well (`Enc:static` writes `occ:` for any vocabulary type), scenery outside it (iron chests, the source, burner inserters, the boiler) in `fixed` alone.  An entity the agent built is exactly `occ` AND NOT `fixed`.  So **what the skill must connect to is marked by goal planes** (section 3 lists them per level).
+the `fixed` plane (`a_register` writes it for every non-agent entity and never for an agent one); scenery whose type is in the vocabulary (the pole lattice of levels 4 and 6, level 6's furnace; level 7's poles are not in its vocabulary, so its lattice shows in `fixed` alone) shows in its `occ:` plane as well (`Enc:static` writes `occ:` for any vocabulary type), scenery outside it (iron chests, the source, burner inserters, the boiler) in `fixed` alone.  An entity the agent built is exactly `occ` AND NOT `fixed`.  So **what the skill must connect to is marked by goal planes** (section 3 lists them per level).
 
 **The generators** build an arena *around* a solution, so every arena is solvable by construction: a canonical layout (source chest,
 chain, route) is drawn, rotated and mirrored at random (`_Xf`), shifted at random, and the scenery is added on free tiles.  The solution
@@ -177,7 +177,7 @@ rejects an arena in which any drill position with ore in its mining area could d
 (otherwise the drill itself would be the belt).  *Vocabulary* the three belt entities, then the drill; *inventory* 1 drill and 14 belts (a drill
 at the far side of the patch needs more belts than the generator's route); 16 steps; runs 300 after step 10 and 600 after step 16; window 3600.
 *Measure.*  Iron ore per minute that arrived in the sink chest (`flow` of `iron-ore`), ideal `TICKS_PER_MINUTE / drill_ticks()` = 3600 / 120 = 30 per minute whatever the window (owner review: it was `final_ticks / drill_ticks()`, which
-equals the flow only at 3600 ticks; with `final_ticks=7200` the ideal was 60 and could never be reached, now it stays 30; `test_level_7_ideal_is_items_per_minute_whatever_the_window`): the drill's rate (mining
+equals the flow only at 3600 ticks; with `final_ticks=7200` the ideal was 60 (level 6 cannot be checked this way: it raises at `final_ticks=7200` by an existing guard, one ore stack in the furnace) and could never be reached, now it stays 30; `test_level_7_ideal_is_items_per_minute_whatever_the_window`): the drill's rate (mining
 time 1 s, mining speed 0.5 from the dump); the sink inserter takes 51.4 per minute, so the drill is the bottleneck.  *Builds on* 5 and 8.
 Power is the lattice (the agent places no pole here).
 *What the level really demands.*  The generator's route is only one legal layout: a player may put the drill anywhere legal (ore within the
@@ -225,7 +225,7 @@ route's pieces.  The scenery walls are placed without looking at the route; if a
 *No loop at the end of a detour* (owner review): the last belt of a searched route keeps the heading it arrived with, which can face a tile of the
 route itself (the exit of the hop, say), so that items circulate.  `shortest_route` now gives the last belt the first heading that faces no tile of the route
 (its own first, then north, east, south, west; inside the arena first).  Before B2 this occurred in 1 of 1200 arenas (seed 103, arena 163); the generation of
-B2 produced none in 151 200 arenas scanned (150 seeds of 1000, and 1200 of seed 103), so the fix changes no arena of the current generator (levels 3u to 9 hash identically before and after for seeds 0 and 7,
+B2 produced none in 159 200 arena scans (150 seeds of 1000, then seed 103 with 1200 and seeds 0 to 7 with 1000 again, so 151 200 distinct arenas), so the fix changes no arena of the current generator (levels 3u to 9 hash identically before and after for seeds 0 and 7,
 300 arenas each).  `tests/test_micro_levels.py` scans 5 200 arenas with a structural flow check that is independent of the generator and tests a constructed
 case that looped before the fix.
 ## 4. What slice C (oracles and baselines) must know

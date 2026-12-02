@@ -243,9 +243,9 @@ touching ore existed there, so one chain is the true optimum.
 
 ## 8. Tests
 
-`.venv/bin/python -m pytest tests/test_micro.py -q` (22 tests, about 20 s, servers 40-49: the game tests of `test_micro.py` and
-`test_micro_levels.py` stay clear of 30-33, the default of `micro_train`, `micro_eval` and `micro_bench` with 4 instances;
-7 of them need no server):
+`.venv/bin/python -m pytest tests/test_micro.py tests/test_micro_levels.py -q`: `test_micro.py` has 60 tests (21 need no server, 39 start
+the game), `test_micro_levels.py` 43 (34 pure, 9 game); the 48 game tests took about 2 min 40 s (160 s measured) on a loaded PC.  They use the servers 40-49 and stay clear of
+30-33, the default of `micro_train`, `micro_eval` and `micro_bench` with 4 instances.  The checks of Part I, in the first tests of the file:
 
 * the oracle reaches exactly the expected plates on all three levels (14; 28, or 14 on the
   rare patch that admits one drill only; 14 stored);
@@ -365,7 +365,7 @@ What the curves show:
 ## 11. Reproducing the numbers
 
 ```
-.venv/bin/python -m pytest tests/test_micro.py -q                                   # 22 tests
+.venv/bin/python -m pytest tests/test_micro.py -q                                   # 60 tests, 39 of them start the game
 .venv/bin/python scripts/micro_bench.py --arenas 64 256 1024 --instances 1 2 4 8 --min-episodes 8192 --json runs/micro_bench.json
 .venv/bin/python scripts/micro_baselines.py --json runs/micro_baselines.json
 .venv/bin/python scripts/micro_train.py --minutes 3 --model mlp  --run micro_exp_mlp_default
