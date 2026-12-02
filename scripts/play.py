@@ -81,6 +81,13 @@ def main() -> int:
     ap.add_argument("--logistics", choices=LOGISTICS_SELECTABLE, default=None,
                     help="use the logistics MDP, MacroSpec(logistics=...) (needed for policies trained with --logistics; "
                          "docs/MACRO_SPEC.md section 10: with the real backend the measured features are all zero for now)")
+    ap.add_argument("--force-research", action="store_true",
+                    help="use the MDP in which idle laboratories must start a research that can run, MacroSpec("
+                         "force_research=True) (needed for policies trained with --force-research)")
+    ap.add_argument("--craft-cap", action="store_true",
+                    help="MacroSpec(craft_cap=True): no hand craft of an item at its stock cap (policies trained with --craft-cap)")
+    ap.add_argument("--force-launch", action="store_true",
+                    help="MacroSpec(force_launch=True): a ready rocket is launched (policies trained with --force-launch)")
     ap.add_argument("--enemies", action="store_true", help="real backend: generate the map with biters and leave pollution on")
     ap.add_argument("--render", action="store_true", help="real backend: save a picture of the final factory")
     ap.add_argument("--render-radius", type=int, default=600)
@@ -93,7 +100,8 @@ def main() -> int:
                  "running research at almost every decision.  Its baseline is the game without --research-switch (it "
                  "never switches a research).")
 
-    spec = MacroSpec(defence=a.defence, research_switch=a.research_switch, logistics=a.logistics)
+    spec = MacroSpec(defence=a.defence, research_switch=a.research_switch, logistics=a.logistics,
+                     force_research=a.force_research, craft_cap=a.craft_cap, force_launch=a.force_launch)
     device = "cpu"
     codec = MacroCodec(spec, device)
     backend = make_backend(a.backend, spec, codec, a)

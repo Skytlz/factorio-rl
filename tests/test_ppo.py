@@ -395,6 +395,67 @@ def test_rollout_storage_matches_environment_stream():
     assert torch.allclose(per_step.buffer.discounts, torch.full((8, 8), 0.97))
 
 
+def test_gae_lambda_per_game_time():
+    """lambda_tau > 0: each step's GAE lambda is lambda ** (seconds / lambda_tau), and the advantages are those of
+    compute_gae with exactly these per-step lambdas; lambda_tau = 0 keeps one lambda per decision."""
+    env = TechTreeEnv(16, seed=5, max_steps=40)
+    cfg = small_cfg(rollout_len=48, gamma=0.99, tau=10.0, gae_lambda=0.9, lambda_tau=10.0, stagger_resets=False)
+    ppo = PPO(env, cfg, verbose=False)
+    ppo.collect()
+    buf = ppo.buffer
+    secs = env.action_secs[buf.actions]
+    assert secs.unique().numel() > 1  # actions of different durations, so the lambdas differ
+    assert torch.allclose(buf.lambdas, 0.9 ** (secs / 10.0), atol=1e-6)
+    rewards = buf.rewards * ppo.reward_scale
+    adv, ret = compute_gae(rewards, buf.values, buf.last_value, buf.terminated, buf.truncated, buf.final_values,
+                           buf.discounts, buf.lambdas)
+    assert torch.allclose(buf.advantages, adv) and torch.allclose(buf.returns, ret)
+    # a tensor of lambdas equal to the scalar gives the scalar's advantages
+    same = torch.full_like(buf.discounts, 0.9)
+    a1, _ = compute_gae(rewards, buf.values, buf.last_value, buf.terminated, buf.truncated, buf.final_values,
+                        buf.discounts, same)
+    a2, _ = compute_gae(rewards, buf.values, buf.last_value, buf.terminated, buf.truncated, buf.final_values,
+                        buf.discounts, 0.9)
+    assert torch.allclose(a1, a2, atol=1e-6)
+
+    class NoSeconds:  # an env without action durations, which lambda per game time cannot work with
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            if name == "action_seconds":
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+    with pytest.raises(ValueError):
+        PPO(NoSeconds(DummyVecEnv(4)), small_cfg(lambda_tau=10.0), verbose=False)
+
+
+def test_warm_up_plays_without_learning():
+    """PPO.warm_up (used after a resume): the envs move on, the network, counters and schedules do not."""
+    env = TechTreeEnv(16, seed=4, max_steps=40)
+    ppo = PPO(env, small_cfg(rollout_len=8), verbose=False)
+    obs, mask = env.reset()
+    before = ppo.policy.probs(obs, mask)
+    n = ppo.warm_up(120)  # three episodes' worth: the first ones are shortened by the stagger and not counted
+    assert n == 15 and ppo.global_step == 0 and ppo.update_idx == 0
+    assert torch.equal(ppo.policy.probs(obs, mask), before)  # the policy is untouched (the value head follows the
+    assert ppo.episodes_total > 0                            # reward scaling, whose statistics do move)
+
+
+def test_value_expectile_below_one_half_makes_the_critic_pessimistic():
+    """value_expectile < 0.5 fits a lower expectile of the noisy returns than the mean that 0.5 fits."""
+    def mean_value(expectile):
+        torch.manual_seed(0)
+        env = DummyVecEnv(64, seed=1, obs_dim=8, n_actions=4, valid_frac=1.0, mean_episode_len=20, max_steps=40)
+        cfg = small_cfg(total_steps=64 * 32 * 12, value_expectile=expectile, lr=3e-3, ent_coef=0.0, ent_coef_final=0.0)
+        ppo = PPO(env, cfg, verbose=False)
+        ppo.learn()
+        ppo.collect()
+        return float(ppo.buffer.values.mean()) / ppo.reward_scale
+    assert mean_value(0.2) < mean_value(0.5) - 0.05
+
+
 def test_a_stalled_episode_can_be_an_end_instead_of_a_time_limit():
     """`stall_is_terminal`: episodes the env cut off because nothing moved (info["stalled"]) are stored as
     terminated, without a bootstrap value; other truncations keep theirs."""
@@ -802,3 +863,13 @@ def test_train_macro_cli_research_switch_is_a_setting_of_the_run(tmp_path):
     train_macro.main([*tiny, "--total-steps", "128", "--run-name", "plain", *common])
     assert "research_switch" not in settings("plain")
     assert Policy.load(tmp_path / "plain" / "ckpt_latest.pt", "cpu", spec=plain).spec_fingerprint == plain.fingerprint
+    # --force-research (only the mask differs) is a setting of the run as well; a checkpoint of the same MDP without
+    # it may be trained on in the forced variant, and what comes out belongs to the variant
+    forced = MacroSpec(force_research=True)
+    res = train_macro.main(["--resume", str(tmp_path / "plain" / "ckpt_latest.pt"), "--force-research", "--total-steps",
+                            "256", "--run-name", "forced", *common])
+    assert res["global_step"] == 256 and settings("forced")["force_research"] is True
+    assert Policy.load(tmp_path / "forced" / "ckpt_latest.pt", "cpu", spec=forced).spec_fingerprint == forced.fingerprint
+    with pytest.raises(ValueError):  # ... but no other change of the MDP: a research-switching checkpoint is refused
+        train_macro.main(["--resume", str(tmp_path / "switch"), "--no-research-switch", "--force-research",
+                          "--total-steps", "512", "--run-name", "forced2", *common])
