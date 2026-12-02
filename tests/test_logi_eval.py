@@ -129,6 +129,113 @@ def test_the_joint_reference_is_the_labs_limit_or_the_supply_of_packs():
     assert le.rocket_part_rate(SPEC, n, None) == 0.0  # no silo
 
 
+def test_the_labs_research_speed_bonus_raises_the_reference_the_way_the_simulator_does():
+    t = SPEC.techs.index("automation-2") if "automation-2" in SPEC.techs else SPEC.techs.index("logistic-science-pack")
+    ppu, ut = SPEC.tech_packs[t], float(SPEC.tech_time[t])
+    n = np.zeros(SPEC.n_kinds)
+    n[SPEC.lab_kinds[0]] = 10
+    free_packs = {p: 1e6 for p in SPEC.science_packs}
+    base = flow.research_rate(SPEC, n, ppu, ut, free_packs)
+    assert flow.research_rate(SPEC, n, ppu, ut, free_packs, lab_bonus=0.2) == pytest.approx(1.2 * base)  # labs * (1 + bonus), as FactorySim
+    scarce = {p: 0.5 * 10 / ut * float(ppu[SPEC.item_index[p]]) for p in SPEC.science_packs}
+    assert flow.research_rate(SPEC, n, ppu, ut, scarce, lab_bonus=0.2) == pytest.approx(0.5 * 10 / ut)  # the packs bind: the bonus changes nothing
+    bonus_techs = [SPEC.techs[i] for i in np.nonzero(SPEC.tech_lab_speed > 0)[0]]
+    assert len(bonus_techs) >= 2  # the game data has research-speed technologies
+    assert flow.lab_bonus_of(SPEC, []) == 0.0 and flow.lab_bonus_of(SPEC, ["no-such-tech"]) == 0.0
+    assert flow.lab_bonus_of(SPEC, bonus_techs[:2]) == pytest.approx(sum(float(SPEC.tech_lab_speed[SPEC.techs.index(b)]) for b in bonus_techs[:2]))
+    assert flow.lab_bonus_of(SPEC, bonus_techs[:2]) > flow.lab_bonus_of(SPEC, bonus_techs[:1]) > 0  # additive over the finished ones
+
+
+def test_factory_eta_gives_the_reference_the_bonus_of_the_finished_technologies(game, monkeypatch):
+    seen = []
+    real = flow.research_rate
+    monkeypatch.setattr(le, "research_rate", lambda *a, **kw: (seen.append(kw.get("lab_bonus")), real(*a, **kw))[1])
+    bonus_tech = [SPEC.techs[i] for i in np.nonzero(SPEC.tech_lab_speed > 0)[0]][0]
+    le.evaluate_trace(game, SPEC)
+    assert seen and min(seen) == 0.0 and max(seen) > 0.0  # the scripted game researches lab-speed technologies: the bonus grows with them
+    import copy
+    tr = copy.deepcopy(game)
+    for s in [tr.start] + [x["after"] for x in tr.steps]:
+        s["techs"] = sorted(set(s["techs"]) | {bonus_tech})
+    seen.clear()
+    le.evaluate_trace(tr, SPEC)
+    assert seen and all(b >= flow.lab_bonus_of(SPEC, [bonus_tech]) - 1e-9 > 0 for b in seen)  # that technology is finished in every window
+
+
+def test_hand_crafts_enter_the_free_supply_net_of_their_ingredients():
+    plate, gear = "iron-plate", "iron-gear-wheel"
+    a0 = {"stock": {plate: 100.0, gear: 10.0}}
+    a1 = {"stock": {plate: 100.0, gear: 10.0}}  # unchanged stock
+    craft = {"action": f"craft({gear})", "valid": True}
+    assert le.free_supply(SPEC, [], a0, a1, 600.0)[gear] == 0.0
+    one = le.free_supply(SPEC, [craft] * 5, a0, a1, 600.0)
+    assert one[gear] == pytest.approx(5 * 1.0 / 600.0)  # five gears the machines did not make
+    assert one[plate] == 0.0  # and the ten plates they cost are NOT supply (they were counted as drawdown before the fix: +10/600)
+    drawn = {"stock": {plate: 40.0, gear: 10.0}}  # 60 plates left the stock ...
+    assert le.free_supply(SPEC, [craft] * 5, a0, drawn, 600.0)[plate] == pytest.approx((60.0 - 10.0) / 600.0)  # ... 10 of them into the crafts
+    assert le.free_supply(SPEC, [{**craft, "valid": False}], a0, a1, 600.0)[gear] == 0.0  # an invalid action made nothing
+
+
+def test_windows_where_the_ideal_is_zero_are_counted_and_printed_not_dropped_silently(game, monkeypatch):
+    monkeypatch.setattr(le, "research_rate", lambda *a, **kw: 0.0)
+    res = le.evaluate_trace(game, SPEC)
+    rs = res["factory_eta"]["w600"]["research"]
+    assert rs["dropped_ideal0"] > 0 and rs["windows"] == 0
+    assert f"{rs['dropped_ideal0']} dropped: ideal 0" in le.format_results([{**res, "trace": "x.jsonl"}])
+
+
+def test_the_table_header_says_whether_the_counters_were_audited(game, tmp_path):
+    spec = MacroSpec(SPEC.gd, logistics="inserters")
+    tr = _game(spec, 0.5)
+    res = le.evaluate_trace(tr, spec, with_eta=False)  # no counters under a logistics variant
+    assert res["header"]["audit"]["status"] == "unaudited"
+    assert "AUDIT UNAUDITED" in le.format_results([{**res, "trace": "t.jsonl"}])
+    plain = le.evaluate_trace(game, SPEC, with_eta=False)
+    assert plain["header"]["audit"]["status"] == "not applicable"
+    bad = le.evaluate_trace(game, SPEC, with_eta=False, counters=[{"format": COUNTERS_FORMAT, "t": 5.0, "virtual_scope": list(VIRTUAL_SCOPE_ALL), "moved": {},
+                                                                   "path": {}, "entities": {"lost": {}, "rebuilt": {}}}])
+    assert bad["header"]["audit"]["status"] == "failed" and "do not cover the game" in " ".join(bad["header"]["audit"]["problems"])
+    text = le.format_results([{**plain, "trace": "a"}, {**bad, "trace": "b"}, {**res, "trace": "c"}])
+    assert text.count("== variant") == 3  # the audit status is part of the grouping key: an unaudited result never sits in an audited block
+    assert "AUDIT FAILED" in text and "AUDIT NOT APPLICABLE" in text
+
+
+def test_the_wall_limit_kills_the_whole_process_tree_and_nothing_else(tmp_path):
+    import subprocess
+    code = ("import subprocess, sys, time\n"
+            "child = ('import sys, time, pathlib\\n'\n"
+            "         'p = pathlib.Path(sys.argv[1])\\n'\n"
+            "         'while True:\\n    p.write_text(str(time.time()))\\n    time.sleep(0.1)')\n"
+            "subprocess.Popen([sys.executable, '-c', child, sys.argv[1]])\n"
+            "time.sleep(600)\n")
+    mine, grandchild, other = tmp_path / "mine.txt", tmp_path / "grand.txt", tmp_path / "other.txt"
+    unrelated_code = ("import sys, time, pathlib\n"
+                      "p = pathlib.Path(sys.argv[1])\n"
+                      "while True:\n    p.write_text(str(time.time()))\n    time.sleep(0.1)\n")
+    new_session = {"start_new_session": True} if os.name != "nt" else {}
+    unrelated = subprocess.Popen([sys.executable, "-c", unrelated_code, str(other)])
+    parent = subprocess.Popen([sys.executable, "-c", code, str(grandchild)], **new_session)
+    try:
+        for _ in range(100):
+            if grandchild.exists() and other.exists():
+                break
+            time.sleep(0.1)
+        assert grandchild.exists() and other.exists()
+        method = le.kill_tree(parent)
+        assert parent.poll() is not None and ("taskkill" in method or "killpg" in method)
+        time.sleep(0.6)
+        g1, o1 = grandchild.read_text(), other.read_text()
+        time.sleep(0.6)
+        assert grandchild.read_text() == g1  # the grandchild (the "factorio.exe") stopped with its parent
+        assert other.read_text() != o1  # a process we did not start went on
+        assert le.kill_tree(parent) == "already exited"
+    finally:
+        unrelated.kill()
+        parent.kill()
+        unrelated.wait()
+        parent.wait()
+
+
 def test_the_simplex_agrees_with_vertex_enumeration():
     """max c.x, M x <= b, 0 <= x <= u: the optimum is at a vertex, so try every choice of n tight constraints."""
     import itertools
@@ -193,6 +300,8 @@ def test_counters_in_the_record_format_make_the_virtual_share_a_measurement(game
     assert res["header"]["virtual_scope_source"] == "executor counters" and res["header"]["enemies"] == "off"
     text = le.format_results([res])
     assert "virtual_scope 2/27" in text and "0.50" in text and res["losses"]["rebuilt"] == {"machines": 2}
+    assert res["header"]["audit"]["status"] == "failed"  # one report at t = 5000 s of a 2 h game: the counters do not cover it
+    assert "AUDIT FAILED" in text
 
 
 def test_ended_by_names_the_limit_that_ended_the_game():
@@ -284,8 +393,7 @@ def test_the_printed_rows_carry_caps_and_fingerprint_and_milestones_say_not_reac
     text = le.format_results([{**res, "trace": "a.jsonl"}, {**other, "trace": "b.jsonl"}])
     assert text.count("== variant default") == 2
     assert "caps 2 h / 9000 decisions" in text and "caps 2 h / 20000 decisions" in text and SPEC.fingerprint in text
-    assert "launch not reached" in text and "red 60 per min not reached" in text or "red 60 per min" in text
-    assert " -," not in text.split("---- details")[1]  # no bare dash for an unknown
+    assert "launch not reached" in text and "launch -" not in text  # a milestone never reached says so
 
 
 def test_a_refused_trace_is_shown_and_makes_the_exit_status_2(game, tmp_path, capsys):

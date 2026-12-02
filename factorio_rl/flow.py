@@ -16,8 +16,10 @@ period of the daemon, no fuel and no electricity.  Three questions are asked of 
   as the other limit (the factory-level reference of LOGI-EVAL);
 * :func:`rocket_part_rate`: the most rocket parts per second (the final product once research is done).
 
-Not in the model, so a measurement can exceed it: supply that is not in the free-supply argument (clearing yields), research
-speed bonuses of the labs, items that the game's production statistics count and the machines did not make.
+Research-speed bonuses of the labs are in the model (:func:`lab_bonus_of`, the same additive rule as ``FactorySim``: lab speed
+times ``1 + sum of the modifiers of the finished technologies``).  Not in the model, so a measurement can still exceed it: supply
+that is not in the free-supply argument (clearing yields) and items that the game's production statistics count and the machines
+did not make.
 """
 from __future__ import annotations
 
@@ -99,13 +101,21 @@ def ideal_rates(spec: MacroSpec, machines: np.ndarray, items: list[str], free: d
     return {it: max(0.0, lp_max(A[spec.item_index[it]], -A, f, ub[ks])[0]) for it in items}
 
 
+def lab_bonus_of(spec: MacroSpec, techs) -> float:
+    """The laboratory research-speed bonus of the finished technologies ``techs`` (names): the sum of their ``laboratory-speed``
+    modifiers (``spec.tech_lab_speed``, read from the game data).  Additive, as ``FactorySim`` combines them
+    (``labs * (1 + bonus)``)."""
+    idx = {t: i for i, t in enumerate(spec.techs)}
+    return float(sum(float(spec.tech_lab_speed[idx[t]]) for t in techs if t in idx))
+
+
 def research_rate(spec: MacroSpec, machines: np.ndarray, pack_per_unit: np.ndarray, unit_time: float,
-                  free: dict[str, float] | None = None) -> float:
+                  free: dict[str, float] | None = None, lab_bonus: float = 0.0) -> float:
     """Research units per second of a technology (mix) the counts could do with perfect movement: packs consumed in the ratios
     ``pack_per_unit`` [I] (the spec's ``tech_packs`` row, or a time-weighted mix of rows), at most
-    ``sum(labs * lab_speed) / unit_time`` units per second, packs from the machines or from ``free``."""
+    ``sum(labs * lab_speed) * (1 + lab_bonus) / unit_time`` units per second, packs from the machines or from ``free``."""
     counts = np.asarray(machines, np.float64)
-    lab_cap = float(sum(counts[k] * s for k, s in zip(spec.lab_kinds, spec.lab_speed))) / max(unit_time, 1e-9)
+    lab_cap = float(sum(counts[k] * s for k, s in zip(spec.lab_kinds, spec.lab_speed))) * (1.0 + lab_bonus) / max(unit_time, 1e-9)
     ub = counts * spec.kind_rate
     ks = np.nonzero(ub > 0)[0]
     if lab_cap <= 0:

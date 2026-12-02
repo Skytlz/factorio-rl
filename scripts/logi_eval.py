@@ -38,11 +38,11 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from factorio_rl.flow import ideal_rates, rocket_part_rate, research_rate  # noqa: E402
+from factorio_rl.flow import ideal_rates, lab_bonus_of, rocket_part_rate, research_rate  # noqa: E402
 from factorio_rl.spec import MINE_TARGETS, MacroSpec  # noqa: E402
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
-from factorio_rl.trace import (VIRTUAL_SCOPE_ALL, Trace, UnknownFingerprint, describe_variant,  # noqa: E402
-                               load_counters, load_jobs, sidecar_path, spec_for_fingerprint)
+from factorio_rl.trace import (VIRTUAL_SCOPE_ALL, Trace, UnknownFingerprint, audit_coverage, audit_scopes, audit_virtual_scope,  # noqa: E402
+                               describe_variant, load_counters, load_jobs, sidecar_path, spec_for_fingerprint)
 
 STANDARD_SEEDS = tuple(range(100, 900, 100))  # the eight maps of DESIGN.md section 7.2
 CAP_HOURS = 20.0  # owner decision of 2026-12-01
@@ -186,6 +186,27 @@ def _units(spec: MacroSpec, a: dict, tech_i: dict) -> float:
     return u
 
 
+def free_supply(spec: MacroSpec, steps: list[dict], a0: dict, a1: dict, window_s: float) -> dict[str, float]:
+    """Items per game second the machines did not make but could use, over one window (snapshots ``a0`` at its start and ``a1`` at
+    its end, the decisions ``steps`` taken inside it): per item what left the stock (signed), plus the products of the window's hand
+    crafts NET of their ingredients (the plates a hand craft takes out of the stock are in the drawdown but are not supply for the
+    machines, so they are subtracted), plus the yield of its MINE actions; negative totals count as zero."""
+    gd = spec.gd
+    sig = {it: a0["stock"].get(it, 0.0) - a1["stock"].get(it, 0.0) for it in spec.items}
+    for st in steps:
+        act, valid = st["action"], st.get("valid", True)
+        if valid and act.startswith("craft(") and act[6:-1] in gd.recipes:
+            rec = gd.recipes[act[6:-1]]
+            for it, amt in rec.products.items():
+                sig[it] = sig.get(it, 0.0) + amt
+            for it, amt in rec.ingredients.items():
+                sig[it] = sig.get(it, 0.0) - amt
+        elif valid and act.startswith("mine(") and act[5:-1] in MINE_TARGETS:
+            it = act[5:-1]
+            sig[it] = sig.get(it, 0.0) + float(spec.mine_yield[MINE_TARGETS.index(it)])
+    return {it: max(0.0, v) / window_s for it, v in sig.items()}
+
+
 def factory_eta(spec: MacroSpec, tr: Trace, full: list[dict], T: np.ndarray, window_s: float, last_research_t: float | None) -> dict:
     """``factory_eta``: the factory's research output (units per window) / what the machine counts could do with perfect
     movement of items (``flow.research_rate``), per window of ``window_s`` game seconds.
@@ -193,52 +214,45 @@ def factory_eta(spec: MacroSpec, tr: Trace, full: list[dict], T: np.ndarray, win
     The reference maximises the research rate of the technologies that ran in the window (their pack ratios, time-weighted),
     with the labs as the other limit, and adds to the supply what the machines did not make: the stock drawn down over the
     window, the products of the window's hand crafts and the yield of its MINE actions.  Tree and rock clearing yields are not in
-    the trace, and research-speed bonuses of the labs are not in the model, so the figure can exceed 1: a value above 1.05 is
-    "above ideal: supply outside the machine model" and is never capped.  Windows in which research ran for less than half the
+    the trace, so the figure can exceed 1: a value above 1.05 is "above ideal: supply outside the machine model" and is never
+    capped.  The labs' research-speed bonus (the technologies finished, time-weighted over the window) multiplies their capacity.  Windows in which research ran for less than half the
     time are skipped (counted); once the last technology is done, windows with a silo are scored on rocket parts instead
     (``parts``, a separate figure)."""
-    gd = spec.gd
     tech_i = {t: i for i, t in enumerate(spec.techs)}
     kidx = {k.name: k.index for k in spec.kinds}
     silos = [k.index for k in spec.kinds if k.role == "silo"]
     n_win = int(T[-1] // window_s)
-    out = {"research": {"measured": 0.0, "ideal": 0.0, "windows": 0, "skipped_idle": 0},
-           "parts": {"measured": 0.0, "ideal": 0.0, "windows": 0}, "series": []}
+    out = {"research": {"measured": 0.0, "ideal": 0.0, "windows": 0, "skipped_idle": 0, "dropped_ideal0": 0},
+           "parts": {"measured": 0.0, "ideal": 0.0, "windows": 0, "dropped_ideal0": 0}, "series": []}
     for w in range(n_win):
         lo, hi = w * window_s, (w + 1) * window_s
         inside = [i for i in range(len(full)) if lo <= T[i] < hi]
         if not inside:
             continue
-        cnt, wt, tw = np.zeros(spec.n_kinds), 0.0, {}
+        cnt, wt, tw, bonus = np.zeros(spec.n_kinds), 0.0, {}, 0.0
         for i in inside:
             dt = max(0.0, min((T[i + 1] if i + 1 < len(T) else hi) - T[i], hi - T[i]))
             for k, v in full[i]["machines"].items():
                 cnt[kidx[k]] += v * dt
             wt += dt
+            bonus += lab_bonus_of(spec, full[i]["techs"]) * dt
             r = full[i].get("research")
             if r in tech_i and spec.tech_time[tech_i[r]] > 0:
                 tw[r] = tw.get(r, 0.0) + dt
         if wt <= 0:
             continue
         cnt /= wt
+        bonus /= wt  # the labs' research-speed bonus, time-weighted over the window (additive, as FactorySim)
         i0, i1 = _at(T, lo), _at(T, hi)
         a0, a1 = (full[i0] if i0 >= 0 else tr.start), full[i1]
-        free = {it: max(0.0, a0["stock"].get(it, 0.0) - a1["stock"].get(it, 0.0)) / window_s for it in spec.items}
-        for i in inside:
-            act, valid = tr.steps[i]["action"], tr.steps[i].get("valid", True)
-            if valid and act.startswith("craft(") and act[6:-1] in gd.recipes:
-                for it, amt in gd.recipes[act[6:-1]].products.items():
-                    free[it] = free.get(it, 0.0) + amt / window_s
-            elif valid and act.startswith("mine(") and act[5:-1] in MINE_TARGETS:
-                it = act[5:-1]
-                free[it] = free.get(it, 0.0) + float(spec.mine_yield[MINE_TARGETS.index(it)]) / window_s
+        free = free_supply(spec, [tr.steps[i] for i in inside], a0, a1, window_s)
         researching = last_research_t is None or hi <= last_research_t + window_s
         if sum(tw.values()) >= 0.5 * window_s and researching:
             tot = sum(tw.values())
             ppu = sum(spec.tech_packs[tech_i[t]] * (v / tot) for t, v in tw.items())
             ut = sum(float(spec.tech_time[tech_i[t]]) * (v / tot) for t, v in tw.items())
-            ideal = research_rate(spec, cnt, ppu, ut, free) * window_s
-            lab_cap = float(sum(cnt[k] * sp for k, sp in zip(spec.lab_kinds, spec.lab_speed))) / max(ut, 1e-9) * window_s
+            ideal = research_rate(spec, cnt, ppu, ut, free, lab_bonus=bonus) * window_s
+            lab_cap = float(sum(cnt[k] * sp for k, sp in zip(spec.lab_kinds, spec.lab_speed))) * (1.0 + bonus) / max(ut, 1e-9) * window_s
             lab_bound = bool(ideal >= lab_cap * (1 - 1e-6))  # the labs, not the supply of packs, set the reference
             measured = _units(spec, a1, tech_i) - _units(spec, a0, tech_i)
             kind = "research"
@@ -250,6 +264,7 @@ def factory_eta(spec: MacroSpec, tr: Trace, full: list[dict], T: np.ndarray, win
             out["research"]["skipped_idle"] += 1
             continue
         if ideal <= 0:
+            out[kind]["dropped_ideal0"] += 1  # counted and printed, not silently dropped
             continue
         out[kind]["measured"] += measured
         out[kind]["ideal"] += ideal
@@ -262,7 +277,8 @@ def factory_eta(spec: MacroSpec, tr: Trace, full: list[dict], T: np.ndarray, win
         d["above_ideal"] = bool(d["eta"] is not None and d["eta"] > ABOVE_IDEAL)
     out["window_s"] = window_s
     out["basis"] = ("research units made / units the machine counts could do with perfect movement, packs in the ratios of the running "
-                    "technologies, labs as the other limit, free supply = stock drawn down + hand-crafted + mined output; "
+                    "technologies, labs (with the research-speed bonus of the finished technologies) as the other limit, free supply = stock drawn down + "
+                    "hand-crafted output net of its ingredients + mined output; "
                     f"windows of {window_s / 60:g} game minutes")
     return out
 
@@ -313,6 +329,19 @@ def skill_reliability(jobs: list[dict]) -> dict:
             "by_status": {s: sum(1 for j in jobs if j["status"] == s) for s in sorted({j["status"] for j in jobs})}}
 
 
+def audit_status(spec: MacroSpec, tr: Trace, counters: list[dict] | None) -> dict:
+    """The audit of the counters the way ``scripts/audit_trace.py`` does it: ``audited`` (counters present, no problem),
+    ``failed`` (problems listed), ``unaudited`` (a logistics variant without counters: nothing to check, so no claim of realism can be
+    quoted as audited) or ``not applicable`` (the default variant, which has no counters to check).  ``refused`` (unreadable
+    records) is a ValueError at load time and puts the trace in the REFUSED list instead."""
+    if counters:
+        problems = audit_scopes(counters) + audit_virtual_scope(spec, counters[-1]["virtual_scope"]) + audit_coverage(spec, tr, counters)
+        return {"status": "failed" if problems else "audited", "problems": problems}
+    if spec.logistics:
+        return {"status": "unaudited", "problems": ["no counters file (or an empty one)"]}
+    return {"status": "not applicable", "problems": []}
+
+
 def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict | None = None, counters: list[dict] | None = None,
                    jobs: list[dict] | None = None, counts: dict | None = None, with_eta: bool = True) -> dict:
     """All metrics of section 7.1 that the data allows, for one game.  Values that cannot be computed are the string
@@ -347,7 +376,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         "skill_checkpoint": settings.get("skill_checkpoint", "none"),
         "caps": {"hours": settings.get("max_hours") or tr.meta.get("max_hours"), "decisions": settings.get("max_steps")},
         "ended_by": ended_by(tr, settings), "decisions": len(steps), "game_hours": _hours(end_t),
-        "point_result": "one game; not a rate",
+        "point_result": "one game; not a rate", "audit": audit_status(spec, tr, counters),
     }
 
     # ---- outcome at the marks
@@ -493,7 +522,7 @@ def load_game(path: Path) -> dict:
     settings = json.loads(sidecar_path(path, ".logi.json").read_text()) if sidecar_path(path, ".logi.json").exists() else {}
     cpath, jpath, kpath = (sidecar_path(path, s) for s in (".counters.jsonl", ".jobs.jsonl", ".counts.json"))
     res = evaluate_trace(tr, spec, settings=settings, counters=load_counters(cpath, spec.items) if cpath.exists() else None,
-                         jobs=load_jobs(jpath, spec.items) if jpath.exists() else None, counts=json.loads(kpath.read_text()) if kpath.exists() else None)
+                         jobs=load_jobs(jpath, spec.items, spec.kind_index) if jpath.exists() else None, counts=json.loads(kpath.read_text()) if kpath.exists() else None)
     res["trace"] = str(path)
     return res
 
@@ -524,12 +553,13 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
     for r in results:
         h = r["header"]
         groups.setdefault((h["variant"], h["fingerprint"], str(h["enemies"]), h["backend"], tuple(h["virtual_scope"]),
-                           h["caps"]["hours"], h["caps"]["decisions"]), []).append(r)
+                           h["caps"]["hours"], h["caps"]["decisions"], h["audit"]["status"]), []).append(r)
     for key, rows in groups.items():
         h0 = rows[0]["header"]
         lines.append(f"== variant {h0['variant']} (spec {h0['fingerprint']}), enemies {h0['enemies']}, backend {h0['backend']}, caps {_caps_text(h0)}, "
                      f"virtual_scope {len(h0['virtual_scope'])}/{len(VIRTUAL_SCOPE_ALL)} classes ({h0['virtual_scope_source']}), "
-                     f"policy {h0['policy']}, skill checkpoint {h0['skill_checkpoint']}")
+                     f"policy {h0['policy']}, skill checkpoint {h0['skill_checkpoint']}, AUDIT {h0['audit']['status'].upper()}"
+                     + (f" ({'; '.join(h0['audit']['problems'])})" if h0["audit"]["problems"] else ""))
         lines.append(f"{'seed':>5} {'launch':>6} {'h end':>6} {'ended by':<26} {'@14h tech/mach/parts':>21} {'end tech/mach':>14} {'surv h':>7} "
                      f"{'lost':>5} {'sci/h pk':>8} {'evol':>5} {'f_eta 10min':>12} {'f_eta 1h':>12} {'virt share':>12} {'return':>8}")
         for r in rows:
@@ -559,7 +589,7 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
         h = r["header"]
         lines.append(f"\n[{Path(r['trace']).name}] seed {h['seed']} {h['variant']} (spec {h['fingerprint']}) enemies={h['enemies']} ({h['enemies_source']}) "
                      f"backend={h['backend']} policy={h['policy']}  caps {_caps_text(h)}  decisions {h['decisions']}  game {h['game_hours']} h  ended by: {h['ended_by']}")
-        lines.append(f"  abstraction: virtual_scope {len(h['virtual_scope'])}/{len(VIRTUAL_SCOPE_ALL)} classes [{h['virtual_scope_source']}]; "
+        lines.append(f"  abstraction: virtual_scope {len(h['virtual_scope'])}/{len(VIRTUAL_SCOPE_ALL)} classes [{h['virtual_scope_source']}]; audit {h['audit']['status']}; "
                      "a launch here is NOT an unassisted win" + ("" if h["logistics"] is None else f"; variant logistics={h['logistics']}, whose features read zero until the executor reports them"))
         ms = r["milestones_h"]
         lines.append("  hours to: " + ", ".join(f"{k.replace('_', ' ')} {_f(v, none='not reached')}" for k, v in ms.items()))
@@ -585,8 +615,9 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
             for tag, w in (("10 min", fe["w600"]), ("1 h", fe["w3600"])):
                 rs, pt = w["research"], w["parts"]
                 lines.append(f"  factory_eta, {tag} windows: research {_eta_cell(rs)} over {rs['windows']} windows ({rs.get('lab_bound_windows', 0)} with the labs as the binding limit, "
-                             f"{rs['skipped_idle']} skipped: research idle), "
+                             f"{rs['skipped_idle']} skipped: research idle, {rs['dropped_ideal0']} dropped: ideal 0), "
                              f"rocket parts {_eta_cell(pt) if pt['windows'] else 'not reached (no window after the last research)'}"
+                             + (f" ({pt['dropped_ideal0']} dropped: ideal 0)" if pt["dropped_ideal0"] else "")
                              + ("; ABOVE IDEAL: supply outside the machine model" if rs["above_ideal"] or pt["above_ideal"] else ""))
             lines.append("  mix_eta (machine mix against use, each pack maximised on its own, 1 h windows; one game's per-pack values are noise): overall "
                          + _f(mx["overall"]) + "; per pack " + ", ".join(f"{p.replace('-science-pack', '')} {_f(v, none='not measured')}" + ("^ above ideal: supply outside the machine model" if v is not None and v > ABOVE_IDEAL else "")
@@ -669,6 +700,35 @@ def release_lock(path: Path) -> None:
         pass
 
 
+def kill_tree(proc: subprocess.Popen) -> str:
+    """Stop the process ``proc`` (the Popen handle of ``play.py``) and everything below it, so that no ``factorio.exe`` it started
+    outlives the game lock.  Returns the method used ("already exited" when there was nothing to do).
+
+    Windows: ``taskkill /PID <proc.pid> /T /F``.  ``/T`` walks the parent links of processes that exist NOW, starting at our own
+    child: it can only reach descendants of the process we spawned (the game server is ``play.py``'s child:
+    ``factorio_rl/instance.py``), and because the parent is alive when we call it, its PID cannot have been reused (the earlier
+    objection to ``taskkill /T`` in the launcher was about a parent that had already exited).  No image-name kill, so a
+    ``factorio.exe`` of another agent is never touched.  POSIX: ``killpg`` of the session ``play.py`` was started in
+    (``start_new_session``), which holds only its descendants."""
+    if proc.poll() is not None:
+        return "already exited"
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=60)
+        method = "taskkill /PID <play.py pid> /T /F (the live parent's tree)"
+    else:
+        import signal
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        method = "killpg of play.py's own session"
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    return method
+
+
 def git_commit() -> str:
     try:
         return subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True, timeout=20).stdout.strip()
@@ -705,12 +765,16 @@ def run_set(a: argparse.Namespace) -> list[Path]:
         try:
             print(f"[{time.strftime('%H:%M:%S')}] {name}: {' '.join(cmd[1:])}", flush=True)
             t0 = time.time()
+            killed = "not needed"
             with open(ROOT / "runs" / "play" / f"{name}.log", "w") as log:
+                proc = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=(os.name != "nt"))
                 try:
-                    proc = subprocess.run(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, timeout=a.wall_limit_min * 60)
-                    code = proc.returncode
+                    code = proc.wait(timeout=a.wall_limit_min * 60)
                 except subprocess.TimeoutExpired:
                     code = "wall limit"
+                finally:
+                    # whatever ended the wait (the wall limit, Ctrl-C, an error): the whole tree of play.py goes before the lock is released
+                    killed = kill_tree(proc)
             wall = time.time() - t0
         finally:
             if keeper:
@@ -721,7 +785,7 @@ def run_set(a: argparse.Namespace) -> list[Path]:
             continue
         settings = {"tag": a.tag, "commit": git_commit(), "command": cmd, "enemies": enemies, "defence": enemies, "logistics": a.logistics,
                     "policy": a.policy, "seed": seed, "max_hours": a.max_hours, "max_steps": a.max_steps, "instance": a.instance,
-                    "wall_s": round(wall, 1), "exit": code, "skill_checkpoint": "none", "lock": keeper.info if keeper else {}}
+                    "wall_s": round(wall, 1), "exit": code, "tree_kill": killed, "skill_checkpoint": "none", "lock": keeper.info if keeper else {}}
         if a.skill_checkpoint:
             import hashlib
             settings["skill_checkpoint"] = hashlib.sha1(Path(a.skill_checkpoint).read_bytes()).hexdigest()[:12]

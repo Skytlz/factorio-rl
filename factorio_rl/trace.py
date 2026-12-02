@@ -327,7 +327,7 @@ VIRTUAL_SCOPE_ALL = FLOW_SCOPES + ABSTRACTIONS  # stage 0 (the default MDP), and
 ENTITY_CLASSES = ("machines", "poles", "belts", "inserters", "turrets", "other")
 JOB_STATUSES = ("connected", "partial", "failed", "entity_destroyed", "character_died", "timeout")
 JOB_REQUIRED = ("job", "kind", "t_start", "t_end", "ticks", "placements", "removed", "invalid", "items_spent", "status", "job_eta",
-                "anchor", "anchor_dist", "machines_at_start", "walk_ticks", "walk_tiles", "trips", "clearing", "skill_hash",
+                "anchor", "anchor_dist", "store_dist", "machines_at_start", "walk_ticks", "walk_tiles", "trips", "clearing", "skill_hash",
                 "window", "level", "fail_reason", "flow", "ideal")
 
 
@@ -496,8 +496,9 @@ def load_counters(path: str | Path, items=None) -> list[dict]:
     return recs
 
 
-def load_jobs(path: str | Path, items=None) -> list[dict]:
-    """Parse and validate ``X.jobs.jsonl`` (format in docs/LOGI_EVAL.md section 5.2)."""
+def load_jobs(path: str | Path, items=None, kinds=None) -> list[dict]:
+    """Parse and validate ``X.jobs.jsonl`` (format in docs/LOGI_EVAL.md section 5.2); ``items`` and ``kinds`` (the spec's item
+    names and kind names, any container supporting ``in``) also reject unknown names."""
     path = Path(path)
     recs = _jsonl(path)
     for n, rec in enumerate(recs, 1):
@@ -510,14 +511,26 @@ def load_jobs(path: str | Path, items=None) -> list[dict]:
         if rec["status"] not in JOB_STATUSES:
             raise ValueError(f"{where}: status {rec['status']!r}, expected one of {JOB_STATUSES}")
         for k in ("t_start", "t_end", "ticks", "placements", "removed", "invalid", "machines_at_start", "walk_ticks", "walk_tiles", "trips",
-                  "anchor_dist", "level"):
+                  "anchor_dist", "store_dist", "level", "window"):
             _num(rec[k], f"{where}: {k}")
+        if rec["t_end"] < rec["t_start"]:
+            raise ValueError(f"{where}: t_end {rec['t_end']} is before t_start {rec['t_start']}")
+        if not isinstance(rec["kind"], str) or (kinds is not None and rec["kind"] not in kinds):
+            raise ValueError(f"{where}: kind {rec['kind']!r} is not one of the spec's kinds")
         if rec["job_eta"] is not None and not 0.0 <= _num(rec["job_eta"], f"{where}: job_eta", lo=None) <= 2.0:
             raise ValueError(f"{where}: job_eta {rec['job_eta']} outside 0..2 (null when no full window was measured)")
         if not (isinstance(rec["anchor"], list) and len(rec["anchor"]) == 2):
             raise ValueError(f"{where}: anchor must be [x, y] in tiles")
+        for ax, v in zip("xy", rec["anchor"]):
+            _num(v, f"{where}: anchor {ax}", lo=None)
         if not (isinstance(rec["clearing"], dict) and set(rec["clearing"]) == {"trees", "rocks"}):
             raise ValueError(f"{where}: clearing must be {{'trees': n, 'rocks': n}}")
+        for k, v in rec["clearing"].items():
+            _num(v, f"{where}: clearing {k}")
+        if not isinstance(rec["items_spent"], dict):
+            raise ValueError(f"{where}: items_spent must map item names to counts")
+        for it, v in rec["items_spent"].items():
+            _num(v, f"{where}: items_spent[{it!r}]")
         if not isinstance(rec["skill_hash"], str):
             raise ValueError(f"{where}: skill_hash must be a string (a checkpoint hash, or the literal 'oracle')")
         if (rec["status"] == "connected") != (rec["fail_reason"] is None):
@@ -542,4 +555,69 @@ def audit_scopes(counters: list[dict]) -> list[str]:
                 total = sum(float(v) for side in d.values() for v in side.values())
                 problems.append(f"t={rec['t']:.0f}s: the daemon moved {total:g} items in scope {scope!r}, which is declared real")
                 break
+    return problems
+
+
+# ------------------------------------------------------------------------------------------------ coverage of the game
+COVER_GAP_S = 600.0       # reports at most this far apart (and the last one this close to the trace end): section 5.1, "every 10 game minutes"
+PRODUCED_UPPER = 0.10     # path.produced may exceed the trace's production statistics by at most this share ...
+PRODUCED_LOWER = 0.50     # ... and must be at least this share below it: cells make most of the items, hand crafts a few percent
+COUNT_ABS = 100.0         # absolute slack in items (statistics are sampled at step boundaries, the report at its own time)
+
+
+def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict]) -> list[str]:
+    """Problems that make counters unfit as evidence about THIS game (empty list: fine).
+
+    * every report lies inside the game (``0 <= t <= trace end``), the first is at most 600 s from the start, consecutive reports at
+      most 600 s apart, the last at most 600 s before the trace end (a single report at t = 10 s for a one-hour game fails);
+    * per report and item, against the trace's own production statistics (``produced``, the game's counter) of the snapshots on both
+      sides of the report's ``t`` (so a report between two steps is compared with both):
+      ``path.produced`` at most 10 % (+100 items) above the larger and at least 50 % (-100) of the smaller (a report with an empty
+      ``path`` while the game made iron plates fails; the cells make most items and hand crafts are a few percent, hence the
+      asymmetry); ``path.consumed`` at most start inventory + the larger production +10 % (+100); and, for science packs,
+      ``path.consumed`` at least 90 % (-100) of what the technologies finished by then needed (labs consume them), which fails
+      ``consumed = 0`` everywhere."""
+    snaps = sorted((s for s in [tr.start] + [x["after"] for x in tr.steps] if "produced" in s), key=lambda s: s["t"])
+    end_t = float(snaps[-1]["t"])
+    ts = [float(s["t"]) for s in snaps]
+    problems: list[str] = []
+    prev = 0.0
+    for rec in counters:
+        t = float(rec["t"])
+        if t > end_t + 1.0:
+            problems.append(f"a report at t={t:.0f}s lies after the end of the game ({end_t:.0f}s)")
+        if t - prev > COVER_GAP_S:
+            problems.append(f"no report between t={prev:.0f}s and t={t:.0f}s (more than {COVER_GAP_S:.0f}s)")
+        prev = t
+    if end_t - prev > COVER_GAP_S:
+        problems.append(f"the last report is at t={prev:.0f}s, {end_t - prev:.0f}s before the end of the game ({end_t:.0f}s): the counters do not cover the game")
+    import bisect
+    from .spec import START_ITEMS
+    for rec in counters:
+        t = float(rec["t"])
+        if t > end_t + 1.0:
+            continue
+        j = bisect.bisect_right(ts, t)
+        lo_s = snaps[max(j - 1, 0)]
+        hi_s = snaps[min(j, len(snaps) - 1)] if j < len(snaps) else snaps[-1]
+        done = set(lo_s.get("techs", []))
+        need = {p: sum(float(spec.tech_packs[k, spec.item_index[p]] * spec.tech_cost[k]) for k in range(spec.n_techs) if spec.techs[k] in done)
+                for p in spec.science_packs}
+        bad = []
+        for it in spec.items:
+            plo, phi = float(lo_s["produced"].get(it, 0.0)), float(hi_s["produced"].get(it, 0.0))
+            plo, phi = min(plo, phi), max(plo, phi)
+            d = rec["path"].get(it, {})
+            pp, pc = float(d.get("produced", 0.0)), float(d.get("consumed", 0.0))
+            if pp > phi * (1 + PRODUCED_UPPER) + COUNT_ABS:
+                bad.append(f"{it}: path.produced {pp:g} exceeds the game's production statistics {phi:g}")
+            elif pp < plo * PRODUCED_LOWER - COUNT_ABS:
+                bad.append(f"{it}: path.produced {pp:g} is below half of the game's production statistics {plo:g}")
+            if pc > START_ITEMS.get(it, 0) + phi * (1 + PRODUCED_UPPER) + COUNT_ABS:
+                bad.append(f"{it}: path.consumed {pc:g} exceeds start + produced")
+            if it in need and pc < 0.9 * need[it] - COUNT_ABS:
+                bad.append(f"{it}: path.consumed {pc:g} is below the {need[it]:g} the finished research needed")
+        if bad:
+            problems.append(f"t={t:.0f}s: " + "; ".join(bad[:4]) + (f" (and {len(bad) - 4} more)" if len(bad) > 4 else ""))
+            break  # one report's worth is evidence enough; the rest would repeat it
     return problems

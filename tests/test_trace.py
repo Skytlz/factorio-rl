@@ -59,7 +59,7 @@ import pytest  # noqa: E402
 
 from factorio_rl.sim.factory_sim import FactorySim  # noqa: E402
 from factorio_rl.trace import (ABSTRACTIONS, COUNTERS_FORMAT, FLOW_SCOPES, JOBS_FORMAT, VIRTUAL_SCOPE_ALL, UnknownFingerprint,  # noqa: E402
-                               audit_scopes, audit_virtual_scope, min_virtual_scope,
+                               audit_coverage, audit_scopes, audit_virtual_scope, min_virtual_scope,
                                describe_variant, load_counters, load_jobs, sidecar_path, snapshot, spec_for_fingerprint,
                                spec_variants)
 
@@ -124,7 +124,7 @@ def test_audit_picks_the_spec_by_fingerprint_among_all_variants(tmp_path, capsys
         spec = MacroSpec(spec_variants()["55897a13be6c"].gd, defence=defence, logistics=stage)
         tr, path = _short_trace(tmp_path, spec, hours=0.3, name=f"{stage}_{defence}.jsonl")
         assert tr.spec_fingerprint == spec.fingerprint
-        assert _audit_main(path) == 0
+        assert _audit_main(path) == (3 if stage else 0)  # a logistics trace without counters is UNAUDITED (3); a default one has nothing to audit
         out = capsys.readouterr().out
         assert path.name in out and "items owned or placed beyond start + produced: none" in out
         if stage:
@@ -165,6 +165,31 @@ def _counters(t, moved, virtual_scope=VIRTUAL_SCOPE_ALL, lost=None):
             "entities": {"lost": dict(lost or {}), "rebuilt": {}}}
 
 
+def _honest(tr, spec, virtual_scope=VIRTUAL_SCOPE_ALL, moved=None, step=300.0):
+    """Counters that cover the trace and agree with its production statistics: a report every ``step`` s up to the end of the game,
+    ``path.produced`` = the game's counter, ``path.consumed`` = the packs the finished research needed (labs consume them), and the
+    daemon moves ``moved`` = {scope: (inserted, removed)} of iron-plate (cumulative: the same in every report)."""
+    snaps = [tr.start] + [s["after"] for s in tr.steps]
+    end = max(s["t"] for s in snaps)
+    recs, t = [], step
+    while True:
+        tt = min(t, end)
+        s = max((x for x in snaps if x["t"] <= tt), key=lambda x: x["t"])
+        need = {p: sum(float(spec.tech_packs[k, spec.item_index[p]] * spec.tech_cost[k]) for k in range(spec.n_techs) if spec.techs[k] in set(s["techs"]))
+                for p in spec.science_packs}
+        r = _counters(tt, moved or {}, virtual_scope)
+        ins = sum(i for i, _ in (moved or {}).values())
+        rem = sum(x for _, x in (moved or {}).values())
+        path = {it: {"consumed": need.get(it, 0.0), "daemon_inserted": 0.0, "produced": float(v), "daemon_removed": 0.0} for it, v in s["produced"].items()}
+        ip = path.setdefault("iron-plate", {"consumed": 0.0, "daemon_inserted": 0.0, "produced": 0.0, "daemon_removed": 0.0})
+        ip["daemon_inserted"], ip["daemon_removed"] = float(ins), float(rem)
+        r["path"] = path
+        recs.append(r)
+        if tt >= end:
+            return recs
+        t += step
+
+
 def _write(path, recs):
     path.write_text("\n".join(json.dumps(r) for r in recs) + "\n")
 
@@ -175,7 +200,7 @@ ITEMS = MacroSpec().items
 def _job(**kw):
     base = {"format": JOBS_FORMAT, "job": 1, "kind": "stone-furnace:iron-plate", "t_start": 0.0, "t_end": 40.0, "ticks": 2400, "placements": 9,
             "removed": 0, "invalid": 1, "items_spent": {"inserter": 2}, "status": "connected", "job_eta": 0.9, "anchor": [12, -3],
-            "anchor_dist": 14.5, "machines_at_start": 30, "walk_ticks": 600, "walk_tiles": 90.0, "trips": 2, "clearing": {"trees": 1, "rocks": 0},
+            "anchor_dist": 14.5, "store_dist": 30.0, "machines_at_start": 30, "walk_ticks": 600, "walk_tiles": 90.0, "trips": 2, "clearing": {"trees": 1, "rocks": 0},
             "skill_hash": "oracle", "window": 14, "level": 4, "fail_reason": None, "flow": 0.8, "ideal": 0.9}
     return {**base, **kw}
 
@@ -227,15 +252,21 @@ def test_cancelling_negative_counts_cannot_hide_a_daemon_move_from_the_audit():
 def test_jobs_are_parsed_and_malformed_records_are_refused(tmp_path):
     _write(tmp_path / "j.jsonl", [_job(), _job(status="failed", fail_reason="timeout waiting for power", job_eta=None, flow=None, ideal=None)])
     assert [j["status"] for j in load_jobs(tmp_path / "j.jsonl", ITEMS)] == ["connected", "failed"]
-    for kw, why in [({"status": "ok"}, "status"), ({"job_eta": 7}, "job_eta"), ({"anchor": [1]}, "anchor"), ({"fail_reason": "x"}, "fail_reason"),
+    kinds = MacroSpec().kind_index
+    assert load_jobs(tmp_path / "j.jsonl", ITEMS, kinds)
+    for kw, why in [({"anchor": ["a", 3]}, "anchor x"), ({"clearing": {"trees": "1", "rocks": 0}}, "clearing trees"), ({"window": "big"}, "window"),
+                    ({"kind": "no-such-kind"}, "not one of the spec's kinds"), ({"t_start": 50.0}, "before t_start"),
+                    ({"items_spent": {"inserter": "2"}}, "items_spent"), ({"store_dist": "far"}, "store_dist"), ({"store_dist": -1.0}, "below 0"),
+                    ({"status": "ok"}, "status"), ({"job_eta": 7}, "job_eta"), ({"anchor": [1]}, "anchor"), ({"fail_reason": "x"}, "fail_reason"),
                     ({"status": "failed", "fail_reason": None}, "fail_reason"), ({"clearing": {"trees": 1}}, "clearing"), ({"skill_hash": 5}, "skill_hash"),
                     ({"trips": "two"}, "not a finite number"), ({"items_spent": {"no-such": 1}}, "unknown items"), ({"format": "logi-job/1"}, "format")]:
         _write(tmp_path / "j.jsonl", [_job(**kw)])
         with pytest.raises(ValueError, match=why):
-            load_jobs(tmp_path / "j.jsonl", ITEMS)
-    _write(tmp_path / "j.jsonl", [{k: v for k, v in _job().items() if k != "walk_tiles"}])
-    with pytest.raises(ValueError, match="missing"):
-        load_jobs(tmp_path / "j.jsonl")
+            load_jobs(tmp_path / "j.jsonl", ITEMS, kinds)
+    for gone in ("walk_tiles", "store_dist"):
+        _write(tmp_path / "j.jsonl", [{k: v for k, v in _job().items() if k != gone}])
+        with pytest.raises(ValueError, match="missing"):
+            load_jobs(tmp_path / "j.jsonl")
     assert sidecar_path("runs/play/x.jsonl", ".counters.jsonl").name == "x.counters.jsonl"
 
 
@@ -245,10 +276,10 @@ def test_the_audit_fails_on_a_seeded_trace_where_the_daemon_moves_items_in_a_rea
     cp = sidecar_path(path, ".counters.jsonl")
     declared = [s for s in VIRTUAL_SCOPE_ALL if s != "ingredients"]  # ingredient feeding is declared REAL ... (the stage may declare it real)
     assert "ingredients" not in min_virtual_scope(spec)
-    _write(cp, [_counters(100.0, {"fuel": (4, 0)}, declared)])
+    _write(cp, _honest(tr, spec, declared, {"fuel": (4, 0)}))
     assert _audit_main(path) == 0  # ... and the daemon did not touch it: clean
     assert "no item moved in a real scope" in capsys.readouterr().out
-    _write(cp, [_counters(100.0, {"fuel": (4, 0)}, declared), _counters(200.0, {"fuel": (4, 0), "ingredients": (7, 0)}, declared)])
+    _write(cp, _honest(tr, spec, declared, {"fuel": (4, 0), "ingredients": (7, 0)}))
     assert _audit_main(path) == 1
     assert "scope 'ingredients', which is declared real" in capsys.readouterr().out
 
@@ -257,11 +288,11 @@ def test_unreadable_counters_are_refused_with_status_2_and_a_missing_or_empty_fi
     spec = MacroSpec(MacroSpec().gd, logistics="inserters")
     tr, path = _short_trace(tmp_path, spec, hours=0.3)
     cp = sidecar_path(path, ".counters.jsonl")
-    assert _audit_main(path) == 0
+    assert _audit_main(path) == 3  # its own status: not a pass, not a finding, not a refusal
     out = capsys.readouterr().out
     assert "UNAUDITED" in out and "missing" in out  # printed as unaudited, not as a pass
     cp.write_text("")
-    assert _audit_main(path) == 0
+    assert _audit_main(path) == 3
     out = capsys.readouterr().out
     assert "UNAUDITED" in out and "empty" in out
     _write(cp, [{**_counters(1.0, {"fuel": (1, 0)}), "moved": {"fuel": {"inserted": {"iron-plate": -1.0}, "removed": {}}}}])
@@ -269,6 +300,56 @@ def test_unreadable_counters_are_refused_with_status_2_and_a_missing_or_empty_fi
     assert "daemon scopes: REFUSED" in capsys.readouterr().out
     cp.write_text("not json\n")
     assert _audit_main(path) == 2
+
+
+def test_counters_must_cover_the_game_and_agree_with_its_production_statistics(tmp_path, capsys):
+    """The dishonest traces the review got through: one report at t = 10 s for a long game, consumed = 0 everywhere, an empty path."""
+    spec = MacroSpec(MacroSpec().gd, logistics="inserters")
+    tr, path = _short_trace(tmp_path, spec, hours=0.6)
+    cp = sidecar_path(path, ".counters.jsonl")
+    good = _honest(tr, spec)
+    assert audit_coverage(spec, tr, good) == []
+    assert tr.steps[-1]["after"]["t"] > 1500  # long enough for the checks below to mean something
+    end = good[-1]["t"]
+    cases = {
+        "a single report at t = 10 s": ([_counters(10.0, {})], "do not cover the game|no report between"),
+        "the last report far from the end": ([r for r in good if r["t"] <= end - 700.0], "do not cover the game"),
+        "a gap of more than 600 s": ([r for r in good if not 400.0 < r["t"] < 1000.0], "no report between"),
+        "a report after the end of the game": (good + [{**good[-1], "t": end + 5000.0}], "after the end of the game"),
+    }
+    for name, (recs, why) in cases.items():
+        import re
+        assert any(re.search(why, p) for p in audit_coverage(spec, tr, recs)), name
+    for s in (tr.steps[-1]["after"], tr.steps[-2]["after"]):
+        s["techs"] = list(spec.techs[:8])  # research finished by the end: the labs must have consumed its packs
+    consumed0 = [{**r, "path": {it: {**d, "consumed": 0.0} for it, d in r["path"].items()}} for r in good]
+    assert any("finished research needed" in p for p in audit_coverage(spec, tr, consumed0))  # consumed = 0 everywhere
+    empty = [{**r, "path": {}} for r in good]
+    assert any("below half of the game's production" in p for p in audit_coverage(spec, tr, empty))  # empty moved and path
+    inflated = [{**r, "path": {it: {**d, "produced": d["produced"] * 3 + 500.0} for it, d in r["path"].items()}} for r in good]
+    assert any("exceeds the game's production" in p for p in audit_coverage(spec, tr, inflated))
+    over = [{**r, "path": {**r["path"], "iron-plate": {**r["path"]["iron-plate"], "consumed": 1e9}}} for r in good]
+    assert any("exceeds start + produced" in p for p in audit_coverage(spec, tr, over))
+    # the same through the script: exit status 1 with the problem printed
+    _write(cp, [_counters(10.0, {})])
+    assert _audit_main(path) == 1
+    assert "do not cover the game" in capsys.readouterr().out
+    _write(cp, good)
+    assert _audit_main(path) == 0
+    assert "counters cover the game" in capsys.readouterr().out
+
+
+def test_the_exit_status_ranks_refused_over_findings_over_unaudited(tmp_path):
+    spec = MacroSpec(MacroSpec().gd, logistics="inserters")
+    _, unaudited = _short_trace(tmp_path, spec, hours=0.3, name="a.jsonl")
+    _, finding = _short_trace(tmp_path, spec, hours=0.3, name="b.jsonl")
+    _write(sidecar_path(finding, ".counters.jsonl"), [_counters(10.0, {})])
+    _, refused = _short_trace(tmp_path, spec, hours=0.3, name="c.jsonl")
+    sidecar_path(refused, ".counters.jsonl").write_text("not json\n")
+    assert _audit_main(unaudited) == 3
+    assert _audit_main(unaudited, finding) == 1
+    assert _audit_main(finding, unaudited) == 1
+    assert _audit_main(unaudited, refused, finding) == 2
 
 
 def test_the_minimum_virtual_scope_per_variant_is_enforced(tmp_path, capsys):
