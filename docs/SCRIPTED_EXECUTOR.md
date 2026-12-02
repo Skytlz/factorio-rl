@@ -399,7 +399,7 @@ only by an underground pair within reach, poles span it; an own belt is crossed 
 and never faces a belt into itself (the level 9 loop of the ledger's R2 row); a pole line equals the lattice A* in length or is shorter.
 Game test (`factorio`): on the observations of 2 048 arenas each of levels 8a, 8b and 9 the router's piece count equals
 `BeltOracle`'s at `hop_cost=1` and is never longer, and on level 5 the pole count is at most `PoleNet`'s.  The time per 100-tile route
-on 256 x 256 and 512 x 512 grids is reported.  *Out of scope.*  Executing anything; rails (a later wave); splitter lane logic (slice R).
+on 256 x 256 and 512 x 512 grids is reported.  *Status (wave 2):* built on branch `wave2-slice-H`; interface, results and gaps in `docs/SOLVER_ROUTER.md`; the game tests are not written yet.  *Out of scope.*  Executing anything; rails (a later wave); splitter lane logic (slice R).
 
 **J, cell solvers.**  *Goal.*  `plan_cell(kind, site, ports, grid, stock)` for every kind whose recipe has solid ingredients and
 products: the machine, an input inserter per ingredient with the count from the recipe rate over the measured inserter rate (long-handed

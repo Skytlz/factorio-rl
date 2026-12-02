@@ -186,7 +186,7 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
                 continue
             q = ny * W + nx
             s = surch[q]
-            if s == INF:
+            if s == INF or q == pidx:  # a run never comes back to its source tile
                 continue
             add, nk, nc = pb + s, k, 0
             if cliff is not None and cliff[q]:
@@ -215,7 +215,7 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
                 e = ey * W + ex
                 if kk >= 2:
                     s = surch[e]
-                    if s < INF and not bd[e] and not (simple and on_path(node, e)):
+                    if s < INF and e != tidx and e != pidx and not bd[e] and not (simple and on_path(node, e)):  # the sink is entered by a belt, never left behind
                         add, nk, nc, ok = 2 * pug - pb + s, k, 0, True
                         if cliff is not None and cliff[e]:
                             if max_k is not None and k >= max_k:
@@ -385,6 +385,137 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
     clr = _clearings(grid, costs, tiles_xy)
     return Route(mover.kind, tuple(pieces), float(cost), needs, clr, cap_tiles, sum(c.seconds for c in clr) + len(cap_tiles) * costs.throw_seconds)
 
+# ---------------------------------------------------------------------------------------------------------------- pole searches
+# The search is one replaceable function: ``POLE_SEARCH(spl, gpl, W2, offsets, srcw, pp, hfun, wire) -> (path, first_source, cost) | None``
+# over padded flat arrays (``spl`` price of a pole on a tile, INF = none; ``gpl`` goal flags; ``offsets(w)`` index deltas within wire ``w``;
+# ``srcw`` source node -> its wire; ``hfun`` admissible heuristic).  ``path`` lists the new pole nodes from the source side.
+# Belts and pipes go through ``_search`` (also one function: directed edges, so only A* is implemented there).
+def _pole_astar(spl, gpl, W2, offsets, srcw, pp, hfun, wire):
+    best, prev, heap, cnt = {}, {}, [], 0
+    for n in srcw:
+        best[n], prev[n] = 0.0, None
+        heap.append((hfun(n), hfun(n), cnt, 0.0, n))
+        cnt += 1
+    heapq.heapify(heap)
+    while heap:
+        _, _, _, g, n = heapq.heappop(heap)
+        if g > best[n]:
+            continue
+        if gpl[n] and n not in srcw:
+            path = []
+            while prev[n] is not None:
+                path.append(n)
+                n = prev[n]
+            return path[::-1], n, g
+        for d in offsets(srcw.get(n, wire)):
+            q = n + d
+            s = spl[q]
+            if s == INF:
+                continue
+            ng = g + pp + s
+            if ng < best.get(q, INF):
+                best[q], prev[q] = ng, n
+                hq = hfun(q)
+                heapq.heappush(heap, (ng + hq, hq, cnt, ng, q))
+                cnt += 1
+    return None
+
+
+def _pole_bidir(spl, gpl, W2, offsets, srcw, pp, hfun, wire):
+    """Bidirectional Dijkstra (no heuristic): forward from the sources, backward from every tile that supplies the target.  Wire links are
+    symmetric except the first, which is limited by the source's own reach.  Stops when the two fronts together cannot beat the best meeting."""
+    N = len(spl)
+    gl = [n for n in range(N) if gpl[n] and spl[n] < INF]
+    F, B, pf, pb_, hf, hb = {}, {}, {}, {}, [], []
+    cnt = 0
+    for n in srcw:
+        F[n], pf[n] = 0.0, None
+        hf.append((0.0, cnt, n))
+        cnt += 1
+    for n in gl:
+        B[n], pb_[n] = 0.0, None
+        hb.append((0.0, cnt, n))
+        cnt += 1
+    heapq.heapify(hf)
+    heapq.heapify(hb)
+    best, meet = INF, None
+    done_f, done_b = set(), set()
+    while hf and hb:
+        if hf[0][0] + hb[0][0] >= best:
+            break
+        if hf[0][0] <= hb[0][0]:
+            g, _, n = heapq.heappop(hf)
+            if g > F[n] or n in done_f:
+                continue
+            done_f.add(n)
+            if n in B and n not in srcw and g + B[n] < best:
+                best, meet = g + B[n], n
+            for d in offsets(srcw.get(n, wire)):
+                q = n + d
+                s = spl[q]
+                if s == INF:
+                    continue
+                ng = g + pp + s
+                if ng < F.get(q, INF):
+                    F[q], pf[q] = ng, n
+                    heapq.heappush(hf, (ng, cnt, q))
+                    cnt += 1
+                    if q in B and q not in srcw and ng + B[q] < best:
+                        best, meet = ng + B[q], q
+        else:
+            g, _, n = heapq.heappop(hb)
+            if g > B[n] or n in done_b:
+                continue
+            done_b.add(n)
+            for d in offsets(wire):
+                m = n + d
+                if m in srcw:
+                    if abs(((m % W2) - (n % W2))) ** 2 + abs((m // W2) - (n // W2)) ** 2 > srcw[m] ** 2 + 1e-9:
+                        continue
+                    # a source is reached from pole n: total = (cost of poles from n to the goal) = g + w(n)
+                    tot = g + pp + spl[n]
+                    if tot < best:
+                        best, meet = tot, ("src", m, n)
+                    continue
+                s = spl[m]
+                if s == INF:
+                    continue
+                ng = g + pp + spl[n]
+                if ng < B.get(m, INF):
+                    B[m], pb_[m] = ng, n
+                    heapq.heappush(hb, (ng, cnt, m))
+                    cnt += 1
+                    if m in F and m not in srcw and F[m] + ng < best:
+                        best, meet = F[m] + ng, m
+    if meet is None:
+        return None
+    if isinstance(meet, tuple):
+        _, first, mid = meet
+        head = []
+    else:
+        head, n, mid = [], meet, meet
+        while pf[n] is not None:
+            head.append(n)
+            n = pf[n]
+        first = n
+        head.reverse()
+    # head: poles from the source up to and including ``meet`` (empty for a source meeting); tail: poles after the meeting node to the goal
+    tail = []
+    if isinstance(meet, tuple):
+        n = mid
+        tail.append(n)
+    else:
+        n = pb_[meet]
+        if n is not None:
+            tail.append(n)
+    if tail:
+        while pb_[tail[-1]] is not None:
+            tail.append(pb_[tail[-1]])
+    return head + tail, first, best
+
+
+POLE_SEARCH = _pole_astar
+
 # ---------------------------------------------------------------------------------------------------------------- pole lines
 def find_pole_line(grid: WorldGrid, mover: Mover, sources: Iterable, targets: Iterable, *, costs: CostModel, stock=None,
                    banned: Iterable = ()) -> Route:
@@ -431,54 +562,27 @@ def find_pole_line(grid: WorldGrid, mover: Mover, sources: Iterable, targets: It
     bx0, bx1 = min(t[0] for t in targets) + pad, max(t[0] for t in targets) + pad
     by0, by1 = min(t[1] for t in targets) + pad, max(t[1] for t in targets) + pad
     reach_cover = r * math.sqrt(2.0)
+    known = costs.gd.poles if costs.gd is not None else {}
 
     def hfun(n):
         x, y = n % W2, n // W2
         d = math.hypot(max(bx0 - x, 0, x - bx1), max(by0 - y, 0, y - by1)) - reach_cover
         return pp * math.ceil(d / mover.wire - 1e-9) if d > 0 else 0.0
-    known = costs.gd.poles if costs.gd is not None else {}
-    best, prev, heap, cnt, srcw = {}, {}, [], 0, {}
+    srcw = {}
     for s in sources:
         n = (s[1] + pad) * W2 + s[0] + pad
         wname = grid.proto_name(*s) if grid.in_bounds(*s) else None
         srcw[n] = min(mover.wire, float(known[wname]["wire"])) if wname in known else mover.wire
-        best[n], prev[n] = 0.0, None
-        heap.append((hfun(n), hfun(n), cnt, 0.0, n))
-        cnt += 1
-    heapq.heapify(heap)
-    goal_n = None
-    while heap:
-        _, _, _, g, n = heapq.heappop(heap)
-        if g > best[n]:
-            continue
-        if gpl[n] and n not in srcw:
-            goal_n = n
-            break
-        for d in offsets(srcw.get(n, mover.wire)):
-            q = n + d
-            s = spl[q]
-            if s == INF:
-                continue
-            ng = g + pp + s
-            if ng < best.get(q, INF):
-                best[q], prev[q] = ng, n
-                hq = hfun(q)
-                heapq.heappush(heap, (ng + hq, hq, cnt, ng, q))
-                cnt += 1
-    if goal_n is None:
+    found = POLE_SEARCH(spl, gpl, W2, offsets, srcw, pp, hfun, mover.wire)
+    if found is None:
         raise NoRoute("no_path", "no pole line reaches the target over this terrain")
-    path, n = [], goal_n
-    while prev[n] is not None:
-        path.append(n)
-        n = prev[n]
-    first = n
-    path.reverse()
+    path, first, cost = found
     tiles = [(q % W2 - pad, q // W2 - pad) for q in path]
     if len(tiles) > stock[mover.entity]:
         raise NoRoute("stock", f"the line needs {len(tiles)} {mover.entity} and the stock holds {stock[mover.entity]}")
     clr = _clearings(grid, costs, tiles)
     pieces = tuple(Piece(mover.entity, x, y, -1, None) for x, y in tiles)
-    return Route("pole", pieces, float(best[goal_n]), {mover.entity: len(tiles)}, clr, (), sum(c.seconds for c in clr),
+    return Route("pole", pieces, float(cost), {mover.entity: len(tiles)}, clr, (), sum(c.seconds for c in clr),
                  source=(first % W2 - pad, first // W2 - pad))
 
 # ---------------------------------------------------------------------------------------------------------------- independent check
