@@ -255,8 +255,9 @@ The recipe is a constructor argument (`recipe`, `machine`); only one-ingredient,
 chest must outlast the episode (checked).  *Builds on* 4.
 *Gate readiness: gate-ready* (`gate_ready = True`).
 *Measured (ORACLE ONLY: the oracle reads the planes and the mask, never `level.solutions`; unassisted, `k=None`; level 12a as shipped; instance ids 40 to 43,
-one run, section 7).*  Oracle 2048 of 2048 arenas score 26 (floor 24, ideal 25.71; whole items, so one above the ideal is the window's quantisation:
-a gear finished at the edge of the window counts), 4 placements each.  Random policy: 0 of 16384 arenas score above 0.  Do nothing: 0 of 1024.
+one run, section 7).*  Oracle 2048 of 2048 arenas score 26 (floor 24, ideal 25.71; whole items; the one above the ideal is a constant offset from the items already buffered in the machine and the inserter at the mark,
+not a rounding effect: the reviewer's 12000-tick run, a point result, gave 86 gears against an ideal of 85.7 in every arena, i.e. the chest-to-machine rate
+is 0.43 gears/s = 0.86 plates/s, the inserter's measured rate), 4 placements each.  Random policy: 0 of 16384 arenas score above 0.  Do nothing: 0 of 1024.
 
 ## 4. What slice C (oracles and baselines) must know
 
@@ -445,5 +446,5 @@ Level 6 before and after: before, the random policy reached the full score of 31
 
 **Bit identity of the existing levels** (levels 3u, 4, 5, 6 default, 7, 8a, 8b, 9; seeds 0 and 7; k in None, 1 and 2): sha256 over the ore, layout, blocked, goal, ideal and solutions of every generated batch, over the `TaskSpec` and `ArenaSpec` fingerprints, the plane names and `n_actions`, taken from the previous commit and from this change, are equal in every cell (scratch comparison, not a committed test; the committed tests `test_a_task_that_uses_no_new_feature_keeps_its_spec_and_the_new_features_change_it` and the level 6 share test hold the fingerprint and reward invariants).  In the game, the oracle's and the random policy's episode values (seed 1, 128 arenas, per level) are equal over 96 arrays between the previous code and this change.
 
-Test counts: pure (`-m "not factorio"`) 311 before, 321 collected: 320 passed and 1 failed (`tests/test_sim.py::test_peaceful_dynamics_are_unchanged_by_the_attack_model`, a simulator fingerprint test of files this slice does not touch; it fails the same way on a pristine copy of the previous commit run in the same session, so it is not caused by this change) after; game micro set (`tests/test_micro.py tests/test_micro_levels.py tests/test_micro_oracles.py -m factorio`) 57 before, 66 after (9 new), all 66 passed in one full run (262 s) after all changes, ids 40 to 49.
+Test counts (project venv python, `factorio-rl\.venv`; a first run with the global Python 3.12 and its different torch failed the unrelated simulator fingerprint test `test_peaceful_dynamics_are_unchanged_by_the_attack_model`, which is not this slice's): pure (`-m "not factorio"`) 311 before, 322 passed after (merged with origin/Yunushans_Branch 1c6765a, which adds tests of other slices); game micro set (`tests/test_micro.py tests/test_micro_levels.py tests/test_micro_oracles.py -m factorio`) 57 before, 68 after (11 new, including the two review-fix tests), all 68 passed in one full run (280 s) after all changes, ids 40 to 49.
 

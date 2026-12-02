@@ -1296,9 +1296,21 @@ class TaskSpec:
             for r in tuple(r for _, r in self.recipes) + tuple(self.recipe_planes):
                 if r not in known:
                     raise ValueError(f"unknown recipe {r!r}")
-        for ent, _ in self.recipes:
+        for ent, rcp in self.recipes:
             if ent not in self.vocab:
                 raise ValueError(f"recipe entity {ent!r} is not in the vocabulary")
+            # what the data dump can tell before the game does: the machine must be able to craft the category, and the recipe must be
+            # enabled at the start (the game refuses the first silently, and leaves the second unresearched)
+            raw = _raw_dump()
+            machine = raw.get("assembling-machine", {}).get(ent)
+            if machine is None:
+                raise ValueError(f"recipe entity {ent!r} is not an assembling machine in the data dump")
+            r = raw["recipe"][rcp]
+            cats = r.get("categories") or [r.get("category", "crafting")]
+            if not set(cats) & set(machine.get("crafting_categories", ())):
+                raise ValueError(f"{ent} cannot craft {rcp!r} (category {cats}, the machine makes {machine.get('crafting_categories')})")
+            if r.get("enabled", True) is False:
+                raise ValueError(f"recipe {rcp!r} is not enabled at the start of the game (it needs research)")
         vocab = self.vocab
         if len(set(vocab)) != len(vocab) or not vocab:
             raise ValueError("the vocabulary must be non-empty and without repeats")

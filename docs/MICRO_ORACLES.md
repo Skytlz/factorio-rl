@@ -105,8 +105,8 @@ arena was unsolvable, no oracle limitation met, no arena planned with a reason).
 | `level-12a` | 25.71 | 26.000 (26 in all) | 2048 / 2048 (24) | 0 / 16384 | 0 in all | 0 in 1024 | 4.00 |
 
 Level 6 under the share measure is gate-ready: the random policy that scored full 103 times by feeding the furnace alone scores 0 in all 16384, because
-the boiler's fuel is in the product of the sampled conditions (MICRO.md 12.11).  Level 12a's oracle is 26 gears against an ideal of 25.71 (whole items; a gear
-finished at the window's edge counts).  Invalid actions 0 in every run.  `micro_baselines.py` was not changed (not an owned file); these rows come from a
+the boiler's fuel is in the product of the sampled conditions (MICRO.md 12.11).  Level 12a's oracle is 26 gears against an ideal of 25.71 (whole items; the one above is a constant offset from items already buffered at the mark, not a rounding effect: the reviewer's 12000-tick run, a point
+result, gave 86 against 85.7 in every arena, 0.43 gears/s = 0.86 plates/s).  Invalid actions 0 in every run.  `micro_baselines.py` was not changed (not an owned file); these rows come from a
 scratch driver that uses `Level12aOracle`, `Level6Oracle` and `RandomPolicy` as the runner does.
 
 ## 5. Findings

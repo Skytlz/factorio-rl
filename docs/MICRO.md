@@ -797,7 +797,13 @@ prefix entity without its own recipe) that recipe.  The recipe is therefore chos
 needs only that the machine makes something.  Observed: `TaskSpec.recipe_planes = (recipe, ...)` adds a static plane `recipe:<name>` per
 recipe (code `RECIPE + k`, 112 to 127 in `planes.lua`, written by `Enc:static` for an `assembling-machine` whose `get_recipe()` is that
 recipe, cleared by remove like the other entity planes); `arena_dump` reports `recipe` per machine.  Recipe names are checked against the
-data dump at construction and again against `prototypes.recipe` in the game.  Test: `test_a_recipe_is_set_by_the_task_and_shown_in_its_plane`.
+data dump at construction and again against `prototypes.recipe` in the game.  A recipe the machine cannot use is refused, not left silent:
+`TaskSpec` rejects (from the dump) a recipe whose categories the machine cannot craft (`iron-plate` is smelting: the game would leave the
+machine without a recipe and without a plane) and one that is not enabled at the start (`engine-unit` is set and shown but the machine reports
+`recipe_not_researched` and makes nothing); the mod checks `LuaForce.recipes[r].enabled` in `arena_setup` and that `get_recipe()` names the recipe
+after `set_recipe` in `a_create` (an error otherwise).  `set_recipe`'s return value (the items it removed) is ignored: recipes are set on fresh,
+empty entities.  Tests: `test_a_recipe_is_set_by_the_task_and_shown_in_its_plane`, `test_a_recipe_the_machine_cannot_use_fails_loudly_in_the_game`,
+and the two cases in `test_the_new_task_fields_are_off_by_default_and_validated`.
 
 **Share of the window** (`RewardSpec("share", share=((entity, "working" | "fuelled"), ...))`).  While a reward window is open the mod samples
 every `TaskSpec.share_every` ticks (default 10; `game.tick % every == 0`, from the tick after the mark to the collect) and counts, per arena,
@@ -818,7 +824,11 @@ of two sources fed a sink).
 is its centre `size x size`.  Layout entities may stand anywhere in the arena: `Placement.x, y` stay window coordinates and may be negative or
 beyond `size - 1` down to `-m` and up to `size + m - 1` (checked per tile in `_validate`); agent-placed entities must stand in the window.  What
 stands in the margin is in no plane and the agent cannot build there, but the game simulates it: an inserter on the window edge can take from a
-chest in the margin, a pole's wire reaches into it.  Ore, water and goal planes are window-sized.  In the mod `ar.ox, ar.oy` remain the WINDOW
+chest in the margin, a pole's wire reaches into it.  Ore, water and goal planes are window-sized.  **A multi-tile entity never sticks out of the window**: over the margin's ground the game would accept
+an anchor whose footprint leaves the window (the first version allowed all 28 such anchors of a 3 x 3 machine in an 8 x 8 window, and a step on one
+crashed in Python), so the base rows in `arena_setup` and the loop in `arena_mask_check` allow an anchor only when `x + w <= W` and `y + h <= H`, as
+`a_refresh` already did (with margin 0 those tiles were out of the map, so nothing changes by default).  Test:
+`test_a_multi_tile_entity_under_a_margin_is_never_allowed_to_stick_out_of_the_window`.  In the mod `ar.ox, ar.oy` remain the WINDOW
 origin (so the plane encoder, which already clips writes to `ctx.W x ctx.H`, the mask and every record are unchanged), the arena pitch is
 `size + 2m + gap`, and the base mask rows are asked at the window of arena 0.  Test:
 `test_an_arena_larger_than_the_window_holds_scenery_outside_it_and_the_mask_stays_exact` (including the brute-force mask).

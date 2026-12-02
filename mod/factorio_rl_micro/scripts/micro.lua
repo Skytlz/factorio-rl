@@ -755,6 +755,8 @@ local function arena_setup(req)
   end
   for ent, rcp in pairs(A.recipes) do
     if not prototypes.recipe[rcp] then error("arena: unknown recipe '" .. tostring(rcp) .. "' for " .. tostring(ent)) end
+    local fr = game.forces.player.recipes[rcp]
+    if not (fr and fr.enabled) then error("arena: recipe '" .. rcp .. "' is not enabled for the player force (" .. tostring(ent) .. ")") end
   end
   -- per-sink counters (the sink chests in layout order) and the share-of-window source (docs/MICRO.md 12.11)
   A.n_sinks = req.n_sinks or 0
@@ -793,7 +795,8 @@ local function arena_setup(req)
       pos[2] = pad + y + C.hh
       for x = 0, W - 1 do
         pos[1] = pad + x + C.hw
-        local ok = cp(arg)
+        -- an anchor whose footprint sticks out of the window is never allowed (with a margin the tiles beyond it are ground)
+        local ok = (x + C.w <= W) and (y + C.h <= H) and cp(arg)
         if ok and gr then gr.position[1], gr.position[2] = pos[1], pos[2]; ok = not cfr(gr) end
         if ok then row = row + POW[x] end
       end
@@ -846,7 +849,14 @@ local function a_create(A, ar, name, x, y, d, variant, recipe)
                 create_build_effect_smoke = false }
   if variant then arg.type = variant end
   local e = A.surface.create_entity(arg)
-  if e and recipe then e.set_recipe(recipe) end
+  if e and recipe then
+    -- set_recipe's return value (the items it removed) is ignored: recipes are set on fresh, empty entities
+    e.set_recipe(recipe)
+    local r = e.get_recipe()
+    if not r or r.name ~= recipe then
+      error("arena: " .. name .. " did not take recipe '" .. recipe .. "' (a recipe its crafting categories cannot make)")
+    end
+  end
   return e
 end
 
@@ -1515,7 +1525,7 @@ local function arena_mask_check(req)
         for x = 0, W - 1 do
           arg.position[1] = ar.ox + x + w / 2
           arg.position[2] = ar.oy + y + h / 2
-          local ok = cp(arg)
+          local ok = (x + w <= W) and (y + h <= H) and cp(arg)
           if ok and gr then gr.position[1], gr.position[2] = arg.position[1], arg.position[2]; ok = not cfr(gr) end
           bits[#bits + 1] = ok and "1" or "0"
         end

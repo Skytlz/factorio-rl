@@ -1721,6 +1721,8 @@ def test_the_new_task_fields_are_off_by_default_and_validated(no_game):
     for bad, msg in [(dict(recipes=(("assembling-machine-1", "no-such-recipe"),)), "unknown recipe"),
                      (dict(recipe_planes=("no-such-recipe",)), "unknown recipe"),
                      (dict(recipes=(("stone-furnace", "iron-gear-wheel"),)), "not in the vocabulary"),
+                     (dict(recipes=(("assembling-machine-1", "iron-plate"),)), "cannot craft"),  # a smelting recipe: the machine would stay empty
+                     (dict(recipes=(("assembling-machine-1", "engine-unit"),)), "not enabled"),  # needs research: the machine would not run
                      (dict(recipe_planes=tuple(f"r{i}" for i in range(17))), "at most 16"),
                      (dict(margin=33), "margin"), (dict(n_sinks=65), "n_sinks"),
                      (dict(reward=RewardSpec("flow_min", "iron-plate")), "flow_min"),
@@ -1886,3 +1888,47 @@ def test_the_collect_reply_has_one_counter_per_sink_and_the_share_pair(offline):
     for kw, n in [({}, 5), (dict(n_sinks=3), 8), (dict(reward=share), 7), (dict(n_sinks=2, reward=share), 9)]:
         task = TaskSpec(name="wire", size=6, inventory=(("wooden-chest", 1),), **kw)
         assert _own_env(task).n_counters == n
+
+
+def edge_task(margin=4):
+    return TaskSpec(name="edge", size=8, margin=margin, vocabulary=("assembling-machine-1", "wooden-chest"),
+                    inventory=(("assembling-machine-1", 1), ("wooden-chest", 1)), placement_steps=3, final_ticks=60,
+                    reward=RewardSpec("stored", "iron-plate", 0.1), items=("iron-plate",))
+
+
+@factorio
+def test_a_multi_tile_entity_under_a_margin_is_never_allowed_to_stick_out_of_the_window():
+    """8 x 8 window, margin 4, a 3 x 3 machine: with the margin the tiles beyond the window are ground, so the game would accept an anchor
+    whose footprint leaves the window (the mask once allowed all 28 of them and the step crashed).  No such bit at reset, none after a
+    placement, and the mask equals brute force at both moments."""
+    am = "assembling-machine-1"
+    with ArenaVecEnv(FixedLevel(edge_task()), ArenaConfig(instance_ids=(49,), arenas_per_instance=2, seed=0)) as env:
+        spec = env.spec
+        obs, mask = env.reset()
+        m = mask.numpy()
+        assert (env.brute_force_mask() == m).all()
+        c = spec.channel_index(am, 0, None)  # encode_action refuses the anchors the mask must refuse, so index them by hand
+        edge = [c * 64 + y * 8 + x for x in range(8) for y in range(8) if x + 3 > 8 or y + 3 > 8]
+        inside = [spec.encode_action(am, x, y) for x in range(6) for y in range(6)]
+        assert len(edge) == 64 - 36 and not m[:, edge].any() and m[:, inside].all()
+        obs, mask, r, done, info = env.step(torch.tensor([spec.encode_action("wooden-chest", 7, 3)] * 2))
+        assert (env.brute_force_mask() == mask.numpy()).all() and not mask.numpy()[:, edge].any()
+        # the edge anchor the mask now refuses is also refused by the game: the step is counted invalid, nothing is placed outside
+        obs, mask, r, done, info = env.step(torch.tensor([c * 64 + 7 * 8 + 7] * 2))  # not in the mask: counted invalid, nothing placed
+        assert (env.brute_force_mask() == mask.numpy()).all() and not mask.numpy()[:, edge].any()
+
+
+@factorio
+def test_a_recipe_the_machine_cannot_use_fails_loudly_in_the_game():
+    """What TaskSpec validation lets through (a layout placement and a spec edited after construction) is still refused by the mod: a
+    smelting recipe on an assembling machine leaves it without a recipe, an unresearched recipe leaves it idle."""
+    am = "assembling-machine-1"
+    with pytest.raises(Exception, match="recipe"):
+        with ArenaVecEnv(FixedLevel(recipe_task(), lambda i: [Placement(am, 4, 4, recipe="iron-plate")]),
+                         ArenaConfig(instance_ids=(47,), arenas_per_instance=1, seed=0)) as env:
+            env.reset()
+    task = recipe_task()
+    object.__setattr__(task, "recipes", ((am, "engine-unit"),))  # bypasses the pure check on purpose
+    with pytest.raises(Exception, match="not enabled"):
+        with ArenaVecEnv(FixedLevel(task), ArenaConfig(instance_ids=(47,), arenas_per_instance=1, seed=0)) as env:
+            env.reset()
