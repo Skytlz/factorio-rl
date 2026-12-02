@@ -20,8 +20,11 @@ Design rules (docs/LEDGER.md, docs/MICRO_LEVELS.md):
 """
 from __future__ import annotations
 
+import heapq
 import math
+from collections import deque
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -240,34 +243,110 @@ class _Ladder:
     task: TaskSpec
     max_attempts = 400
 
+    gate_ready = True  # False: the measure does not cover the level's new skill, so no gate may be computed on it (level 6)
+
     def __init__(self, k: int | None = None, full_fraction: float = 0.5):
+        self._check_k(k, False)
         self.k, self.full_fraction = k, float(full_fraction)
-        self.solutions: list[list[Placement]] = []
+        self.solutions: list[list[Placement]] = []   # of the LATEST generated batch (see ``history``)
+        self.prefix_len = np.zeros(0, np.int64)       # per arena of the latest batch: solution entities pre-placed (0 = unassisted)
+        self.assisted = False                         # the latest batch has at least one prefix-assisted arena
+        self.history: deque = deque(maxlen=8)         # one record per generated batch, oldest first, the latest last
+        self._batches = 0
+
+    @staticmethod
+    def _check_k(k, allow_full):
+        if k is not None and k < (0 if allow_full else 1):
+            raise ValueError(f"k={k}: the reverse curriculum pre-places all but the last k solution entities, so k=0 places the whole solution "
+                             "(a solved arena, not the full task); use k >= 1, or k=None for the unassisted task")
 
     def _arena(self, rng: np.random.Generator) -> Arena | None:
         raise NotImplementedError
 
-    def set_k(self, k: int | None) -> None:
-        """Reverse curriculum: the policy places only the last ``k`` entities of the solution in a share
-        ``1 - full_fraction`` of the episodes (``None``: never)."""
+    def set_k(self, k: int | None, test_only_full_solution: bool = False) -> None:
+        """Reverse curriculum: the policy places only the last ``k`` entities of the solution in a share ``1 - full_fraction`` of the
+        episodes (``None``: never).  ``k >= 1``; ``k = 0`` (the whole solution pre-placed) only with ``test_only_full_solution=True``."""
+        self._check_k(k, test_only_full_solution)
         self.k = k
+
+    # ---- success and gates: only on the unassisted task
+    @property
+    def success_floor(self) -> int:
+        """An episode succeeds at or above ``floor(ideal) - 1``: values are whole items (plates stored or smelted, items in the sink in a
+        window), a perfect layout reads 18 of 18.75 at level 4 and 51 or 52 of 51.42 on the belt levels, so a fractional-ideal fraction
+        is too fragile; one item of slack for the quantisation of the window."""
+        return int(math.floor(self.ideal)) - 1
+
+    def evaluating(self) -> None:
+        """Guard for every success measure and gate: refuses while a reverse-curriculum prefix is set."""
+        if self.k is not None:
+            raise RuntimeError(f"{self.task.name}: k={self.k} is set, so episodes may be prefix-assisted; success measures and gates "
+                               "are computed only with k=None (set_k(None) and a fresh reset)")
+
+    def success(self, value):
+        """``value`` (an episode's ``value``: items counted by the reward source in the window, scalar or array) is a success."""
+        self.evaluating()
+        return np.asarray(value, np.float64) >= self.success_floor
+
+    def success_rate(self, values) -> float:
+        """The gate quantity: the share of episodes that succeed (wave 1 gates: 90 % for 3u, 4, 5; 80 % for 8 band A)."""
+        self.evaluating()
+        if not self.gate_ready:
+            raise RuntimeError(f"{self.task.name} is not gate-ready: its measure does not cover its new skill (see docs/MICRO_LEVELS.md)")
+        return float(np.mean(self.success(values)))
+
+    hop_max = 0  # belt levels: the longest underground hop a route may use
+
+    def _belt_goal_search(self, batch, i: int, hop_max: int, hop_cost: int = 8):
+        """The cheapest route (an independent search, not the generator's solution) from goal tile 0 to goal tile 1 of arena ``i``
+        around everything that stands or is blocked: -> plan or None.  Belt levels only."""
+        S = self.task.size
+        wall = {t for p in batch.layout[i] for t in fp(p.entity, p.x, p.y, p.direction)}
+        if batch.blocked is not None:
+            wall |= {(int(x), int(y)) for y, x in np.argwhere(batch.blocked[i])}
+        P = tuple(int(v) for v in np.argwhere(batch.goal[i, 0])[0][::-1])
+        T = tuple(int(v) for v in np.argwhere(batch.goal[i, 1])[0][::-1])
+        return shortest_route(S, wall - {P, T}, P, T, hop_max=hop_max, hop_cost=hop_cost)
+
+    def shortest_runs(self, batch, hop_cost: int = 8) -> np.ndarray:
+        """Per arena, the fewest pieces (belts and undergrounds) of ANY legal route from the source tile to the sink tile: the distance
+        the level really demands (``-1``: none).  A hop (an underground pair) costs ``hop_cost`` belts in the search: 8 keeps hops to the
+        ones that save a detour; 2 (its two pieces) counts pieces exactly, but then hops over land that save belts, with no limit on the pairs.  Compare it with ``len(level.solutions[i])``, the generator's own route."""
+        out = []
+        for i in range(len(batch.layout)):
+            plan = self._belt_goal_search(batch, i, self.hop_max, hop_cost)
+            out.append(-1 if plan is None else len(plan))
+        return np.array(out)
 
     def _pack(self, rng: np.random.Generator, arenas: list[Arena]) -> EpisodeBatch:
         S = self.task.size
-        layouts, solutions = [], []
+        layouts, solutions, prefix = [], [], []
         for a in arenas:
             lay = list(a.layout)
+            n = 0
             if self.k is not None and a.solution and rng.random() >= self.full_fraction:
-                lay += [replace(p, agent=True) for p in a.solution[: max(0, len(a.solution) - int(self.k))]]
+                n = max(0, len(a.solution) - int(self.k))
+                lay += [replace(p, agent=True) for p in a.solution[:n]]
             layouts.append(lay)
             solutions.append(list(a.solution))
-        self.solutions = solutions
+            prefix.append(n)
+        self.solutions, self.prefix_len = solutions, np.array(prefix, np.int64)
+        self.assisted = bool(self.prefix_len.any())
+        self._batches += 1
+        rec = SimpleNamespace(batch_id=self._batches, solutions=solutions, prefix_len=self.prefix_len, assisted=self.assisted)
+        self.history.append(rec)
         blocked = None
         if any(a.blocked is not None for a in arenas):
             blocked = np.stack([a.blocked if a.blocked is not None else np.zeros((S, S), bool) for a in arenas])
         goal = np.stack([a.goal for a in arenas]).astype(np.float32) if self.task.goal_planes else None
-        return EpisodeBatch(ore=np.stack([a.ore for a in arenas]).astype(np.uint8), layout=layouts, blocked=blocked, goal=goal,
-                            ideal=np.array([a.ideal for a in arenas], np.float64))
+        batch = EpisodeBatch(ore=np.stack([a.ore for a in arenas]).astype(np.uint8), layout=layouts, blocked=blocked, goal=goal,
+                             ideal=np.array([a.ideal for a in arenas], np.float64))
+        for key, val in vars(rec).items():  # travels with the batch (the env keeps no reference to it after the automatic reset)
+            try:
+                setattr(batch, key, val)
+            except AttributeError:
+                pass
+        return batch
 
     def generate(self, rng: np.random.Generator, n: int) -> EpisodeBatch:
         arenas = []
@@ -280,6 +359,63 @@ class _Ladder:
                 raise RuntimeError(f"{self.task.name}: no valid arena in {self.max_attempts} attempts")
             arenas.append(a)
         return self._pack(rng, arenas)
+
+def shortest_route(S, wall, P, T, hop_max=4, hop_cost=8):
+    """Cheapest belt route from tile P to tile T with underground hops over up to ``hop_max`` tiles (independent of the generator): a
+    belt costs 1, a hop (a pair of undergrounds) ``hop_cost``, so hops are used only where they save a detour.
+    -> ``[(entity, x, y, direction[, variant])]`` or None."""
+    start = (P, None, False)
+    prev, best, heap = {start: None}, {start: 0}, [(0, 0, start)]
+
+    def on_path(node, tile):  # a route never stands on the same tile twice (a belt cannot cross itself)
+        while node is not None:
+            if node[0] == tile:
+                return True
+            node = prev[node][0] if prev[node] else None
+        return False
+    n_push, goal = 0, None
+    while heap:
+        cost, _, node = heapq.heappop(heap)
+        if cost > best[node]:
+            continue
+        (t, h, via) = node
+        if t == T and not via:
+            goal = node
+            break
+        moves = []
+        for m, (dx, dy) in enumerate(DIRV):
+            n = (t[0] + dx, t[1] + dy)
+            if (not via or m == h) and 0 <= n[0] < S and 0 <= n[1] < S and (n not in wall or n == T) and not on_path(node, n):
+                moves.append(((n, m, False), 1, "step", m))
+        if h is not None and not via:
+            dx, dy = DIRV[h]
+            for k in range(2, hop_max + 2):
+                e = (t[0] + k * dx, t[1] + k * dy)
+                if 0 <= e[0] < S and 0 <= e[1] < S and e not in wall and not on_path(node, e):
+                    moves.append(((e, h, True), hop_cost, "hop", h))
+        for nn, c, kind, m in moves:
+            if cost + c < best.get(nn, 1e9):
+                best[nn], prev[nn] = cost + c, (node, kind, m)
+                n_push += 1
+                heapq.heappush(heap, (cost + c, n_push, nn))
+    if goal is None:
+        return None
+    chain, node = [], goal
+    while node is not None:
+        chain.append(node)
+        node = prev[node][0] if prev[node] else None
+    chain.reverse()
+    plan = []
+    for i, (t, h, via) in enumerate(chain):
+        nxt = prev[chain[i + 1]] if i + 1 < len(chain) else None
+        if via:
+            plan.append(("underground-belt", t[0], t[1], h, "output"))
+        elif nxt and nxt[1] == "hop":
+            plan.append(("underground-belt", t[0], t[1], nxt[2], "input"))
+        else:
+            plan.append(("transport-belt", t[0], t[1], nxt[2] if nxt else h))
+    return plan
+
 
 _stack_cache: dict[str, int] = {}
 
@@ -542,6 +678,7 @@ class Level6(_Ladder):
     two inventories from the final observation (a diagnostic, not a reward); ``share_of_window`` is the stub of the missing measure."""
 
     name = "level-6"
+    gate_ready = False  # the measured part is one coal inserter into the furnace (as level 4's first inserter); the boiler feed is not measured
 
     def __init__(self, size: int = 12, placement_steps: int = 8, final_ticks: int = 6000, mid_ticks: int = 300, warm_ticks: int = 3000,
                  inserters: int = 3, obstacles: tuple[int, int] = (0, 3), water_prob: float = 0.2, k: int | None = None,
@@ -583,7 +720,7 @@ class Level6(_Ladder):
             used |= set(fp(kind, ax, ay, d)) | {(ix, iy)}
             goals.append(list(fp(kind, ax, ay, d)))
             sol_c.append(Placement("inserter", ix, iy, ins_dir(s)))
-        built = _build_powered(rng, S, fixed_c, sol_c, goals, self.obstacles, self.water_prob)
+        built = _build_powered(rng, S, fixed_c, sol_c[::-1], goals, self.obstacles, self.water_prob)  # the measured furnace feed comes last: a k=1 prefix leaves it to the policy
         if built is None:
             return None
         layout, solution, blocked, goal = built
@@ -635,8 +772,10 @@ class Level8(_Ladder):
     sink inserter is the bottleneck, so the measure saturates at 1 once plates arrive continuously."""
 
     def __init__(self, band: str = "a", size: int | None = None, placement_steps: int | None = None, final_ticks: int = 3600,
-                 mid_ticks: int = 300, warm_ticks: int = 600, k: int | None = None, full_fraction: float = 0.5):
+                 mid_ticks: int = 300, warm_ticks: int = 600, k: int | None = None, full_fraction: float = 0.5,
+                 shared_source: bool = False):
         super().__init__(k, full_fraction)
+        self.shared_source = shared_source  # speed experiment: one free source for both inserters (a second pole joins the first's network)
         if band not in ("a", "b"):
             raise ValueError("band must be 'a' (run 3 - 6) or 'b' (run 7 - 10)")
         self.band, self.lo, self.hi = band, *((3, 6) if band == "a" else (7, 10))
@@ -666,23 +805,48 @@ class Level8(_Ladder):
         occ |= set(path)
         return path, dirs
 
+    OFF = 24  # canonical-frame offset of the box in which a detour is searched
+
+    def _detour(self, occ: set, P, T, limit: int):
+        """The shortest belt route P -> T around ``occ`` in the canonical frame (a box of +-OFF): [(tile, direction)] or None."""
+        sh = lambda t: (t[0] + self.OFF, t[1] + self.OFF)  # noqa: E731
+        plan = shortest_route(2 * self.OFF + 16, {sh(t) for t in occ} - {sh(P), sh(T)}, sh(P), sh(T), hop_max=0)
+        if plan is None or len(plan) > limit:
+            return None
+        return [((e[1] - self.OFF, e[2] - self.OFF), e[3]) for e in plan]
+
     def _arena(self, rng):
         S = self.task.size
-        occ = {(0, 0), (1, 0)}
-        path, dirs = self._route(rng, occ)
-        T = path[-1]
+        path, dirs = self._route(rng, set())
+        P, T = path[0], path[-1]
+        keep = {(0, 0), (1, 0)} | set(path)  # the sink's inserter and chest cannot stand on the route they serve
         sinks = [(f, (T[0] + DIRV[f][0], T[1] + DIRV[f][1]), (T[0] + 2 * DIRV[f][0], T[1] + 2 * DIRV[f][1])) for f in range(4)]
-        sinks = [s for s in sinks if s[1] not in occ and s[2] not in occ]
+        sinks = [s for s in sinks if s[1] not in keep and s[2] not in keep]
         if not sinks:
             return None
         f, q, c = sinks[int(rng.integers(len(sinks)))]
-        occ |= {q, c}
+        occ = {(0, 0), (1, 0), P, T, q, c}  # the scenery is placed WITHOUT looking at the rest of the route: a hint-free arena
         rigs = []
         for ins in ((1, 0), q):
+            if self.shared_source and ins == q:
+                p1 = (rigs[0].x, rigs[0].y)
+                sides = [(q[0] + dx, q[1] + dy) for dx, dy in DIRV]
+                rng.shuffle(sides)
+                ok = [t for t in sides if t not in occ and _wire(p1, t) <= 7.4]
+                if not ok:
+                    return None
+                occ.add(ok[0])
+                rigs.append(Placement(POLE, *ok[0]))
+                continue
             r = _rig(rng, occ, ins)
             if r is None:
                 return None
             rigs += r
+        if occ & set(path) - {P, T}:  # the scenery stands on the sampled route: the solution is the shortest way round it
+            detour = self._detour(occ, P, T, min(self.task.placement_steps, len(path) + 6))
+            if detour is None:
+                return None
+            path, dirs = [t for t, _ in detour], [d for _, d in detour]
         fixed = [Placement(SCENERY_CHEST, 0, 0, items=(("iron-plate", 400),)), Placement("inserter", 1, 0, ins_dir(1)),
                  Placement("inserter", q[0], q[1], ins_dir(f)), Placement(SCENERY_CHEST, c[0], c[1], role="sink")] + rigs
         belts = [Placement("transport-belt", x, y, d) for (x, y), d in zip(path, dirs)]
@@ -701,6 +865,7 @@ class Level9(_Ladder):
     window of 24, 32 placements, inventory: belts and two underground pairs).  Orientation and mirror are random."""
 
     name = "level-9"
+    hop_max = 4
 
     def __init__(self, size: int = 24, placement_steps: int = 32, final_ticks: int = 3600, mid_ticks: int = 300, warm_ticks: int = 600,
                  walls: tuple[int, int] = (0, 3), k: int | None = None, full_fraction: float = 0.5):
@@ -744,11 +909,13 @@ class Level9(_Ladder):
         ldirs[-1] = 1  # the last belt before the entrance points at it (east), whatever the last bend was
         right, rdirs = self._stairs(rng, B, (tx, ty))
         T = right[-1]
-        occ = {(px - 2, py), (px - 1, py), (bx - 1, ye), (bx + w, ye)} | set(left) | set(right)
-        occ |= {(x, y) for x in range(bx, bx + w) for y in range(S)}
+        route = set(left) | set(right)
+        ends = {(px - 2, py), (px - 1, py), (bx - 1, ye), (bx + w, ye), left[0], A, B, right[-1]}
+        water_t = {(x, y) for x in range(bx, bx + w) for y in range(S)}
+        occ = ends | water_t  # the scenery is placed WITHOUT looking at the rest of the route: a hint-free arena
         sinks = [(f, (T[0] + DIRV[f][0], T[1] + DIRV[f][1]), (T[0] + 2 * DIRV[f][0], T[1] + 2 * DIRV[f][1])) for f in range(4)]
         inb = lambda t: 0 <= t[0] < S and 0 <= t[1] < S  # noqa: E731
-        sinks = [s for s in sinks if inb(s[1]) and inb(s[2]) and s[1] not in occ and s[2] not in occ]
+        sinks = [s for s in sinks if inb(s[1]) and inb(s[2]) and s[1] not in occ | route and s[2] not in occ | route]
         if not sinks:
             return None
         f, q, c = sinks[int(rng.integers(len(sinks)))]
@@ -774,6 +941,13 @@ class Level9(_Ladder):
         belt = lambda tiles, dirs: [Placement("transport-belt", x, y, d) for (x, y), d in zip(tiles, dirs)]  # noqa: E731
         sol = (belt(left, ldirs) + [Placement("underground-belt", bx - 1, ye, 1, "input"), Placement("underground-belt", bx + w, ye, 1, "output")]
                + belt(right, rdirs))
+        scenery = {t for p in fixed[4:] for t in _tiles(p)}
+        if scenery & (route - ends):  # the scenery stands on the sampled route: the solution is the cheapest way round it (with the hop)
+            wall = occ | {t for p in fixed for t in _tiles(p)}
+            plan = shortest_route(S, wall - {left[0], T}, left[0], T, hop_max=self.max_water)
+            if plan is None or len({(e[1], e[2]) for e in plan}) < len(plan) or sum(e[0] == "underground-belt" for e in plan) > 4:
+                return None  # no route, a route that crosses itself, or one that needs more undergrounds than the inventory holds
+            sol = [Placement(*e) for e in plan]
         if len(sol) > self.task.placement_steps - 2:
             return None
         water = [(x, y) for x in range(bx, bx + w) for y in range(S)]
@@ -790,8 +964,10 @@ class Level9(_Ladder):
 
 class Level7(_Ladder):
     """Mining onto a belt.  An iron-ore patch, a sink (an electric inserter and a chest, role sink; goal plane 0 marks the tile it picks
-    from) 3 - 8 tiles of belt away from where a drill could drop; the agent places one electric mining drill on the ore and lays the
-    belt from the drill's drop tile to the sink.  Power: the pole lattice and the free source (as level 4).  The generator rejects a patch
+    from); the agent places one electric mining drill on the ore and lays the belt from the drill's drop tile to the sink.  The
+    generator's own route (``level.solutions``) starts at its drill position and is 4 to 9 belts long (3 to 8 tiles apart), but the
+    drill may stand anywhere legal (ore within its mining radius, free ground), so the run the level really demands is shorter: the
+    fewest belts over ALL legal drill positions is ``level.shortest_runs(batch)`` (measured distribution in docs/MICRO_LEVELS.md 3.5).  Power: the pole lattice and the free source (as level 4).  The generator rejects a patch
     from which a drill could drop straight onto the sink's pickup tile, its inserter or its chest.  Measure: ore per minute arriving
     in the sink chest, against the drill's rate from the prototype (3600 / mining ticks per ore = 30 per minute; the inserter takes
     51 per minute, so the drill is the bottleneck)."""
@@ -808,6 +984,56 @@ class Level7(_Ladder):
             inventory=(("electric-mining-drill", 1), ("transport-belt", placement_steps - 2)), placement_steps=placement_steps,
             final_ticks=final_ticks, runs=_runs(placement_steps, mid_ticks, warm_ticks), reward=RewardSpec("flow", "iron-ore", 1.0),
             items=("iron-ore",), goal_planes=1, layout_entities=(SCENERY_CHEST, "inserter", POLE, SOURCE))
+
+    def shortest_runs(self, batch) -> np.ndarray:
+        """Per arena the fewest belts of any layout that works: the drill on any legal anchor (3 x 3 on free, unblocked tiles, ore under
+        its mining area, drop tile free and not the sink's pickup tile) and the shortest belt run from that drop tile to the sink's
+        pickup tile (goal plane 0) around everything that stands (``-1``: none)."""
+        S, D = self.task.size, "electric-mining-drill"
+        r = entity_info([D])[D].radius
+        out = []
+        for i in range(len(batch.layout)):
+            occ = {t for p in batch.layout[i] for t in fp(p.entity, p.x, p.y, p.direction)}
+            if batch.blocked is not None:
+                occ |= {(int(x), int(y)) for y, x in np.argwhere(batch.blocked[i])}
+            T = tuple(int(v) for v in np.argwhere(batch.goal[i, 0])[0][::-1])
+            ys, xs = np.nonzero(batch.ore[i])
+            field = {T: 1}  # tiles on the shortest way to T, ignoring the drill's own footprint (a lower bound), by breadth first search
+            todo = deque([T])
+            while todo:
+                t = todo.popleft()
+                for dx, dy in DIRV:
+                    n = (t[0] + dx, t[1] + dy)
+                    if 0 <= n[0] < S and 0 <= n[1] < S and n not in occ and n not in field:
+                        field[n] = field[t] + 1
+                        todo.append(n)
+            cands = []
+            for ay in range(S - 2):
+                for ax in range(S - 2):
+                    body = set(fp(D, ax, ay, 0))
+                    if body & occ or not np.any((np.abs(xs + 0.5 - ax - 1.5) <= r) & (np.abs(ys + 0.5 - ay - 1.5) <= r)):
+                        continue
+                    for d in range(4):
+                        P = drop_tile(D, ax, ay, d)
+                        if P != T and P in field and P not in body:
+                            cands.append((field[P], ax, ay, d))
+            best = -1
+            for lb, ax, ay, d in sorted(cands):
+                P, body = drop_tile(D, ax, ay, d), set(fp(D, ax, ay, 0))
+                dist = {P: 1}
+                todo = deque([P])
+                while todo and T not in dist:
+                    t = todo.popleft()
+                    for dx, dy in DIRV:
+                        n = (t[0] + dx, t[1] + dy)
+                        if 0 <= n[0] < S and 0 <= n[1] < S and n not in occ and n not in body and n not in dist:
+                            dist[n] = dist[t] + 1
+                            todo.append(n)
+                if T in dist:
+                    best = dist[T]
+                    break
+            out.append(best)
+        return np.array(out)
 
     def _arena(self, rng):
         S, D = self.task.size, "electric-mining-drill"
@@ -852,13 +1078,16 @@ NEEDS_RECIPES = ("Placement has no recipe, no action carries one and there is no
                  "make or be observed making it (docs/MICRO.md 12.10, 'Left for later')")
 STUBS: dict[str, str] = {
     "level-10": "the measure is the lower of the two flows (merge: two sources to one sink; split: one source to two sinks) but RewardSpec 'flow' "
-                "sums all sink chests, so one sink or one source alone would score the same as the pair; per-sink counters are missing",
+                "sums all sink chests, so one sink or one source alone would score the same as the pair; per-sink counters are missing.  "
+                "The merge also needs per-source attribution (two sources carry the same item into one sink), and one sink inserter caps the "
+                "flow at about 51 per minute, so the merge's ideal needs a faster sink or two sink inserters",
     "level-11": "CONNECT / EXTEND needs an arena of up to 64 x 64 seen through a re-centring 32 x 32 window, and the arena engine has arena size = "
                 "window size (<= 32); arenas larger than the window are 'Left for later' in docs/MICRO.md 12.10",
     "level-12": NEEDS_RECIPES,
     "level-13": NEEDS_RECIPES,
     "level-14": "a furnace column is expressible, but it builds on levels 10 and 12 (stubs) and its second measure, the share of furnaces working, "
-                "has no reward source (docs/MICRO.md 'Left for later')",
+                "has no reward source (docs/MICRO.md 'Left for later'); it also lacks a training-level belt source: the feeder rig is excluded from "
+                "training by design, and one chest inserter at 0.857/s cannot feed 4 to 8 furnaces that need 1.25 to 2.5 ore/s",
     "level-15": NEEDS_RECIPES,
     "level-F1": "the measure is electric energy delivered (kW) to a consumer and RewardSpec has no such source; the engine can place the pump, "
                 "boiler, engines and pipes (and the `powered` plane reads real generators), but nothing counts delivered energy",

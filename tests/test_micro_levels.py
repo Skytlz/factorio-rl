@@ -260,7 +260,7 @@ def test_level_8_bands_runs_and_ideal(no_game, name, lo, hi):
     S, t = level.task.size, level.task
     assert math.isclose(level.ideal, 60 * 0.857) and math.isclose(b.ideal[0], 51.42)  # one inserter, MICRO.md 13.1
     assert t.vocab == ML.BELTS and ArenaSpec(t).min_gap == 9 and t.reward.source == "flow" and t.runs[-1][0] == t.placement_steps
-    dists, bends = set(), 0
+    dists, bends, detours = set(), 0, 0
     for i in range(200):
         lay = b.layout[i]
         P = tuple(np.argwhere(b.goal[i, 0])[0][::-1])
@@ -275,9 +275,11 @@ def test_level_8_bands_runs_and_ideal(no_game, name, lo, hi):
         assert lo <= d <= hi
         dists.add(d)
         wall = {t_ for p in lay for t_ in tiles_of(p)}
-        assert bfs_belts(S, wall - {P, T}, P, T) == d + 1 <= t.placement_steps  # independent search: solvable with d + 1 belts
         sol = level.solutions[i]
-        assert len(sol) == d + 1 and (sol[0].x, sol[0].y) == P and (sol[-1].x, sol[-1].y) == T
+        shortest = bfs_belts(S, wall - {P, T}, P, T)  # independent search
+        assert d + 1 <= shortest == len(sol) <= t.placement_steps  # the solution is a shortest run; scenery may force a detour
+        assert (sol[0].x, sol[0].y) == P and (sol[-1].x, sol[-1].y) == T
+        detours += shortest > d + 1
         assert_route_connects(sol)
         bends += len({p.direction for p in sol}) > 1
         pole = [(q.x, q.y) for q in lay if q.entity == ML.POLE]
@@ -285,6 +287,8 @@ def test_level_8_bands_runs_and_ideal(no_game, name, lo, hi):
         for p in ins:  # every electric inserter is in a powered network
             assert powered(net, (p.x, p.y, p.x, p.y))
     assert dists == set(range(lo, hi + 1)) and bends > 20  # all distances occur, and many runs have bends
+    assert 0 < detours < 70  # the scenery is placed without looking at the route: it sometimes stands in the way (a detour), mostly not
+    assert (level.shortest_runs(b) == [len(sol) for sol in level.solutions]).all()
 
 
 def test_the_reverse_curriculum_prefix_is_a_prefix_of_the_solution(no_game):
@@ -293,7 +297,7 @@ def test_the_reverse_curriculum_prefix_is_a_prefix_of_the_solution(no_game):
         plain.compute_solutions = True if name == "level-3u" else False
         base = plain.generate(np.random.default_rng(2), 40)
         sols = plain.solutions
-        for k in (0, 1, 2, 9):
+        for k in (1, 2, 9):
             lv = make_level(name, k=k, full_fraction=0.0)
             b = lv.generate(np.random.default_rng(2), 40)
             for i in range(40):
@@ -519,7 +523,7 @@ def prefix_check(env, ks=(0, 1, 2)):
     out = {}
     try:
         for k in (*ks, 99):
-            level.set_k(k)
+            level.set_k(k, test_only_full_solution=(k == 0))
             obs, mask = env.reset(seed=11)
             sols = level.solutions
             plans = [[(p.entity, p.x, p.y, p.direction, p.variant) for p in s[max(0, len(s) - k):]] for s in sols]
@@ -624,6 +628,13 @@ def route_hops(S, wall, P, T, hop_max=4, hop_cost=8):
     import heapq
     start = (P, None, False)
     prev, best, heap = {start: None}, {start: 0}, [(0, 0, start)]
+
+    def on_path(node, tile):  # a route never stands on the same tile twice (a belt cannot cross itself)
+        while node is not None:
+            if node[0] == tile:
+                return True
+            node = prev[node][0] if prev[node] else None
+        return False
     n_push, goal = 0, None
     while heap:
         cost, _, node = heapq.heappop(heap)
@@ -636,13 +647,13 @@ def route_hops(S, wall, P, T, hop_max=4, hop_cost=8):
         moves = []
         for m, (dx, dy) in enumerate(ML.DIRV):
             n = (t[0] + dx, t[1] + dy)
-            if (not via or m == h) and 0 <= n[0] < S and 0 <= n[1] < S and (n not in wall or n == T):
+            if (not via or m == h) and 0 <= n[0] < S and 0 <= n[1] < S and (n not in wall or n == T) and not on_path(node, n):
                 moves.append(((n, m, False), 1, "step", m))
         if h is not None and not via:
             dx, dy = ML.DIRV[h]
             for k in range(2, hop_max + 2):
                 e = (t[0] + k * dx, t[1] + k * dy)
-                if 0 <= e[0] < S and 0 <= e[1] < S and e not in wall:
+                if 0 <= e[0] < S and 0 <= e[1] < S and e not in wall and not on_path(node, e):
                     moves.append(((e, h, True), hop_cost, "hop", h))
         for nn, c, kind, m in moves:
             if cost + c < best.get(nn, 1e9):
@@ -696,10 +707,10 @@ def test_level_9_barrier_hop_and_solvability(no_game):
         assert_route_connects(sol)
         assert [p.variant for p in ug] == ["input", "output"] and ug[0].direction == ug[1].direction
         gap = abs(ug[1].x - ug[0].x) + abs(ug[1].y - ug[0].y) - 1
-        assert 1 <= gap <= 4 and gap == b.blocked[i].sum() // S  # the barrier is as wide as the hop and spans the whole arena
-        widths.add(gap)
+        assert 1 <= gap <= 4 and gap >= b.blocked[i].sum() // S  # the hop spans the barrier (a detour around a wall may make it longer)
+        widths.add(int(b.blocked[i].sum() // S))
         between = [(ug[0].x + (k + 1) * ML.DIRV[ug[0].direction][0], ug[0].y + (k + 1) * ML.DIRV[ug[0].direction][1]) for k in range(gap)]
-        assert all(b.blocked[i, y, x] for x, y in between)
+        assert sum(b.blocked[i, y, x] for x, y in between) == b.blocked[i].sum() // S  # the whole strip lies under the hop
         plan = route_hops(S, wall_tiles - {P, T}, P, T)  # an independent search with hops finds a route
         assert plan is not None and any(e[0] == "underground-belt" for e in plan)
         assert route_hops(S, wall_tiles - {P, T}, P, T, hop_max=0) is None  # without a hop there is none: the barrier forces the hop
@@ -803,3 +814,87 @@ def test_level_7_reference_ore_flow_and_traps():
         assert values(reference(env, ref_level7, drill=False)[0]) == [0.0] * 24  # belts without a drill
         assert values(reference(env, ref_level7, belts=False)[0]) == [0.0] * 24  # a drill that drops on the ground
         assert min(prefix_check(env, (0, 1, 3))) >= 29
+
+
+# ---- review fixes: the reverse-curriculum guards, success measures, gates, shortest runs
+def test_k_below_one_is_refused_and_prefix_bookkeeping_is_per_batch(no_game):
+    for name in COMPLETE:
+        for k in (0, -1):
+            with pytest.raises(ValueError, match="k="):
+                make_level(name, k=k)
+        lv = make_level(name)
+        with pytest.raises(ValueError):
+            lv.set_k(0)
+        lv.set_k(0, test_only_full_solution=True)  # the explicit, differently named switch for tests
+        lv.set_k(None)
+    lv = make_level("level-4", k=1, full_fraction=0.5)
+    b1 = lv.generate(np.random.default_rng(0), 64)
+    assert lv.assisted and b1.assisted and 0 < int((lv.prefix_len > 0).sum()) < 64 and len(b1.prefix_len) == 64
+    for i in range(64):  # the prefix length is what was pre-placed as agent entities
+        assert sum(p.agent for p in b1.layout[i]) == b1.prefix_len[i] == (len(b1.solutions[i]) - 1) * (b1.prefix_len[i] > 0)
+    sols1 = b1.solutions
+    b2 = lv.generate(np.random.default_rng(1), 64)  # "the next batch": level.solutions now describes b2
+    assert lv.solutions is b2.solutions and lv.solutions != sols1
+    assert lv.history[-2].solutions is sols1 and lv.history[-2].batch_id + 1 == lv.history[-1].batch_id == b2.batch_id
+    lv.set_k(None)
+    b3 = lv.generate(np.random.default_rng(2), 8)
+    assert not lv.assisted and not b3.assisted and not b3.prefix_len.any()
+
+
+def test_success_is_a_floor_of_the_ideal_and_refuses_assistance(no_game):
+    floors = {"level-3u": 13, "level-4": 17, "level-5": 17, "level-6": 30, "level-7": 29, "level-8a": 50, "level-8b": 50, "level-9": 50}
+    for name in COMPLETE:
+        lv = make_level(name)
+        assert lv.success_floor == floors[name] == int(np.floor(lv.ideal)) - 1
+        assert lv.success(floors[name]) and not lv.success(floors[name] - 1)
+        assert list(lv.success(np.array([0.0, floors[name] + 1.0]))) == [False, True]
+        assert lv.gate_ready == (name != "level-6")
+        with pytest.raises(RuntimeError, match="k=1"):
+            make_level(name, k=1).success(floors[name])
+        with pytest.raises(RuntimeError, match="k=1"):
+            make_level(name, k=1).success_rate([floors[name]])
+        with pytest.raises(RuntimeError, match="k=1"):
+            make_level(name, k=1).evaluating()
+        if name != "level-6":
+            assert lv.success_rate([floors[name], floors[name], 0, floors[name]]) == 0.75
+    with pytest.raises(RuntimeError, match="gate-ready"):
+        make_level("level-6").success_rate([31, 31])
+
+
+def test_level_6_solution_ends_with_the_measured_furnace_feed(no_game):
+    level = make_level("level-6")
+    b = check_batch(level, 100, 6)
+    for i in range(100):
+        furnace = next(p for p in b.layout[i] if p.entity == "stone-furnace")
+        last = level.solutions[i][-1]
+        assert ML.drop_tile("inserter", last.x, last.y, last.direction) in tiles_of(furnace)  # the last entity feeds the furnace
+        first = level.solutions[i][0]
+        assert ML.drop_tile("inserter", first.x, first.y, first.direction) not in tiles_of(furnace)
+
+
+def test_level_7_shortest_run_over_all_legal_drill_positions(no_game):
+    level = make_level("level-7")
+    b = level.generate(np.random.default_rng(8), 150)
+    sr, gen = level.shortest_runs(b), np.array([len(s) - 1 for s in level.solutions])  # belts of the generator's route
+    assert (sr > 0).all() and (sr <= gen).all() and (sr < gen).mean() > 0.9  # the demanded run is shorter than the generator's
+    assert sr.min() == 2 and sr.max() <= 9
+
+
+def test_level_9_hop_cannot_be_avoided_and_shortest_run_is_at_most_the_generators(no_game):
+    level = make_level("level-9")
+    b = level.generate(np.random.default_rng(9), 100)
+    sr = level.shortest_runs(b)
+    assert (sr > 0).all() and (sr <= [len(s) for s in level.solutions]).mean() > 0.97  # the cheapest route is not longer (hops cost 8 belts: rarely it differs)
+    assert all(level._belt_goal_search(b, i, 0) is None for i in range(100))  # without an underground pair there is no route
+    hops = [sum(e[0] == "underground-belt" for e in level._belt_goal_search(b, i, 4)) // 2 for i in range(100)]
+    assert min(hops) >= 1 and sum(h == 1 for h in hops) > 90  # one hop over the water (a second one only where it beats a detour)
+
+
+@factorio
+def test_a_k1_prefix_with_a_do_nothing_policy_scores_zero_at_every_level():
+    """The last solution entity is always one the measure depends on, so a policy that places nothing gets no credit from the prefix."""
+    for name in COMPLETE:
+        with make_env(name, 39, 16, k=1, full_fraction=0.0) as env:
+            eps = do_nothing(env)
+            assert env.level.assisted and values(eps) == [0.0] * 16, (name, values(eps))
+

@@ -18,15 +18,18 @@ env = ArenaVecEnv(make_level("level-8a"), ArenaConfig(instance_ids=(30, 31, 32, 
 | `level-3u` | level 3 again, no shaping term | complete | 14 plates: `expected_plates(3600, via_inserter=True)` |
 | `level-4` | inserter geometry in a powered arena | complete | 3600 / 192 = 18.75 plates (smelting ticks from the data dump) |
 | `level-5` | powered cell: drill, furnace, inserter, chest, poles | complete | 3600 / max(192, 120) = 18.75 plates (smelting and mining ticks from the dump) |
-| `level-6` | fuel feed, inserters only; fuel is no longer free | **partial**: plates smelted only (section 3.4) | 6000 / 192 = 31.25 plates |
+| `level-6` | fuel feed, inserters only; fuel is no longer free | **partial, not gate-ready**: plates smelted only (section 3.4) | 6000 / 192 = 31.25 plates |
 | `level-7` | mining onto a belt | complete | 3600 / 120 = 30 ore per minute (the drill's rate from the dump) |
 | `level-8a`, `level-8b` | belt run, band A (3 - 6 tiles) and band B (7 - 10) | complete | 51.42 items per minute (0.857 items/s, MICRO.md 13.1) |
 | `level-9` | belt run over a barrier of water with an underground hop, bends, walls | complete | 51.42 items per minute |
 | `level-10` ... `level-15`, `level-F1`, `level-F2` | | **stubs**: `make_level` raises `NotImplementedError` with the reason (section 5) | |
 
-The ladder's gates ("90 % of episodes with the complete chain", "80 % of the oracle's flow") are not applied here: they are judged on the
-oracle and the learner (slices C, D).  What this slice defines is the number to be judged: the reward of a level is the measure divided
-by the arena's ideal, so **reward / `scale` is the fraction of the ideal**, and `scale` is 1.0 everywhere except level 3u.
+The ladder's gates ("90 % of episodes with the complete chain", "80 % of the oracle's flow") are **success rates over episodes**, computed
+with `level.success(value)` / `level.success_rate(values)` on episodes played with `k=None` (section 2, "Success and gates"): wave 1 gates are
+90 % for 3u, 4 and 5 and 80 % for 8 band A.  They are judged on the oracle and the learner (slices C, D).  What this slice defines is the
+number to be judged: the reward of a level is the measure divided by the arena's ideal, so **reward / `scale` is the fraction of the ideal**,
+and `scale` is 1.0 everywhere except level 3u.  Because values are whole items, a perfect layout reads 0.96 of the ideal at level 4: do not
+gate on `reward >= 0.9 * ideal` per episode.
 
 ## 2. Common design
 
@@ -38,7 +41,7 @@ added later must be labelled "shaped" and be off by default (docs/LEARNED_LOGIST
 
 **Scheduled runs and the window.**  Game time passes only in the runs and in the window.  Every level has a warm-up run after the
 last placement step (300 ticks for the chain levels, 600 for the belt levels, 3000 for level 6) so that the layout is in steady state
-when the window opens, and one observation run about two thirds into the episode (levels 4 to 9; not at level 3u, which uses `ghost_revive`) that
+when the window opens, and one observation run about two thirds into the episode (levels 5 to 9; not at level 3u, which uses `ghost_revive`, and not at level 4, whose layout is fully visible in the geometry planes) that
 refreshes the status, fill and content planes.  The reward counts only the final window (3600 ticks, 6000 for level 6).  A run scheduled at the
 last step happens even if every arena said `done` earlier (MICRO.md 12.10).
 
@@ -63,12 +66,35 @@ chain, route) is drawn, rotated and mirrored at random (`_Xf`), shifted at rando
 is `level.solutions[i]` after `generate` (production order; `Placement` objects, `agent=False`).  It is **not** part of the observation and
 **not** an oracle: slice C's oracles must read the observation.  It exists for tests and for the reverse curriculum.
 
-**Reverse curriculum** (LEARNED_LOGISTICS 4.2).  `make_level(name, k=2, full_fraction=0.5)` or `level.set_k(k)`: in a share
+**Reverse curriculum** (LEARNED_LOGISTICS 4.2).  `make_level(name, k=2, full_fraction=0.5)` or `level.set_k(k)` with `k >= 1`: in a share
 `1 - full_fraction` of the episodes the first `n - k` entities of the solution are pre-placed with `agent=True` (they use inventory,
 are removable and are charged by the cost term), and the policy places the last `k`.  With `full_fraction=0.5` half of the episodes stay
 at full length.  The arenas are the same as without the curriculum for the same seed (the curriculum draws its random numbers after the
 arenas).  Game tests show that at every `k` the rest of the solution is valid in the mask on the prefixed arena and scores as the full
-solution.  The prefix is demonstration-derived: label results that use it.
+solution, and (every level) that a `k = 1` prefix with a do-nothing policy scores 0: the last solution entity is always one the measure
+depends on (at level 6 the furnace's coal inserter comes last, so a `k = 1` prefix leaves the measured feed to the policy).
+* **`k = 0` is refused** (`ValueError`): it pre-places the whole solution, so it means "solved", not "the full task".  The unassisted task
+  is `k=None`.  Tests that need the solved arena use `level.set_k(0, test_only_full_solution=True)`.
+* **Which batch is which.**  Every `generate` records, per arena, how many solution entities were pre-placed: `level.prefix_len`
+  (array, 0 = unassisted), `level.assisted` (any arena assisted) and `level.solutions`; the same three, plus `batch_id`, are set as
+  attributes on the returned `EpisodeBatch` and kept in `level.history` (the last 8 batches, oldest first).  **`level.solutions`,
+  `level.prefix_len` and `level.assisted` always describe the latest generated batch**, and the automatic reset inside `step` generates the
+  next batch as soon as every arena is done: after an episode ends they describe the NEXT batch.  The batch just played is
+  `level.history[-2]` (or the attributes of the batch object you held).
+* **Success and gates.**  Success measures and gates are computed only with `k=None`: `level.evaluating()` raises `RuntimeError` while a
+  prefix is set, and `success` and `success_rate` call it.  The prefix is a scaffold: off by default, removed when the schedule reaches the
+  full task.  It is never the policy and never an evaluation input.  Episodes of a run that had `k` set (any `assisted` batch) are labelled
+  prefix-assisted and are not mixed into an evaluation.
+* **Source.**  The generator's own solution (owned by this slice) is the reverse-curriculum source, by the project manager's ruling, instead of
+  waiting for slice C's oracle.  Slice C's oracle stays the independent reference that the gates are measured against.
+
+**Success and gates.**  Values are whole items (plates stored or smelted, items counted in a window), so a perfect layout reads 18 of 18.75
+at level 4, 19 at level 5, 31 at level 6, 30 at level 7 and 51 or 52 of 51.42 on the belt levels (one run of 24 to 768 arenas shows exactly
+these).  `level.success(value)` is true at or above **`floor(ideal) - 1`**: 13 (3u), 17 (4), 17 (5), 30 (6), 29 (7), 50 (8a, 8b, 9); one item of slack for the
+quantisation of the window, so a layout that works always passes and one that loses a third of the window does not.  The wave 1 gates (90 % for 3u, 4, 5;
+80 % for 8 band A) are success **rates** over episodes: `level.success_rate(values)` with `k=None`.  `level.gate_ready` is `False` at level
+6, whose `success_rate` raises (section 3.4).  docs/LEARNED_LOGISTICS.md is not changed here; its sentence on the gate measure (the per-episode "reward >= 0.9 x
+ideal" style test, if it states one) should say "success rate with `level.success`, at or above floor(ideal) - 1, `k=None`".
 
 **Generation cost** (this PC, one core, mean of 128 arenas, measured): level 3u 0.00 ms per arena, level 4 0.16, level 5 0.28, level 6 0.23, level 7 0.99, level 8a 0.46, level 8b 0.22, level 9 0.37.  At the engine's 450 - 1500 episodes/s the generators cost well under one core.
 ## 3. Levels in the order of the ladder
@@ -130,12 +156,18 @@ feeds both**, and (2) the share of the window is not counted: only whether plate
 `NotImplementedError`.  `Level6.fuel_report(spec, final_obs)` is a diagnostic for evaluation, not a reward: whether the furnace holds coal (the
 `item:coal` plane) and whether the boiler is fuelled; the interface has no item plane for boilers, so the boiler's game status stands in
 (`no_fuel` reads in the `st:no_power` group, `no_input_fluid` of a fuelled boiler in `st:waiting`; checked in the game).  *Builds on* 4.
-*Gate note.*  Level 6 is the first thing trained in wave 2 and is not a wave 1 gate.
+*Gate readiness: NOT gate-ready* (`Level6.gate_ready = False`; `success_rate` raises).  The measured part is one inserter from the coal chest into
+the furnace, mechanically the first inserter of level 4; the new skill, feeding the boiler, is invisible to the reward (a random policy
+scores full in 0.72 % of arenas, and only 2 of those 22 also fed the boiler, Opus review).  What would make it ready: a reward source that
+covers the boiler (the share-of-window source slice A is to add) or a "boiler fuelled at the end of the window" outcome.  The reward is
+not multiplied by anything in the meantime.  The solution lists the boiler's inserter first and the furnace's last (`k = 1` leaves the measured feed to the policy).  Level 6 is the first
+thing trained in wave 2 and is not a wave 1 gate.
+
 ### 3.5 `level-7`: mining onto a belt
 
 *Task.*  An iron-ore patch, and a sink (a scenery electric inserter and a sink chest; goal plane 0 marks the belt tile the inserter picks from).
 The agent places one electric mining drill on the ore and lays the belt from the drill's drop tile to that tile.  *Generation.*  16 x 16 arena; the
-drill (canonical: facing east), the route (a monotone staircase of 3 to 8 steps from the drop tile to the sink tile: 4 to 9 belts), the sink
+drill (canonical: facing east), the generator's route (a monotone staircase of 3 to 8 steps from the drill's drop tile to the sink tile: 4 to 9 belts; the drill is part of the solution), the sink
 side, rotation and mirror are random; ore patch as in level 5; the pole lattice, free source and 0 to 2 obstacles as in level 4.  The generator
 rejects an arena in which any drill position with ore in its mining area could drop onto the sink's pickup tile, its inserter or its chest
 (otherwise the drill itself would be the belt).  *Vocabulary* the three belt entities, then the drill; *inventory* 1 drill and 14 belts (a drill
@@ -143,6 +175,14 @@ at the far side of the patch needs more belts than the generator's route); 16 st
 *Measure.*  Iron ore per minute that arrived in the sink chest (`flow` of `iron-ore`), ideal 3600 / 120 = 30 per minute: the drill's rate (mining
 time 1 s, mining speed 0.5 from the dump); the sink inserter takes 51.4 per minute, so the drill is the bottleneck.  *Builds on* 5 and 8.
 Power is the lattice (the agent places no pole here).
+*What the level really demands.*  The generator's route is only one legal layout: a player may put the drill anywhere legal (ore within the
+mining radius, free ground), and a shorter correct layout is a correct layout.  `level.shortest_runs(batch)` returns, per arena, the fewest
+belts over ALL legal drill positions (an independent breadth first search from every legal drop tile).  Measured over 1000 arenas (seed 5):
+2 belts 22.0 %, 3 belts 28.7 %, 4 belts 25.9 %, 5 belts 14.6 %, 6 belts 5.7 %, 7 belts 2.5 %, 8 belts 0.5 %, 9 belts 0.1 %; mean 3.6 belts
+against the generator's mean of 7.9 (4 to 9).  The shortest run is below the generator's route in every arena of that run.  (The Opus review measured
+2 belts in 25.5 %, 3 in 28 %, 4 in 26 %: the same shape.)  So level 7 trains "put the drill near the ore and lead its output a short way to the
+sink", not a belt run of 3 to 8 tiles; level 8 trains the longer run.  The scenery of this level (lattice, 0 to 2 obstacles) is placed
+around the generator's route (section 6, item 13).
 
 ### 3.6 `level-8a`, `level-8b`: the belt run
 
@@ -150,8 +190,8 @@ Power is the lattice (the agent places no pole here).
 from the belt tile `T` (goal plane 1) into a sink chest (`role="sink"`).  The agent lays transport belts from `P` to `T`.  *Generation.*  `T` is at
 Manhattan distance 3 - 6 (band A) or 7 - 10 (band B) from `P`, found by a random monotone staircase (so the run has between 0 and `distance - 1`
 bends); the sink inserter stands on any free side of `T`; rotation, mirror and offset are random.  The two inserters are electric, each with a pole
-beside it and a free source in the pole's supply area (scenery, placed off the reserved route; the shortest route needs `distance + 1` belts).
-**Obstacles: off** (the only scenery is the power rig).  Band A: 16 x 16, 12 steps, runs 300 after step 8 and 600 after step 12; band B: 24 x 24,
+beside it and a free source in the pole's supply area (scenery, placed without looking at the route; the shortest route needs `distance + 1` belts, or more when the scenery stands in the way).
+**Obstacles: off** (the only scenery is the power rig).  The rigs are placed first, ignoring the sampled staircase; if one stands on it the solution is the shortest route round the rig (`level.shortest_runs` equals `len(level.solutions[i])` in every arena).  Measured over 1000 arenas: 13.2 % (band A) and 10.4 % (band B) of the arenas need a detour of 2, 4 or 6 extra belts (A: 7.1, 4.9, 1.2 %; B: 7.4, 3.0, 0 %); in the rest the shortest run is the Manhattan distance + 1 (the Opus review found equality in every arena of its sample; that was before the rigs stopped avoiding the route).  Inventory (12 or 20 belts) covers the longest detour.  Band A: 16 x 16, 12 steps, runs 300 after step 8 and 600 after step 12; band B: 24 x 24,
 20 steps, runs 300 after step 13 and 600 after step 20 (the ladder's "8 - 24 placements, window 16 - 24"); inventory: belts equal to the steps;
 undergrounds and splitters are in the vocabulary with inventory 0 (one action layout with level 9); window 3600.  *Measure.*  Plates per
 minute in the sink chest (`flow`), ideal = one inserter: `60 * min(source inserter, sink inserter)` = 60 * 0.857 = **51.42** per minute (MICRO.md
@@ -165,6 +205,12 @@ the only route is one underground pair; the prototype's `max_distance` is 5, so 
 bends on both sides, and 0 to 3 scenery walls (lines of 2 - 4 chests).  24 x 24 arena, 32 steps, inventory 32 belts and 4 underground belts
 (entrance and exit are two `underground-belt` placements with variants `input` and `output` and the same direction), runs 300 ticks after step 21
 and 600 after step 32; window 3600; the same source, sink, power rig, goal planes, measure and ideal as level 8.  *Builds on* 8.
+*Hop and shortcut check* (1000 arenas, an independent search with hops, hop cost 8 belts): **the hop cannot be avoided** (0 arenas have a route without an
+underground pair: the strip spans the arena in every orientation) and **cannot be shortened** below the strip's width (the pair spans the whole strip; a pair may span up to 4 tiles).
+One pair is enough in 999 of 1000 arenas.  The generator's route is a shortest route in 40 % of the arenas and longer than needed in 60 % (it
+crosses at a random row `ye`, so it may bend away and back; mean 13.4 pieces against 11.5 for the cheapest route; a search that treats a
+hop as two pieces and lets hops over land save belts finds 8.7 on average).  `level.shortest_runs(batch, hop_cost=8)` returns the cheapest
+route's pieces.  The scenery walls are placed without looking at the route; if a wall stands on it, the solution is the cheapest route round it with the hop.
 ## 4. What slice C (oracles and baselines) must know
 
 * **Read the observation, not `level.solutions`.**  The solutions are the generator's ground truth for tests and the curriculum.
@@ -192,7 +238,7 @@ and 600 after step 32; window 3600; the same source, sink, power rig, goal plane
 * **Level 6:** feeding the furnace alone already scores 1.0; an oracle that also feeds the boiler is scored by the same measure (MICRO_LEVELS
   3.4).  `Level6.fuel_report` is the evaluation-side check.
 * **Free-run layouts:** `level.solutions[i]` lists, in production order, what a perfect episode places: 4 entities (level 3u), 4 (level 4),
-  5 to 10 (level 5: cell, a cell pole and up to 5 carrying poles), 2 (level 6), 4 to 9 belts plus a drill (level 7), `distance + 1` belts (8), up to
+  up to 10 by construction, 5 to 8 observed in 1000 arenas (level 5: cell, a cell pole and up to 5 carrying poles; 1 to 4 poles observed), 2 (level 6), 4 to 9 belts plus a drill (level 7), `distance + 1` belts (8), up to
   30 belts and the underground pair (9).
 
 ## 5. Stubs: levels the interface cannot express (wave 1 slice B)
@@ -201,10 +247,10 @@ and 600 after step 32; window 3600; the same source, sink, power rig, goal plane
 
 | level | missing piece |
 |---|---|
-| `level-10` merge and split | the measure is the *lower* of two flows (two sources into one sink, one source into two sinks) but `RewardSpec` `flow` sums all sink chests, so a layout that connects one source, or fills one sink, scores the same as a complete one; per-sink counters are missing |
+| `level-10` merge and split | the measure is the *lower* of two flows (two sources into one sink, one source into two sinks) but `RewardSpec` `flow` sums all sink chests, so a layout that connects one source, or fills one sink, scores the same as a complete one; per-sink counters are missing.  The merge also needs per-source attribution (two sources carry the same item into one sink), and one sink inserter caps the flow at about 51 per minute, so the merge's ideal needs a faster sink or two sink inserters |
 | `level-11` CONNECT / EXTEND | an arena up to 64 x 64 seen through a re-centring 32 x 32 window; the arena engine has arena size = window size (at most 32) (MICRO.md 12.10, "Arenas larger than the window") |
 | `level-12`, `level-13`, `level-15` assemblers | no recipe: `Placement` has none, no action carries one and there is no recipe plane, so an assembler cannot be told what to make or be observed making it |
-| `level-14` furnace column | expressible in part (furnaces take no recipe), but it builds on levels 10 and 12 (stubs) and its second measure, the share of furnaces working, has no reward source |
+| `level-14` furnace column | expressible in part (furnaces take no recipe), but it builds on levels 10 and 12 (stubs) and its second measure, the share of furnaces working, has no reward source.  It also lacks a training-level belt source: the feeder rig is excluded from training by design, and one chest inserter at 0.857/s cannot feed 4 to 8 furnaces that need 1.25 to 2.5 ore/s |
 | `level-F1` steam power | the measure is electric energy delivered (kW) to a consumer; `RewardSpec` has no such source.  (The engine can place the pump, boiler, engines and pipes, and the `powered` plane reads real generators; nothing counts delivered energy.) |
 | `level-F2` refinery | no recipe (as above) and "no product backing up for 5 minutes" needs a share-of-window source |
 
@@ -256,5 +302,43 @@ Every level also has: do-nothing scores 0; the half-solutions and tricks listed 
 a missing sink, ore in the agent's chest); the generator's own solution, as a reverse-curriculum prefix at every `k` tested, is valid under the
 mask and scores like the full solution.
 
-Test counts: pure (`-m "not factorio"`) 186 before, 206 after (20 new); game (`-m factorio`) 86 before, 94 after (8 new tests, all passed in one run of the full suite).  Nothing under `-m "not factorio"` constructs a `FactorioInstance`.
+**Reference means** above are from the first measurement run (before the review fixes: scenery independent of the route, level 6 order); the game tests assert the same
+thresholds after it (level 9 reference 51 to 52, every level's do-nothing 0, every level's `k = 1` do-nothing 0).
 
+**Speed** (Opus review, 1 x 256 arenas, the PC at about 94 % load, one pass each; episodes per second with the solution policy / with a random policy), well below the 450 to 1100 expected:
+
+| level | solution policy | random policy |
+|---|---|---|
+| 3u | 764 / 846 | 631 |
+| 4 | 221 / 226 | 179 |
+| 5 | 176 / 183 | 135 |
+| 6 | 122 / 121 | 97 |
+| 7 | 106 / 100 | 74 |
+| 8a | 195 / 149 | 101 |
+| 8b | 108 / 111 | 63 |
+| 9 | 41 / 42 | 29 |
+
+(two numbers = two passes.)  The game run is the cost (level 4 about 4000 game ticks/s against about 20000 for 3u), and every slow level has an electric
+network; the cause is not isolated and is being investigated in slice A's files.
+
+**Electric rig per arena** (400 arenas, entities of the layout plus the solution; "consumers" are electric machines that draw power):
+
+| level | free sources (`electric-energy-interface`) | small poles | powered consumers | could it use fewer without changing the task? |
+|---|---|---|---|---|
+| 3u | 0 | 0 | 0 (burner entities) | nothing to remove |
+| 4 | 1 | 9 (lattice, 12 x 12) | 2 inserters | no: the lattice is the task's "the arena is covered by a power supply"; fewer poles leave tiles unpowered |
+| 5 | 1 | 2.3 on average (1 to 4 placed by the agent plus the source's pole) | drill + inserter | no: the poles are the skill |
+| 6 | 1 | 9 (lattice, 12 x 12) | 2 inserters (furnace and boiler feed) | as level 4 |
+| 7 | 1 | 16 (lattice, 16 x 16) | drill + sink inserter | as level 4 |
+| 8a, 8b | 2 | 2 | 2 inserters (scenery) | yes: one source for both inserters (a second pole joins the first's network); or burner inserters in the fixed rig (no source, no poles), which changes the ideal to 47.4 per minute (0.790 items/s) and what the picture shows, so it was not tried |
+| 9 | 2 | 2 | 2 inserters (scenery) | as 8 |
+
+**Speed experiment** (level 8a, `Level8(shared_source=True)`: one free source and its pole for the source-side inserter, a second pole beside the
+sink inserter within wire reach of the first; the task, ideal, measure and arenas' geometry are otherwise the same; off by default).  1 x 256 arenas, a do-nothing
+episode (4 to 12 steps of `done`, the runs and the window), 3 rounds of 3 resets of 256 interleaved with the unchanged level, the game lock held:
+unchanged 133.7, 131.5, 134.3 (mean 133.2 episodes/s); shared source 150.8, 149.7, 142.6 (mean 147.7).  **A gain of 11 %**, from one source and one
+pole fewer per arena (2 sources and 2 poles became 1 and 2): the electric network is a cost, but not the main one.  The option is not used by default
+because it would change the pictures the networks see (a task detail), and it is left for slice A's investigation to decide.
+
+Test counts: pure (`-m "not factorio"`) 186 before, 211 after (25 new); game (`-m factorio`) 86 before, 95 after (9 new tests, all passed in
+one run of the full suite).  Nothing under `-m "not factorio"` constructs a `FactorioInstance`.
