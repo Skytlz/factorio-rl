@@ -1652,13 +1652,16 @@ def test_counters_agree_with_what_the_game_itself_holds_on_a_known_layout(game, 
     assert near(side("lab_packs", "inserted", "automation-science-pack"),
                 consumed("automation-science-pack") + truth["lab"].get("automation-science-pack", 0), 1.5)
     assert side("silo_parts", "inserted", "rocket-part") == 0
-    # boiler_water: the pump's credit is the water the game's statistics count as made; the boiler's intake is what it burnt to steam
-    # plus what is still in it
-    fs = be.instances[0].lua("local f = game.forces.player.get_fluid_production_statistics(game.surfaces.nauvis) "
-                             "rcon.print(helpers.table_to_json({made = f.get_input_count('water'), used = f.get_output_count('water')}))")
-    fs = json.loads(fs)
-    assert near(side("boiler_water", "removed", "water"), fs["made"], 1e-6 * fs["made"] + 1.0)
-    assert near(side("boiler_water", "inserted", "water"), fs["used"] + truth["boiler_water"], 5.0 + 0.02 * fs["used"])
+    # boiler_water: the boilers' intake is what they burnt to steam (the game's statistics) plus what is still in them.  The pump's
+    # credit is checked against two things the script does not write: it is the water the boilers took plus the water still in the
+    # stockpile's pool (read from the observation), and (below) the steam by amount against the game's steam statistics.
+    fs = json.loads(be.instances[0].lua(
+        "local f = game.forces.player.get_fluid_production_statistics(game.surfaces.nauvis) "
+        "rcon.print(helpers.table_to_json({water_used = f.get_output_count('water'), steam_made = f.get_input_count('steam'), "
+        "steam_used = f.get_output_count('steam')}))"))
+    taken = side("boiler_water", "inserted", "water")
+    assert near(taken, fs["water_used"] + truth["boiler_water"], 5.0 + 0.02 * fs["water_used"])
+    assert near(side("boiler_water", "removed", "water"), taken + game.stock("water"), 5.0 + 0.02 * taken)
     # what the path block says, item by item, is the sum over the scopes (the format checks it) and the game's statistics
     assert near(path["iron-ore"]["produced"], produced("iron-ore"), 1e-9) and near(path["iron-plate"]["consumed"], consumed("iron-plate"), 1e-9)
     assert path["iron-plate"]["daemon_removed"] == side("products", "removed", "iron-plate")
@@ -1667,6 +1670,10 @@ def test_counters_agree_with_what_the_game_itself_holds_on_a_known_layout(game, 
     steam = rec["moved_unlisted"]["steam"]
     assert steam["removed"]["steam"] > 0 and steam["inserted"]["steam"] > 0
     assert steam["inserted"]["steam"] <= steam["removed"]["steam"] + 1e-6
+    # by amount: the steam the daemon took out of the boilers is what they made less what still lies in them, and what it handed to the
+    # engines is what they used plus what still lies in them (the game's own statistics and fluid boxes)
+    assert near(steam["removed"]["steam"], fs["steam_made"] - truth["boiler_steam"], 20.0 + 0.05 * fs["steam_made"])
+    assert near(steam["inserted"]["steam"], fs["steam_used"] + truth["engine_steam"], 20.0 + 0.05 * fs["steam_used"])
     # nothing in the ordinary game moves in a scope the daemon does not serve here
     for scope in ("depot_hauling", "ammunition", "repairs"):
         assert not any(mv[scope]["inserted"].values()) and not any(mv[scope]["removed"].values())
@@ -1682,19 +1689,30 @@ def test_the_declared_virtual_scope_is_derived_from_the_games_state_and_never_ch
 
     be = game.be
     first = be.counters_report(0, force=True)["virtual_scope"]
-    assert audit_virtual_scope(spec, first) == []
-    assert set(min_virtual_scope(spec)) <= set(first)
+    # depot_hauling is declared only where a cell with a depot chest can exist (not in the default game); the audit's minimum still asks
+    # for it until slice G drops it from the default variant: that is the one thing it reports here
+    assert set(min_virtual_scope(spec)) - set(first) == {"depot_hauling"}
+    assert all("depot_hauling" in p for p in audit_virtual_scope(spec, first))
     bonus = int(be.instances[0].lua("rcon.print(game.forces.player.character_inventory_slots_bonus)"))
     assert bonus > 0 and "inventory_bonus" in first
     assert be.instances[0].lua("rcon.print(tostring(game.surfaces.nauvis.find_entities_filtered{name = 'character'}[1].destructible))").strip() == "false"
     assert "character_indestructible" in first
-    assert "depot_hauling" in first  # the daemon is the only hauler between the stockpile and every machine
+    assert "depot_hauling" not in first  # no depot chest in this game: the daemon's moves are all in their own scopes
     assert "port_selection" not in first and "oracle_skill_stub" not in first  # the variant's, not the default's
     assert "ammunition" not in first and "repairs" not in first and "battery_planner" not in first  # no turret in the default spec
     game.do("mine", "wood")
     game.do("wait_long", n=3)
     again = be.counters_report(0, force=True)["virtual_scope"]
     assert again == first
+    # the declaration is recomputed from the game on every report and a change during a game is an error, not a stale declaration
+    flip = "game.surfaces.nauvis.find_entities_filtered{name = 'character'}[1].destructible = %s"
+    be.instances[0].lua(flip % "true")
+    try:
+        with pytest.raises(Exception, match="virtual_scope changed"):
+            be.counters_report(0, force=True)
+    finally:
+        be.instances[0].lua(flip % "false")
+    assert be.counters_report(0, force=True)["virtual_scope"] == first
     # a game that has no inventory bonus does not declare it: the flag is read from the game, not written down
     lean = RealBackend(spec, 1, instance_ids=[91], seed=SEED, cfg=RealConfig(reseed=False, executor={"inventory_bonus": 0}))
     try:
@@ -1703,3 +1721,38 @@ def test_the_declared_virtual_scope_is_derived_from_the_games_state_and_never_ch
         assert "inventory_bonus" not in scope and set(scope) == set(first) - {"inventory_bonus"}
     finally:
         lean.close()
+
+
+def test_ammunition_repairs_and_pumpjack_counters_agree_with_the_game(war, dspec):
+    """The scopes the default layout cannot reach, against what the game itself holds: magazines loaded into gun turrets (the turrets'
+    own inventories), repair packs spent (the stockpile before and after) and a pumpjack's crude oil (the game's own production statistic)."""
+    be = war.be
+    ents = _camp(war, turrets=2, magazines=40, repair=4)
+    war.do("wait")
+    mv = be.counters_report(0, force=True)["moved"]
+    loaded = int(be.instances[0].lua(
+        "local n = 0 for _, e in pairs(game.surfaces.nauvis.find_entities_filtered{name = 'gun-turret', force = 'player'}) do "
+        "n = n + e.get_inventory(defines.inventory.turret_ammo).get_item_count() end rcon.print(n)"))
+    assert loaded > 0 and mv["ammunition"]["inserted"].get("firearm-magazine", 0) == loaded + war.consumed("firearm-magazine")
+    assert war.stock("firearm-magazine") == 40 - loaded  # what left the stockpile is what the turrets hold
+    t = next(e for e in ents if e["kind"] == "gun-turret")
+    before = war.stock("repair-pack")
+    hurt = ("local e = game.surfaces.nauvis.find_entities_filtered{position = {%f, %f}, radius = 0.4, force = 'player'}[1] "
+            "e.damage(300, 'enemy', 'physical') rcon.print(e.max_health - e.health)")
+    missing = float(be.instances[0].lua(hurt % (t["x"], t["y"])))
+    war.do("wait")
+    rep = be.counters_report(0, force=True)["moved"]["repairs"]["inserted"]
+    assert rep.get("repair-pack", 0) == before - war.stock("repair-pack") >= 1 and war.consumed("repair-pack") == rep["repair-pack"]
+    assert be.info(0)["repairs_used"] == rep["repair-pack"] and missing >= 300
+    # a pumpjack: the oil the daemon takes out of its fluid box is what the game counts as produced
+    be.cheat(0, techs=[x for x in dspec.techs if x != "oil-processing"],
+             items={"pumpjack": 1, "small-electric-pole": 120, "offshore-pump": 1, "boiler": 1, "steam-engine": 2, "coal": 200})
+    for kind in ("offshore-pump", "boiler", "steam-engine", "steam-engine"):
+        war.build(kind)
+    war.build("pumpjack:crude-oil")
+    war.do("wait_long")
+    oil = be.counters_report(0, force=True)["moved"]["drill_output"]["removed"].get("crude-oil", 0)
+    assert oil > 0 and oil == pytest.approx(war.produced("crude-oil"), rel=0.1, abs=50)  # the game's own production statistic
+    # fluid INGREDIENTS (a refinery's, a chemical plant's) are not exercised here: they need the oil chain's technologies and a pole
+    # line to a second site; they go through the same feed() as the solids and are covered by the audit's path equality only
+

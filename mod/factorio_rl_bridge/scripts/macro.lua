@@ -109,11 +109,14 @@ local function destroy_previous(S)
   if S.char and S.char.valid then S.char.destroy() end
 end
 
---- The game's own state decides what a game declares virtual (docs/LOGI_EVAL.md section 5.3, item 3): every entry follows from a
---- flag or a code path of THIS game, computed once at reset and reported unchanged on every counters report.  A flow scope is
---- virtual when the daemon has something to serve in it (its code path is armed for a kind of the spec); an abstraction when the
---- state or the code that implements it is in force.  The order is FLOW_SCOPES then ABSTRACTIONS of factorio_rl/trace.py.
-local function derive_virtual(S, spec)
+--- What a game declares virtual (docs/LOGI_EVAL.md section 5.3, item 3), read from the game's state.  It is recomputed at EVERY
+--- counters report (op macro_counters) and the Python side raises when it differs from the first report: the declaration is constant
+--- through a game or the game is in error.  Two kinds of entry (docs/EXECUTOR.md section 14.2 says which is which):
+---   DERIVED  from state that can differ between games or change during one (the roles of the spec's kinds, the character's
+---            destructible flag, the force's inventory bonus, the caps, the mine targets, the job kinds, the depot service);
+---   DECLARED because the code path always runs (a constant of the executor: the entry is true of every game of this mod).
+--- The order is FLOW_SCOPES then ABSTRACTIONS of factorio_rl/trace.py.
+local function derive_virtual(S)
   local role = {}
   for _, K in ipairs(S.kinds) do role[K.role] = true end
   local flow = {
@@ -122,28 +125,31 @@ local function derive_virtual(S, spec)
     lab_packs = role.lab, silo_parts = role.silo,
     ammunition = role.turret and (#S.ammo_priority > 0 or #S.turret_fluids > 0),
     repairs = role.turret and S.repair_item and true,
-    depot_hauling = S.stock_is_character, -- the daemon hauls between the stockpile and every buffer (a depot chest, in the variant)
+    depot_hauling = next(S.job_kinds) ~= nil, -- DERIVED: the daemon serves the depot chest of a cell (only a kind built by a job has one)
   }
   local flat = false -- is there a kind whose BUILD takes the flat time and places the machine at once?
   for _, K in ipairs(S.kinds) do flat = flat or not S.job_kinds[K.name] end
   local abst = {
     flat_build_time = flat,
     free_clearing = not S.P.clear_cost,
-    free_drill_moves = logistics.relocate ~= nil and not S.cfg.drill_moves_cost,
-    character_indestructible = S.char.destructible == false,
-    inventory_bonus = S.force.character_inventory_slots_bonus > 0,
+    free_drill_moves = logistics.relocate ~= nil, -- DECLARED: the daemon's relocate hook always runs when a drill has no ore
+    character_indestructible = S.char ~= nil and S.char.valid and S.char.destructible == false, -- DERIVED, read from the character now
+    inventory_bonus = S.force.character_inventory_slots_bonus > 0, -- DERIVED, read from the force now
     hand_mining_bookkeeping = #S.mine_targets > 0,
     hand_craft_from_stockpile = S.stock_is_character,
     stock_caps = next(S.cap_base) ~= nil,
     battery_planner = role.turret and true,
-    pole_healing = heal_poles ~= nil,
+    pole_healing = heal_poles ~= nil, -- DECLARED: on_period always heals broken poles
     pole_lattice_wiring = S.P.lattice,
-    planner_site_choice = find_site ~= nil,
+    planner_site_choice = find_site ~= nil, -- DECLARED: every BUILD takes the planner's site
     port_selection = S.depot_service,
     oracle_skill_stub = next(S.job_kinds) ~= nil,
     stockpile_hub = S.stock_is_character and not S.depot_hub,
     character_only_courier = S.couriers == 1,
   }
+  -- DECLARED (code paths that always run, noted in docs/EXECUTOR.md 14.2): the character is teleported off a site before a build
+  -- (macro_plan.move_character_away) and a walking job is a straight line that ignores obstacles; both are covered by
+  -- character_only_courier (no new class: see the report)
   local out = {}
   for _, name in ipairs(logistics.SCOPES) do
     if flow[name] then out[#out + 1] = name end
@@ -194,7 +200,7 @@ local function reset(req)
     -- counters (docs/LOGI_EVAL.md section 5): what the daemon moved per flow scope, entities lost and rebuilt by class, and the
     -- script moves that belong to no flow scope
     mv = logistics.new_counters(), ent = { lost = {}, rebuilt = {} }, lost_pending = {},
-    other = { pickup = {}, mine = {}, cheat = {} }, placed = 0,
+    other = { pickup = {}, mine = {}, cheat = {}, ore_moved = {}, drill_moved = {} }, placed = 0,
     -- what is armed (read by derive_virtual): kinds built through the job protocol, the depot rule, who carries and stores
     job_kinds = {}, depot_service = spec.logistics ~= nil and spec.logistics ~= false, depot_hub = false, couriers = 1,
     stock_is_character = true,
@@ -316,7 +322,7 @@ local function reset(req)
   defence.refresh_nests(S, true)
   info.nests = #S.nests
   S.survey = info
-  S.virtual = derive_virtual(S, spec)
+  S.virtual = derive_virtual(S) -- the first declaration; every counters report recomputes it
   storage.macro = S
   S.active = true
   schedule(S.period)
@@ -742,6 +748,8 @@ local function gather_slot_ore(S, m, K)
   m.e.update_connections() -- an idle drill does not notice new ore by itself
   P.version = P.version + 1 -- neighbouring slots have lost ore
   S.gathered = S.gathered + 1
+  -- the ore moved (destroyed and created again under the drill, amounts conserved): counted, abstraction free_drill_moves
+  S.other.ore_moved[K.resource] = (S.other.ore_moved[K.resource] or 0) + total
   return true
 end
 
@@ -792,6 +800,8 @@ local function move_drill(S, m, K)
   S.all_entities[#S.all_entities + 1] = e
   S.all_entities[#S.all_entities + 1] = chest
   S.relocated = S.relocated + 1
+  S.placed = S.placed + 2 -- the drill and its chest were created again (the old pair destroyed: free_drill_moves)
+  S.other.drill_moved[K.machine] = (S.other.drill_moved[K.machine] or 0) + 1
   return true
 end
 
@@ -1446,7 +1456,7 @@ bridge.register("macro_counters", function(req)
   for k, v in pairs(S.ent.lost) do lost[k] = v end
   for k, v in pairs(S.ent.rebuilt) do rebuilt[k] = v end
   lost.poles, rebuilt.poles = S.poles_lost, S.poles_healed
-  return { t = (game.tick - S.tick0) / 60, virtual_scope = S.virtual, moved = S.mv, produced = produced, consumed = consumed,
+  return { t = (game.tick - S.tick0) / 60, virtual_scope = derive_virtual(S), moved = S.mv, produced = produced, consumed = consumed,
            lost = lost, rebuilt = rebuilt, other = S.other, placed = S.placed, cleared = S.P.cleared }
 end)
 
@@ -1581,11 +1591,13 @@ bridge.register("macro_cheat", function(req)
   for name, count in pairs(req.items or {}) do
     if S.is_fluid[name] then
       S.fluid[name] = S.fluid[name] + count
+      S.other.cheat[name] = (S.other.cheat[name] or 0) + count
     elseif count > 0 then
       S.inv.insert{ name = name, count = count }
       S.other.cheat[name] = (S.other.cheat[name] or 0) + count
     elseif count < 0 then
-      S.inv.remove{ name = name, count = -count }
+      local removed = S.inv.remove{ name = name, count = -count }
+      S.other.cheat[name] = (S.other.cheat[name] or 0) - removed
     end
   end
   for _, t in ipairs(req.techs or {}) do
