@@ -1589,6 +1589,11 @@ def test_the_logistics_variant_plays_in_the_real_game_with_unmeasured_features()
         assert game.stock("burner-inserter") == 1 and game.consumed("iron-plate") >= 2
         assert codec.encode(game.raw, codec.init_state(game.raw)).shape == (1, codec.obs_dim) and be.rejected_actions[0] == 0
         assert be.spec.fingerprint == lspec.fingerprint and be._spec_json["logistics"] == "inserters"
+        # no job kind in this stage, but the variant's depot service exists: depot_hauling is declared and the audit's minimum holds
+        from factorio_rl.trace import audit_virtual_scope
+
+        first = be.counters_report(0, force=True)["virtual_scope"]
+        assert "depot_hauling" in first and audit_virtual_scope(lspec, first) == []
     finally:
         be.close()
 

@@ -389,7 +389,13 @@ class RealBackend:
         from ..trace import COUNTERS_FORMAT, ENTITY_CLASSES, FLOW_SCOPES, OTHER_MOVES
 
         known = self.spec.gd.items  # every name of the game data: fluids such as steam are names of `moved` and `path` (logi-counters/3)
-        tab = lambda d: {k: float(v) for k, v in d.items() if k in known} if isinstance(d, dict) else {}  # an empty Lua table arrives as []
+        def tab(d):  # an empty Lua table arrives as []; a name the game data does not know is a bug, not something to drop
+            if not isinstance(d, dict):
+                return {}
+            bad = sorted(k for k in d if k not in known)
+            if bad:
+                raise FactorioError(f"the counters name {bad[:3]}, which is not in the game data")
+            return {k: float(v) for k, v in d.items()}
         moved, ins_tot, rem_tot = {}, {}, {}
         mv = res.get("moved") if isinstance(res.get("moved"), dict) else {}
         for scope in FLOW_SCOPES:
@@ -416,7 +422,7 @@ class RealBackend:
         # script moves that belong to no flow scope (the keys of trace.OTHER_MOVES, all cumulative gross counts), and what was placed and
         # cleared (docs/EXECUTOR.md section 14).  `real_moves` (optional) is omitted: no real entity is counted yet.
         om = res.get("other") if isinstance(res.get("other"), dict) else {}
-        rec["other_moves"] = {k: ({a: float(b) for a, b in om[k].items() if a in known} if isinstance(om.get(k), dict) else {}) for k in OTHER_MOVES}
+        rec["other_moves"] = {k: tab(om.get(k)) for k in OTHER_MOVES}
         rec["placed"] = float(res.get("placed") or 0)
         cl = res.get("cleared") if isinstance(res.get("cleared"), dict) else {}
         rec["cleared"] = {"trees": float(cl.get("trees", 0)), "rocks": float(cl.get("rocks", 0))}

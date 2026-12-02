@@ -125,7 +125,7 @@ local function derive_virtual(S)
     lab_packs = role.lab, silo_parts = role.silo,
     ammunition = role.turret and (#S.ammo_priority > 0 or #S.turret_fluids > 0),
     repairs = role.turret and S.repair_item and true,
-    depot_hauling = next(S.job_kinds) ~= nil, -- DERIVED: the daemon serves the depot chest of a cell (only a kind built by a job has one)
+    depot_hauling = next(S.job_kinds) ~= nil or S.depot_service, -- DERIVED: the daemon serves the depot chest of a cell (a job kind) or the variant's depot service (port_selection reads the same flag)
   }
   local flat = false -- is there a kind whose BUILD takes the flat time and places the machine at once?
   for _, K in ipairs(S.kinds) do flat = flat or not S.job_kinds[K.name] end

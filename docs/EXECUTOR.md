@@ -868,7 +868,7 @@ not "derived from nothing": the DECLARED entries are constants and say so.
 | `lab_packs`, `silo_parts` | DERIVED | there is a lab, a silo | roles |
 | `ammunition` | DERIVED | a turret kind and ammunition or turret fluids | roles, `S.ammo_priority`, `S.turret_fluids` |
 | `repairs` | DERIVED | a turret kind and a repair item | `S.repair_item` |
-| `depot_hauling` | DERIVED | a kind built by a job has a depot chest the daemon serves (never in the default game) | `S.job_kinds` |
+| `depot_hauling` | DERIVED | the job kinds, or the logistics variant's depot service, which `port_selection` already reads (never in the default game, where `depot_service` is false) | `S.job_kinds`, `S.depot_service` |
 | `flat_build_time` | DERIVED | some kind is built instantly (no job skill) | `S.job_kinds` |
 | `character_indestructible` | DERIVED, read now | the character cannot be damaged | `S.char.destructible == false` |
 | `inventory_bonus` | DERIVED, read now | the force's inventory bonus is positive | `force.character_inventory_slots_bonus > 0` |

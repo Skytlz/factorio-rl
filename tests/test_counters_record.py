@@ -1,4 +1,4 @@
-﻿"""The executor's counters line (logi-counters/3) built from what the mod sends: no game needed (docs/EXECUTOR.md section 14.1)."""
+"""The executor's counters line (logi-counters/3) built from what the mod sends: no game needed (docs/EXECUTOR.md section 14.1)."""
 import json
 
 import pytest
@@ -23,7 +23,7 @@ def test_the_counters_record_follows_logi_counters_3_and_survives_a_round_trip(t
                      "products": {"inserted": [], "removed": {"iron-plate": 8.0}},
                      "steam": {"inserted": {"steam": 4.5}, "removed": {"steam": 5.0}}},
            "produced": {"iron-plate": 8, "iron-ore": 12}, "consumed": {"iron-ore": 9}, "lost": [], "rebuilt": {"poles": 2},
-           "other": {"pickup": [], "mine": {"wood": 4}, "cheat": [], "drill_moved": {"burner-mining-drill": 1}}, "placed": 3,
+           "other": {"pickup": [], "mine": {"wood": 4}, "cheat": [], "drill_moved": {"burner-mining-drill": 1}, "ore_moved": {"iron-ore": 7}}, "placed": 3,
            "cleared": {"trees": 1, "rocks": 0}}
     rec = be._counters_record(res, None)
     assert rec["format"] == COUNTERS_FORMAT == "logi-counters/3" and set(rec["moved"]) == set(FLOW_SCOPES)
@@ -33,6 +33,7 @@ def test_the_counters_record_follows_logi_counters_3_and_survives_a_round_trip(t
     assert rec["path"]["iron-ore"] == {"consumed": 9.0, "daemon_inserted": 10.0, "produced": 12.0, "daemon_removed": 0.0}
     assert set(rec["other_moves"]) == set(OTHER_MOVES) and rec["other_moves"]["mine"] == {"wood": 4.0}
     assert rec["other_moves"]["drill_moved"] == {"burner-mining-drill": 1.0} and rec["other_moves"]["cheat"] == {}
+    assert rec["other_moves"]["ore_moved"] == {"iron-ore": 7.0}
     assert rec["entities"]["rebuilt"]["poles"] == 2.0 and rec["entities"]["lost"]["machines"] == 0.0
     later = be._counters_record({**res, "t": 1200.0, "virtual_scope": ["products", "ingredients"]}, rec["virtual_scope"])
     p = tmp_path / "x.counters.jsonl"
@@ -40,3 +41,5 @@ def test_the_counters_record_follows_logi_counters_3_and_survives_a_round_trip(t
     assert len(load_counters(p, spec.gd.items)) == 2  # the names are the game data's (steam is one)
     with pytest.raises(Exception, match="virtual_scope changed"):
         be._counters_record({**res, "virtual_scope": ["ingredients"]}, rec["virtual_scope"])
+    with pytest.raises(Exception, match="not in the game data"):
+        be._counters_record({**res, "moved": {"ingredients": {"inserted": {"no-such-item": 1}, "removed": []}}}, None)
