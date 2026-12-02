@@ -186,7 +186,7 @@ def _base_of_forced(env, ckpt_path: Path) -> bool:
         return False
     import itertools
 
-    from .spec import MacroSpec
+    from .spec import JOB_SETTINGS, MacroSpec
 
     fp = torch.load(ckpt_path, map_location="cpu", weights_only=True).get("spec_fingerprint")
     for keep in itertools.product((False, True), repeat=len(on)):
@@ -194,7 +194,7 @@ def _base_of_forced(env, ckpt_path: Path) -> bool:
             continue  # that is the env's own spec
         kw = {f: k for f, k in zip(on, keep)}
         base = MacroSpec(spec.gd, defence=spec.defence, research_switch=spec.research_switch,
-                         logistics=spec.logistics, **kw)  # logistics changes the observation: never mask-only
+                         logistics=spec.logistics, **kw, **{n: getattr(spec, n) for n in JOB_SETTINGS})  # logistics changes the observation: never mask-only; the job settings change the MDP
         if fp == base.fingerprint:
             print(f"note: {ckpt_path} was trained without {', '.join(f for f in on if not kw[f])} (spec {fp}); training on "
                   f"in {spec.fingerprint}", flush=True)

@@ -16,7 +16,7 @@ from typing import Any, Callable, NamedTuple
 import torch
 
 from .envs.macro_vec import MacroVecEnv
-from .spec import IDLE_CAUSES, LOGISTICS_LAYOUT, LOGISTICS_SELECTABLE, RESOURCES, SKILL_RECORD, MacroSpec, RawObs
+from .spec import IDLE_CAUSES, JOB_SETTINGS, LOGISTICS_LAYOUT, LOGISTICS_SELECTABLE, RESOURCES, SKILL_RECORD, MacroSpec, RawObs
 
 PolicyFn = Callable[[RawObs, torch.Tensor, torch.Tensor], torch.Tensor]  # (raw, mask, obs) -> actions [B]
 
@@ -53,6 +53,13 @@ VARIANT_AXES: tuple[VariantAxis, ...] = (
     VariantAxis("craft_cap", (False, True), lambda v: "craft-cap" if v else None),
 )
 
+# THE JOB SETTINGS (slice N, docs/MACRO_SPEC.md section 10): remove, bill, builder_jobs, cliffs, caps_off.  They are NOT rows of the table above (five
+# more booleans would multiply the product by 32: 3,072 specs at every start of an audit).  A trace played with one carries the spec's flags in its
+# header (``meta["spec_flags"]``, written by ``record_episode`` only when a job setting is set, so the traces of every other spec stay what they were)
+# and ``spec_for_fingerprint`` rebuilds the spec from them and checks the fingerprint.  tests/test_trace.py fails for a MacroSpec flag that is in
+# neither this tuple nor ``VARIANT_AXES``.
+JOB_SETTING_FLAGS: tuple[str, ...] = tuple(JOB_SETTINGS)
+
 _VARIANTS: dict[int | None, tuple[Any, dict[str, MacroSpec]]] = {}  # id(game data) (None: the default data) -> (that data, its variants)
 
 
@@ -70,10 +77,34 @@ def spec_variants(gd=None) -> dict[str, MacroSpec]:
     return _VARIANTS[key][1]
 
 
-def spec_for_fingerprint(fingerprint: str, gd=None) -> MacroSpec:
+def spec_flags(spec: MacroSpec) -> dict:
+    """The constructor flags of ``spec`` that differ from the default (the rows of ``VARIANT_AXES`` and the job settings): what a trace header
+    records so that the spec can be rebuilt directly (``spec_for_fingerprint(..., flags=...)``)."""
+    out = {a.flag: getattr(spec, a.flag) for a in VARIANT_AXES if getattr(spec, a.flag) != a.values[0]}
+    out.update({n: True for n in JOB_SETTING_FLAGS if getattr(spec, n)})
+    return out
+
+
+def spec_for_trace(tr: "Trace", gd=None) -> MacroSpec:
+    """:func:`spec_for_fingerprint` for a loaded trace: its fingerprint and, when its header records them, its ``spec_flags``."""
+    return spec_for_fingerprint(tr.spec_fingerprint, gd, (tr.meta or {}).get("spec_flags"))
+
+
+def spec_for_fingerprint(fingerprint: str, gd=None, flags: dict | None = None) -> MacroSpec:
     """The spec a trace was recorded with.  Raises :class:`UnknownFingerprint` for a fingerprint no variant has (another
-    game version, a variant of a later wave): decoding a trace under the wrong vocabulary reads the wrong item names."""
+    game version, a variant of a later wave): decoding a trace under the wrong vocabulary reads the wrong item names.
+    Without ``flags`` the product of ``VARIANT_AXES`` decides.  A trace of a job setting is not in it: with its header's ``flags`` the spec is
+    rebuilt directly, and REFUSED (UnknownFingerprint) unless it has this very fingerprint (also when the fingerprint is in the table)."""
     variants = spec_variants(gd)
+    if flags:  # a header that records its flags is always checked against them, a fingerprint of the table or not
+        allowed = {a.flag for a in VARIANT_AXES} | set(JOB_SETTING_FLAGS)
+        if set(flags) - allowed:
+            raise UnknownFingerprint(f"trace fingerprint {fingerprint!r}: its header records the flags {sorted(set(flags) - allowed)}, which this code does not know")
+        sp = MacroSpec(next(iter(variants.values())).gd, **flags)
+        if sp.fingerprint != fingerprint:
+            raise UnknownFingerprint(f"trace fingerprint {fingerprint!r}: the flags of its header {flags} give the spec {sp.fingerprint!r} in this code "
+                                     f"(another game version or layout): refused")
+        return sp
     if fingerprint not in variants:
         sp0 = next(iter(variants.values()))
         known = ", ".join(f"{fp} ({describe_variant(sp)})" for fp, sp in variants.items())
@@ -86,7 +117,7 @@ def spec_for_fingerprint(fingerprint: str, gd=None) -> MacroSpec:
 
 def describe_variant(spec: MacroSpec) -> str:
     """"default", "defence", "logistics-inserters+defence", ... (the abstraction header names it; the words are the rows of ``VARIANT_AXES``)."""
-    parts = [a.label(getattr(spec, a.flag)) for a in VARIANT_AXES]
+    parts = [a.label(getattr(spec, a.flag)) for a in VARIANT_AXES] + [n.replace("_", "-") for n in JOB_SETTING_FLAGS if getattr(spec, n)]
     return "+".join(p for p in parts if p) or "default"
 
 
@@ -256,6 +287,8 @@ def record_episode(
     spec = env.spec
     obs, mask = env.reset()
     tr = Trace(spec.fingerprint, backend_name, dict(meta or {}), snapshot(spec, env.raw, env_index))
+    if any(getattr(spec, n) for n in JOB_SETTING_FLAGS):  # the spec is not in the table of variants: its flags go in the header
+        tr.meta["spec_flags"] = spec_flags(spec)
     # MacroVecEnv resets a finished env inside ``step`` and calls ``on_episode_end`` first, while ``env.raw`` is still the final state:
     # take the terminal snapshot there (and pass the call on to a hook the caller installed, e.g. play.py's picture of the factory)
     final_box: dict = {}
