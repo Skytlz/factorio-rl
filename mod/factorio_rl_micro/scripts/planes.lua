@@ -76,6 +76,8 @@ local function emit(out, ctx, code, x, y, v)
   out[#out + 1] = fmt("%04x%02x%02x%02x%02x", ctx.ai, code, x, y, v)
 end
 
+local TILE_SUFFIX = {}   -- "xxyyff" of a tile, by y * 256 + x (the powered plane writes 255)
+
 local Enc = {}
 Enc.__index = Enc
 
@@ -315,6 +317,8 @@ function Enc:power(entities, ctx, out)
     end
   end
   local seen = {}
+  local pre = fmt("%04x%02x", ctx.ai, CODE.POWERED)   -- a record is the prefix and a suffix per tile, cached: formatting each one was the cost
+  local W, H, ox, oy = ctx.W, ctx.H, ctx.ox, ctx.oy
   for _, e in ipairs(entities) do
     local live = false
     if e.type == POLE and e.valid then
@@ -328,11 +332,14 @@ function Enc:power(entities, ctx, out)
     if live then
       local d = self:_supply(e.name)
       local p = e.position
-      for y = floor(p.y - d) - ctx.oy, ceil(p.y + d) - 1 - ctx.oy do
-        for x = floor(p.x - d) - ctx.ox, ceil(p.x + d) - 1 - ctx.ox do
-          if x >= 0 and y >= 0 and x < ctx.W and y < ctx.H and not seen[y * 256 + x] then
-            seen[y * 256 + x] = true
-            emit(out, ctx, CODE.POWERED, x, y, 255)
+      for y = floor(p.y - d) - oy, ceil(p.y + d) - 1 - oy do
+        for x = floor(p.x - d) - ox, ceil(p.x + d) - 1 - ox do
+          local k = y * 256 + x
+          if x >= 0 and y >= 0 and x < W and y < H and not seen[k] then
+            seen[k] = true
+            local suf = TILE_SUFFIX[k]
+            if not suf then suf = fmt("%02x%02xff", x, y); TILE_SUFFIX[k] = suf end
+            out[#out + 1] = pre .. suf
           end
         end
       end
