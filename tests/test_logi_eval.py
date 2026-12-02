@@ -52,6 +52,23 @@ def test_the_numbers_of_design_7_2_come_out_of_a_trace(game):
     assert res["header"]["point_result"] == "one game; not a rate"
 
 
+def test_the_mask_only_flags_are_in_the_header_and_in_the_command_of_run_mode():
+    """A checkpoint trained with the owner's recipe (docs/PPO.md section 12) is evaluated in run mode by passing its flags on to play.py,
+    and a game of it reports them in its header."""
+    import argparse
+
+    spec = MacroSpec(SPEC.gd, force_research=True, force_launch=True)
+    res = le.evaluate_trace(_game(spec, 0.3), spec, with_eta=False)
+    h = res["header"]
+    assert (h["force_research"], h["force_launch"], h["craft_cap"]) == (True, True, False) and h["variant"] == "force-research+force-launch"
+    assert res["header"]["fingerprint"] == spec.fingerprint == "ef959eda916d"
+    base = dict(policy="scripted", max_hours=1.0, max_steps=9000, logistics=None, no_render=True)
+    plain = le.play_cmd(argparse.Namespace(**base), 1, False, "n", 10)
+    assert not any(x in plain for x in ("--force-research", "--force-launch", "--craft-cap"))
+    cmd = le.play_cmd(argparse.Namespace(**base, force_research=True, force_launch=True, craft_cap=True), 1, True, "n", 10)
+    assert {"--force-research", "--force-launch", "--craft-cap", "--defence"} <= set(cmd)
+
+
 def test_hours_to_launch_from_a_launch():
     codec = MacroCodec(SPEC)
 
