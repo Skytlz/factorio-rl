@@ -443,15 +443,20 @@ class TaskSpec:
     goal_planes: int = 0                    # extra planes the level fills (ports, sinks, targets)
     free_fuel: bool = True                  # the environment fuels burner entities (until level 6)
     remove: bool = True                     # the remove channel exists
+    fuel_entities: tuple[str, ...] = ()     # burner entities outside the vocabulary (placed by the layout) that need fuel sized
+    fuel_count: int = 0                     # at least this much fuel in every burner entity (long windows, burner inserters)
+    layout_entities: tuple[str, ...] = ()   # scenery and rig entities the layout places outside the vocabulary; with the
+                                            # vocabulary and fuel_entities they set the arena gap (12.2)
 
 @dataclass
-class EpisodeBatch:              # what a level's generator returns for n arenas
+class EpisodeBatch:              # what a level's generator returns for n arenas; build it with KEYWORDS
     ore: np.ndarray              # [n, H, W] uint8, 0..15 (amount = level * ore_unit)
-    blocked: np.ndarray | None   # [n, H, W] bool, water tiles (nothing can be built)
     layout: list[list[Placement]]# one list per arena
-    goal: np.ndarray | None      # [n, goal_planes, H, W] float32
-    ideal: np.ndarray | None     # [n] ideal value of the reward measure (default 1)
-    inventory: np.ndarray | None # [n, n_types] counts, overriding task.inventory for this episode
+    blocked: np.ndarray | None = None   # [n, H, W] bool, water tiles (nothing can be built)
+    goal: np.ndarray | None = None      # [n, goal_planes, H, W] float32
+    ideal: np.ndarray | None = None     # [n] ideal value of the reward measure (default 1)
+    inventory: np.ndarray | None = None # [n, n_types] counts, overriding task.inventory for this episode
+# (the field order above is the code's; ore and layout are positional, everything else is given by keyword)
 
 class Level(Protocol):
     task: TaskSpec
@@ -470,10 +475,16 @@ inserter, the agent lays belts to a sink chest).
 ```python
 @dataclass
 class ArenaConfig:
-    instance_ids: tuple[int, ...] = (30, 31, 32, 33); arenas_per_instance: int = 64
-    arena_gap: int = 4; seed: int = 0; device: str = "cpu"
+    instance_ids: tuple[int, ...] = (30, 31, 32, 33); arenas_per_instance: int = 256   # 25 to 45 % more episodes/s than 64
+    arena_gap: int = 4           # at least this many empty tiles between arenas; the real gap is max(this, ArenaSpec.min_gap)
+    arena_gap_override: int | None = None   # test only: exactly this gap, no checks (the leak control test uses it)
+    seed: int = 0; device: str = "cpu"
     game_speed: float = 100000.0; idle_speed: float | None = 100.0; start_timeout: float = 120.0
     mask_deltas: bool = True     # False: the mod sends the full mask rows every reply (measurement only)
+    final_obs: bool = True       # False: info has no final_obs and the end-of-episode sense is skipped (about +10 % episodes/s)
+    lane_capacity: float | None = None      # None: the mod measures it on a fresh belt (4 items per lane and tile)
+    rig_every: int = 1           # feeder and drain rigs act every this many ticks (measurement rigs only; 4 is exact, 13.5)
+    fuse_calls: bool = True      # False: separate mark / collect / sense calls (measures the saving of 13.5)
 
 class ArenaVecEnv:               # same shape of interface as MicroVecEnv / MacroVecEnv
     spec: ArenaSpec
@@ -484,7 +495,18 @@ class ArenaVecEnv:               # same shape of interface as MicroVecEnv / Macr
     ground_truth(env_ids=None) -> list[dict]              # the mod reads the arena back from the surface
     brute_force_mask(env_ids=None) -> np.ndarray          # fresh can_place_entity for every action
     server_status() -> list[dict]; wire_bytes -> dict     # reply bytes per op, summed since creation
+    gap: int                                              # the arena gap actually built
 ```
+
+**Arena gap.**  Arenas share one surface, separated by out-of-map tiles.  Things that act at a distance
+would connect across the border if the gap were short: an underground belt (`max_distance`), a pipe to
+ground (`max_underground_distance`), a pole's copper wire (`maximum_wire_distance`) and supply area, an inserter's
+and a drill's reach, and the radii of a roboport or a beacon.  `ArenaSpec.reach` reads these fields generically
+from the data dump for every entity of the vocabulary, `fuel_entities` and `layout_entities` (the whole prototype is
+walked, fluid boxes included, plus the length of the pickup, insert and drop vectors) and
+`ArenaSpec.min_gap = 1 + ceil(largest reach)`; `ArenaVecEnv.gap = max(cfg.arena_gap, min_gap)`.  At reset
+`ArenaSpec.check_layout` raises for a layout entity whose reach is not below the gap (list it in
+`TaskSpec.layout_entities`).  The reach is measured from the entity's centre, so the gap is a little larger than needed.
 
 ### 12.3 Actions and masks (`ArenaSpec`)
 
@@ -549,7 +571,8 @@ and nothing else.  The reward is paid on the last step:
 
 with `value` = items of `item` that arrived in all chests during the window (`stored`), products
 finished by furnaces (`smelted`) or by assemblers (`produced`), or items per minute that arrived in the
-chests flagged `sink` (`flow`).  `info` holds `terminated`, `truncated`, `final_obs`, `terms`
+chests flagged `sink` (`flow`).  `info` holds `terminated`, `truncated`, `final_obs` (absent when
+`ArenaConfig.final_obs` is False), `terms`
 (`value`, `cost`) and `episodes` (per arena: `env return length value stored smelted produced drained
 flow placed removed invalid steps spent`).  Arenas reset in place when the episode ends.
 
@@ -570,6 +593,10 @@ anchor column `x`.  Replies carry only the rows that changed since the last repl
 (`arena_reset` replies relative to the empty arena's rows, which `arena_setup` returns once):
 `record = arena (4 hex) class (2) y (2) row (8)`.  Plane writes: `arena (4) code (2) x (2) y (2)
 value (2)`; the plane codes are defined in `planes.lua` (`planes.CODE`) and echoed by `arena_setup`.
+`arena_step` takes `mark` (and `item`): the reward counters are snapshotted at its end, which saves a call when
+no scheduled run follows the last placement step; `arena_sense` takes `mark` as well; `arena_collect` takes
+`sense` and returns the end planes in `s`.  `arena_setup` takes `gap` and `rig_every` and returns the
+measured `lane_capacity`.
 Ops: `arena_setup`, `arena_reset`, `arena_step`, `arena_sense`, `arena_mark`, `arena_collect`,
 `arena_dump`, `arena_mask_check`, `arena_status`.  Limits: arena side <= 32, 4 hex digits per action
 (65 535 actions), 255 mask classes, 65 535 arenas per server.
@@ -584,7 +611,8 @@ a byte-identical copy written by `scripts/sync_planes.py` (`--check` exits 1 whe
 local planes = require("scripts.planes")
 planes.CODE                          -- plane code table (see 12.7)
 local enc = planes.new{ types = {name -> 0-based index}, items = {name -> index}, fluids = {name -> index},
-                        lane_capacity = 4 }
+                        lane_capacity = 4,        -- optional: items per belt lane and tile; the arena setup measures it
+                        directional = {name -> true}, fluid_volume = {name -> volume} }
 enc:static(e, ctx, out)    -- occ, dir, drop, pick of one entity.   ctx = {ai = arena id, ox, oy, W, H}
 enc:dynamic(e, ctx, out)   -- status, fill, item/fluid contents, open_belt, open_pipe of one entity
 enc:open(e, ctx, out)      -- only the two open-end planes (used for the neighbours of a change)
@@ -599,31 +627,104 @@ of 12.5 (`place`, `remove`, `done`; a scheduled run after step `s` becomes charg
 
 ### 12.9 Changes after this commit
 
-Changes made after the interface commit, all additive. `TaskSpec` gained `fuel_entities` and `fuel_count` so a level can say which entities get free fuel and how much. `Placement.params` understands two keys: `watts` (the power source rig) and `lanes` (the feeder rig, 1 or 2 lanes). The dump gained `paired` for undergrounds, `fluid_neighbours` for pipes and `open_connections` for pipes to ground. Episode dicts carry a `sink` count next to `stored`. `ArenaSpec` accepts any entity name that the data dump knows, not only the ones in a level's vocabulary, for the measurement rigs.
+Changes made after the interface commit, all additive.  `TaskSpec` gained `fuel_entities`, `fuel_count` and
+`layout_entities`.  `Placement.params` understands two keys: `watts` (the power source rig) and `lanes` (the feeder
+rig, 1 or 2 lanes).  The dump gained `paired` for undergrounds, `fluid_neighbours` for pipes and `open_connections`
+for pipes to ground.  Episode dicts carry a `sink` count next to `stored`.  `ArenaSpec` accepts any entity name that the
+data dump knows, not only the ones in a level's vocabulary, for the measurement rigs.
+
+After the first review (all of them measured, section 13):
+
+- **Arena isolation.**  The gap between arenas is sized from the prototypes (12.2); the first version used a constant 4 and an
+  underground belt, a pole and a pipe to ground at the shared border of two arenas connected across it.
+  `tests/test_micro.py::test_neighbouring_arenas_do_not_connect_across_their_shared_border` probes all three and
+  `test_the_leak_is_real_without_the_computed_gap` shows that the same layout does connect with `arena_gap_override=4`.
+- **`powered` plane.**  A pole counts as powered when its network can produce: the rig's power source interface at once,
+  anything else (steam engine, solar panel, ...) through `LuaEntity.electric_network` ->
+  `LuaElectricSubNetwork.parent_network` -> `LuaElectricNetwork.flow_last_tick.maximum_production > 0`, which is the energy per tick
+  that the producers could supply at the last network update.  It is 0 for an empty network and for a generator without fuel
+  (and also for any network before its first tick: a producer built by the agent shows up at the next scheduled run or at the
+  end of the episode, when the dynamic planes are read again).  Test with a real solar panel:
+  `test_the_powered_plane_counts_a_real_generator_not_only_the_rig_source`.  A steam engine was not used: it needs a boiler, a pump and water.
+- **Footprints.**  `entity_info` takes `tile_width` and `tile_height` from the prototype where the dump has them and falls back to
+  the ceiling of the collision box.  The offshore pump is 1 x 1 by its tile size and its box is 1.2 x 1.35.
+  The mod reads the collision box of every entity it places and widens the re-asking of `can_place_entity` by the number of tiles
+  by which a box sticks out of its footprint (`A.margin`; 1 for the pump, 0 for the rest of the ladder), because a pump placed
+  beside an anchor changes the legality of anchors that its footprint does not touch.  After the water tiles of an
+  episode are set, the mask rows are re-asked in both directions (the base rows are computed on dry land).
+- **Splitter.**  Each of the two output tiles of a splitter has its own open flag in `open_belt` (the tile is open when no belt stands in
+  front of it); `Enc:open_flags(e, ctx)` returns a third value, the per-tile table.
+- **Save and load.**  The list of dynamic plane codes lives in `storage.arena` (it is plain data); the encoder object is rebuilt on
+  demand.  `test_a_saved_and_reloaded_server_continues_the_episode` stops the server with a save, restarts it, compares the sense
+  reply and finishes the episode.
+- **`lane_capacity` is measured** at setup (12.10).
+- **Speed (13.5).**  `arena_step` takes `mark`, `arena_sense` takes `mark`, `arena_collect` takes `sense` (fewer RCON calls per
+  episode), `ArenaConfig.final_obs=False` skips the end-of-episode sense, `rig_every` thins the measurement rigs, and
+  `arenas_per_instance` defaults to 256.
 
 ### 12.10 Design choices of this slice
 
 The document was not specific on the following points, and the most conservative reading was taken.
 
-- Arena size equals window size. An arena larger than the window (level 11) is not implemented, and `ArenaSpec` refuses it.
-- `supports_direction` from the game cannot be used as a cross-check of the direction count, because it is true even for furnaces. Setup raises only when the data dump says an entity has several directions and the game says it has none.
-- Channels of one entity whose rotated footprints are equal share mask rows (a class). The offshore pump is the exception, because its legal shore depends on the direction.
-- A pipe is open when it has fewer than two fluidbox neighbours. A pipe to ground is open when any of its connections has no target. A belt, splitter or underground exit is open when `belt_neighbours.outputs` is empty. An underground entrance is open only while it has no paired exit. When an underground piece or pipe to ground is placed or removed, its partner is refreshed in the plane as well.
-- `stored` counts chests that were placed by the agent or that carry the role sink. `flow` counts only sink chests, in items per minute.
-- Remove is valid on any tile of an agent-placed entity. Scenery cannot be removed.
-- If every arena is done before the last scheduled run, the remaining runs still execute in place (fast-forward), so that the clock of all arenas stays equal.
-- No power lattice helper was written. Poles are ordinary entities that the oracle places.
-- The rig roles feeder and drain exist only for measurements and for the benchmark levels. They are not part of any training level.
-- The encoder keeps `lane_capacity` 4 per lane, which the measured density of 8.0 items per tile confirms.
-- Status groups are the four plane groups of the `ST` code (see 12.8).
+- **Arena size equals window size.**  An arena larger than the window (level 11) is not built.  It needs a separate arena size and a
+  per-arena window origin in `arena_reset`, `arena_dump`, the plane encoder (`ctx.ox, ctx.oy` already exist) and the mask, and is left for a
+  follow-up (see "Left for later" below).  `ArenaSpec` refuses `size > 32`.
+- **`supports_direction` cannot cross-check the direction count.**  The game reports true even for furnaces.  Setup raises only when the data
+  dump says an entity has several directions and the game says it has none.  *Hand-written heuristic:* the dump gives no field for
+  "rotatable"; `entity_info` calls an entity directional when it has a drop or insert vector, is a belt kind, has a non-square
+  footprint, or has fluid-box connections on fewer than four sides.  A new vocabulary entity that this rule gets wrong is caught by the
+  setup comparison in one direction only; every entity of the ladder was checked by `test_every_channel_places_removes_and_shows_in_its_plane`.
+- **Mask classes.**  Channels of one entity whose rotated footprints are equal share mask rows.  The offshore pump is the exception, because the
+  game's legality of a pump depends on the direction (at a shore it differs by side).
+- **Open ends.**  "Open" means *no belt or pipe after*, not "unfinished": the last belt that feeds a sink inserter reads open, and a finished
+  line is open at its terminus.  A belt, splitter tile or underground exit is open when no belt stands in front of it
+  (`belt_neighbours.outputs`).  An underground entrance is open only until it has its exit (`underground_belt_neighbour`).  A pipe is open when
+  it has fewer than two fluidbox neighbours (so a 2 x 2 block of pipes, where every pipe has two neighbours, reads closed everywhere).  A pipe to ground has a
+  single flag for "unpaired" and "surface side free": it is open when any of its connections has no target.  When an underground piece
+  or a pipe to ground is placed or removed, its partner is refreshed as well.  A splitter has one flag per output tile.
+- **Remove destroys the contents.**  Removing an entity destroys it with whatever it holds: a removed chest returns the chest to the inventory and its
+  contents vanish.  The executor in a real game must return the contents (slice E).
+- **Rewards.**  `stored` counts chests that were placed by the agent or carry the role sink.  `flow` counts only sink chests, per minute.
+- **Remove** is valid on any tile of an agent-placed entity.  Scenery cannot be removed.
+- **Variable-length episodes.**  If every arena has chosen done before the last placement step, the episode ends at once: the remaining
+  scheduled runs still execute in place (fast-forward, so that the clock of all arenas stays equal) and the window follows.  Episodes
+  therefore have different lengths: slices B and D must count episodes from the returned `info["episodes"]` (one dict per arena that finished,
+  with its own `steps`), not from steps.
+- **Fuel.**  `TaskSpec.fuel_entities` and `fuel_count` size the free fuel of burner entities that are not in the vocabulary.  *Hand-written
+  abstraction:* a burner inserter's burner power is forced to 0 in `entity_info` (the fuel count is sized by the machines, a burner
+  inserter lives on a few coal for hours).  This is a training-rig abstraction under the owner's decision "free fuel until the fuel level is
+  trained": it makes a burner inserter's fuel free, not its work.
+- **Power.**  No power-lattice helper was written.  Poles are ordinary entities that the oracle places.
+- **Rig roles.**  `feeder` and `drain` exist only for measurements and for the benchmark levels.  They are not part of any training level.
+- **`lane_capacity`.**  Setup measures it: it fills a fresh belt of the vocabulary lane by lane with `LuaTransportLine.insert_at` over the
+  line length and takes line length divided by the widest gap between accepted items (the first two items at the very back edge may sit
+  closer), 4 on this game; `cfg.lane_capacity` overrides it.  The measured density of a saturated belt tile is 8.0 items (two lanes), which confirms it.
+  If the vocabulary and the game had no belt at all the code falls back to 4.
+- **Status groups** are the four plane groups of the `ST` code (12.8).
+
+### Left for later (wave 2 follow-up of this slice's files)
+
+Slices B and C must not assume that these exist.
+
+- **Assembler recipes.**  `Placement` has no recipe, no action carries one and there is no recipe plane.  Levels 12 to 15 and F2 need a
+  way to set and observe an assembler's recipe.
+- **A "share of the window an entity was working or fuelled" reward source.**  Level 6's measure and F2's "no backup" measure need it;
+  `RewardSpec.source` knows `stored`, `smelted`, `produced`, `flow` only.
+- **Arenas larger than the window** (level 11), see above.
 
 ## 13. Measurements of the arena engine (slice A)
 
-All numbers come from the real game (Factorio 2.1.25, headless, one fresh server per repetition) and from the commands below, run from the repository root with the instance ids 36 to 39. The game is deterministic, so repetitions of the throughput rigs agree to the last digit; the spread shown is min and max over three repetitions. The abstraction is the arena rig: a chest filled to the brim on the source side, a free electric source for the electric inserters, a sink or drain on the other side, a warm-up of 1200 ticks and a measured window of 18000 ticks (five minutes of game time).
+All numbers come from the real game (Factorio 2.1.25, headless, one fresh server per repetition) and from the commands below, run from the
+repository root with the instance ids 36 to 39.  The game is deterministic, so repetitions of the throughput rigs agree to the last digit; the spread
+shown is min and max over three repetitions.  The abstraction is the arena rig: a chest filled to the brim on the source side, a free electric source
+for the electric inserters, a sink or drain on the other side, a warm-up of 1200 ticks and a measured window of 18000 ticks (five minutes of game
+time).  The PC was shared and loaded while the speed figures were taken (they move by 10 to 30 % between passes, see 13.2); the
+throughput figures of 13.1 do not depend on load.
 
 ### 13.1 Throughput of the logistics pieces
 
-Command: `python scripts/micro_bench.py --measure --reps 3 --first-id 36 --json runs/arena_measure.json`, 3 repetitions.
+Command: `python scripts/micro_bench.py --measure --reps 3 --first-id 36 --json runs/arena_measure.json`, 3 repetitions (again with `--rig-every 4`, 1
+repetition: identical to the last digit, see 13.5).
 
 | Piece | Measured (chest to chest) | Chest to belt | Wiki value (LEARNED_LOGISTICS 2.6) |
 |---|---|---|---|
@@ -635,25 +736,72 @@ Command: `python scripts/micro_bench.py --measure --reps 3 --first-id 36 --json 
 | yellow belt, one lane | 7.500 items/s | | 7.5 |
 | items on a saturated belt tile | 8.0 | | 8 |
 
-The largest underground gap that connects is 4 tiles: gaps 0 to 4 carry 15.0 items/s into the drain and gaps 5 to 8 carry nothing, in all three repetitions. This equals the wiki value and the prototype field `max_distance` (5 tiles from entrance to exit, 4 between them).
+The largest underground gap that connects is 4 tiles: gaps 0 to 4 carry 15.0 items/s into the drain and gaps 5 to 8 carry nothing, in all three
+repetitions.  This equals the wiki value and the prototype field `max_distance` (5 tiles from entrance to exit, 4 between them).
 
-Disagreements with section 2.6: none. One caution for later readers: a first run with a 600-tick warm-up gave 14.94 items/s for the belt, because the first items need about 670 ticks to reach the drain and the window then contained a startup transient. The warm-up default is therefore 1200 ticks.
+Disagreements with section 2.6: none.  One caution for later readers: a first run with a 600-tick warm-up gave 14.94 items/s for the belt, because
+the first items need about 670 ticks to reach the drain and the window then contained a startup transient.  The warm-up default is therefore 1200 ticks.
 
-### 13.2 Speed of the engine at 12, 24 and 32 tiles
+**Inserter cycle time (an empirical fit, not checked against the engine).**  The four measured throughputs are matched by a cycle of two legs of
+`ceil(0.5 / rotation_speed) - 1` ticks each, plus nothing else: 76 ticks for the burner inserter, 70 for the basic one, 48 for the long-handed one and
+24 for the fast one (items per second = 60 / cycle: 0.789, 0.857, 1.25, 2.5).  This is a fit found by the reviewer of this slice, who checked that it
+reproduces all four numbers; it was not checked against the game's source or against more inserter types, and it differs from the design
+document's derived 71.4 ticks and 0.84 items/s for the basic inserter (measured: 0.857).  **Chest to belt equal to chest to chest** was measured only for an empty
+belt that runs straight on from the inserter into a drain, so it says nothing about an inserter that has to wait for a gap on a busy belt.
 
-Command: `python scripts/micro_bench.py --arena-bench --reps 3 --first-id 36 --json runs/arena_bench.json`, 3 repetitions of 6 batches (default), one server, 64 arenas, 30 running entities per arena (three belt lines with a feeder and a drain, so the rig code runs every tick), 4 random placements per episode, 600-tick window. Host load could not be read on Windows (the script prints nan).
+### 13.2 Speed of the engine at 12, 24 and 32 tiles, and against the old engine
 
-| Arena | episodes/s (mean, min..max) | game ticks/s | ms per step | ms per run | ms per reset |
-|---|---|---|---|---|---|
-| 12x12 | 91.5 (90.7..92.2) | 1103 | 2.8 | 544 | 98 |
-| 24x24 | 95.5 (92.3..99.4) | 1132 | 2.3 | 531 | 84 |
-| 32x32 | 94.0 (92.7..96.6) | 1135 | 2.1 | 529 | 93 |
+*First benchmark* (`python scripts/micro_bench.py --arena-bench --reps 3 --first-id 36 --json runs/arena_bench.json`, one server, 64 arenas, 30
+running entities per arena = three belt lines with a feeder and a drain, 4 random placements, 600-tick window): 91.5 episodes/s at 12x12 (90.7..92.2),
+95.5 at 24x24 (92.3..99.4), 94.0 at 32x32 (92.7..96.6), 1100 game ticks/s in all three, against 593 episodes/s and 41 566 ticks/s for the old level 3.
+Arena size costs nothing.  The first version of this section blamed "the running entities and the per-tick rig code" in general and called the
+comparison unmatched.  The reviewer's matched measurements show what it is.
 
-The window size does not cost speed: 24x24 and 32x32 are within the spread of 12x12. The cost sits in the running entities and the per-tick rig code, not in the area. For reference, the old engine at level 3 on the same server (3 working entities per arena, 3600-tick window) gives 593 episodes/s and 41 566 game ticks/s. This is not a matched comparison: the new load has ten times more running entities, runs Lua every tick and uses a different window, so the old figure says nothing about a regression. A matched comparison with the same layout was not made.
+**Matched measurements by the reviewer of this slice** (a shared, loaded PC, mostly single runs; 12x12 window, 3600-tick final window unless noted).
+Rows are servers x arenas per server; ticks/s are game ticks of one server.
+
+| Layout | Path | Servers x arenas | episodes/s | ticks/s |
+|---|---|---|---|---|
+| level 3 (4 entities, oracle) | old `MicroVecEnv` | 1 x 64 | 814 / 782 | 55-56k |
+| level 3, 4 actions | new arena | 1 x 64 | 728 / 759 (14.0 plates) | 56-58k |
+| level 3 at 24x24 | new arena | 1 x 64 | 674 | 53k |
+| empty arenas | new arena | 1 x 64 | 1246 | 92k |
+| 32 working entities, no rig roles | new arena | 1 x 64 | 253 | 23k |
+| 30 belts with feeder and drain rigs | new arena | 1 x 64 | 29.6 (141.8 with a 600-tick window) | about 1700 |
+| the same 30 belts without rig roles | new arena | 1 x 64 | 460 | 78k |
+| level-8-band-A-like, 600-tick run after step 3 | new arena | 1 x 64 | 358 (462 without the mid-run; 345 at 24x24) | 26k |
+| level-8-band-A-like | new arena | 1 x 256 | 445 | |
+| level-8-band-A-like | new arena | 4 x 256 | 1477 / 1476 | |
+| level 3 | old / new | 1 x 256 | 1304 / 1111 | |
+| level 3 | old / new | 4 x 256 | 4469 / 4611 against 3346 / 3437 | |
+| 32-entity chains | new arena | 4 x 256 | 592 | |
+
+Conclusion: the 1100 ticks/s of the first benchmark are almost entirely the per-tick Lua of the measurement rigs (`on_tick_rig`), about 13 times
+slower than 32 working entities without a rig, and no wave 1 training level uses feeders or drains.  On the same layout the new path equals the old one at 64
+arenas and is about 25 % slower at 4 x 256 (per-step Lua and RCON calls, the end-of-episode mark / collect / sense calls, the reset).  A 4-entity level trains
+at about 1100 episodes/s per server and 3400 on four, a 10-entity belt level at about 450 and 1480; 20 M episodes cost about 1.6 h per seed at the
+level-3 rate and 3.8 h at the belt-level rate.
+
+**My reruns** (command `python scripts/micro_bench.py --speed --reps 3 --first-id 36`, 3 repetitions, 6 episode batches per repetition, 3 at 4 x 256; the
+default is the code after the speed-ups of 13.5; the PC was loaded by other work, so only the ratios inside one pass mean something):
+
+| Layout | Path | Servers x arenas | episodes/s (mean, min..max) | ticks/s |
+|---|---|---|---|---|
+| level 3 | old `MicroVecEnv` | 1 x 64 | 573 (527..650) | 39 800 |
+| level 3, 4 actions (14 plates, 0 invalid) | new arena | 1 x 64 | 623 (541..688) | 47 600 |
+| level-8-like (48 plates per minute in the sink, 0 invalid) | new arena | 1 x 64 | 397 (370..439) | 34 300 |
+| level 3 | old / new | 1 x 256 | 924 / 769 | 17 600 / 18 500 |
+| level 3 | old / new | 4 x 256 | 3229 / 2490 | 16 400 / 16 900 |
+| level-8-like | new arena | 4 x 256 | 1453 (1436..1463) | 9 400 |
+
+At 64 arenas the new path is at the old one (623 against 573 here, 728 against 814 for the reviewer: the sign changes with the load); at 256 arenas per server it is
+17 % (1 server) to 23 % (4 servers) slower, which agrees with the reviewer's "about 25 %".  The level-8-like figure at 4 x 256 (1453) agrees with the
+reviewer's 1477.  Larger servers (256 arenas) are 23 % faster per server than 64 for level 3 (769 against 623 episodes/s).
 
 ### 13.3 Reply size per step, with and without mask deltas
 
-Command: `python scripts/micro_bench.py --wire --reps 3 --first-id 36 --json runs/arena_wire.json`, 3 repetitions, 64 arenas, 16 random steps (placements and removals), a vocabulary of 12 entities.
+Command: `python scripts/micro_bench.py --wire --reps 3 --first-id 36 --json runs/arena_wire.json`, 3 repetitions, 64 arenas, 16 random steps
+(placements and removals), a vocabulary of 12 entities.  (The numbers were taken before the review changes; the gap does not change a reply.)
 
 | Arena | actions | mask, deltas (hex chars per arena and step) | mask, full rows | ms per step (rcon) with / without deltas |
 |---|---|---|---|---|
@@ -661,4 +809,42 @@ Command: `python scripts/micro_bench.py --wire --reps 3 --first-id 36 --json run
 | 24x24 | 21889 | 352 | 4992 | 13.5 / 50.6 |
 | 32x32 | 38913 | 356 | 6656 | 14.4 / 59.0 |
 
-Deltas cut the mask part of the reply by a factor of 8 at 12x12 and 19 at 32x32, and the delta size is nearly flat in the window size. Sense records are 55 to 61 characters per arena and step and write records 12.
+Deltas cut the mask part of the reply by a factor of 8 at 12x12 and 19 at 32x32, and the delta size is nearly flat in the window size.  Sense
+records are 55 to 61 characters per arena and step and write records 12.
+
+### 13.4 The arena gap and what it costs
+
+Computed from the data dump by `ArenaSpec.min_gap` (12.2): the yellow underground belt reaches 5, a fast one 7 and an express one 9; the small pole's
+wire reaches 7.5 (medium 9, big 32, substation 18); the pipe to ground reaches 10; a long-handed inserter 2.2; the electric drill 2.49; a beacon 3; a
+roboport 55 (a roboport vocabulary would make the gap 56, which is a reason to give it its own arena size).  So the gap is 1 + ceil(largest reach):
+
+| Vocabulary contains | Gap |
+|---|---|
+| chests, belts, splitters, inserters, furnaces, drills | 4 (the configured minimum; the largest reach is 2.49) |
+| a yellow underground belt | 6 |
+| a small electric pole | 9 |
+| a pipe to ground | 11 |
+| a substation | 19 |
+
+The wave 1 vocabularies need 4 (no underground, pole or pipe to ground), 6 (belt levels with undergrounds), 9 (poles) or 11 (a vocabulary with a pipe to ground).
+Cost, level 3 at 1 x 256 arenas, 3 repetitions each, two interleaved passes: gap 4 against gap 11, 1051 against 1007 episodes/s (-4 %) and 785 against 769 (-2 %), start of the
+server including the first reset 2.4 against 2.0 s and 2.8 against 2.9 s: within the noise of the machine.  The surface is larger by (W + gap)^2 / (W + 4)^2 (1.4 x
+for 12-tile arenas and a gap of 11); `arena_setup` sets one tile per tile of the surface, which is cheap next to the reset of 256 arenas.
+No limit on arenas per surface was met (256 arenas with a gap of 11 were built).
+
+### 13.5 Speed-ups (each measured)
+
+All on level 3 at 1 x 64 unless noted, 3 repetitions, three passes interleaved, same machine state; the spread between passes is 10 %, so the figures are the
+means over passes.
+
+| Change | Before | After | Gain |
+|---|---|---|---|
+| 256 instead of 64 arenas per server (default) | 623 episodes/s (1 x 64) | 769 (1 x 256) | +23 % per server (reviewer: +25 to 45 %) |
+| `mark` in the last `arena_step` / `arena_sense`, end sense in `arena_collect` (`fuse_calls`) | 525 episodes/s (`--no-fuse`) | 569 | +8 % |
+| `final_obs=False` (no end-of-episode sense and observation; for trainers that do not read `final_obs`) | 569 | 627 | +10 % |
+| `rig_every=4` for the measurement rigs (`--arena-bench`, 30 belts with rigs, 24x24) | 1148 ticks/s | 3989 | 3.5 x |
+
+`rig_every` is a gate in the rig's `on_tick` handler (`game.tick % rig_every`), not `on_nth_tick`, because `on_nth_tick` handlers
+must be registered at load time and the setup could not change them; the effect is the same.  With `--rig-every 4` the `--measure`
+throughputs are identical to the last digit (15.0000 for the belt, 0.7900, 0.8567, 1.2500 and 2.5000 for the inserters, gap 4 for the underground belt), because
+the feeders still fill the belt and the drains still count everything they clear.  The default stays 1, which is what every number of 13.1 used.  The 3600-tick final window was not shortened.

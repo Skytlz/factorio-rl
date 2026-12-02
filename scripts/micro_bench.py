@@ -138,6 +138,7 @@ def _probe(env, warm: int, ticks: int):
 def _rig_task(name: str, size: int = 24, **kw):
     from factorio_rl.envs.micro_env import RewardSpec, TaskSpec
 
+    kw.setdefault("layout_entities", ("small-electric-pole", "underground-belt", "electric-energy-interface"))
     return TaskSpec(name=name, size=size, vocabulary=("wooden-chest",), inventory=(), placement_steps=1,
                     reward=RewardSpec("flow", "iron-plate", 1.0), items=("iron-plate",), **kw)
 
@@ -206,7 +207,7 @@ def measure_main(args) -> None:
     task = _rig_task("measure", 24, final_ticks=window, runs=(), fuel_count=40)
     per_rep: list = []
     for rep in range(args.reps):
-        cfg = ArenaConfig(instance_ids=(args.first_id,), arenas_per_instance=n, seed=rep)
+        cfg = ArenaConfig(instance_ids=(args.first_id,), arenas_per_instance=n, seed=rep, rig_every=args.rig_every)
         with ArenaVecEnv(_RigLevel(task, layout), cfg) as env:
             env.reset(seed=rep)
             cnt = _probe(env, warm, window)
@@ -288,7 +289,7 @@ def arena_bench_main(args) -> None:
     for size in (12, 24, 32):
         eps_s, ups, msstep, msrun, msreset = [], [], [], [], []
         for rep in range(args.reps):
-            cfg = ArenaConfig(instance_ids=(args.first_id,), arenas_per_instance=n, seed=rep)
+            cfg = ArenaConfig(instance_ids=(args.first_id,), arenas_per_instance=n, seed=rep, rig_every=args.rig_every)
             with ArenaVecEnv(_bench30_level(size), cfg) as env:
                 gen = torch.Generator().manual_seed(rep)
                 obs, mask = env.reset(seed=rep)
@@ -379,6 +380,159 @@ def wire_main(args) -> None:
 
 
 
+# ---------------------------------------------------------------------------------------------- matched layouts
+def _l3_level(size: int = 12):
+    """Level 3 (a burner drill on a 2 x 2 ore patch, a furnace on its drop tile, a burner inserter, a chest) through the
+    arena path; the same 4 entities, the same patch and the same 3600-tick window as ``MicroVecEnv`` level 3."""
+    from factorio_rl.envs.micro_env import EpisodeBatch, RewardSpec, TaskSpec
+
+    task = TaskSpec(name="l3-new", size=size, inventory=(("burner-mining-drill", 1), ("stone-furnace", 1), ("burner-inserter", 1), ("wooden-chest", 1)),
+                    placement_steps=4, final_ticks=3600, reward=RewardSpec("stored", "iron-plate", 0.1), items=("iron-plate",))
+
+    class L3:
+        def __init__(self):
+            self.task = task
+
+        def generate(self, rng, n):
+            ore = np.zeros((n, size, size), np.uint8)
+            ore[:, 4:6, 4:6] = 10
+            return EpisodeBatch(ore=ore, layout=[[] for _ in range(n)])
+    return L3()
+
+
+def _l3_actions(spec):
+    """The oracle's four placements for ``_l3_level``, computed from the prototypes' hand-over vectors."""
+    d = 1  # the drill faces east
+    drill = (4, 4)
+    drop = spec.drop_tile("burner-mining-drill", drill[0], drill[1], d)
+    furnace = (drop[0], drop[1] - 1 if drop[1] > drill[1] else drop[1])
+    ins = (furnace[0] + 2, furnace[1])
+    chest = spec.drop_tile("burner-inserter", ins[0], ins[1], 3)
+    return [spec.encode_action("burner-mining-drill", drill[0], drill[1], d), spec.encode_action("stone-furnace", furnace[0], furnace[1]),
+            spec.encode_action("burner-inserter", ins[0], ins[1], 3), spec.encode_action("wooden-chest", chest[0], chest[1])]
+
+
+def _l8_level(size: int = 12, length: int = 6):
+    """A level-8-band-A-like belt level: source chest, burner inserter, ``length`` agent belts, burner inserter, sink chest;
+    a 600-tick run after step 3, a 3600-tick window.  No feeder or drain rig."""
+    from factorio_rl.envs.micro_env import EpisodeBatch, Placement, RewardSpec, TaskSpec
+
+    task = TaskSpec(name="l8-like", size=size, inventory=(("transport-belt", length),), placement_steps=length, runs=((3, 600),),
+                    final_ticks=3600, reward=RewardSpec("flow", "iron-plate", 0.1), items=("iron-plate",), fuel_entities=("burner-inserter",),
+                    fuel_count=10)
+    y = size // 2
+    lay = [Placement("wooden-chest", 0, y, items=(("iron-plate", 800),)), Placement("burner-inserter", 1, y, direction=3),
+           Placement("burner-inserter", 2 + length, y, direction=3), Placement("wooden-chest", 3 + length, y, role="sink")]
+
+    class L8:
+        def __init__(self):
+            self.task = task
+
+        def generate(self, rng, n):
+            return EpisodeBatch(ore=np.zeros((n, size, size), np.uint8), layout=[list(lay) for _ in range(n)])
+    return L8(), [None]
+
+
+def _speed_arena(level, servers: int, n: int, batches: int, rep: int, first_id: int, actions_fn, **cfg_kw):
+    from factorio_rl.envs.micro_env import ArenaConfig, ArenaVecEnv
+
+    cfg = ArenaConfig(instance_ids=tuple(range(first_id, first_id + servers)), arenas_per_instance=n, seed=rep, **cfg_kw)
+    t_start = time.perf_counter()
+    with ArenaVecEnv(level, cfg) as env:
+        acts = actions_fn(env.spec)
+        env.reset(seed=rep)
+        start_s = time.perf_counter() - t_start
+
+        last = {}
+
+        def episode():
+            for t in range(env.placement_steps):
+                a = acts[t] if t < len(acts) else env.spec.A_DONE
+                info = env.step(torch.full((env.num_envs,), int(a)))[4]
+            last["eps"] = info["episodes"]
+        episode()  # warm-up
+        for k in env.timing:
+            env.timing[k] = 0.0
+        t0 = time.perf_counter()
+        for _ in range(batches):
+            episode()
+        tm = env.timing
+        return {"episodes_per_s": batches * env.num_envs / tm["wall"],
+                "ticks_per_s": batches * (env.task.final_ticks + sum(t for _, t in env.task.runs)) / tm["run"],
+                "ms_step": 1e3 * tm["step_rcon"] / (batches * env.placement_steps), "ms_run": 1e3 * tm["run"] / batches,
+                "ms_reset": 1e3 * tm["reset_rcon"] / batches, "wall": time.perf_counter() - t0,
+                "start_s": start_s, "gap": env.gap, "stored": last["eps"][0]["stored"], "sink": last["eps"][0]["sink"], "invalid": last["eps"][0]["invalid"]}
+
+
+def _speed_old_l3(servers: int, n: int, batches: int, rep: int, first_id: int):
+    from factorio_rl.envs.micro_env import MicroConfig, MicroVecEnv, ScriptedOracle
+
+    cfg = MicroConfig(level=3, arenas_per_instance=n, instance_ids=tuple(range(first_id, first_id + servers)), seed=rep)
+    with MicroVecEnv(cfg) as env:
+        patch = np.zeros((12, 12), np.uint8)
+        patch[4:6, 4:6] = 10
+        env.patch_fn = lambda rng, m: np.broadcast_to(patch, (m, 12, 12))
+        oracle = ScriptedOracle(env.spec)
+        obs, mask = env.reset(seed=rep)
+        policy = lambda o, m: oracle.act(o[:1], m[:1]).expand(env.num_envs).clone()  # noqa: E731
+        for _ in range(env.placement_steps):
+            obs, mask, *_ = env.step(policy(obs, mask))
+        for k in env.timing:
+            env.timing[k] = 0.0
+        for _ in range(batches * env.placement_steps):
+            obs, mask, *_ = env.step(policy(obs, mask))
+        tm = env.timing
+        return {"episodes_per_s": batches * env.num_envs / tm["wall"], "ticks_per_s": batches * env.cfg.eval_ticks / tm["eval"]}
+
+
+def _l8_actions(spec):
+    y = spec.H // 2
+    return [spec.encode_action("transport-belt", 2 + k, y, 1) for k in range(len(spec.counts) and int(spec.counts[0]))]
+
+
+def _variant(args) -> dict:
+    kw = {}
+    if args.no_final_obs:
+        kw["final_obs"] = False
+    if args.no_fuse:
+        kw["fuse_calls"] = False
+    if args.gap:
+        kw["arena_gap"] = args.gap
+    return kw
+
+
+def speed_main(args) -> None:
+    """Matched layouts old against new: level 3 through MicroVecEnv and through the arena path, and a level-8-like belt level."""
+    rows = [("old level 3", "old", 1, 64), ("new level 3", "l3", 1, 64), ("new level 3", "l3", 1, 256), ("new level 3", "l3", 4, 256),
+            ("old level 3", "old", 1, 256), ("old level 3", "old", 4, 256),
+            ("new belt level (8-like)", "l8", 1, 64), ("new belt level (8-like)", "l8", 4, 256)]
+    if args.speed_rows:
+        rows = [r for i, r in enumerate(rows) if i in args.speed_rows]
+    out = {"reps": args.reps, "rows": []}
+    print(f"{'level':>24} {'servers':>7} {'arenas':>6} | {'episodes/s':>10} {'game ticks/s':>13}  (mean of {args.reps}, min..max)  host load {_loadavg():.1f}")
+    for label, kind, servers, n in rows:
+        eps, tps, vals = [], [], []
+        batches = args.batches if servers * n <= 512 else max(2, args.batches // 2)
+        for rep in range(args.reps):
+            if kind == "old":
+                r = _speed_old_l3(servers, n, batches, rep, args.first_id)
+            elif kind == "l3":
+                lvl = _l3_level()
+                r = _speed_arena(lvl, servers, n, batches, rep, args.first_id, _l3_actions, rig_every=args.rig_every, **_variant(args))
+            else:
+                lvl, _ = _l8_level()
+                r = _speed_arena(lvl, servers, n, batches, rep, args.first_id, _l8_actions, rig_every=args.rig_every, **_variant(args))
+            eps.append(r["episodes_per_s"])
+            tps.append(r["ticks_per_s"])
+            vals.append((r.get("stored"), r.get("sink"), r.get("invalid"), r.get("gap"), round(r.get("start_s", 0.0), 1)))
+        out["rows"].append({"level": label, "servers": servers, "arenas": n, "episodes_per_s": eps, "ticks_per_s": tps, "stored_sink_invalid": vals})
+        print(f"{label:>24} {servers:>7} {n:>6} | {np.mean(eps):10.1f} {np.mean(tps):13.0f}  ({min(eps):.1f}..{max(eps):.1f})  stored/sink/invalid/gap/start_s {vals[0]}", flush=True)
+    if args.json:
+        Path(args.json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.json).write_text(json.dumps(out, indent=1))
+        print(f"wrote {args.json}")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--level", type=int, default=1)
@@ -398,7 +552,18 @@ def main() -> None:
     p.add_argument("--window", type=int, default=18000, help="--measure: ticks of the measured window")
     p.add_argument("--batches", type=int, default=6, help="--arena-bench: episode batches per repetition")
     p.add_argument("--arenas-per-server", type=int, default=64, help="--arena-bench / --wire")
+    p.add_argument("--speed", action="store_true", help="arena engine v2: old against new on matched layouts (level 3, a belt level)")
+    p.add_argument("--speed-rows", type=int, nargs="+", default=None, help="--speed: only these rows (0-based)")
+    p.add_argument("--rig-every", type=int, default=1, help="measurement rigs (feeder, drain) act every this many ticks")
+    p.add_argument("--no-final-obs", action="store_true", help="--speed: ArenaConfig(final_obs=False)")
+    p.add_argument("--no-fuse", action="store_true", help="--speed: ArenaConfig(fuse_calls=False): the separate mark / collect / sense calls")
+    p.add_argument("--gap", type=int, default=0, help="--speed: ArenaConfig(arena_gap=...) (at least; the real gap is max with the prototype reach)")
     args = p.parse_args()
+    if args.speed:
+        exit_on_sigterm()
+        torch.set_num_threads(1)
+        speed_main(args)
+        return
     if args.measure or args.arena_bench or args.wire:
         exit_on_sigterm()
         torch.set_num_threads(1)

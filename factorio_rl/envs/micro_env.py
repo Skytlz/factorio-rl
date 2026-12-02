@@ -1519,6 +1519,7 @@ class ArenaConfig:
     arena_gap_override: int | None = None  # test only: use exactly this gap and skip the reach checks
     final_obs: bool = True  # False: info has no final_obs and the end-of-episode sense is skipped
     rig_every: int = 1  # measurement rigs (feeder, drain) act every this many ticks
+    fuse_calls: bool = True  # False: mark, collect and the end sense are separate calls (measurement of the saving only)
     seed: int = 0
     device: str = "cpu"
     game_speed: float = 100000.0
@@ -1780,7 +1781,9 @@ class ArenaVecEnv:
         t2 = time.perf_counter()
         inst.run_ticks(self.task.final_ticks)
         t3 = time.perf_counter()
-        col = inst.call("arena_collect", timeout=300.0, sense=bool(cfg.final_obs))
+        col = inst.call("arena_collect", timeout=300.0, sense=bool(cfg.final_obs and cfg.fuse_calls))
+        if cfg.final_obs and not cfg.fuse_calls:
+            col["s"] = inst.call("arena_sense", timeout=300.0)["s"]
         counters = np.array([[int(col["p"][i:i + 6], 16) for i in range(j, j + 30, 6)] for j in range(0, len(col["p"]), 30)], np.int64)
         if cfg.final_obs:
             self.wire_bytes["sense"] += len(col["s"])
@@ -1903,7 +1906,7 @@ class ArenaVecEnv:
         self._ep_invalid += invalid
         s_idx = self._t + 1
         # the last placement step also snapshots the reward counters, when no scheduled run comes between it and the window
-        fuse = s_idx >= self.placement_steps and not any(s == s_idx for s, _ in spec.runs)
+        fuse = self.cfg.fuse_calls and s_idx >= self.placement_steps and not any(s == s_idx for s, _ in spec.runs)
         results = self._map(lambda k: self._inst_step(k, act[self._slices[k]], fuse), range(self.n_instances))
         rec = np.concatenate([r[0] for r in results])
         self.last_records = rec
