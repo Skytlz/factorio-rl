@@ -215,7 +215,7 @@ def test_level_6_fuel_feed_numbers(no_game):
         kinds.add(bo.direction)
         assert b.goal[i, 0].sum() == 1 and b.goal[i, 1].sum() == 4 and b.goal[i, 2].sum() == 6
     assert kinds == {0, 1, 2, 3}
-    with pytest.raises(NotImplementedError, match="share of the reward window"):
+    with pytest.raises(NotImplementedError, match="measure='share'"):  # the default reward is plates smelted; the share is make_level("level-6", measure="share")
         level.share_of_window()
     spec = ArenaSpec(t)
     obs = np.zeros((2, spec.obs_dim), np.float32)
@@ -1049,3 +1049,144 @@ def test_every_ideal_is_in_the_unit_of_its_reward(no_game):
     for name in ("level-4", "level-5"):
         a, b = make_level(name), make_level(name, final_ticks=7200)
         assert a.task.reward.source == "stored" and b.ideal == pytest.approx(2 * a.ideal), name
+
+
+# ============================================================================================ wave 2, slice T: level 6 share measure, level 12a, the assisted flag
+def test_level_6_share_measure_is_opt_in_and_changes_nothing_but_the_reward(no_game):
+    old, new = make_level("level-6"), make_level("level-6", measure="share")
+    a, b = old.generate(np.random.default_rng(5), 64), new.generate(np.random.default_rng(5), 64)
+    assert (a.ore == b.ore).all() and a.layout == b.layout and (a.goal == b.goal).all() and old.solutions == new.solutions
+    assert old.task.reward.source == "smelted" and old.gate_ready is False and old.success_floor == 30 and old.ideal == 6000 / ML.smelting_ticks()
+    assert new.task.reward.source == "share" and dict(new.task.reward.share) == {"stone-furnace": "working", "boiler": "fuelled"}
+    assert new.gate_ready is True and new.ideal == 1.0 and new.success_floor == ML.Level6.SHARE_FLOOR == 0.95
+    assert (b.ideal == 1.0).all() and (a.ideal == 6000 / ML.smelting_ticks()).all()
+    assert list(new.success(np.array([0.0, 0.94, 0.95, 1.0]))) == [False, False, True, True]
+    assert new.success_rate(np.array([1.0, 1.0, 0.0, 0.5])) == 0.5
+    with pytest.raises(RuntimeError, match="not gate-ready"):
+        old.success_rate(np.array([31.0]))
+    with pytest.raises(ValueError, match="measure"):
+        make_level("level-6", measure="nonsense")
+    assert ArenaSpec(old.task).n_actions == ArenaSpec(new.task).n_actions and ArenaSpec(old.task).fingerprint != ArenaSpec(new.task).fingerprint
+
+
+def test_level_12a_numbers_come_from_the_dump_and_the_arenas_are_valid(no_game):
+    level = make_level("level-12a")
+    raw = _me._raw_dump()
+    speed = raw["assembling-machine"]["assembling-machine-1"]["crafting_speed"]
+    rec = raw["recipe"]["iron-gear-wheel"]
+    assert [i["amount"] for i in rec["ingredients"]] == [2] and "energy_required" not in rec  # the prototype default is 0.5 s
+    craft_s = 0.5 / speed
+    # the slowest of: the machine (one gear per craft), the input inserter (0.857 plates/s, 2 plates a gear), the output inserter (0.857 gears/s)
+    assert level.ideal == pytest.approx(60 * min(1 / craft_s, ML.MEASURED_ITEMS_PER_S["inserter"] / 2, ML.MEASURED_ITEMS_PER_S["inserter"]))
+    assert level.ideal == pytest.approx(25.71) and level.success_floor == 24  # 60 s * 0.857 / 2
+    t = level.task
+    assert t.recipes == (("assembling-machine-1", "iron-gear-wheel"),) and t.recipe_planes == ("iron-gear-wheel",)
+    assert t.reward.source == "stored" and t.reward.item == "iron-gear-wheel" and dict(t.inventory) == {"inserter": 2, "assembling-machine-1": 1, "wooden-chest": 1}
+    b = check_batch(level, 128, 3)
+    assert (b.ideal == level.ideal).all()
+    for i in range(128):
+        i1, mach, i2, chest = level.solutions[i]
+        src = tuple(int(v) for v in np.argwhere(b.goal[i, 0])[0][::-1])
+        assert len(tiles_of(mach)) == 9  # a 3 x 3 machine
+        assert ML.pickup_tile("inserter", i1.x, i1.y, i1.direction) == src and ML.drop_tile("inserter", i1.x, i1.y, i1.direction) in tiles_of(mach)
+        assert ML.pickup_tile("inserter", i2.x, i2.y, i2.direction) in tiles_of(mach)
+        assert ML.drop_tile("inserter", i2.x, i2.y, i2.direction) == (chest.x, chest.y)
+        poles = [(p.x, p.y) for p in b.layout[i] if p.entity == ML.POLE]
+        for p in (i1, mach, i2):
+            assert any(ML.pole_covers(q, ML._rect(p)) for q in poles), (i, p)  # the lattice powers the whole chain
+        source = [p for p in b.layout[i] if p.entity == ML.SCENERY_CHEST and (p.x, p.y) == src]
+        assert source and source[0].items == (("iron-plate", level.PLATES_IN_CHEST),)
+    with pytest.raises(ValueError, match="one-ingredient"):
+        make_level("level-12a", recipe="electronic-circuit")
+
+
+# --- reference solutions
+def ref_machine_chain(spec, pl, machine):
+    """Level 12a: from the source chest (goal plane 0): inserter, the machine on its drop tile, inserter, chest."""
+    occ = occupied(spec, pl)
+    sy, sx = np.argwhere(pl[spec.plane("goal:0")] > 0)[0]
+    w, h = spec.footprint(machine, 0)
+    for f in range(4):
+        ix, iy = sx + ML.DIRV[f][0], sy + ML.DIRV[f][1]
+        d = (f + 2) % 4
+        if not _free(spec, occ, [(ix, iy)]):
+            continue
+        dt = spec.drop_tile("inserter", ix, iy, d)
+        for fy in range(dt[1] - h + 1, dt[1] + 1):
+            for fx in range(dt[0] - w + 1, dt[0] + 1):
+                mt = spec.tiles(machine, fx, fy, 0)
+                if not _free(spec, occ, mt, {(ix, iy)}):
+                    continue
+                rest = _out_chest(spec, occ, mt, set(mt) | {(ix, iy)}, "inserter", "wooden-chest")
+                if rest:
+                    return [("inserter", ix, iy, d), (machine, fx, fy, 0)] + rest
+    return None
+
+
+def ref_level12a(spec, pl):
+    return ref_machine_chain(spec, pl, "assembling-machine-1")
+
+
+@factorio
+def test_level_12a_reference_outcome_recipe_plane_and_traps():
+    with make_env("level-12a", 40, 32) as env:
+        eps, r, plans, info = reference(env, ref_level12a)
+        v = values(eps)
+        # 3600 ticks of one machine fed by one inserter: the ideal is 25.71 gears, the whole numbers that fit in a window are 25 or 26
+        assert set(v) <= {25.0, 26.0}, v
+        assert np.mean(v) / env.level.ideal >= 0.95 and all(e["invalid"] == 0 for e in eps)
+        assert np.allclose(r.numpy(), np.array(v) / env.level.ideal)
+        assert env.level.success(np.array(v)).all()
+        # the agent never named a recipe: the machine it placed was a gear assembler, and the recipe plane shows exactly its 9 tiles
+        fo = env.spec.unflatten(info["final_obs"]).numpy()
+        g = env.spec.plane("recipe:iron-gear-wheel")
+        assert (fo[:, g].sum((1, 2)) == 9).all()
+        assert values(do_nothing(env)) == [0.0] * 32
+        assert values(reference(env, ref_level12a, edit=lambda s, p: p[2:])[0]) == [0.0] * 32  # only the output side
+        assert values(reference(env, ref_level12a, edit=lambda s, p: p[:3])[0]) == [0.0] * 32  # no chest: the gears stay in the machine
+        assert values(reference(env, ref_level12a, edit=lambda s, p: [p[0], p[3]])[0]) == [0.0] * 32  # no machine, no inserter out
+        plates_to_chest = lambda s, p: [p[0], ("wooden-chest", *s.drop_tile(p[0][0], p[0][1], p[0][2], p[0][3]), 0)]  # noqa: E731
+        assert values(reference(env, ref_level12a, edit=plates_to_chest)[0]) == [0.0] * 32  # plates in the agent's chest are not gears
+        assert min(prefix_check(env, (0, 1, 2, 3))) >= 24
+
+
+@factorio
+def test_level_6_share_measure_sees_the_boiler_and_the_furnace():
+    with make_env("level-6", 41, 24, measure="share") as env:
+        eps, r, plans, info = reference(env, ref_level6)
+        v = values(eps)
+        assert min(v) >= 0.95 and all(e["invalid"] == 0 for e in eps), v  # furnace working and boiler fuelled through the whole window
+        assert all(e["share"] == e["value"] and e["share_samples"] == 600 for e in eps)  # 6000 ticks sampled every 10
+        assert env.level.success(np.array(v)).all() and np.allclose(r.numpy(), v)  # ideal 1.0: reward = value
+        assert values(do_nothing(env)) == [0.0] * 24
+        assert values(reference(env, ref_level6, boiler=False)[0]) == [0.0] * 24  # the old measure scored this layout full marks
+        assert values(reference(env, ref_level6, furnace=False)[0]) == [0.0] * 24  # the boiler alone: the furnace stops
+        assert min(prefix_check(env, (1, 2))) >= 0.95
+    with make_env("level-6", 42, 24) as env:  # the default measure of the same arenas is unchanged: furnace-only still reads full marks
+        eps, _, _, _ = reference(env, ref_level6, boiler=False)
+        assert set(values(eps)) <= {31.0, 32.0} and "share" not in eps[0]
+
+
+@factorio
+def test_the_episode_flag_assisted_follows_the_reverse_curriculum_prefix():
+    with make_env("level-4", 43, 32, k=1, full_fraction=0.5) as env:
+        env.reset(seed=1)
+        pl = env.level.prefix_len.copy()
+        assert (pl > 0).any() and (pl == 0).any()  # a mixed batch
+        eps = play(env, env.mask, [[] for _ in range(32)])[0]["episodes"]
+        assert [e["assisted"] for e in eps] == list(pl > 0) and [e["prefix"] for e in eps] == list(pl)
+    with make_env("level-4", 44, 8) as env:
+        env.reset(seed=1)
+        eps = play(env, env.mask, [[] for _ in range(8)])[0]["episodes"]
+        assert not any(e["assisted"] for e in eps) and [e["prefix"] for e in eps] == [0] * 8
+
+
+def test_success_rate_of_episodes_uses_the_episode_level_assisted_flag(no_game):
+    level = make_level("level-4")
+    eps = [{"value": 18.0, "assisted": False}, {"value": 12.0, "assisted": False}, {"value": 17.0, "assisted": False}]
+    assert level.success_rate_of_episodes(eps) == pytest.approx(2 / 3)  # floor(18.75) - 1 = 17
+    with pytest.raises(RuntimeError, match="prefix-assisted"):
+        level.success_rate_of_episodes(eps + [{"value": 18.0, "assisted": True}])
+    with pytest.raises(RuntimeError, match="not gate-ready"):
+        make_level("level-6").success_rate_of_episodes(eps)
+    assert make_level("level-6", measure="share").success_rate_of_episodes([{"value": 1.0, "assisted": False}, {"value": 0.2, "assisted": False}]) == 0.5
