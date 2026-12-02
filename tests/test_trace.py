@@ -855,3 +855,53 @@ def test_a_trace_of_a_job_setting_is_rebuilt_from_its_header_and_checked(tmp_pat
     assert spec_for_trace(Trace.load(path)).fingerprint == sp.fingerprint
     plain, _ = _short_trace(tmp_path, MacroSpec(), hours=0.1, name="p.jsonl")
     assert "spec_flags" not in plain.meta  # a trace of every other spec is what it was
+
+# ---------------------------------------------------------------------------------------------- the scripts read a job-setting trace through spec_for_trace
+def _script(name):
+    sp = importlib.util.spec_from_file_location(name + "_t", Path(__file__).resolve().parent.parent / "scripts" / f"{name}.py")
+    mod = importlib.util.module_from_spec(sp)
+    sys.modules[name + "_t"] = mod
+    sp.loader.exec_module(mod)
+    return mod
+
+
+def _eval_dry(tmp_path, *paths):
+    le = _script("logi_eval")
+    old = sys.argv
+    sys.argv = ["logi_eval.py", "--dry", *map(str, paths), "--out", str(tmp_path / "o.json")]
+    try:
+        return le.main()
+    finally:
+        sys.argv = old
+
+
+@pytest.mark.parametrize("kw", [dict(remove=True), dict(logistics="inserters", builder_jobs=True, bill=True)])
+def test_the_audit_tools_recognise_a_trace_of_a_job_setting_and_refuse_wrong_flags(tmp_path, capsys, kw):
+    sp = MacroSpec(**kw)
+    tr, path = _short_trace(tmp_path, sp, hours=0.1)
+    assert tr.meta["spec_flags"] and tr.spec_fingerprint == sp.fingerprint
+    assert _audit_main(path) in (0, 3)  # 3: UNAUDITED, a logistics trace without counters (the existing rule)
+    assert "REFUSED" not in capsys.readouterr().err
+    assert _eval_dry(tmp_path, path) == 0
+    out = capsys.readouterr()
+    assert "REFUSED" not in out.out + out.err and describe_variant(sp) in out.out
+    lc = _script("logi_compare")
+    assert lc.load_for_compare(path)["spec_flags"] == tr.meta["spec_flags"]
+    # flags that do not reproduce the fingerprint (also the flags of a spec that IS in the table): REFUSED, exit status 2
+    for bad in ({**tr.meta["spec_flags"], "cliffs": True}, {}, {"defence": True}):
+        tr.meta["spec_flags"] = bad
+        tr.save(path)
+        if bad:
+            assert _audit_main(path) == 2 and "REFUSED" in capsys.readouterr().err
+            assert _eval_dry(tmp_path, path) == 2
+            with pytest.raises(UnknownFingerprint):
+                lc.load_for_compare(path)
+        else:  # no flags recorded: the fingerprint is not in the table of variants
+            assert _audit_main(path) == 2
+
+
+def test_logi_compare_requires_the_two_sets_to_share_spec_flags():
+    lc = _script("logi_compare")
+    import inspect
+
+    assert '"spec_flags"' in inspect.getsource(lc)  # the floor compares it with the fingerprint, step and settings

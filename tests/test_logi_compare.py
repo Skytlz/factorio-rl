@@ -125,7 +125,7 @@ def test_the_piece_table_must_differ_in_exactly_the_piece_under_test():
     mixed[0]["pieces"] = {**LEARNED, "trips": "learned:other"}
     assert any("do not share one piece table" in x for x in lc.compare_sets(s, mixed, "trips", RULE)["reasons"])
     # both sets must be the same game: spec, executor step, caps and repairs settings
-    for field, val in (("fingerprint", "cf2b31eaa26b"), ("executor_step", "R4"), ("caps_off", True), ("no_repairs", True)):
+    for field, val in (("fingerprint", "cf2b31eaa26b"), ("spec_flags", {"remove": True}), ("executor_step", "R4"), ("caps_off", True), ("no_repairs", True)):
         other = [{**g, field: val} for g in l]
         res = lc.compare_sets(s, other, "trips", RULE)
         assert res["verdict"] == "no verdict" and any(f"do not share {field}" in x for x in res["reasons"]), field

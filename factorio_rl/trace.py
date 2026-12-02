@@ -93,10 +93,10 @@ def spec_for_trace(tr: "Trace", gd=None) -> MacroSpec:
 def spec_for_fingerprint(fingerprint: str, gd=None, flags: dict | None = None) -> MacroSpec:
     """The spec a trace was recorded with.  Raises :class:`UnknownFingerprint` for a fingerprint no variant has (another
     game version, a variant of a later wave): decoding a trace under the wrong vocabulary reads the wrong item names.
-    The product of ``VARIANT_AXES`` is tried first.  A trace of a job setting is not in it: with its header's ``flags`` the spec is rebuilt
-    directly, and REFUSED (UnknownFingerprint) unless it has this very fingerprint."""
+    Without ``flags`` the product of ``VARIANT_AXES`` decides.  A trace of a job setting is not in it: with its header's ``flags`` the spec is
+    rebuilt directly, and REFUSED (UnknownFingerprint) unless it has this very fingerprint (also when the fingerprint is in the table)."""
     variants = spec_variants(gd)
-    if fingerprint not in variants and flags:
+    if flags:  # a header that records its flags is always checked against them, a fingerprint of the table or not
         allowed = {a.flag for a in VARIANT_AXES} | set(JOB_SETTING_FLAGS)
         if set(flags) - allowed:
             raise UnknownFingerprint(f"trace fingerprint {fingerprint!r}: its header records the flags {sorted(set(flags) - allowed)}, which this code does not know")
