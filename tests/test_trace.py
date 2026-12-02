@@ -58,7 +58,8 @@ import sys  # noqa: E402
 import pytest  # noqa: E402
 
 from factorio_rl.sim.factory_sim import FactorySim  # noqa: E402
-from factorio_rl.trace import (COUNTERS_FORMAT, FLOW_SCOPES, JOBS_FORMAT, VIRTUAL_SCOPE_ALL, UnknownFingerprint, audit_scopes,  # noqa: E402
+from factorio_rl.trace import (ABSTRACTIONS, COUNTERS_FORMAT, FLOW_SCOPES, JOBS_FORMAT, VIRTUAL_SCOPE_ALL, UnknownFingerprint,  # noqa: E402
+                               audit_scopes, audit_virtual_scope, min_virtual_scope,
                                describe_variant, load_counters, load_jobs, sidecar_path, snapshot, spec_for_fingerprint,
                                spec_variants)
 
@@ -127,7 +128,7 @@ def test_audit_picks_the_spec_by_fingerprint_among_all_variants(tmp_path, capsys
         out = capsys.readouterr().out
         assert path.name in out and "items owned or placed beyond start + produced: none" in out
         if stage:
-            assert "no .counters.jsonl, so the daemon's scopes were not audited" in out
+            assert "daemon scopes: UNAUDITED" in out
         else:
             assert "daemon scopes" not in out  # the audit of an old trace prints what it printed before
 
@@ -154,54 +155,140 @@ def test_snapshot_records_the_ten_logistics_fields_only_with_the_variant():
     json.dumps(block)
 
 
-def _counters(t, scope_moved, virtual_scope=VIRTUAL_SCOPE_ALL, path=None):
-    return {"format": COUNTERS_FORMAT, "t": t, "virtual_scope": list(virtual_scope),
-            "moved": {s: {"inserted": {"iron-plate": n}, "removed": {}} for s, n in scope_moved.items()},
-            "path": path or {"iron-plate": {"consumed": 100.0, "daemon_inserted": 90.0, "produced": 110.0, "daemon_removed": 100.0}}}
+def _counters(t, moved, virtual_scope=VIRTUAL_SCOPE_ALL, lost=None):
+    """A valid version 2 counters record: ``moved`` = {scope: (inserted, removed)} of iron-plate, with ``path`` consistent."""
+    mv = {sc: {"inserted": {"iron-plate": float(i)}, "removed": {"iron-plate": float(r)}} for sc, (i, r) in moved.items()}
+    ins = sum(i for i, _ in moved.values())
+    rem = sum(r for _, r in moved.values())
+    return {"format": COUNTERS_FORMAT, "t": t, "virtual_scope": list(virtual_scope), "moved": mv,
+            "path": {"iron-plate": {"consumed": 2 * ins + 1.0, "daemon_inserted": float(ins), "produced": 2 * rem + 1.0, "daemon_removed": float(rem)}},
+            "entities": {"lost": dict(lost or {}), "rebuilt": {}}}
 
 
 def _write(path, recs):
     path.write_text("\n".join(json.dumps(r) for r in recs) + "\n")
 
 
-def test_counters_and_jobs_are_parsed_and_malformed_records_are_refused(tmp_path):
-    good = [_counters(100.0, {"ingredients": 5}), _counters(200.0, {"ingredients": 9})]
+ITEMS = MacroSpec().items
+
+
+def _job(**kw):
+    base = {"format": JOBS_FORMAT, "job": 1, "kind": "stone-furnace:iron-plate", "t_start": 0.0, "t_end": 40.0, "ticks": 2400, "placements": 9,
+            "removed": 0, "invalid": 1, "items_spent": {"inserter": 2}, "status": "connected", "job_eta": 0.9, "anchor": [12, -3],
+            "anchor_dist": 14.5, "machines_at_start": 30, "walk_ticks": 600, "walk_tiles": 90.0, "trips": 2, "clearing": {"trees": 1, "rocks": 0},
+            "skill_hash": "oracle", "window": 14, "level": 4, "fail_reason": None, "flow": 0.8, "ideal": 0.9}
+    return {**base, **kw}
+
+
+def test_counters_are_parsed_and_each_kind_of_malformed_record_is_refused(tmp_path):
+    good = [_counters(100.0, {"ingredients": (5, 0)}), _counters(200.0, {"ingredients": (9, 0), "products": (0, 4)})]
     _write(tmp_path / "c.jsonl", good)
-    assert [r["t"] for r in load_counters(tmp_path / "c.jsonl")] == [100.0, 200.0]
-    for bad, why in [
-        ({**good[0], "format": "x"}, "format"),
-        ({**good[0], "virtual_scope": ["no_such_class"]}, "unknown classes"),
-        ({**good[0], "moved": {"no_such_scope": {"inserted": {}, "removed": {}}}}, "not a flow scope"),
-        ({**good[0], "path": {"iron-plate": {"consumed": 1.0}}}, "expected consumed"),
-        ({**good[0], "path": {"iron-plate": {"consumed": -1.0, "daemon_inserted": 0, "produced": 0, "daemon_removed": 0}}}, "negative"),
-    ]:
-        _write(tmp_path / "bad.jsonl", [bad])
+    assert [r["t"] for r in load_counters(tmp_path / "c.jsonl", ITEMS)] == [100.0, 200.0]
+    bad_path = {**good[0]["path"]["iron-plate"]}
+    mutations = [  # (the records, what the error says)
+        ([{**good[0], "format": "logi-counters/1"}], "format"),
+        ([{**good[0], "virtual_scope": ["no_such_class"]}], "unknown classes"),
+        ([{**good[0], "moved": {"no_such_scope": {"inserted": {}, "removed": {}}}}], "not a flow scope"),
+        ([{**good[0], "path": {"iron-plate": {"consumed": 1.0}}}], "needs exactly the keys"),
+        ([{**good[0], "entities": {"lost": {}}}], "entities needs"),
+        # negative counts that cancel: +7 and -7 in two scopes leave the total at zero but each is refused
+        ([{**good[0], "moved": {"ingredients": {"inserted": {"iron-plate": 7.0}, "removed": {}}, "fuel": {"inserted": {"iron-plate": -7.0}, "removed": {}}},
+           "path": {"iron-plate": {"consumed": 1.0, "daemon_inserted": 0.0, "produced": 1.0, "daemon_removed": 0.0}}}], "below 0"),
+        ([{**good[0], "moved": {"ingredients": {"inserted": {"iron-plate": "7"}, "removed": {}}}}], "not a finite number"),
+        ([{**good[0], "path": {"iron-plate": {**bad_path, "consumed": "many"}}}], "not a finite number"),
+        ([{**good[0], "moved": {"ingredients": {"inserted": {"no-such-item": 5.0}, "removed": {}}}}], "unknown item"),
+        ([{**good[0], "path": {"iron-plate": {**bad_path, "daemon_inserted": 99.0}}}], "sum to"),  # moved against path
+        ([good[0], {**good[1], "virtual_scope": good[1]["virtual_scope"][:-3]}], "virtual_scope changes"),  # shrinks mid-game
+        ([good[1], good[0]], "falls"),  # t and the counters fall
+        ([good[0], {**good[1], "moved": {"ingredients": {"inserted": {"iron-plate": 3.0}, "removed": {}}},
+                    "path": {"iron-plate": {"consumed": 7.0, "daemon_inserted": 3.0, "produced": 1.0, "daemon_removed": 0.0}}}], "falls"),  # moved falls, t does not
+    ]
+    for recs, why in mutations:
+        _write(tmp_path / "bad.jsonl", recs)
         with pytest.raises(ValueError, match=why):
-            load_counters(tmp_path / "bad.jsonl")
-    falling = _counters(300.0, {}, path={"iron-plate": {"consumed": 1.0, "daemon_inserted": 1.0, "produced": 1.0, "daemon_removed": 1.0}})
-    _write(tmp_path / "bad.jsonl", [good[0], falling])
-    with pytest.raises(ValueError, match="falls"):
+            load_counters(tmp_path / "bad.jsonl", ITEMS)
+    (tmp_path / "empty.jsonl").write_text("")
+    with pytest.raises(ValueError, match="empty"):
+        load_counters(tmp_path / "empty.jsonl")
+    (tmp_path / "bad.jsonl").write_text("[1, 2]\n")
+    with pytest.raises(ValueError, match="JSON object"):
         load_counters(tmp_path / "bad.jsonl")
-    job = {"format": JOBS_FORMAT, "job": 1, "kind": "stone-furnace:iron-plate", "t_start": 0.0, "t_end": 40.0, "ticks": 2400, "placements": 9,
-           "removed": 0, "invalid": 1, "items_spent": {"inserter": 2}, "status": "connected", "eta": 0.9}
-    _write(tmp_path / "j.jsonl", [job])
-    assert load_jobs(tmp_path / "j.jsonl")[0]["status"] == "connected"
-    for bad, why in [({**job, "status": "ok"}, "status"), ({k: v for k, v in job.items() if k != "eta"}, "missing"), ({**job, "eta": 7}, "eta")]:
-        _write(tmp_path / "j.jsonl", [bad])
+
+
+def test_cancelling_negative_counts_cannot_hide_a_daemon_move_from_the_audit():
+    """Before the fix the totals were summed: +7 and -7 gave zero and passed."""
+    rec = _counters(10.0, {"fuel": (7, 0)}, [s for s in VIRTUAL_SCOPE_ALL if s != "ingredients"])
+    rec["moved"]["ingredients"] = {"inserted": {"iron-plate": 7.0}, "removed": {}}
+    assert audit_scopes([rec])  # any positive count in an undeclared scope fails
+    rec["moved"]["ingredients"] = {"inserted": {"iron-plate": 7.0, "copper-plate": -7.0}, "removed": {}}
+    assert audit_scopes([rec])
+
+
+def test_jobs_are_parsed_and_malformed_records_are_refused(tmp_path):
+    _write(tmp_path / "j.jsonl", [_job(), _job(status="failed", fail_reason="timeout waiting for power", job_eta=None, flow=None, ideal=None)])
+    assert [j["status"] for j in load_jobs(tmp_path / "j.jsonl", ITEMS)] == ["connected", "failed"]
+    for kw, why in [({"status": "ok"}, "status"), ({"job_eta": 7}, "job_eta"), ({"anchor": [1]}, "anchor"), ({"fail_reason": "x"}, "fail_reason"),
+                    ({"status": "failed", "fail_reason": None}, "fail_reason"), ({"clearing": {"trees": 1}}, "clearing"), ({"skill_hash": 5}, "skill_hash"),
+                    ({"trips": "two"}, "not a finite number"), ({"items_spent": {"no-such": 1}}, "unknown items"), ({"format": "logi-job/1"}, "format")]:
+        _write(tmp_path / "j.jsonl", [_job(**kw)])
         with pytest.raises(ValueError, match=why):
-            load_jobs(tmp_path / "j.jsonl")
+            load_jobs(tmp_path / "j.jsonl", ITEMS)
+    _write(tmp_path / "j.jsonl", [{k: v for k, v in _job().items() if k != "walk_tiles"}])
+    with pytest.raises(ValueError, match="missing"):
+        load_jobs(tmp_path / "j.jsonl")
     assert sidecar_path("runs/play/x.jsonl", ".counters.jsonl").name == "x.counters.jsonl"
 
 
 def test_the_audit_fails_on_a_seeded_trace_where_the_daemon_moves_items_in_a_real_scope(tmp_path, capsys):
     spec = MacroSpec(MacroSpec().gd, logistics="inserters")
     tr, path = _short_trace(tmp_path, spec, hours=0.3)
-    declared_virtual = [s for s in VIRTUAL_SCOPE_ALL if s != "ingredients"]  # ingredient feeding is declared REAL ...
-    _write(sidecar_path(path, ".counters.jsonl"), [_counters(100.0, {"fuel": 4}, declared_virtual)])
+    cp = sidecar_path(path, ".counters.jsonl")
+    declared = [s for s in VIRTUAL_SCOPE_ALL if s != "ingredients"]  # ingredient feeding is declared REAL ... (the stage may declare it real)
+    assert "ingredients" not in min_virtual_scope(spec)
+    _write(cp, [_counters(100.0, {"fuel": (4, 0)}, declared)])
     assert _audit_main(path) == 0  # ... and the daemon did not touch it: clean
     assert "no item moved in a real scope" in capsys.readouterr().out
-    _write(sidecar_path(path, ".counters.jsonl"), [_counters(100.0, {"fuel": 4}, declared_virtual), _counters(200.0, {"fuel": 4, "ingredients": 7}, declared_virtual)])
-    assert audit_scopes(load_counters(sidecar_path(path, ".counters.jsonl")))  # ... and now it moved 7 ingredient items
+    _write(cp, [_counters(100.0, {"fuel": (4, 0)}, declared), _counters(200.0, {"fuel": (4, 0), "ingredients": (7, 0)}, declared)])
     assert _audit_main(path) == 1
     assert "scope 'ingredients', which is declared real" in capsys.readouterr().out
-    assert set(FLOW_SCOPES) < set(VIRTUAL_SCOPE_ALL)
+
+
+def test_unreadable_counters_are_refused_with_status_2_and_a_missing_or_empty_file_is_unaudited(tmp_path, capsys):
+    spec = MacroSpec(MacroSpec().gd, logistics="inserters")
+    tr, path = _short_trace(tmp_path, spec, hours=0.3)
+    cp = sidecar_path(path, ".counters.jsonl")
+    assert _audit_main(path) == 0
+    out = capsys.readouterr().out
+    assert "UNAUDITED" in out and "missing" in out  # printed as unaudited, not as a pass
+    cp.write_text("")
+    assert _audit_main(path) == 0
+    out = capsys.readouterr().out
+    assert "UNAUDITED" in out and "empty" in out
+    _write(cp, [{**_counters(1.0, {"fuel": (1, 0)}), "moved": {"fuel": {"inserted": {"iron-plate": -1.0}, "removed": {}}}}])
+    assert _audit_main(path) == 2
+    assert "daemon scopes: REFUSED" in capsys.readouterr().out
+    cp.write_text("not json\n")
+    assert _audit_main(path) == 2
+
+
+def test_the_minimum_virtual_scope_per_variant_is_enforced(tmp_path, capsys):
+    v = spec_variants()
+    for fp, sp in v.items():
+        m = min_virtual_scope(sp)
+        assert set(m) <= set(VIRTUAL_SCOPE_ALL) and len(set(m)) == len(m)
+        assert ("ammunition" in m) == sp.defence and ("battery_planner" in m) == sp.defence  # turrets only with defence
+        if sp.logistics is None:
+            assert set(FLOW_SCOPES) - {"ammunition", "repairs"} <= set(m)  # the default MDP: every flow is the daemon's
+        else:
+            assert {"depot_hauling", "fuel", "free_clearing", "character_indestructible", "planner_site_choice"} <= set(m)
+            assert not {"ingredients", "products", "drill_output", "flat_build_time", "inventory_bonus"} & set(m)  # the stage makes these real
+        assert audit_virtual_scope(sp, list(VIRTUAL_SCOPE_ALL)) == []
+    sp = v["cf2b31eaa26b"]
+    problems = audit_virtual_scope(sp, [s for s in VIRTUAL_SCOPE_ALL if s not in ("character_indestructible", "fuel")])
+    assert problems and "character_indestructible" in problems[0] and "fuel" in problems[0]
+    # a trace that claims more realism than its variant has fails the audit even when the daemon moved nothing
+    tr, path = _short_trace(tmp_path, MacroSpec(sp.gd, logistics="inserters"), hours=0.3)
+    _write(sidecar_path(path, ".counters.jsonl"), [_counters(1.0, {}, ["ingredients"])])
+    assert _audit_main(path) == 1
+    assert "claims realism the variant does not have" in capsys.readouterr().out
+    assert {"planner_site_choice", "port_selection", "oracle_skill_stub", "stockpile_hub", "character_only_courier"} <= set(ABSTRACTIONS)

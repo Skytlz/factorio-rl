@@ -15,7 +15,7 @@ from typing import Callable
 import torch
 
 from .envs.macro_vec import MacroVecEnv
-from .spec import IDLE_CAUSES, LOGISTICS_SELECTABLE, RESOURCES, SKILL_RECORD, MacroSpec, RawObs
+from .spec import IDLE_CAUSES, LOGISTICS_LAYOUT, LOGISTICS_SELECTABLE, RESOURCES, SKILL_RECORD, MacroSpec, RawObs
 
 PolicyFn = Callable[[RawObs, torch.Tensor, torch.Tensor], torch.Tensor]  # (raw, mask, obs) -> actions [B]
 
@@ -46,8 +46,12 @@ def spec_for_fingerprint(fingerprint: str, gd=None) -> MacroSpec:
     game version, a variant of a later wave): decoding a trace under the wrong vocabulary reads the wrong item names."""
     variants = spec_variants(gd)
     if fingerprint not in variants:
-        known = ", ".join(f"{fp} ({sp.summary().split(']')[0].split('[')[1]})" for fp, sp in variants.items())
-        raise UnknownFingerprint(f"trace fingerprint {fingerprint!r} matches no known MacroSpec variant; known: {known}")
+        sp0 = next(iter(variants.values()))
+        known = ", ".join(f"{fp} ({describe_variant(sp)})" for fp, sp in variants.items())
+        raise UnknownFingerprint(
+            f"trace fingerprint {fingerprint!r} matches no known MacroSpec variant of this code (game data version {sp0.gd.version}, "
+            f"logistics layout {LOGISTICS_LAYOUT}; a trace of another game version or layout, or of a variant of a later wave, has "
+            f"another fingerprint); known: {known}")
     return variants[fingerprint]
 
 
@@ -282,8 +286,9 @@ def compare(a: Trace, b: Trace, items: list[str] | None = None) -> dict:
 # docs/LOGI_EVAL.md section 5 is the specification.  Two sidecar files lie next to the trace ``X.jsonl``:
 #   ``X.counters.jsonl``  cumulative counters of what the daemon moved, one JSON line per report, ``t`` increasing
 #   ``X.jobs.jsonl``      one JSON line per finished job
-COUNTERS_FORMAT = "logi-counters/1"
-JOBS_FORMAT = "logi-job/1"
+# Version 2 of both; nothing emitted version 1, so there is no reader for it.
+COUNTERS_FORMAT = "logi-counters/2"
+JOBS_FORMAT = "logi-job/2"
 # What the daemon (macro_logistics.lua) moves, by class: a count of items it inserted into / removed from entities.  A class
 # in a game's ``virtual_scope`` may be nonzero; a class outside it must read zero, or the audit fails.
 FLOW_SCOPES = (
@@ -311,11 +316,70 @@ ABSTRACTIONS = (
     "stock_caps",                # stock caps stand in for blocked outputs
     "battery_planner",           # the scripted planner places the turrets
     "pole_healing",              # destroyed poles are replaced from the stockpile
-    "pole_lattice_wiring",       # the planner's lattice is the only wiring
+    "pole_lattice_wiring",       # the planner's lattice is the only wiring, and the A* trunk lines over it (the same abstraction)
+    "planner_site_choice",       # the lattice planner (macro_plan.lua) chooses the anchor of a build
+    "port_selection",            # the nearest-port rule picks the source port and the starved machine
+    "oracle_skill_stub",         # the oracle stub, not a learned checkpoint, does the placement of a job
+    "stockpile_hub",             # the stockpile is the hub every item passes through
+    "character_only_courier",    # the character is the only courier and builder
 )
 VIRTUAL_SCOPE_ALL = FLOW_SCOPES + ABSTRACTIONS  # stage 0 (the default MDP), and every game of wave 1 (docs/MACRO_SPEC.md section 10)
+ENTITY_CLASSES = ("machines", "poles", "belts", "inserters", "turrets", "other")
 JOB_STATUSES = ("connected", "partial", "failed", "entity_destroyed", "character_died", "timeout")
-JOB_REQUIRED = ("job", "kind", "t_start", "t_end", "ticks", "placements", "removed", "invalid", "items_spent", "status", "eta")
+JOB_REQUIRED = ("job", "kind", "t_start", "t_end", "ticks", "placements", "removed", "invalid", "items_spent", "status", "job_eta",
+                "anchor", "anchor_dist", "machines_at_start", "walk_ticks", "walk_tiles", "trips", "clearing", "skill_hash",
+                "window", "level", "fail_reason", "flow", "ideal")
+
+
+def min_virtual_scope(spec: MacroSpec) -> tuple[str, ...]:
+    """The classes a game of this variant MUST declare virtual: what the design leaves abstract in the variant's stage whatever
+    the executor does.  A game that declares fewer claims more realism than the stage has, and the audit fails it.
+
+    NOTE (for a follow-up in slice F's files): this belongs beside the spec's variant constants (``LOGISTICS_STAGES`` in
+    ``spec.py``); it lives here for now because ``spec.py`` is not slice G's.  Sources, all in docs/LEARNED_LOGISTICS.md:
+
+    default (stage 0, section 2.2 first column and section 1.1): every class the executor's daemon and planner serve - all
+    flow scopes (``ammunition`` and ``repairs`` only with ``defence``: no turret without it) and the abstractions
+    flat_build_time, free_clearing, free_drill_moves, character_indestructible, inventory_bonus, hand_mining_bookkeeping,
+    hand_craft_from_stockpile, stock_caps, pole_lattice_wiring, planner_site_choice, stockpile_hub, character_only_courier
+    (section 1.1 rows macro.lua, the character, macro_plan.lua, spec.py caps), plus battery_planner and pole_healing with defence
+    (section 2.5 table rows 2, 4, 5).
+
+    ``logistics="inserters"`` (stage 1 as landed in waves 1 - 2): what section 2.2's "still abstracted" cell and the removal stages
+    leave: the daemon between cells and for fuel (flow scopes depot_hauling and fuel: section 2.2 stage 1 cell, section 8 slice E
+    gate 2), and every class whose removal stage is 2 or later: boiler_water, steam (stage 2 "offshore-pump water credit; steam
+    hand-over"), lab_packs and silo_parts (stage 2 "everything between machines of one factory"), ammunition (2.5 table row 2: stage 2)
+    and repairs (row 3: stage 3) with defence.  Abstractions: free_clearing (3.7: removed wave 2), hand_mining_bookkeeping (3.7: wave 3),
+    character_indestructible (2.5: wave 2), hand_craft_from_stockpile (2.2 stage 2 "the character's hands"), stock_caps (5.1 last
+    paragraph: kept for what is under the daemon), pole_lattice_wiring (3.7 pole rows: trunk power is CONNECT, wave 2), planner_site_choice
+    and port_selection (3.7: wave 3), stockpile_hub (2.2 stage 2 removes "the stockpile as a hub"), character_only_courier (2.2 stage 3),
+    plus battery_planner (2.5 row 4: stage 2) and pole_healing (2.5 row 5: stage 1 once a repair job exists, wave 2) with defence.
+    NOT required in stage 1 (the stage removes them, so a game may declare them or not): ingredients, products, drill_output
+    (2.2 stage 1: transfers inside a cell and the drill hand-over become real), flat_build_time (game time is charged: slice E),
+    free_drill_moves (2.2 stage 1), inventory_bonus (3.7 / 2.3: real 80-slot inventory from stage 1), oracle_skill_stub (3.7: gone
+    when the checkpoint passes the wave 1 gate; a game that uses the stub should declare it, which the audit cannot know).
+
+    Rows of the tables that map to no class: the oracles (BFS router, furnace column, battery planner as an oracle: baselines, not
+    abstractions of a game), the window re-centring rule (a camera rule, permanent), the minimum bill of materials in the BUILD
+    mask (grants nothing), and the two arena rows (free power, free fuel: arenas only).  "Lab and silo feeding" have no row of
+    their own: they are mapped by the stage 2 "everything between machines" cell."""
+    if spec.logistics is None:
+        flows = [s for s in FLOW_SCOPES if spec.defence or s not in ("ammunition", "repairs")]
+        absts = ["flat_build_time", "free_clearing", "free_drill_moves", "character_indestructible", "inventory_bonus", "hand_mining_bookkeeping",
+                 "hand_craft_from_stockpile", "stock_caps", "pole_lattice_wiring", "planner_site_choice", "stockpile_hub", "character_only_courier"]
+    else:
+        flows = ["depot_hauling", "fuel", "boiler_water", "steam", "lab_packs", "silo_parts"] + (["ammunition", "repairs"] if spec.defence else [])
+        absts = ["free_clearing", "hand_mining_bookkeeping", "character_indestructible", "hand_craft_from_stockpile", "stock_caps",
+                 "pole_lattice_wiring", "planner_site_choice", "port_selection", "stockpile_hub", "character_only_courier"]
+    if spec.defence:
+        absts += ["battery_planner", "pole_healing"]
+    return tuple(flows + absts)
+
+
+def audit_virtual_scope(spec: MacroSpec, declared: list[str]) -> list[str]:
+    """Classes this variant must declare virtual that the game's ``virtual_scope`` leaves out (empty list: fine)."""
+    missing = [c for c in min_virtual_scope(spec) if c not in declared]
+    return [f"virtual_scope of a {describe_variant(spec)} game lacks {missing}: it claims realism the variant does not have"] if missing else []
 
 
 def sidecar_path(trace_path: str | Path, suffix: str) -> Path:
@@ -332,50 +396,107 @@ def _jsonl(path: Path) -> list[dict]:
                     out.append(json.loads(line))
                 except json.JSONDecodeError as e:
                     raise ValueError(f"{path.name} line {n}: not JSON ({e})") from None
+                if not isinstance(out[-1], dict):
+                    raise ValueError(f"{path.name} line {n}: a JSON object is expected")
     return out
 
 
-def _check_counters(rec: dict, where: str) -> None:
+def _num(v, where: str, *, lo: float | None = 0.0) -> float:
+    """A finite number (not a bool, not a string) not below ``lo``; else ValueError naming where."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v in (float("inf"), float("-inf")):
+        raise ValueError(f"{where}: {v!r} is not a finite number")
+    if lo is not None and v < lo:
+        raise ValueError(f"{where}: {v!r} is below {lo:g} (counters are cumulative and never negative)")
+    return float(v)
+
+
+def _check_counters(rec: dict, where: str, items=None) -> None:
     if rec.get("format") != COUNTERS_FORMAT:
         raise ValueError(f"{where}: format {rec.get('format')!r}, expected {COUNTERS_FORMAT!r}")
-    for key in ("t", "virtual_scope", "moved", "path"):
+    for key in ("t", "virtual_scope", "moved", "path", "entities"):
         if key not in rec:
             raise ValueError(f"{where}: missing {key!r}")
+    _num(rec["t"], f"{where}: t")
+    if not isinstance(rec["virtual_scope"], list):
+        raise ValueError(f"{where}: virtual_scope must be a list")
     bad = [x for x in rec["virtual_scope"] if x not in VIRTUAL_SCOPE_ALL]
     if bad:
         raise ValueError(f"{where}: virtual_scope names unknown classes {bad}; known: {list(VIRTUAL_SCOPE_ALL)}")
+    if len(set(rec["virtual_scope"])) != len(rec["virtual_scope"]):
+        raise ValueError(f"{where}: virtual_scope names a class twice")
+    unknown_item = lambda it: items is not None and it not in items
+    ins_sum: dict[str, float] = {}
+    rem_sum: dict[str, float] = {}
     for scope, d in rec["moved"].items():
         if scope not in FLOW_SCOPES:
             raise ValueError(f"{where}: moved[{scope!r}] is not a flow scope; known: {list(FLOW_SCOPES)}")
-        if set(d) - {"inserted", "removed"}:
-            raise ValueError(f"{where}: moved[{scope!r}] has keys {sorted(d)}, expected inserted / removed")
-    for item, d in rec["path"].items():
-        if set(d) != {"consumed", "daemon_inserted", "produced", "daemon_removed"}:
-            raise ValueError(f"{where}: path[{item!r}] has keys {sorted(d)}, expected consumed, daemon_inserted, produced, daemon_removed")
-        if any(float(v) < 0 for v in d.values()):
-            raise ValueError(f"{where}: path[{item!r}] has a negative counter")
+        if not isinstance(d, dict) or set(d) != {"inserted", "removed"}:
+            raise ValueError(f"{where}: moved[{scope!r}] needs exactly the keys inserted and removed")
+        for side, tab in d.items():
+            if not isinstance(tab, dict):
+                raise ValueError(f"{where}: moved[{scope!r}][{side!r}] must map item names to counts")
+            for it, v in tab.items():
+                if unknown_item(it):
+                    raise ValueError(f"{where}: moved[{scope!r}][{side!r}] names an unknown item {it!r}")
+                v = _num(v, f"{where}: moved[{scope!r}][{side!r}][{it!r}]")
+                (ins_sum if side == "inserted" else rem_sum)[it] = (ins_sum if side == "inserted" else rem_sum).get(it, 0.0) + v
+    for it, d in rec["path"].items():
+        if unknown_item(it):
+            raise ValueError(f"{where}: path names an unknown item {it!r}")
+        if not isinstance(d, dict) or set(d) != {"consumed", "daemon_inserted", "produced", "daemon_removed"}:
+            raise ValueError(f"{where}: path[{it!r}] needs exactly the keys consumed, daemon_inserted, produced, daemon_removed")
+        for k, v in d.items():
+            _num(v, f"{where}: path[{it!r}][{k!r}]")
+    # what the daemon moved, summed over scopes, is what the path counters say it inserted and removed
+    for it in set(ins_sum) | set(rem_sum) | set(rec["path"]):
+        p = rec["path"].get(it, {"daemon_inserted": 0.0, "daemon_removed": 0.0})
+        for side, tot, key in (("inserted", ins_sum.get(it, 0.0), "daemon_inserted"), ("removed", rem_sum.get(it, 0.0), "daemon_removed")):
+            if abs(tot - float(p[key])) > 1e-6 * max(1.0, abs(tot)):
+                raise ValueError(f"{where}: {it!r}: the scopes' {side} sum to {tot:g} but path[{it!r}][{key!r}] is {float(p[key]):g}")
+    ent = rec["entities"]
+    if not isinstance(ent, dict) or set(ent) != {"lost", "rebuilt"}:
+        raise ValueError(f"{where}: entities needs exactly the keys lost and rebuilt")
+    for side, tab in ent.items():
+        if not isinstance(tab, dict) or set(tab) - set(ENTITY_CLASSES):
+            raise ValueError(f"{where}: entities[{side!r}] must map classes from {list(ENTITY_CLASSES)} to counts")
+        for cls, v in tab.items():
+            _num(v, f"{where}: entities[{side!r}][{cls!r}]")
 
 
-def load_counters(path: str | Path) -> list[dict]:
-    """Parse and validate ``X.counters.jsonl`` (format in docs/LOGI_EVAL.md section 5.1).  Raises ValueError on anything
-    that does not match, including counters that fall from one line to the next (they are cumulative)."""
+def load_counters(path: str | Path, items=None) -> list[dict]:
+    """Parse and validate ``X.counters.jsonl`` (format in docs/LOGI_EVAL.md section 5.1); ``items`` (the spec's item names)
+    also rejects unknown items.  Raises ValueError, with the line and the field, on anything that does not match: an empty
+    file, a negative or non-numeric count, ``moved`` that disagrees with ``path``, counters that fall from one line to the
+    next, a ``virtual_scope`` that changes during the game."""
     path = Path(path)
     recs = _jsonl(path)
+    if not recs:
+        raise ValueError(f"{path.name}: empty (a counters file has at least the report at the end of the game)")
     prev = None
     for n, rec in enumerate(recs, 1):
-        _check_counters(rec, f"{path.name} line {n}")
+        where = f"{path.name} line {n}"
+        _check_counters(rec, where, items)
         if prev is not None:
             if rec["t"] < prev["t"]:
-                raise ValueError(f"{path.name} line {n}: t falls from {prev['t']} to {rec['t']}")
-            for item, d in rec["path"].items():
-                for k, v in d.items():
-                    if v + 1e-6 < prev["path"].get(item, {}).get(k, 0.0):
-                        raise ValueError(f"{path.name} line {n}: path[{item!r}][{k!r}] falls (counters are cumulative)")
+                raise ValueError(f"{where}: t falls from {prev['t']} to {rec['t']}")
+            if sorted(rec["virtual_scope"]) != sorted(prev["virtual_scope"]):
+                raise ValueError(f"{where}: virtual_scope changes during the game (it is declared once for the whole game)")
+            falls = []
+            for it, d in prev["path"].items():
+                falls += [(f"path[{it!r}][{k!r}]", v, rec["path"].get(it, {}).get(k, 0.0)) for k, v in d.items()]
+            for scope, d in prev["moved"].items():
+                for side, tab in d.items():
+                    falls += [(f"moved[{scope!r}][{side!r}][{it!r}]", v, rec["moved"].get(scope, {}).get(side, {}).get(it, 0.0)) for it, v in tab.items()]
+            for side, tab in prev["entities"].items():
+                falls += [(f"entities[{side!r}][{c!r}]", v, rec["entities"][side].get(c, 0.0)) for c, v in tab.items()]
+            for name, was, now in falls:
+                if now + 1e-6 < was:
+                    raise ValueError(f"{where}: {name} falls from {was:g} to {now:g} (counters are cumulative)")
         prev = rec
     return recs
 
 
-def load_jobs(path: str | Path) -> list[dict]:
+def load_jobs(path: str | Path, items=None) -> list[dict]:
     """Parse and validate ``X.jobs.jsonl`` (format in docs/LOGI_EVAL.md section 5.2)."""
     path = Path(path)
     recs = _jsonl(path)
@@ -388,8 +509,26 @@ def load_jobs(path: str | Path) -> list[dict]:
             raise ValueError(f"{where}: missing {missing}")
         if rec["status"] not in JOB_STATUSES:
             raise ValueError(f"{where}: status {rec['status']!r}, expected one of {JOB_STATUSES}")
-        if rec["eta"] is not None and not 0.0 <= float(rec["eta"]) <= 2.0:
-            raise ValueError(f"{where}: eta {rec['eta']} outside 0..2 (null when no full window was measured)")
+        for k in ("t_start", "t_end", "ticks", "placements", "removed", "invalid", "machines_at_start", "walk_ticks", "walk_tiles", "trips",
+                  "anchor_dist", "level"):
+            _num(rec[k], f"{where}: {k}")
+        if rec["job_eta"] is not None and not 0.0 <= _num(rec["job_eta"], f"{where}: job_eta", lo=None) <= 2.0:
+            raise ValueError(f"{where}: job_eta {rec['job_eta']} outside 0..2 (null when no full window was measured)")
+        if not (isinstance(rec["anchor"], list) and len(rec["anchor"]) == 2):
+            raise ValueError(f"{where}: anchor must be [x, y] in tiles")
+        if not (isinstance(rec["clearing"], dict) and set(rec["clearing"]) == {"trees", "rocks"}):
+            raise ValueError(f"{where}: clearing must be {{'trees': n, 'rocks': n}}")
+        if not isinstance(rec["skill_hash"], str):
+            raise ValueError(f"{where}: skill_hash must be a string (a checkpoint hash, or the literal 'oracle')")
+        if (rec["status"] == "connected") != (rec["fail_reason"] is None):
+            raise ValueError(f"{where}: fail_reason is null exactly when the status is 'connected'")
+        for k in ("flow", "ideal"):
+            if rec[k] is not None:
+                _num(rec[k], f"{where}: {k}")
+        if items is not None:
+            bad = [i for i in rec["items_spent"] if i not in items]
+            if bad:
+                raise ValueError(f"{where}: items_spent names unknown items {bad}")
     return recs
 
 
@@ -399,8 +538,8 @@ def audit_scopes(counters: list[dict]) -> list[str]:
     problems = []
     for rec in counters:
         for scope, d in rec["moved"].items():
-            total = sum(float(v) for side in d.values() for v in side.values())
-            if total > 0 and scope not in rec["virtual_scope"]:
+            if any(float(v) > 0 for side in d.values() for v in side.values()) and scope not in rec["virtual_scope"]:
+                total = sum(float(v) for side in d.values() for v in side.values())
                 problems.append(f"t={rec['t']:.0f}s: the daemon moved {total:g} items in scope {scope!r}, which is declared real")
                 break
     return problems

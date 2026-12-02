@@ -20,7 +20,7 @@ The spec is chosen by the fingerprint the trace carries, among every variant (de
 ``--logistics inserters``, alone and combined: ``factorio_rl.trace.spec_variants``).  A fingerprint none of them has is
 refused with exit status 2: decoding it under another vocabulary would read the wrong items.
 
-Exit status 1 if an item exceeds what was produced (or the daemon moved items in a real scope), 2 if a trace could not be audited.
+Exit status 1 if an item exceeds what was produced (or the daemon moved items in a real scope, or the game's virtual_scope lacks a class its variant must declare), 2 if a trace could not be audited (unknown fingerprint, unreadable counters).
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.spec import START_ITEMS  # noqa: E402
-from factorio_rl.trace import (Trace, UnknownFingerprint, audit_scopes, describe_variant, load_counters,  # noqa: E402
+from factorio_rl.trace import (Trace, UnknownFingerprint, audit_scopes, audit_virtual_scope, describe_variant, load_counters,  # noqa: E402
                                sidecar_path, spec_for_fingerprint)
 
 NON_MACHINE_ENTITIES = ("wooden-chest", "iron-chest", "small-electric-pole", "medium-electric-pole")
@@ -99,18 +99,19 @@ def main() -> int:
             print("  ground truth: " + "; ".join(rows) + ("   MORE MINED THAN REMOVED" if bad_ground else ""))
         scope_problems: list[str] = []
         counters_path = sidecar_path(path, ".counters.jsonl")
-        if counters_path.exists():
+        if counters_path.exists() and counters_path.read_text(encoding="utf-8").strip():
             try:
-                counters = load_counters(counters_path)
+                counters = load_counters(counters_path, spec.items)
             except ValueError as e:
-                scope_problems = [f"counters unreadable: {e}"]
-            else:
-                scope_problems = audit_scopes(counters)
-                declared = counters[-1]["virtual_scope"] if counters else []
-                print(f"  daemon scopes: {len(counters)} reports, virtual_scope {len(declared)} classes"
-                      + ("   " + "; ".join(scope_problems) if scope_problems else "   no item moved in a real scope"))
+                print(f"  daemon scopes: REFUSED: {e}")
+                worst = max(worst, 2)  # unreadable records are not a pass and not a finding: the trace could not be audited
+                continue
+            scope_problems = audit_scopes(counters) + audit_virtual_scope(spec, counters[-1]["virtual_scope"])
+            print(f"  daemon scopes: {len(counters)} reports, virtual_scope {len(counters[-1]['virtual_scope'])} classes"
+                  + ("   " + "; ".join(scope_problems) if scope_problems else "   no item moved in a real scope, and every class the variant must declare virtual is declared"))
         elif spec.logistics:
-            print(f"  (variant {describe_variant(spec)}: no .counters.jsonl, so the daemon's scopes were not audited)")
+            print(f"  daemon scopes: UNAUDITED (variant {describe_variant(spec)}: the counters file is "
+                  + ("empty" if counters_path.exists() else "missing") + ")")
         worst = max(worst, 1 if (excess or short or bad_ground or scope_problems) else 0)
     return worst
 

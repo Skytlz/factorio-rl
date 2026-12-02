@@ -1,0 +1,130 @@
+"""The flow reference: what machine counts could make if every item moved perfectly.
+
+ONE module, so that the executor's per-item ``flow_eta`` (``RawObs.flow_eta``) and LOGI-EVAL's ``factory_eta``
+(``scripts/logi_eval.py``) are measured against the same ideal and cannot drift apart.  Everything comes from the spec's
+tables (``MacroSpec.kind_in`` / ``kind_out`` / ``kind_rate`` / ``lab_speed`` / ``tech_packs`` / ``tech_time``, which
+``GameData`` fills); nothing of ``MacroCodec`` (masks, caps, hand-craft planner) is used or copied.
+
+The model is a linear program.  A kind ``k`` runs ``x_k`` cycles per second, ``0 <= x_k <= count_k * kind_rate_k``; one cycle
+takes ``kind_in[k]`` items and makes ``kind_out[k]`` items; no item may be consumed faster than it is made plus the free supply
+(stock drawn down, hand-crafted output, mined output: things the machines did not make).  There is no stock cap and no service
+period of the daemon, no fuel and no electricity.  Three questions are asked of it:
+
+* :func:`ideal_rates`: the most of ONE item the counts could make, each item on its own ("machine mix against use": it
+  ignores that research takes packs in fixed ratios, so the sum over packs cannot all be reached at once);
+* :func:`research_rate`: the most research units per second of a technology mix, packs in the technologies' ratios, labs
+  as the other limit (the factory-level reference of LOGI-EVAL);
+* :func:`rocket_part_rate`: the most rocket parts per second (the final product once research is done).
+
+Not in the model, so a measurement can exceed it: supply that is not in the free-supply argument (clearing yields), research
+speed bonuses of the labs, items that the game's production statistics count and the machines did not make.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+from .spec import MacroSpec
+
+
+def lp_max(c: np.ndarray, M: np.ndarray, b: np.ndarray, u: np.ndarray, tol: float = 1e-9, max_iter: int = 100_000):
+    """max c.x  s.t.  M x <= b, 0 <= x <= u, with b >= 0 (so x = 0 is feasible).  Tableau simplex with Bland's rule (the
+    right-hand sides are often zero, so the problem is degenerate and the cheaper pivot rules can cycle).
+    Returns ``(optimum, x)``."""
+    c, M, b, u = (np.asarray(a, np.float64) for a in (c, M, b, u))
+    if (b < -tol).any():
+        raise ValueError("lp_max needs b >= 0")
+    m, n = M.shape
+    T = np.zeros((m + n + 1, n + m + n + 1))
+    T[:m, :n] = M
+    T[:m, n:n + m] = np.eye(m)
+    T[:m, -1] = b
+    T[m:m + n, :n] = np.eye(n)
+    T[m:m + n, n + m:n + m + n] = np.eye(n)
+    T[m:m + n, -1] = u
+    T[-1, :n] = -c
+    basis = list(range(n, n + m + n))
+    for _ in range(max_iter):
+        cand = np.nonzero(T[-1, :-1] < -tol)[0]
+        if len(cand) == 0:
+            x = np.zeros(n + m + n)
+            for row, var in enumerate(basis):
+                x[var] = T[row, -1]
+            return float(T[-1, -1]), x[:n]
+        j = int(cand[0])
+        col = T[:-1, j]
+        pos = col > tol
+        if not pos.any():
+            return float("inf"), np.full(n, np.inf)
+        ratios = np.full(m + n, np.inf)
+        ratios[pos] = T[:-1, -1][pos] / col[pos]
+        ties = np.nonzero(ratios <= ratios.min() + 1e-12)[0]
+        r = int(min(ties, key=lambda i: basis[i]))
+        T[r] /= T[r, j]
+        for i in np.nonzero(np.abs(T[:, j]) > 0)[0]:
+            if i != r:
+                T[i] -= T[i, j] * T[r]
+        basis[r] = j
+    raise RuntimeError("simplex did not converge")
+
+
+def counts_vector(spec: MacroSpec, machines: dict[str, float]) -> np.ndarray:
+    """[K] machine counts from a {kind name: count} dict (a trace's ``machines``)."""
+    v = np.zeros(spec.n_kinds)
+    for name, n in machines.items():
+        v[spec.kind_index[name]] = n
+    return v
+
+
+def _net(spec: MacroSpec, ks: np.ndarray) -> np.ndarray:
+    """[I, Ka] net items per cycle of the running kinds."""
+    return (spec.kind_out.astype(np.float64) - spec.kind_in.astype(np.float64)).T[:, ks]
+
+
+def _free_vector(spec: MacroSpec, free: dict[str, float] | None) -> np.ndarray:
+    f = np.zeros(spec.n_items)
+    for name, v in (free or {}).items():
+        if name in spec.item_index and v > 0:
+            f[spec.item_index[name]] = v
+    return f
+
+
+def ideal_rates(spec: MacroSpec, machines: np.ndarray, items: list[str], free: dict[str, float] | None = None) -> dict[str, float]:
+    """The most of each item per game second the counts ``machines`` [K] could make, each item on its own."""
+    ub = np.asarray(machines, np.float64) * spec.kind_rate
+    ks = np.nonzero(ub > 0)[0]
+    if len(ks) == 0:
+        return {i: 0.0 for i in items}
+    A = _net(spec, ks)
+    f = _free_vector(spec, free)
+    return {it: max(0.0, lp_max(A[spec.item_index[it]], -A, f, ub[ks])[0]) for it in items}
+
+
+def research_rate(spec: MacroSpec, machines: np.ndarray, pack_per_unit: np.ndarray, unit_time: float,
+                  free: dict[str, float] | None = None) -> float:
+    """Research units per second of a technology (mix) the counts could do with perfect movement: packs consumed in the ratios
+    ``pack_per_unit`` [I] (the spec's ``tech_packs`` row, or a time-weighted mix of rows), at most
+    ``sum(labs * lab_speed) / unit_time`` units per second, packs from the machines or from ``free``."""
+    counts = np.asarray(machines, np.float64)
+    lab_cap = float(sum(counts[k] * s for k, s in zip(spec.lab_kinds, spec.lab_speed))) / max(unit_time, 1e-9)
+    ub = counts * spec.kind_rate
+    ks = np.nonzero(ub > 0)[0]
+    if lab_cap <= 0:
+        return 0.0
+    A = _net(spec, ks) if len(ks) else np.zeros((spec.n_items, 0))
+    # variables: x (running kinds) then r (units/s).  Per item: -A x + pack_per_unit * r <= free
+    M = np.hstack([-A, np.asarray(pack_per_unit, np.float64).reshape(-1, 1)])
+    val, _ = lp_max(np.r_[np.zeros(len(ks)), 1.0], M, _free_vector(spec, free), np.r_[ub[ks], lab_cap])
+    return max(0.0, val)
+
+
+def rocket_part_rate(spec: MacroSpec, machines: np.ndarray, free: dict[str, float] | None = None) -> float:
+    """Rocket parts per second the silos could make with perfect movement of their ingredients."""
+    ub = np.asarray(machines, np.float64) * spec.kind_rate
+    ks = np.nonzero(ub > 0)[0]
+    silo = [i for i, k in enumerate(ks) if spec.kind_role[k] == "silo"]
+    if not silo:
+        return 0.0
+    A = _net(spec, ks)
+    c = np.zeros(len(ks))
+    c[silo] = 1.0  # one part per cycle
+    return max(0.0, lp_max(c, -A, _free_vector(spec, free), ub[ks])[0])

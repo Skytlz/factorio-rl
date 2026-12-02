@@ -2,11 +2,11 @@
 """LOGI-EVAL: the one fixed evaluation every stage of docs/LEARNED_LOGISTICS.md is run through (section 7).
 
     # build the table from traces that exist already (no game is started)
-    .venv/bin/python scripts/logi_eval.py --dry runs/play/real_*.jsonl
+    python scripts/logi_eval.py --dry runs/play/real_*.jsonl
     # play the fixed set in the real game: seeds 100..800, enemies on with the defence MDP, and the enemy-free control
-    .venv/bin/python scripts/logi_eval.py --policy scripted --enemies both --tag scripted
+    python scripts/logi_eval.py --policy scripted --enemies both --tag scripted
     # a small sample (stage 0 row of wave 1): two maps
-    .venv/bin/python scripts/logi_eval.py --policy scripted --seeds 100 200 --enemies both --tag stage0
+    python scripts/logi_eval.py --policy scripted --seeds 100 200 --enemies both --tag stage0
 
 What is fixed: the maps (``STANDARD_SEEDS``, DESIGN.md section 7.2), the caps (20 game hours, every result also read at the
 14 h mark; 9 000 decisions, or 20 000 with ``--max-steps 20000``: both are options and every row says which limit ended its
@@ -18,7 +18,8 @@ A metric the data of today cannot give prints "not measured" and never a zero.  
 number comes from, what is measured today, what waits for the executor (slice E), and defines the records slice E must emit
 (``X.counters.jsonl``, ``X.jobs.jsonl``; parsed by ``factorio_rl.trace``).
 
-Run mode takes the cooperative game lock ``../.factorio_game.lock`` (several agents share one game install) for the whole run.
+Run mode takes the cooperative game lock ``../.factorio_game.lock`` (several agents share one game install) for each game, and
+refreshes its modification time every 5 minutes while the game runs: other holders treat a lock untouched for 45 minutes as stale.
 """
 from __future__ import annotations
 
@@ -29,6 +30,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -36,7 +38,9 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from factorio_rl.spec import MacroSpec  # noqa: E402
+from factorio_rl.flow import ideal_rates, rocket_part_rate, research_rate  # noqa: E402
+from factorio_rl.spec import MINE_TARGETS, MacroSpec  # noqa: E402
+from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
 from factorio_rl.trace import (VIRTUAL_SCOPE_ALL, Trace, UnknownFingerprint, describe_variant,  # noqa: E402
                                load_counters, load_jobs, sidecar_path, spec_for_fingerprint)
 
@@ -47,58 +51,12 @@ DECISION_CAPS = (9000, 20000)  # DESIGN.md section 7.2 and section 9: both are o
 NOT_MEASURED = "not measured"
 ETA_OK = 0.8  # a job counts as reliable when it ends connected with eta above this (section 7.1)
 RED = "automation-science-pack"
+SURVIVAL_DEAD_S = 600.0  # a dead stretch counts only when it lasts this long (stock caps plus finished research can stall labs and drills)
+ABOVE_IDEAL = 1.05
+REFRESH_S = 300.0  # the game lock's mtime is touched this often while a game runs
 LOCK_NAME = ".factorio_game.lock"
 LOCK_STALE_MIN = 45
-
-
-# ------------------------------------------------------------------------------------------------ the flow model
-def _lp_max(c: np.ndarray, M: np.ndarray, u: np.ndarray, tol: float = 1e-9, max_iter: int = 50000) -> float:
-    """max c.x  s.t.  M x <= 0, 0 <= x <= u  (tableau simplex with Bland's rule: the right-hand side of M is zero, so
-    the problem is degenerate and the cheaper pivot rules can cycle).  Returns the optimum (0 when nothing can run)."""
-    m, n = M.shape
-    T = np.zeros((m + n + 1, n + m + n + 1))
-    T[:m, :n] = M
-    T[:m, n:n + m] = np.eye(m)
-    T[m:m + n, :n] = np.eye(n)
-    T[m:m + n, n + m:n + m + n] = np.eye(n)
-    T[m:m + n, -1] = u
-    T[-1, :n] = -c
-    basis = list(range(n, n + m + n))
-    for _ in range(max_iter):
-        cand = np.nonzero(T[-1, :-1] < -tol)[0]
-        if len(cand) == 0:
-            return float(T[-1, -1])
-        j = int(cand[0])
-        col = T[:-1, j]
-        pos = col > tol
-        if not pos.any():
-            return float("inf")
-        ratios = np.full(m + n, np.inf)
-        ratios[pos] = T[:-1, -1][pos] / col[pos]
-        ties = np.nonzero(ratios <= ratios.min() + 1e-12)[0]
-        r = int(min(ties, key=lambda i: basis[i]))
-        T[r] /= T[r, j]
-        for i in np.nonzero(np.abs(T[:, j]) > 0)[0]:
-            if i != r:
-                T[i] -= T[i, j] * T[r]
-        basis[r] = j
-    raise RuntimeError("simplex did not converge")
-
-
-def ideal_rates(spec: MacroSpec, machines: np.ndarray, items: list[str]) -> dict[str, float]:
-    """The most of each item (per game second) that machine counts ``machines`` [K] could make if every item moved
-    perfectly: a flow model over the spec's kind tables (cycles per second, items in and out per cycle), each kind at full
-    speed at most, no item consumed more than produced.  Hand crafting, fuel and electricity are not in it, and no stock cap
-    or service period (docs/LOGI_EVAL.md section 3, ``eta``)."""
-    ub = np.asarray(machines, np.float64) * spec.kind_rate
-    ks = np.nonzero(ub > 0)[0]
-    if len(ks) == 0:
-        return {i: 0.0 for i in items}
-    A = (spec.kind_out.astype(np.float64) - spec.kind_in.astype(np.float64)).T[:, ks]  # [I, Ka]: net items per cycle
-    out = {}
-    for it in items:
-        out[it] = max(0.0, _lp_max(A[spec.item_index[it]], -A, ub[ks]))
-    return out
+WALL_LIMIT_MIN = 40.0  # below the lock's staleness limit
 
 
 # ------------------------------------------------------------------------------------------------ one trace
@@ -161,11 +119,13 @@ def _alive(spec: MacroSpec, a: dict) -> bool:
     return sum(a["working"].get(k, 0.0) for k in _roles(spec, "lab", "miner")) > 0
 
 
-def eta_by_pack(spec: MacroSpec, full: list[dict], T: np.ndarray, last_research_t: float | None) -> dict:
-    """``eta`` per science pack: the packs made / what the machine counts could make with perfect logistics
-    (:func:`ideal_rates`), in 1-hour windows.  A window counts for a pack only when the running research needs that pack
-    (a pack nothing consumes stalls at the stock cap and says nothing about logistics), and only up to the last research
-    completed.  Counts are the time-weighted mean over the window."""
+def mix_eta(spec: MacroSpec, full: list[dict], T: np.ndarray, last_research_t: float | None) -> dict:
+    """``mix_eta`` (the first figure of this slice, kept so that numbers quoted from it stay traceable): per science pack, the
+    packs made / the most of THAT pack the machine counts could make if each pack were maximised on its own
+    (``flow.ideal_rates``), in 1-hour windows.  It says how the machine mix compares with the use made of it, not how well items
+    move: research takes packs in fixed ratios, so the packs cannot all be at their independent maximum at once.  A window counts
+    for a pack only when the running research needs it, and only up to the last research completed.  Counts are the
+    time-weighted mean over the window."""
     packs = list(spec.science_packs)
     pidx = [spec.item_index[p] for p in packs]
     horizon = T[-1] if last_research_t is None else min(T[-1], last_research_t)
@@ -212,8 +172,99 @@ def eta_by_pack(spec: MacroSpec, full: list[dict], T: np.ndarray, last_research_
     tn = sum(val[p] * num[p] for p in packs if den[p] > 0)
     td = sum(val[p] * den[p] for p in packs if den[p] > 0)
     return {"per_pack": per, "overall": (tn / td if td > 0 else None), "windows": series,
-            "basis": "packs made / packs the machine counts could make with perfect logistics, over 1-hour windows in which the "
-                     "running research needs the pack, up to the last research completed; weighted by raw-material value"}
+            "basis": "per pack: packs made / the most of that one pack the machine counts could make (each pack maximised on its own), "
+                     "1-hour windows in which the running research needs the pack, up to the last research completed; weighted by "
+                     "raw-material value.  Machine mix against use; NOT a logistics figure"}
+
+
+def _units(spec: MacroSpec, a: dict, tech_i: dict) -> float:
+    """Research units done by the snapshot ``a``: finished technologies plus the running one's progress."""
+    u = sum(float(spec.tech_cost[tech_i[t]]) for t in a["techs"])
+    r = a.get("research")
+    if r in tech_i:
+        u += a.get("research_frac", 0.0) * float(spec.tech_cost[tech_i[r]])
+    return u
+
+
+def factory_eta(spec: MacroSpec, tr: Trace, full: list[dict], T: np.ndarray, window_s: float, last_research_t: float | None) -> dict:
+    """``factory_eta``: the factory's research output (units per window) / what the machine counts could do with perfect
+    movement of items (``flow.research_rate``), per window of ``window_s`` game seconds.
+
+    The reference maximises the research rate of the technologies that ran in the window (their pack ratios, time-weighted),
+    with the labs as the other limit, and adds to the supply what the machines did not make: the stock drawn down over the
+    window, the products of the window's hand crafts and the yield of its MINE actions.  Tree and rock clearing yields are not in
+    the trace, and research-speed bonuses of the labs are not in the model, so the figure can exceed 1: a value above 1.05 is
+    "above ideal: supply outside the machine model" and is never capped.  Windows in which research ran for less than half the
+    time are skipped (counted); once the last technology is done, windows with a silo are scored on rocket parts instead
+    (``parts``, a separate figure)."""
+    gd = spec.gd
+    tech_i = {t: i for i, t in enumerate(spec.techs)}
+    kidx = {k.name: k.index for k in spec.kinds}
+    silos = [k.index for k in spec.kinds if k.role == "silo"]
+    n_win = int(T[-1] // window_s)
+    out = {"research": {"measured": 0.0, "ideal": 0.0, "windows": 0, "skipped_idle": 0},
+           "parts": {"measured": 0.0, "ideal": 0.0, "windows": 0}, "series": []}
+    for w in range(n_win):
+        lo, hi = w * window_s, (w + 1) * window_s
+        inside = [i for i in range(len(full)) if lo <= T[i] < hi]
+        if not inside:
+            continue
+        cnt, wt, tw = np.zeros(spec.n_kinds), 0.0, {}
+        for i in inside:
+            dt = max(0.0, min((T[i + 1] if i + 1 < len(T) else hi) - T[i], hi - T[i]))
+            for k, v in full[i]["machines"].items():
+                cnt[kidx[k]] += v * dt
+            wt += dt
+            r = full[i].get("research")
+            if r in tech_i and spec.tech_time[tech_i[r]] > 0:
+                tw[r] = tw.get(r, 0.0) + dt
+        if wt <= 0:
+            continue
+        cnt /= wt
+        i0, i1 = _at(T, lo), _at(T, hi)
+        a0, a1 = (full[i0] if i0 >= 0 else tr.start), full[i1]
+        free = {it: max(0.0, a0["stock"].get(it, 0.0) - a1["stock"].get(it, 0.0)) / window_s for it in spec.items}
+        for i in inside:
+            act, valid = tr.steps[i]["action"], tr.steps[i].get("valid", True)
+            if valid and act.startswith("craft(") and act[6:-1] in gd.recipes:
+                for it, amt in gd.recipes[act[6:-1]].products.items():
+                    free[it] = free.get(it, 0.0) + amt / window_s
+            elif valid and act.startswith("mine(") and act[5:-1] in MINE_TARGETS:
+                it = act[5:-1]
+                free[it] = free.get(it, 0.0) + float(spec.mine_yield[MINE_TARGETS.index(it)]) / window_s
+        researching = last_research_t is None or hi <= last_research_t + window_s
+        if sum(tw.values()) >= 0.5 * window_s and researching:
+            tot = sum(tw.values())
+            ppu = sum(spec.tech_packs[tech_i[t]] * (v / tot) for t, v in tw.items())
+            ut = sum(float(spec.tech_time[tech_i[t]]) * (v / tot) for t, v in tw.items())
+            ideal = research_rate(spec, cnt, ppu, ut, free) * window_s
+            lab_cap = float(sum(cnt[k] * sp for k, sp in zip(spec.lab_kinds, spec.lab_speed))) / max(ut, 1e-9) * window_s
+            lab_bound = bool(ideal >= lab_cap * (1 - 1e-6))  # the labs, not the supply of packs, set the reference
+            measured = _units(spec, a1, tech_i) - _units(spec, a0, tech_i)
+            kind = "research"
+        elif last_research_t is not None and lo >= last_research_t and any(cnt[k] > 0 for k in silos):
+            ideal = rocket_part_rate(spec, cnt, free) * window_s
+            measured = a1["rocket_parts"] - a0["rocket_parts"]
+            kind, lab_bound = "parts", False
+        else:
+            out["research"]["skipped_idle"] += 1
+            continue
+        if ideal <= 0:
+            continue
+        out[kind]["measured"] += measured
+        out[kind]["ideal"] += ideal
+        out[kind]["windows"] += 1
+        out[kind]["lab_bound_windows"] = out[kind].get("lab_bound_windows", 0) + int(lab_bound)
+        out["series"].append({"t_h": round(lo / 3600.0, 3), "kind": kind, "lab_bound": lab_bound, "measured": round(measured, 2), "ideal": round(ideal, 2), "eta": round(measured / ideal, 3)})
+    for kind in ("research", "parts"):
+        d = out[kind]
+        d["eta"] = d["measured"] / d["ideal"] if d["ideal"] > 0 else None
+        d["above_ideal"] = bool(d["eta"] is not None and d["eta"] > ABOVE_IDEAL)
+    out["window_s"] = window_s
+    out["basis"] = ("research units made / units the machine counts could do with perfect movement, packs in the ratios of the running "
+                    "technologies, labs as the other limit, free supply = stock drawn down + hand-crafted + mined output; "
+                    f"windows of {window_s / 60:g} game minutes")
+    return out
 
 
 def virtual_share(spec: MacroSpec, counters: list[dict], t_max: float | None = None) -> dict:
@@ -249,13 +300,13 @@ def virtual_share(spec: MacroSpec, counters: list[dict], t_max: float | None = N
 
 
 def skill_reliability(jobs: list[dict]) -> dict:
-    """Section 7.1: share of jobs that end connected with eta above ``ETA_OK``; mean placements; invalid and removed
-    entities; game time per job.  Jobs without a measured eta count as not reliable and are counted apart."""
+    """Section 7.1: share of jobs that end connected with ``job_eta`` above ``ETA_OK``; mean placements; invalid and removed
+    entities; game time per job.  Jobs without a measured job_eta count as not reliable and are counted apart."""
     n = len(jobs)
     if n == 0:
         return {"value": None, "reason": "no job log"}
-    ok = sum(1 for j in jobs if j["status"] == "connected" and j["eta"] is not None and j["eta"] > ETA_OK)
-    return {"jobs": n, "reliable_share": ok / n, "no_eta": sum(1 for j in jobs if j["eta"] is None),
+    ok = sum(1 for j in jobs if j["status"] == "connected" and j["job_eta"] is not None and j["job_eta"] > ETA_OK)
+    return {"jobs": n, "reliable_share": ok / n, "no_job_eta": sum(1 for j in jobs if j["job_eta"] is None),
             "mean_placements": sum(j["placements"] for j in jobs) / n,
             "mean_invalid": sum(j["invalid"] for j in jobs) / n, "mean_removed": sum(j["removed"] for j in jobs) / n,
             "mean_game_s_per_job": sum(j["ticks"] for j in jobs) / n / 60.0,
@@ -316,11 +367,13 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
     alive = [_alive(spec, a) for a in full]
     if not any(alive):
         survival, censored = 0.0, False
-    elif alive[-1]:
-        survival, censored = end_t, True
     else:
         j = max(i for i, x in enumerate(alive) if x)
-        survival, censored = float(T[j + 1]) if j + 1 < len(T) else float(T[j]), False
+        dead_from = float(T[j + 1]) if j + 1 < len(T) else end_t
+        if end_t - dead_from >= SURVIVAL_DEAD_S:  # a dead stretch of at least 10 game minutes up to the end
+            survival, censored = dead_from, False
+        else:
+            survival, censored = end_t, True
     hrs = max(end_t / 3600.0, 1e-9)
     losses = float(last.get("losses", 0.0))
 
@@ -374,13 +427,38 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         m = sum(full[i]["machines"].get(k, 0.0) for k in work_kinds)
         w = sum(full[i]["working"].get(k, 0.0) for k in work_kinds)
         num, den = num + w * dt, den + m * dt
-    block = next((a["logistics"] for a in reversed(full) if a.get("logistics")), None)
+    idle_t: dict[str, float] = {}
+    idle_w = {c: 0.0 for c in IDLE_CAUSES}
+    ext = {"x": 0.0, "y": 0.0}
+    ext_w = link = link_w = 0.0
+    for i in range(len(full)):
+        blk = full[i].get("logistics") or {}
+        dt = max(0.0, (T[i + 1] if i + 1 < len(T) else end_t) - T[i])
+        if "idle_cause" in blk:
+            tot = sum(full[i]["machines"].get(k, 0.0) for k in blk["idle_cause"]) or 0.0
+            allm = sum(full[i]["machines"].values()) or 1.0
+            for kname, causes in blk["idle_cause"].items():
+                for c, v in causes.items():
+                    idle_w[c] = idle_w.get(c, 0.0) + v * full[i]["machines"].get(kname, 0.0) / allm * dt
+            idle_t["seconds"] = idle_t.get("seconds", 0.0) + dt
+        if "base_extent" in blk:
+            ext["x"] += blk["base_extent"][0] * dt
+            ext["y"] += blk["base_extent"][1] * dt
+            ext_w += dt
+        if "link_tiles" in blk:
+            link += blk["link_tiles"] * dt
+            link_w += dt
     idle = {"working_share": num / den if den > 0 else None,
-            "by_cause": block["idle_cause"] if block and "idle_cause" in block else NOT_MEASURED}
-    footprint = {"base_extent": block["base_extent"] if block and "base_extent" in block else NOT_MEASURED,
-                 "link_tiles_per_machine": block["link_tiles"] if block and "link_tiles" in block else NOT_MEASURED}
+            "by_cause": ({c: v / idle_t["seconds"] for c, v in idle_w.items()} if idle_t.get("seconds", 0) > 0 else NOT_MEASURED),
+            "basis": "time-weighted mean over the game of the share of ALL machines idle for each cause (machines of kinds that reported)"}
+    footprint = {"base_extent": [ext["x"] / ext_w, ext["y"] / ext_w] if ext_w > 0 else NOT_MEASURED,
+                 "link_tiles_per_machine": link / link_w if link_w > 0 else NOT_MEASURED, "basis": "time-weighted mean over the game"}
 
-    eta = eta_by_pack(spec, full, T, last_research_t) if with_eta and len(full) > 1 else NOT_MEASURED
+    if with_eta and len(full) > 1:
+        factory = {"w600": factory_eta(spec, tr, full, T, 600.0, last_research_t), "w3600": factory_eta(spec, tr, full, T, 3600.0, last_research_t)}
+        mix = mix_eta(spec, full, T, last_research_t)
+    else:
+        factory = mix = NOT_MEASURED
     share = virtual_share(spec, counters, None) if counters else NOT_MEASURED
     share_marks = {k: virtual_share(spec, counters, h * 3600.0) for k, h in (("14h", MARK_HOURS), ("20h", CAP_HOURS))} if counters else NOT_MEASURED
     evo_at = {name: _hours(t) for name, t in ms.items()}
@@ -394,11 +472,13 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         "header": header, "marks": marks, "milestones_h": evo_at,
         "launch_rate": {"launched": int(bool(final["launched"])), "games": 1},
         "survival": {"hours": _hours(survival), "censored_at_end": censored},
-        "losses": {"machines_lost": losses, "per_game_hour": losses / hrs, "rebuilt": NOT_MEASURED,
-                   "note": "the trace counts machines lost (RawObs.losses); poles, belts, inserters and rebuilds are in the executor's registry"},
+        "losses": {"machines_lost": losses, "per_game_hour": losses / hrs,
+                   "entities": counters[-1]["entities"] if counters else NOT_MEASURED,
+                   "rebuilt": counters[-1]["entities"]["rebuilt"] if counters else NOT_MEASURED,
+                   "note": "the trace counts machines lost (RawObs.losses); poles, belts, inserters, turrets and rebuilds are in the executor's counters"},
         "science_per_hour": {"per_pack": per_hour, "total": total_per_hour, "research_units": units_per_hour},
         "evolution": evolution, "entities_and_power": entities, "idle_machines": idle, "footprint": footprint,
-        "eta": eta, "virtual_share": share, "virtual_share_at_marks": share_marks,
+        "factory_eta": factory, "mix_eta": mix, "virtual_share": share, "virtual_share_at_marks": share_marks,
         "skill_reliability": skill_reliability(jobs) if jobs else {"value": NOT_MEASURED, "reason": "no job log (slice E)"},
         "return": {"value": tr.total_reward(), "note": "comparable only inside one variant: MACRO_SPEC section 10"},
         "wall_s": settings.get("wall_s"),
@@ -409,32 +489,49 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
 def load_game(path: Path) -> dict:
     """A trace and every sidecar that is next to it, evaluated."""
     tr = Trace.load(path)
+    spec = spec_for_fingerprint(tr.spec_fingerprint)
     settings = json.loads(sidecar_path(path, ".logi.json").read_text()) if sidecar_path(path, ".logi.json").exists() else {}
     cpath, jpath, kpath = (sidecar_path(path, s) for s in (".counters.jsonl", ".jobs.jsonl", ".counts.json"))
-    res = evaluate_trace(tr, settings=settings, counters=load_counters(cpath) if cpath.exists() else None,
-                         jobs=load_jobs(jpath) if jpath.exists() else None, counts=json.loads(kpath.read_text()) if kpath.exists() else None)
+    res = evaluate_trace(tr, spec, settings=settings, counters=load_counters(cpath, spec.items) if cpath.exists() else None,
+                         jobs=load_jobs(jpath, spec.items) if jpath.exists() else None, counts=json.loads(kpath.read_text()) if kpath.exists() else None)
     res["trace"] = str(path)
     return res
 
 
-def _f(x, spec="{:.2f}", none="-"):
+def _f(x, spec="{:.2f}", none=NOT_MEASURED):
     return none if x is None else (x if isinstance(x, str) else spec.format(x))
 
 
-def format_results(results: list[dict]) -> str:
+def _eta_cell(d) -> str:
+    """A factory_eta figure for the table: "not measured" or the value, with '^' above 1.05 (never capped)."""
+    if isinstance(d, str) or d is None or d.get("eta") is None:
+        return NOT_MEASURED
+    return f"{d['eta']:.2f}" + ("^" if d["eta"] > ABOVE_IDEAL else "")
+
+
+def _caps_text(h: dict) -> str:
+    c = h["caps"]
+    hours = f"{float(c['hours']):g} h" if c.get("hours") else "hours not recorded"
+    steps = f"{c['decisions']} decisions" if c.get("decisions") else "decisions not recorded (9000 or 20000)"
+    return f"{hours} / {steps}"
+
+
+def format_results(results: list[dict], refused: list[str] | None = None) -> str:
     """The results table: one row per game, grouped by abstraction header, then the per-game detail."""
-    lines = ["LOGI-EVAL results.  Every row is ONE game (a point result, not a rate).  'not measured' = the data does not exist yet.", ""]
+    lines = ["LOGI-EVAL results.  Every row is ONE game (a point result, not a rate).  'not measured' = the data does not exist yet; "
+             "'not reached' = the game never got there.", ""]
     groups: dict[tuple, list[dict]] = {}
     for r in results:
         h = r["header"]
-        groups.setdefault((h["variant"], str(h["enemies"]), h["backend"]), []).append(r)
-    for (variant, enemies, backend), rows in groups.items():
+        groups.setdefault((h["variant"], h["fingerprint"], str(h["enemies"]), h["backend"], tuple(h["virtual_scope"]),
+                           h["caps"]["hours"], h["caps"]["decisions"]), []).append(r)
+    for key, rows in groups.items():
         h0 = rows[0]["header"]
-        nscope = len(h0["virtual_scope"])
-        lines.append(f"== variant {variant}, enemies {enemies}, backend {backend}, virtual_scope {nscope}/{len(VIRTUAL_SCOPE_ALL)} classes "
-                     f"({h0['virtual_scope_source']}), policy {h0['policy']}, skill checkpoint {h0['skill_checkpoint']}")
+        lines.append(f"== variant {h0['variant']} (spec {h0['fingerprint']}), enemies {h0['enemies']}, backend {h0['backend']}, caps {_caps_text(h0)}, "
+                     f"virtual_scope {len(h0['virtual_scope'])}/{len(VIRTUAL_SCOPE_ALL)} classes ({h0['virtual_scope_source']}), "
+                     f"policy {h0['policy']}, skill checkpoint {h0['skill_checkpoint']}")
         lines.append(f"{'seed':>5} {'launch':>6} {'h end':>6} {'ended by':<26} {'@14h tech/mach/parts':>21} {'end tech/mach':>14} {'surv h':>7} "
-                     f"{'lost':>5} {'sci/h pk':>8} {'evol':>5} {'eta':>5} {'virt share':>10} {'return':>8}")
+                     f"{'lost':>5} {'sci/h pk':>8} {'evol':>5} {'f_eta 10min':>12} {'f_eta 1h':>12} {'virt share':>12} {'return':>8}")
         for r in rows:
             h, m = r["header"], r["marks"]
             m14 = m["14h"]
@@ -442,48 +539,58 @@ def format_results(results: list[dict]) -> str:
             sci = max(r["science_per_hour"]["total"], default=0.0)
             vs = r["virtual_share"]
             vs_s = NOT_MEASURED if isinstance(vs, str) or vs.get("virtual") is None else f"{vs['virtual']:.2f}"
-            eta = r["eta"]
-            eta_s = NOT_MEASURED if isinstance(eta, str) or eta["overall"] is None else f"{eta['overall']:.2f}"
+            fe = r["factory_eta"]
+            e10, e1h = (NOT_MEASURED, NOT_MEASURED) if isinstance(fe, str) else (_eta_cell(fe["w600"]["research"]), _eta_cell(fe["w3600"]["research"]))
             lines.append(f"{_f(h['seed'], '{}'):>5} {'yes' if r['launch_rate']['launched'] else 'no':>6} {h['game_hours']:6.2f} {h['ended_by'][:26]:<26} {at14:>21} "
                          f"{m['end']['techs']:>7}/{m['end']['machines']:<6} {_f(r['survival']['hours']):>6}{'+' if r['survival']['censored_at_end'] else ' '} "
-                         f"{r['losses']['machines_lost']:5.0f} {sci:8.0f} {r['evolution']['end']:5.2f} {eta_s:>5} {vs_s:>10} {r['return']['value']:8.1f}")
+                         f"{r['losses']['machines_lost']:5.0f} {sci:8.0f} {r['evolution']['end']:5.2f} {e10:>12} {e1h:>12} {vs_s:>12} {r['return']['value']:8.1f}")
         n = len(rows)
         lines.append(f"   launched {sum(r['launch_rate']['launched'] for r in rows)} of {n} game(s) (n={n}, one game per map: a count, not a rate); "
-                     f"'*' = the game ended before the 14 h mark; 'surv h +' = still alive at the end; sci/h pk = best hour, packs of every colour; "
-                     f"eta and virt share: see the details")
+                     f"'*' = the game ended before the 14 h mark; 'surv h +' = alive at the end; sci/h pk = best hour, packs of every colour; "
+                     f"f_eta = factory_eta, research units made / perfect-movement reference, '^' = above ideal: supply outside the machine model "
+                     f"(never capped)")
         lines.append("")
-    if len(groups) > 1 and len({k[0] for k in groups}) > 1:
+    if len({k[0] for k in groups}) > 1:
         lines += ["NOTE: returns of different variants are not comparable (docs/MACRO_SPEC.md section 10); compare within a group only.", ""]
+    if refused:
+        lines += ["REFUSED (not in the table, exit status 2):"] + [f"  {x}" for x in refused] + [""]
     lines.append("---- details per game")
     for r in results:
         h = r["header"]
-        lines.append(f"\n[{Path(r['trace']).name}] seed {h['seed']} {h['variant']} enemies={h['enemies']} ({h['enemies_source']}) backend={h['backend']} "
-                     f"policy={h['policy']}  decisions {h['decisions']}  game {h['game_hours']} h  ended by: {h['ended_by']}")
+        lines.append(f"\n[{Path(r['trace']).name}] seed {h['seed']} {h['variant']} (spec {h['fingerprint']}) enemies={h['enemies']} ({h['enemies_source']}) "
+                     f"backend={h['backend']} policy={h['policy']}  caps {_caps_text(h)}  decisions {h['decisions']}  game {h['game_hours']} h  ended by: {h['ended_by']}")
         lines.append(f"  abstraction: virtual_scope {len(h['virtual_scope'])}/{len(VIRTUAL_SCOPE_ALL)} classes [{h['virtual_scope_source']}]; "
                      "a launch here is NOT an unassisted win" + ("" if h["logistics"] is None else f"; variant logistics={h['logistics']}, whose features read zero until the executor reports them"))
         ms = r["milestones_h"]
-        lines.append("  hours to: " + ", ".join(f"{k.replace('_', ' ')} {_f(v)}" for k, v in ms.items()))
+        lines.append("  hours to: " + ", ".join(f"{k.replace('_', ' ')} {_f(v, none='not reached')}" for k, v in ms.items()))
         for k in ("14h", "20h", "end"):
             m = r["marks"][k]
             lines.append(f"  at {k}: " + (f"launched={m['launched']} techs {m['techs']} machines {m['machines']} parts {m['rocket_parts']:.0f} silo researched {m['rocket_silo_researched']} "
-                                          f"evolution {m['evolution']:.2f} lost {m['losses']:.0f}" if m["reached"] else "the game ended before this mark"))
+                                          f"evolution {m['evolution']:.2f} lost {m['losses']:.0f}" if m["reached"] else "not reached (the game ended before this mark)"))
         lines.append(f"  survival {r['survival']['hours']} h{' (alive at the end)' if r['survival']['censored_at_end'] else ''}; machines lost {r['losses']['machines_lost']:.0f} "
                      f"({r['losses']['per_game_hour']:.1f}/h); rebuilt {r['losses']['rebuilt']}; evolution at end {r['evolution']['end']:.2f}")
         sp = r["science_per_hour"]
-        lines.append("  science per hour (all colours): " + (" ".join(f"{x:.0f}" for x in sp["total"]) or "-") + "; research units per hour: " + " ".join(f"{x:.0f}" for x in sp["research_units"]))
+        lines.append("  science per hour (all colours): " + (" ".join(f"{x:.0f}" for x in sp["total"]) or "none (under one game hour)") + "; research units per hour: " + " ".join(f"{x:.0f}" for x in sp["research_units"]))
         e = r["entities_and_power"]
         lines.append(f"  entities and power per pack: packs {e['packs_made']:.0f}, machines standing {e['machines_standing']} built {e['machines_built']}, "
                      f"value/pack of machines standing {_f(e['standing_value_per_pack'])} (with chests and poles {_f(e['standing_with_chests_poles_per_pack'], none='no .counts.json')}), "
                      f"of machines built {_f(e['built_value_per_pack'])}, kWh/pack {_f(e['kwh_per_pack'])}")
         i = r["idle_machines"]
-        lines.append(f"  working share of machines {_f(i['working_share'])}; idle by cause: {i['by_cause'] if isinstance(i['by_cause'], str) else 'see json'}; "
+        lines.append(f"  working share of machines {_f(i['working_share'])}; idle by cause: {i['by_cause'] if isinstance(i['by_cause'], str) else {c: round(v, 3) for c, v in i['by_cause'].items()}}; "
                      f"footprint {r['footprint']['base_extent']}, link tiles/machine {r['footprint']['link_tiles_per_machine']}")
-        et = r["eta"]
-        if isinstance(et, str):
-            lines.append(f"  eta: {et}")
+        fe, mx = r["factory_eta"], r["mix_eta"]
+        if isinstance(fe, str):
+            lines.append(f"  factory_eta: {fe}")
         else:
-            lines.append("  eta (packs made / perfect-logistics capacity; windows with the pack demanded): overall " + _f(et["overall"]) + "; "
-                         + ", ".join(f"{p.replace('-science-pack', '')} {_f(v)}" for p, v in et["per_pack"].items()))
+            for tag, w in (("10 min", fe["w600"]), ("1 h", fe["w3600"])):
+                rs, pt = w["research"], w["parts"]
+                lines.append(f"  factory_eta, {tag} windows: research {_eta_cell(rs)} over {rs['windows']} windows ({rs.get('lab_bound_windows', 0)} with the labs as the binding limit, "
+                             f"{rs['skipped_idle']} skipped: research idle), "
+                             f"rocket parts {_eta_cell(pt) if pt['windows'] else 'not reached (no window after the last research)'}"
+                             + ("; ABOVE IDEAL: supply outside the machine model" if rs["above_ideal"] or pt["above_ideal"] else ""))
+            lines.append("  mix_eta (machine mix against use, each pack maximised on its own, 1 h windows; one game's per-pack values are noise): overall "
+                         + _f(mx["overall"]) + "; per pack " + ", ".join(f"{p.replace('-science-pack', '')} {_f(v, none='not measured')}" + ("^ above ideal: supply outside the machine model" if v is not None and v > ABOVE_IDEAL else "")
+                                                                         for p, v in mx["per_pack"].items()))
         vs = r["virtual_share"]
         if isinstance(vs, str):
             lines.append(f"  virtual share of item movement: {vs} (needs the executor's counters, slice E); real share: {NOT_MEASURED}")
@@ -491,7 +598,7 @@ def format_results(results: list[dict]) -> str:
             lines.append(f"  virtual share (value weighted) {_f(vs['virtual'])}, real {_f(vs['real'])}" + (f"; counters above 1.05 for {vs['over']}" if vs["over"] else ""))
         sk = r["skill_reliability"]
         lines.append("  skill reliability: " + (f"{sk.get('reason', NOT_MEASURED)}" if "value" in sk else
-                                              f"{sk['jobs']} jobs, {sk['reliable_share']:.2f} connected with eta > {ETA_OK}, mean placements {sk['mean_placements']:.1f}, "
+                                              f"{sk['jobs']} jobs, {sk['reliable_share']:.2f} connected with job_eta > {ETA_OK}, mean placements {sk['mean_placements']:.1f}, "
                                               f"invalid {sk['mean_invalid']:.2f}, removed {sk['mean_removed']:.2f}, {sk['mean_game_s_per_job']:.1f} game s/job"))
     return "\n".join(lines)
 
@@ -525,6 +632,36 @@ def acquire_lock(path: Path, who: str, *, poll_s: float = 30.0, stale_min: float
         return {"stale_taken": stale, "waited_s": time.time() - t0}
 
 
+class LockKeeper:
+    """Holds the game lock for one game and touches its mtime every ``REFRESH_S`` seconds, so that another agent reading
+    "older than 45 minutes" never takes a lock that a live game holds."""
+
+    def __init__(self, path: Path, who: str, refresh_s: float = REFRESH_S, log=print):
+        self.path, self.who, self.refresh_s, self.log = path, who, refresh_s, log
+        self.info: dict = {}
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> "LockKeeper":
+        self.info = acquire_lock(self.path, self.who, log=self.log)
+
+        def run():
+            while not self._stop.wait(self.refresh_s):
+                try:
+                    os.utime(self.path)
+                except OSError:
+                    pass
+        self._thread = threading.Thread(target=run, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=5)
+        release_lock(self.path)
+
+
 def release_lock(path: Path) -> None:
     try:
         path.unlink()
@@ -552,18 +689,20 @@ def play_cmd(a: argparse.Namespace, seed: int, enemies: bool, name: str, instanc
 
 
 def run_set(a: argparse.Namespace) -> list[Path]:
+    """Play every cell, one game at a time; the lock is taken per game (and kept fresh while it runs), so a long set never holds
+    the install longer than one game and other agents can interleave."""
     seeds = a.seeds or list(STANDARD_SEEDS)
     cells = [(s, e) for e in {"off": [False], "on": [True], "both": [True, False]}[a.enemies] for s in seeds]
     (ROOT / "runs" / "play").mkdir(parents=True, exist_ok=True)
     lock = Path(a.lock_file) if a.lock_file else None
-    info = {"stale_taken": False, "waited_s": 0.0}
-    if lock:
-        info = acquire_lock(lock, f"slice G logi_eval {a.tag}")
     paths = []
-    try:
-        for seed, enemies in cells:
-            name = f"logi_{a.tag}_{'on' if enemies else 'off'}_s{seed}"
-            cmd = play_cmd(a, seed, enemies, name, a.instance)
+    for seed, enemies in cells:
+        name = f"logi_{a.tag}_{'on' if enemies else 'off'}_s{seed}"
+        cmd = play_cmd(a, seed, enemies, name, a.instance)
+        keeper = LockKeeper(lock, f"slice G logi_eval {name}") if lock else None
+        if keeper:
+            keeper.__enter__()
+        try:
             print(f"[{time.strftime('%H:%M:%S')}] {name}: {' '.join(cmd[1:])}", flush=True)
             t0 = time.time()
             with open(ROOT / "runs" / "play" / f"{name}.log", "w") as log:
@@ -573,23 +712,23 @@ def run_set(a: argparse.Namespace) -> list[Path]:
                 except subprocess.TimeoutExpired:
                     code = "wall limit"
             wall = time.time() - t0
-            path = ROOT / "runs" / "play" / f"{name}.jsonl"
-            print(f"    exit {code}, {wall:.0f} s wall", flush=True)
-            if not path.exists():
-                continue
-            settings = {"tag": a.tag, "commit": git_commit(), "command": cmd, "enemies": enemies, "defence": enemies, "logistics": a.logistics,
-                        "policy": a.policy, "seed": seed, "max_hours": a.max_hours, "max_steps": a.max_steps, "instance": a.instance,
-                        "wall_s": round(wall, 1), "exit": code, "skill_checkpoint": "none", "lock": info}
-            if a.skill_checkpoint:
-                import hashlib
-                settings["skill_checkpoint"] = hashlib.sha1(Path(a.skill_checkpoint).read_bytes()).hexdigest()[:12]
-            sidecar_path(path, ".logi.json").write_text(json.dumps(settings, indent=1))
-            audit = subprocess.run([sys.executable, str(ROOT / "scripts" / "audit_trace.py"), str(path)], cwd=ROOT, capture_output=True, text=True)
-            sidecar_path(path, ".audit.txt").write_text(f"exit {audit.returncode}\n{audit.stdout}{audit.stderr}")
-            paths.append(path)
-    finally:
-        if lock:
-            release_lock(lock)
+        finally:
+            if keeper:
+                keeper.__exit__(None, None, None)
+        path = ROOT / "runs" / "play" / f"{name}.jsonl"
+        print(f"    exit {code}, {wall:.0f} s wall", flush=True)
+        if not path.exists():
+            continue
+        settings = {"tag": a.tag, "commit": git_commit(), "command": cmd, "enemies": enemies, "defence": enemies, "logistics": a.logistics,
+                    "policy": a.policy, "seed": seed, "max_hours": a.max_hours, "max_steps": a.max_steps, "instance": a.instance,
+                    "wall_s": round(wall, 1), "exit": code, "skill_checkpoint": "none", "lock": keeper.info if keeper else {}}
+        if a.skill_checkpoint:
+            import hashlib
+            settings["skill_checkpoint"] = hashlib.sha1(Path(a.skill_checkpoint).read_bytes()).hexdigest()[:12]
+        sidecar_path(path, ".logi.json").write_text(json.dumps(settings, indent=1))
+        audit = subprocess.run([sys.executable, str(ROOT / "scripts" / "audit_trace.py"), str(path)], cwd=ROOT, capture_output=True, text=True)
+        sidecar_path(path, ".audit.txt").write_text(f"exit {audit.returncode}\n{audit.stdout}{audit.stderr}")
+        paths.append(path)
     return paths
 
 
@@ -607,7 +746,7 @@ def main() -> int:
     ap.add_argument("--tag", default="eval")
     ap.add_argument("--no-render", action="store_true")
     ap.add_argument("--skill-checkpoint", default=None)
-    ap.add_argument("--wall-limit-min", type=float, default=45.0)
+    ap.add_argument("--wall-limit-min", type=float, default=WALL_LIMIT_MIN, help="kill a game after this long (below the lock's 45 minute staleness limit)")
     ap.add_argument("--lock-file", default=str(ROOT.parent / LOCK_NAME), help="the cooperative game lock ('' to run without)")
     ap.add_argument("--out", default=None, help="json of the results (default runs/logi_eval_<tag>.json)")
     a = ap.parse_args()
@@ -617,20 +756,21 @@ def main() -> int:
             ap.error("--dry needs trace files")
     else:
         paths = run_set(a)
-    results = []
+    results, refused = [], []
     for p in paths:
         try:
             results.append(load_game(p))
-        except UnknownFingerprint as e:
+        except (UnknownFingerprint, ValueError, OSError) as e:  # an unknown spec, a malformed sidecar or trace
+            refused.append(f"{Path(p).name}: {e}")
             print(f"{p}: REFUSED: {e}", file=sys.stderr)
     if not results:
         return 2
-    print(format_results(results))
+    print(format_results(results, refused))
     out = Path(a.out) if a.out else ROOT / "runs" / f"logi_eval_{a.tag}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"commit": git_commit(), "results": results}, indent=1, default=float))
     print(f"\njson: {out}")
-    return 0
+    return 2 if refused else 0
 
 
 if __name__ == "__main__":

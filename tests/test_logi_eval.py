@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import torch
 
+from factorio_rl import flow
 from factorio_rl.baselines.scripted import ScriptedStrategist
 from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv
 from factorio_rl.sim.factory_sim import FactorySim
@@ -25,6 +26,7 @@ sys.modules["logi_eval"] = le
 _spec.loader.exec_module(le)
 
 SPEC = MacroSpec()
+le.research_rate, le.rocket_part_rate = flow.research_rate, flow.rocket_part_rate  # (the script imports them from the shared module)
 
 
 def _game(spec, hours, seed=0, defence_free=True):
@@ -78,7 +80,7 @@ def test_what_cannot_be_measured_today_says_so_and_is_never_a_zero(game):
     assert res["virtual_share"] == "not measured" and res["virtual_share_at_marks"] == "not measured"
     assert res["skill_reliability"]["value"] == "not measured"
     assert res["idle_machines"]["by_cause"] == "not measured" and res["footprint"]["base_extent"] == "not measured"
-    assert res["losses"]["rebuilt"] == "not measured" and res["eta"] == "not measured"
+    assert res["losses"]["rebuilt"] == "not measured" and res["factory_eta"] == "not measured" and res["mix_eta"] == "not measured"
     assert res["header"]["virtual_scope"] == list(VIRTUAL_SCOPE_ALL) and "assumed" in res["header"]["virtual_scope_source"]
     text = le.format_results([{**res, "trace": "x.jsonl"}])
     assert "not measured" in text and "NOT an unassisted win" in text and "ONE game" in text
@@ -99,11 +101,57 @@ def test_the_flow_model_is_the_machine_counts_with_perfect_logistics():
     assert le.ideal_rates(SPEC, n, ["iron-plate"])["iron-plate"] == pytest.approx(min(furnace, ore * plate_per_ore), rel=1e-6)
 
 
-def test_eta_is_measured_not_one(game):
+def test_factory_eta_is_measured_not_one(game):
     res = le.evaluate_trace(game, SPEC)
-    eta = res["eta"]
-    assert eta["overall"] is not None and 0.0 < eta["overall"] < 1.5  # a ratio of measured to ideal, not a constant
-    assert eta["overall"] != 1.0 and eta["windows"] and set(eta["per_pack"]) == set(SPEC.science_packs)
+    for w in ("w600", "w3600"):
+        r = res["factory_eta"][w]["research"]
+        assert r["eta"] is not None and 0.0 < r["eta"] < 1.5 and r["eta"] != 1.0 and r["windows"] > 0  # measured over windows, not a constant
+        assert r["measured"] > 0 and r["ideal"] > 0
+    assert res["factory_eta"]["w600"]["window_s"] == 600.0 and res["factory_eta"]["w3600"]["window_s"] == 3600.0
+    assert res["factory_eta"]["w600"]["research"]["windows"] > res["factory_eta"]["w3600"]["research"]["windows"]
+    mix = res["mix_eta"]  # the first figure of the slice, kept under its own name
+    assert mix["overall"] is not None and set(mix["per_pack"]) == set(SPEC.science_packs) and "NOT a logistics figure" in mix["basis"]
+    text = le.format_results([{**res, "trace": "x.jsonl"}])
+    assert "f_eta 10min" in text and "mix_eta" in text and "caps 2 h / " in text and SPEC.fingerprint in text
+
+
+def test_the_joint_reference_is_the_labs_limit_or_the_supply_of_packs():
+    k = SPEC.kind_index
+    t = SPEC.techs.index("automation-2") if "automation-2" in SPEC.techs else SPEC.techs.index("logistic-science-pack")
+    ppu, ut = SPEC.tech_packs[t], float(SPEC.tech_time[t])
+    n = np.zeros(SPEC.n_kinds)
+    n[SPEC.lab_kinds[0]] = 10
+    free_packs = {p: 1e6 for p in SPEC.science_packs}
+    assert le.research_rate(SPEC, n, ppu, ut, free_packs) == pytest.approx(10 * float(SPEC.lab_speed[0]) / ut)  # labs bind
+    assert le.research_rate(SPEC, n, ppu, ut, None) == 0.0  # no packs from anywhere
+    half = {p: 0.5 * 10 / ut * float(ppu[SPEC.item_index[p]]) for p in SPEC.science_packs}  # supply for half the labs' appetite
+    assert le.research_rate(SPEC, n, ppu, ut, half) == pytest.approx(0.5 * 10 / ut)
+    assert le.rocket_part_rate(SPEC, n, None) == 0.0  # no silo
+
+
+def test_the_simplex_agrees_with_vertex_enumeration():
+    """max c.x, M x <= b, 0 <= x <= u: the optimum is at a vertex, so try every choice of n tight constraints."""
+    import itertools
+    rng = np.random.default_rng(7)
+    for case in range(40):
+        n, m = int(rng.integers(2, 5)), int(rng.integers(1, 5))
+        M = rng.integers(-3, 4, (m, n)).astype(float)
+        b = rng.integers(0, 4, m).astype(float) * (rng.random(m) > 0.4)  # many zeros: degenerate cases
+        u = rng.integers(1, 5, n).astype(float)
+        c = rng.integers(-2, 4, n).astype(float)
+        val, x = flow.lp_max(c, M, b, u)
+        rows = np.vstack([M, np.eye(n), -np.eye(n)])
+        rhs = np.r_[b, u, np.zeros(n)]
+        best = -np.inf
+        for pick in itertools.combinations(range(len(rows)), n):
+            A = rows[list(pick)]
+            if abs(np.linalg.det(A)) < 1e-9:
+                continue
+            v = np.linalg.solve(A, rhs[list(pick)])
+            if (rows @ v <= rhs + 1e-7).all():
+                best = max(best, float(c @ v))
+        assert val == pytest.approx(best, abs=1e-7), (case, val, best)
+        assert (M @ x <= b + 1e-7).all() and (x >= -1e-9).all() and (x <= u + 1e-9).all() and float(c @ x) == pytest.approx(val, abs=1e-7)
 
 
 def test_virtual_share_counts_both_ends_of_a_path_and_depot_chests():
@@ -124,9 +172,9 @@ def test_virtual_share_counts_both_ends_of_a_path_and_depot_chests():
 
 def test_skill_reliability_from_job_logs():
     job = lambda **kw: {"format": JOBS_FORMAT, "job": 0, "kind": "k", "t_start": 0, "t_end": 1, "ticks": 600, "placements": 10, "removed": 1, "invalid": 0,
-                        "items_spent": {}, "status": "connected", "eta": 0.9, **kw}
-    sk = le.skill_reliability([job(), job(eta=0.5), job(status="failed", eta=None), job(placements=20, invalid=2)])
-    assert sk["jobs"] == 4 and sk["reliable_share"] == 0.5 and sk["no_eta"] == 1 and sk["mean_placements"] == 12.5
+                        "items_spent": {}, "status": "connected", "job_eta": 0.9, **kw}
+    sk = le.skill_reliability([job(), job(job_eta=0.5), job(status="failed", job_eta=None), job(placements=20, invalid=2)])
+    assert sk["jobs"] == 4 and sk["reliable_share"] == 0.5 and sk["no_job_eta"] == 1 and sk["mean_placements"] == 12.5
     assert sk["mean_invalid"] == 0.5 and sk["mean_game_s_per_job"] == 10.0 and sk["by_status"] == {"connected": 3, "failed": 1}
     assert le.skill_reliability([])["value"] is None
 
@@ -134,15 +182,17 @@ def test_skill_reliability_from_job_logs():
 def test_counters_in_the_record_format_make_the_virtual_share_a_measurement(game, tmp_path):
     path = tmp_path / "g.jsonl"
     game.save(path)
-    rec = {"format": COUNTERS_FORMAT, "t": 5000.0, "virtual_scope": ["ingredients", "products"], "moved": {},
-           "path": {"iron-plate": {"consumed": 10.0, "daemon_inserted": 5.0, "produced": 10.0, "daemon_removed": 5.0}}}
+    rec = {"format": COUNTERS_FORMAT, "t": 5000.0, "virtual_scope": ["ingredients", "products"],
+           "moved": {"ingredients": {"inserted": {"iron-plate": 5.0}, "removed": {}}, "products": {"inserted": {}, "removed": {"iron-plate": 5.0}}},
+           "path": {"iron-plate": {"consumed": 10.0, "daemon_inserted": 5.0, "produced": 10.0, "daemon_removed": 5.0}},
+           "entities": {"lost": {"machines": 3}, "rebuilt": {"machines": 2}}}
     (tmp_path / "g.counters.jsonl").write_text(json.dumps(rec) + "\n")
     (tmp_path / "g.logi.json").write_text(json.dumps({"enemies": False, "max_hours": 2.0, "max_steps": 9000}))
     res = le.load_game(path)
     assert res["virtual_share"]["virtual"] == 0.5 and res["header"]["virtual_scope"] == ["ingredients", "products"]
     assert res["header"]["virtual_scope_source"] == "executor counters" and res["header"]["enemies"] == "off"
     text = le.format_results([res])
-    assert "virtual_scope 2/22" in text and "0.50" in text
+    assert "virtual_scope 2/27" in text and "0.50" in text and res["losses"]["rebuilt"] == {"machines": 2}
 
 
 def test_ended_by_names_the_limit_that_ended_the_game():
@@ -163,10 +213,16 @@ def test_survival_and_losses_follow_the_working_labs_and_drills():
     assert res["survival"]["censored_at_end"] is True and res["survival"]["hours"] == res["header"]["game_hours"]
     # a trace whose last snapshots have nothing working
     kinds = [k for k in tr.steps[-2]["after"]["working"]]
-    for s in tr.steps[-6:-1]:
-        s["after"]["working"] = {k: 0.0 for k in kinds}
+    end_t = tr.steps[-1]["after"]["t"]
+    for s in tr.steps[:-1]:
+        if s["after"]["t"] >= end_t - 300:  # dead for 5 minutes: too short to count
+            s["after"]["working"] = {k: 0.0 for k in kinds}
+    assert le.evaluate_trace(tr, SPEC, with_eta=False)["survival"]["censored_at_end"] is True
+    for s in tr.steps[:-1]:
+        if s["after"]["t"] >= end_t - 1500:  # dead for 25 minutes
+            s["after"]["working"] = {k: 0.0 for k in kinds}
     res = le.evaluate_trace(tr, SPEC, with_eta=False)
-    assert res["survival"]["censored_at_end"] is False and res["survival"]["hours"] < res["header"]["game_hours"]
+    assert res["survival"]["censored_at_end"] is False and res["survival"]["hours"] < res["header"]["game_hours"] - 0.2
     assert res["losses"]["machines_lost"] == 0.0 and res["losses"]["per_game_hour"] == 0.0
 
 
@@ -177,7 +233,9 @@ def test_the_logistics_block_of_a_trace_reaches_the_table(tmp_path):
     for s in tr.steps:
         s["after"]["logistics"] = {"idle_cause": {k: {"output-full": 0.5}}, "base_extent": [40.0, 30.0], "link_tiles": 3.0}
     res = le.evaluate_trace(tr, spec, with_eta=False)
-    assert res["idle_machines"]["by_cause"] == {k: {"output-full": 0.5}} and res["footprint"]["base_extent"] == [40.0, 30.0]
+    by = res["idle_machines"]["by_cause"]  # time-weighted over the game, share of ALL machines
+    assert set(by) == {"no-ingredients", "output-full", "no-power", "no-fuel"} and 0.0 < by["output-full"] <= 0.5 and by["no-power"] == 0.0
+    assert res["footprint"]["base_extent"] == pytest.approx([40.0, 30.0]) and res["footprint"]["link_tiles_per_machine"] == pytest.approx(3.0)
     assert res["header"]["variant"] == "logistics-inserters" and "logistics=inserters" in le.format_results([{**res, "trace": "t.jsonl"}])
 
 
@@ -216,3 +274,44 @@ def test_the_game_lock_is_exclusive_waits_and_takes_a_stale_one(tmp_path):
 def test_the_fixed_set_is_the_documented_one():
     assert le.STANDARD_SEEDS == (100, 200, 300, 400, 500, 600, 700, 800)
     assert le.CAP_HOURS == 20.0 and le.MARK_HOURS == 14.0 and le.DECISION_CAPS == (9000, 20000)
+
+
+def test_the_printed_rows_carry_caps_and_fingerprint_and_milestones_say_not_reached(game):
+    res = le.evaluate_trace(game, SPEC, settings={"max_hours": 2.0, "max_steps": 9000, "enemies": False}, with_eta=False)
+    other = json.loads(json.dumps(res))
+    other["header"]["virtual_scope"] = other["header"]["virtual_scope"][:-1]  # another declared scope: another group
+    other["header"]["caps"]["decisions"] = 20000
+    text = le.format_results([{**res, "trace": "a.jsonl"}, {**other, "trace": "b.jsonl"}])
+    assert text.count("== variant default") == 2
+    assert "caps 2 h / 9000 decisions" in text and "caps 2 h / 20000 decisions" in text and SPEC.fingerprint in text
+    assert "launch not reached" in text and "red 60 per min not reached" in text or "red 60 per min" in text
+    assert " -," not in text.split("---- details")[1]  # no bare dash for an unknown
+
+
+def test_a_refused_trace_is_shown_and_makes_the_exit_status_2(game, tmp_path, capsys):
+    good, bad = tmp_path / "g.jsonl", tmp_path / "b.jsonl"
+    game.save(good)
+    bogus = Trace.load(good)
+    bogus.spec_fingerprint = "feedfeedfeed"
+    bogus.save(bad)
+    (tmp_path / "g.counters.jsonl").write_text("garbage\n")  # a malformed sidecar is refused too, not a traceback
+    other = tmp_path / "h.jsonl"
+    game.save(other)
+    old = sys.argv
+    sys.argv = ["logi_eval.py", "--dry", str(good), str(bad), str(other), "--out", str(tmp_path / "o.json")]
+    try:
+        assert le.main() == 2
+    finally:
+        sys.argv = old
+    out = capsys.readouterr()
+    assert "REFUSED (not in the table" in out.out and "b.jsonl" in out.out and "g.jsonl" in out.out and "h.jsonl" in out.out and "feedfeedfeed" in out.err
+
+
+def test_the_lock_is_kept_fresh_while_a_game_runs(tmp_path):
+    lock = tmp_path / ".factorio_game.lock"
+    with le.LockKeeper(lock, "test", refresh_s=0.05, log=lambda *_: None):
+        old = time.time() - 40 * 60
+        os.utime(lock, (old, old))
+        time.sleep(0.4)
+        assert time.time() - lock.stat().st_mtime < 5  # touched by the refresher: nobody will call it stale
+    assert not lock.exists() and le.WALL_LIMIT_MIN < le.LOCK_STALE_MIN
