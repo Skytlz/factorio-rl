@@ -15,7 +15,7 @@ runs:
   using: composite
   steps:
     - name: Install uv and Python
-      uses: astral-sh/setup-uv@v10
+      uses: astral-sh/setup-uv@v10.4.1  # this action publishes no moving major tag
       with:
         python-version: "3.13"
         activate-environment: true
