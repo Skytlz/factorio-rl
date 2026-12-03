@@ -1082,6 +1082,8 @@ class FactorySim:
         X[:, :I] -= cn_cons
         ticks = ticks + torch.round((sec + cn_sec) * TICKS_PER_SECOND).long()
         refund = torch.floor(dur.ret[dur.row_remove] * self.rm_bill[k] + _WHOLE) * rm_ok.to(_F32).unsqueeze(1)  # whole items
+        if self.spec.bill:  # bill v2: a part that could not be obtained was not charged on the BUILD, so a REMOVE returns none of it (the codec's table)
+            refund = refund * (~self.codec.bill_unobtainable(self.tech_done)).to(_F32)
         cls = torch.where(build, 0, torch.where(cn_ok, 1, 2))
         self.pend_active |= start
         self.pend_cls = torch.where(start, cls, self.pend_cls)

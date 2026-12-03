@@ -614,14 +614,17 @@ def test_under_bill_remove_pays_its_share_of_the_bill_whole_and_the_silo_is_neve
     sp = fullspec
     k, ix = sp.kind_index[FURNACE], sp.item_index
     bill = sp.kind_bill[k]
-    assert bill[ix["stone-furnace"]] == 1 and bill[ix["inserter"]] == 3 and bill[ix["wooden-chest"]] == 2  # hand-worked in docs/MACRO_SPEC.md 10.3
-    for ret in (1.0, 0.5, 0.7):
-        sim = lsim(sp, hand_table(ticks=(500.0, 500.0), ret=ret), n=1)
-        sim.set_state(machines={FURNACE: 2}, stock={n: 0.0 for n in sp.items})
-        step(sim, "remove", FURNACE)
-        step(sim, "wait", n=2)
-        want = np.floor(ret * bill + 1e-4)  # whole items: floor of each item's share
-        assert sim.stock[0].tolist() == want.tolist() and float(sim.machines[0, k]) == 1.0, ret
+    assert bill[ix["stone-furnace"]] == 1 and bill[ix["inserter"]] == 2 and bill[ix["wooden-chest"]] == 2  # hand-worked in docs/MACRO_SPEC.md 10.3 (bill v2)
+    for unlocked in (True, False):  # bill v2: before the inserter's recipe is unlocked a BUILD charged no inserter, so a REMOVE returns none
+        for ret in (1.0, 0.5, 0.7):
+            sim = lsim(sp, hand_table(ticks=(500.0, 500.0), ret=ret), n=1)
+            sim.set_state(machines={FURNACE: 2}, stock={n: 0.0 for n in sp.items}, **({"techs": list(sp.techs)} if unlocked else {}))
+            step(sim, "remove", FURNACE)
+            step(sim, "wait", n=2)
+            want = np.floor(ret * bill + 1e-4)  # whole items: floor of each item's share
+            if not unlocked:
+                want[ix["inserter"]] = 0.0
+            assert sim.stock[0].tolist() == want.tolist() and float(sim.machines[0, k]) == 1.0, (unlocked, ret)
     # without ``bill`` the machine's item alone comes back (a BUILD without it takes nothing else of the cell): nothing is minted
     sim = lsim(rspec, hand_table(ticks=(500.0, 500.0), ret=1.0), n=1)
     sim.set_state(machines={FURNACE: 2}, stock={n: 0.0 for n in rspec.items})

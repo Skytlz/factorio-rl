@@ -98,8 +98,8 @@ reading the arena as a `WorldGrid`: water, scenery chests as own entities, the p
 Both oracles are optimal (4 placements, always the fewest), so equal is the best possible; the solver never used a pole in these arenas (the stock said 0).  The level 12a comparison is equal because the test sets the utilisation to 0.4285, the rate that the arena's one input inserter sustains (read from the recipe time in the dump, not typed); at full speed that cell needs five inserters and the arena's stock of two would refuse it.  Level 12a's oracle
 exists on `origin/Yunushans_Branch` since slice T merged; the test skips when `Level12aOracle` is missing.
 
-**Real bills** (default, `inserters` and `defence` specs together, 130 solid kinds of crafter, silo, lab, turret and miner roles, each planned on an empty 40 x 40 grid with free power, `mix=True`, `fuel="separate"`; `kind_bill`).  The floor is the spec's `bill: v1`
-(section 10.3 of `docs/MACRO_SPEC.md`): one inserter per solid ingredient and product plus one for fuel, two chests, lab and turret one and one, miners one chest.
+**Real bills** (default, `inserters` and `defence` specs together, 130 solid kinds of crafter, silo, lab, turret and miner roles, each planned on an empty 40 x 40 grid with free power, `mix=True`, `fuel="separate"`; `kind_bill`).  The floor is the spec's bill (`bill: v1`, since replaced by v2, which drops the fuel inserter of a burner crafter)
+(section 10.3 of `docs/MACRO_SPEC.md`): one inserter per solid ingredient and product (v1: plus one for fuel), two chests, lab and turret one and one, miners one chest.
 
 | kind | floor (inserters, chests) | real v2 (inserters = chests) | utilisation | with `fuel="mixed"` | with `mix=False` |
 |---|---|---|---|---|---|
@@ -121,7 +121,7 @@ Across the 130 kinds: mean inserters 5.49 including the miner kinds (5.82 over t
 because a chest serves one inserter (a chest has no second tile that an inserter on the machine can reach, see `cells.py`); the floor's "one chest per direction" is lower than any
 geometry allows when a flow needs more than one inserter.  12 assembler kinds that make machine-sized recipes (e.g. `assembling-machine-1:assembling-machine-1` 0.514, `assembling-machine-1:rocket-silo` 0.206, `assembling-machine-2:rocket-silo` 0.137,
 `assembling-machine-1:steam-engine` 0.343, `assembling-machine-2:iron-chest` 0.714) need more inserters at full speed than the 12 perimeter tiles hold, so their cell runs below full speed; the plan says by how much.
-The bill of `bill: v2` should therefore be the plan's, not a formula; `kind_bill(kind, kit)` gives it (bill, utilisation, inserters, entities), poles aside (`pole_need` is the site's).
+The bill of the next version (`bill: v3`) should therefore be the plan's, not a formula; `kind_bill(kind, kit)` gives it (bill, utilisation, inserters, entities), poles aside (`pole_need` is the site's).
 
 Speed: 100 random 40 x 40 grids (trees 8 %, rocks 3 %, a pond, an ore patch, cliff and foreign tiles, 1 to 3 poles), `radius=2`, per kind 10 to 25 s on a loaded PC (a point measurement).
 Valid plans on those grids: at least 70 of 100 for each of the 7 kinds tested (furnace, gear assembler, circuit assembler, lab, turret, electric and burner drill); the rest are `no_site` or `no_power` by construction (a pond or cliff on every ring, no ore in reach).
@@ -182,7 +182,7 @@ full machine speed with an unevenly refilled mixed chest; (iii) burner drill fue
 
 ## 7. For other slices (proposals, not built here)
 
-* **Bill v2.**  A site-independent table from `kind_bill(kind, kit, power="free")` on the empty grid with the defaults: machine 1, inserters n_k, chests c_k, plus `kind_util[K]` that the simulator multiplies into
+* **Bill v3** (the name `bill: v2` is now taken by the waiver of what cannot be obtained yet, MACRO_SPEC 10.3).  A site-independent table from `kind_bill(kind, kit, power="free")` on the empty grid with the defaults: machine 1, inserters n_k, chests c_k, plus `kind_util[K]` that the simulator multiplies into
   `kind_rate`.  Twelve of the 130 kinds plan below full speed (section 3) and the simulator assumes full speed.  Poles stay per site.
 * **Poles per cell.**  The layout's pole count was 3.10 per cell on the reviewer's 200-cell run (85 pure relays).  Remedy: one reserved pole tile beside the machine per cell, consecutive cells within wire reach, goal 1 to 1.5 poles per cell.
 * **Chest reach.**  A chest is reachable by the character's reach, not by adjacency: 33 of 1140 chests on that run touched no walkable tile, all within 2 tiles of one.
