@@ -767,6 +767,8 @@ class FactorySim:
         site = (self._spots_free().gather(1, res)[:, 0] >= 1.0) & (X.gather(1, self.G0 + res)[:, 0] > 0)
         st = self.machines @ self.kstat
         mine = is_mine & have
+        if self._jobs:  # hand mining is the builder's work too: the codec masks MINE while it is busy, so the simulator refuses it
+            mine = mine & ~self.pend_active
         plan = None
         if self.spec.bill:  # the bill of the cell (docs/MACRO_SPEC.md 10.3), planned by the codec as its mask does, replaces the three stock clauses
             plan = codec.build_execute(self.whole_stock(), self.tech_done, k, self._pole_need())
@@ -985,7 +987,10 @@ class FactorySim:
         act, dem, deliv = self.REC[:, :KX], self.REC[:, KX], self.REC[:, KX + 1]
         st = m @ self.kstat
         work = m * act[:, :K]
-        lab_act = (act[:, self.sl_lab] * (self.C[:, self.cMF][:, self.sl_lab] > 0)).sum(1, keepdim=True)
+        lab_mf = self.C[:, self.cMF]
+        if self._jobs:  # a job that completed inside the step (a first lab, say) set the constants of the last sub-step in the block of C2
+            lab_mf = torch.where(self._mid.unsqueeze(1), self.C[:, self.cC2][:, self.cMF], lab_mf)
+        lab_act = (act[:, self.sl_lab] * (lab_mf[:, self.sl_lab] > 0)).sum(1, keepdim=True)
         work[:, self.lab_kinds] = m[:, self.lab_kinds] * lab_act
         work[:, self.boiler_kinds] = m[:, self.boiler_kinds] * (deliv / st[:, 3].clamp(min=_TINY)).clamp_(max=1.0).unsqueeze(1)
         work[:, self.gen_kinds] = m[:, self.gen_kinds] * (deliv / st[:, 4].clamp(min=_TINY)).clamp_(max=1.0).unsqueeze(1)
@@ -1096,16 +1101,22 @@ class FactorySim:
 
     def _job_resolve(self, done: torch.Tensor):
         """What the jobs of ``done`` [B] do when they finish, read from the state fixed at the start of the step (the pending slot, the
-        machine counts, the map): -> (build ok, connect ok, remove ok, BUILD action of the kind, bill goes back, ore of one slot that a
-        drill brings or takes).  A remove of a machine that no longer stands (the enemy model destroys it) pays nothing."""
+        machine counts, the map): -> (build ok, connect ok, remove ok, BUILD action of the kind, bill goes back, the ore that a drill
+        changes: the ore of one slot that a new drill BRINGS into its kind's reach, or the SHARE (1 / the drills of the kind) of the reach
+        that a removed one TAKES, see below).  A remove of a machine that no longer stands (the enemy model destroys it) pays nothing."""
         ok = done & self.pend_ok
         standing = self.machines.gather(1, self.pend_k.unsqueeze(1))[:, 0] >= 1.0 - _WHOLE
         b_ok, c_ok, r_ok = ok & (self.pend_cls == 0), ok & (self.pend_cls == 1), ok & (self.pend_cls == 2) & standing
         ab = self.build_a0 + self.pend_k
         back = (done & ~self.pend_ok & (self.pend_cls <= 1)) | r_ok  # the bill of a job that did not succeed; a remove's refund
         one = torch.ones_like(self.oil_yield)
-        miner = self.act_miner[ab] & (b_ok | r_ok)
-        per = self.slot_ore.gather(1, self.act_res[ab].unsqueeze(1))[:, 0] * torch.where(self.act_full[ab], one, self.burner_share) * miner
+        # a new drill brings one slot's ore into its kind's reach; a removed one takes its share of what is left in it (the reach is
+        # pooled per kind, so 1 / the drills of the kind: threat.py's destroyed drill does the same), whatever the others have mined
+        brings = self.slot_ore.gather(1, self.act_res[ab].unsqueeze(1))[:, 0] * torch.where(self.act_full[ab], one, self.burner_share) \
+            * (self.act_miner[ab] & b_ok)
+        n_before = self.machines.gather(1, self.pend_k.unsqueeze(1))[:, 0].clamp(min=1.0)
+        takes = (one / n_before) * (self.act_miner[ab] & r_ok)
+        per = brings + takes  # (a build and a remove exclude each other): ore of a slot for the one, the share of the reach for the other
         return b_ok, c_ok, r_ok, ab, back, per
 
     def _plan_completion(self, a: torch.Tensor) -> None:
@@ -1138,7 +1149,7 @@ class FactorySim:
         X[:, :self.I] += C[:, self.cPKS] * fire.unsqueeze(1)
         col = C[:, self.cPKC].long().unsqueeze(1)
         amt, rm = C[:, self.cPKA] * fire, C[:, self.cPKR]
-        take = torch.minimum(amt, X.gather(1, col)[:, 0]) * rm  # a removed drill takes at most the ore it has left in reach
+        take = amt * X.gather(1, col)[:, 0] * rm  # a removed drill takes its share of the ore left in its kind's reach (amt: the share)
         X.scatter_add_(1, col, (amt * (1.0 - rm) - take).unsqueeze(1))
         return torch.where((jb <= i).unsqueeze(1), C[:, self.cC2], C[:, :self.WC])
 
@@ -1157,7 +1168,7 @@ class FactorySim:
         one = torch.ones_like(self.oil_yield)
         sign = torch.where(r_ok, -one, one)
         pool = self.act_pool[ab].unsqueeze(1)
-        X.scatter_add_(1, pool, (sign * torch.where(r_ok, torch.minimum(per, X.gather(1, pool)[:, 0]), per) * late[:, 0]).unsqueeze(1))
+        X.scatter_add_(1, pool, (sign * torch.where(r_ok, per * X.gather(1, pool)[:, 0], per) * late[:, 0]).unsqueeze(1))
         self.machines += self.act_mdelta[ab] * (b_ok.to(_F32) - r_ok.to(_F32)).unsqueeze(1)
         self.machines.clamp_(min=0.0)
         self.electrified |= self.act_electrify[ab] & b_ok.unsqueeze(1)

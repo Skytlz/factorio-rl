@@ -27,13 +27,16 @@ CASES = {  # name -> (MacroSpec kwargs, seed, max decisions per env)
 B = 2
 
 
-def record(name: str) -> list[list[int]]:
-    kw, seed, cap = CASES[name]
+def record(name: str, cfg=None, cap: int | None = None) -> list[list[int]]:
+    """``cfg``: a ScriptedConfig for the strategist (default: its default); ``cap``: stop after that many decisions per env (default: the
+    case's own).  The stored file is for the default config and the case's cap."""
+    kw, seed, case_cap = CASES[name]
+    cap = case_cap if cap is None else cap
     spec = MacroSpec(**kw)
     codec = MacroCodec(spec)
     sim = FactorySim(spec, B, "cpu", SimConfig(), seed=seed)
     env = MacroVecEnv(sim, codec, EnvConfig(max_steps=cap))
-    agent = ScriptedStrategist(spec)
+    agent = ScriptedStrategist(spec) if cfg is None else ScriptedStrategist(spec, cfg)
     _, mask = env.reset()
     seqs: list[list[int]] = [[] for _ in range(B)]
     done = [False] * B
