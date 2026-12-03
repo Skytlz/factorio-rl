@@ -50,6 +50,13 @@ class EnvConfig:
     # foreseen; a bootstrapped cut at a limit that slower play reaches more often lets the critic's value of
     # states never followed further stand in for the late game (docs/PPO.md 12).
     time_limit_terminal: bool = False
+    # The decision limit as a real end of the episode (terminated, value 0 after it), and the share of the decision
+    # budget that is used (decisions so far / max_steps) as one more feature at the end of the observation, so that
+    # the end can be foreseen.  As a truncation the limit is bootstrapped from the critic, and the critic cannot see
+    # it coming (the decision count is not part of the default observation): a policy that decides ever more often
+    # runs into the limit before the launch at no cost to its training (docs/PPO.md 12).  A policy trained with it
+    # must be played with it and with the same max_steps.
+    step_limit_terminal: bool = False
     obs_time_scale: float = 36000.0  # normalisation of the elapsed-time feature
     # Append the action mask to the observation.  Several preconditions (e.g. whether a hand
     # craft is feasible through intermediates) are expensive to infer from raw quantities;
@@ -70,21 +77,26 @@ class MacroVecEnv:
                              f"{self.spec.fingerprint}): {theirs.summary()} / {self.spec.summary()}")
         self.num_envs, self.device = backend.num_envs, backend.device
         self.n_actions = self.spec.n_actions
-        self.obs_dim = codec.obs_dim + (self.n_actions if self.cfg.mask_in_obs else 0)
+        self.obs_dim = codec.obs_dim + (self.n_actions if self.cfg.mask_in_obs else 0) + int(self.cfg.step_limit_terminal)
         self._state: ShapingState | None = None
         self._raw: RawObs | None = None
         self._mask: torch.Tensor | None = None
         z = lambda dtype=torch.float32: torch.zeros(self.num_envs, device=self.device, dtype=dtype)
         self.ep_return, self.ep_len, self.ep_invalid = z(), z(torch.long), z(torch.long)
         self.last_progress_t = z()
+        self._cut = z(torch.bool)  # episodes to truncate in the next step (truncate_next)
         # Optional hook ``f(env_ids, episode_dicts)`` called when episodes end, *before* the
         # backend resets those envs (e.g. to save or render the final state of a real game).
         self.on_episode_end = None
 
     # ------------------------------------------------------------------ helpers
     def _encode(self, raw: RawObs, state: ShapingState, mask: torch.Tensor) -> torch.Tensor:
-        obs = self.codec.encode(raw, state, self.cfg.obs_time_scale)
-        return torch.cat([obs, mask.float()], -1) if self.cfg.mask_in_obs else obs
+        parts = [self.codec.encode(raw, state, self.cfg.obs_time_scale)]
+        if self.cfg.mask_in_obs:
+            parts.append(mask.float())
+        if self.cfg.step_limit_terminal:  # share of the decision budget used (ep_len is that of the state encoded)
+            parts.append((self.ep_len.float() / float(self.cfg.max_steps)).unsqueeze(1))
+        return torch.cat(parts, -1) if len(parts) > 1 else parts[0]
 
     def _observe(self) -> tuple[torch.Tensor, torch.Tensor]:
         assert self._raw is not None and self._state is not None
@@ -101,6 +113,11 @@ class MacroVecEnv:
         assert self._mask is not None, "call reset() first"
         return self._mask
 
+    def truncate_next(self, envs: torch.Tensor) -> None:
+        """Truncate the episodes of the envs in the bool mask ``envs`` [B] in the next step: an ordinary truncation
+        (bootstrapped by the learner), whatever the limits are configured to be.  Used to stagger the first episodes."""
+        self._cut |= envs.to(self.device)
+
     # ------------------------------------------------------------------ API
     def reset(self) -> tuple[torch.Tensor, torch.Tensor]:
         self.backend.reset(None)
@@ -108,6 +125,7 @@ class MacroVecEnv:
         self._state = self.codec.init_state(self._raw)
         self.ep_return.zero_(); self.ep_len.zero_(); self.ep_invalid.zero_()
         self.last_progress_t = self._raw.t.clone()
+        self._cut.zero_()
         return self._observe()
 
     def step(self, actions: torch.Tensor):
@@ -115,7 +133,8 @@ class MacroVecEnv:
 
         ``done`` = terminated | truncated; finished envs are reset automatically and
         ``obs``/``mask`` then belong to the new episode.  ``info`` carries
-        ``terminated``, ``truncated``, ``final_obs`` (observation before the reset, for
+        ``terminated`` (the launch; with ``time_limit_terminal`` / ``step_limit_terminal`` also that
+        limit), ``truncated``, ``final_obs`` (observation before the reset, for
         value bootstrapping on truncation), ``terms`` (reward decomposition) and
         ``episodes`` (a list of summary dicts for the envs that just finished).
         """
@@ -143,7 +162,12 @@ class MacroVecEnv:
         if self.cfg.time_limit_terminal:
             terminated |= timeout
             timeout = torch.zeros_like(timeout)
-        truncated = timeout | (self.ep_len >= self.cfg.max_steps)
+        spent = self.ep_len >= self.cfg.max_steps
+        if self.cfg.step_limit_terminal:
+            terminated |= spent
+            spent = torch.zeros_like(spent)
+        truncated = timeout | spent | self._cut
+        self._cut = torch.zeros_like(self._cut)
         stalled = torch.zeros_like(truncated)
         if self.cfg.stall_seconds is not None:
             stalled = (raw.t - self.last_progress_t) >= self.cfg.stall_seconds

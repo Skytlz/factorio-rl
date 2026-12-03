@@ -107,8 +107,8 @@ def _short_trace(tmp_path, spec, hours=0.5, name="t.jsonl"):
 
 def test_every_variant_has_its_fingerprint_and_is_found_by_it():
     variants = spec_variants()
-    # 12 (logistics: default, inserters, belts; x defence x research_switch) times the 8 combinations of the three mask-only flags of docs/MACRO_SPEC.md section 11
-    assert len(variants) == 96 and set(KNOWN.values()) <= set(variants)
+    # 12 (logistics: default, inserters, belts; x defence x research_switch) times the 8 combinations of the three mask-only flags of docs/MACRO_SPEC.md section 11 times the 2 craft_ticks values (30, 120) = 192
+    assert len(variants) == 192 and set(KNOWN.values()) <= set(variants)
     # the owner's branch computes these (default MDP, no defence, no research switch) for force_research / force_launch / craft_cap;
     # compared on a git archive of his commit when the branches were merged
     for (fr, fl, cc), fp in MASK_ONLY_KNOWN.items():
@@ -623,7 +623,7 @@ def test_the_variant_axes_are_one_table_that_drives_the_variants_and_their_names
     assert describe_variant(spec_variants()["41ddec34a675"]) == "logistics-inserters+defence+research-switch"
     monkeypatch.setattr(T, "VARIANT_AXES", tuple(a for a in T.VARIANT_AXES if a.flag != "research_switch"))
     fewer = T.spec_variants(copy.copy(spec_variants()["55897a13be6c"].gd))
-    assert len(fewer) == 48 and not any(sp.research_switch for sp in fewer.values())  # the table, and nothing else, decides
+    assert len(fewer) == 96 and not any(sp.research_switch for sp in fewer.values())  # the table, and nothing else, decides
 
 
 # ---------------------------------------------------------------------------------------------- slice P of wave 2 (docs/SCRIPTED_EXECUTOR.md section 8)
@@ -718,7 +718,7 @@ STEP_MIN = {  # docs/SCRIPTED_EXECUTOR.md section 7.2 as implemented: without de
 def test_the_minimum_virtual_scope_follows_the_executor_step():
     v = spec_variants()
     ins = [s for s in v.values() if s.logistics == "inserters"]
-    assert len(ins) == 32
+    assert len(ins) == 64
     for sp in ins:
         for step, (base, extra) in STEP_MIN.items():
             got = min_virtual_scope(sp, step)
@@ -877,7 +877,8 @@ def _eval_dry(tmp_path, *paths):
         sys.argv = old
 
 
-@pytest.mark.parametrize("kw", [dict(remove=True, builder_jobs=True), dict(logistics="inserters", builder_jobs=True, bill=True)])
+@pytest.mark.parametrize("kw", [dict(remove=True, builder_jobs=True), dict(logistics="inserters", builder_jobs=True, bill=True),
+                                dict(craft_ticks=90)])  # 90 is outside the table (30, 120): found only by its header flags
 def test_the_audit_tools_recognise_a_trace_of_a_job_setting_and_refuse_wrong_flags(tmp_path, capsys, kw):
     sp = MacroSpec(**kw)
     tr, path = _short_trace(tmp_path, sp, hours=0.1)
@@ -907,3 +908,20 @@ def test_logi_compare_requires_the_two_sets_to_share_spec_flags():
     import inspect
 
     assert '"spec_flags"' in inspect.getsource(lc)  # the floor compares it with the fingerprint, step and settings
+
+
+def test_craft_ticks_is_a_row_of_the_table_and_round_trips_through_the_header():
+    """master's MacroSpec(craft_ticks=N): 30 (the default) and 120 are rows of VARIANT_AXES, so its traces are found by fingerprint,
+    named, and rebuilt from the header flags."""
+    from factorio_rl.spec import DUR_BUILD, DUR_CRAFT, MacroSpec
+    from factorio_rl.trace import spec_flags, spec_for_fingerprint
+    v = spec_variants()
+    base = MacroSpec()
+    slow = MacroSpec(base.gd, craft_ticks=DUR_BUILD)
+    assert DUR_BUILD == 120 and slow.fingerprint in v and v[slow.fingerprint].craft_ticks == 120 and v[base.fingerprint].craft_ticks == DUR_CRAFT
+    assert spec_flags(base) == {} and spec_flags(slow) == {"craft_ticks": 120}
+    assert describe_variant(slow) == "craft-ticks-120" and describe_variant(base) == "default"
+    assert spec_for_fingerprint(slow.fingerprint, base.gd, spec_flags(slow)).fingerprint == slow.fingerprint
+    both = MacroSpec(base.gd, force_research=True, force_launch=True, craft_ticks=DUR_BUILD, builder_jobs=True)
+    assert spec_for_fingerprint(both.fingerprint, base.gd, spec_flags(both) | {"builder_jobs": True}).fingerprint == both.fingerprint
+

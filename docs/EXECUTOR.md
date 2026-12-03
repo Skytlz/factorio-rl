@@ -85,6 +85,12 @@ threads, each to the end of its own action.
 The server stays tick-paused between decisions, so a step is exact and deterministic:
 the same map and the same actions give bit-identical observations
 (`test_same_map_and_actions_give_identical_observations`).
+The pause starts with the map: the mod's `on_init` sets `game.tick_paused`, the pause is saved
+by `--create`, and a server started on the save stands at tick 0 until the first step
+(`test_a_new_map_stands_paused_at_tick_zero_at_every_start`).  Before that the launcher's first
+RCON command paused the game, 2 to 4 ticks into the map on one Linux machine and a number that
+depends on the wall clock: the episode's first tick and the phase of the logistics daemon (every
+30 ticks, at absolute multiples) then differed from start to start.
 
 **Observation string**: thirteen `|`-separated sections of comma-separated numbers in the order
 of the spec's vocabularies - scalars (ticks since the start, research index and fraction,

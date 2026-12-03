@@ -102,7 +102,7 @@ The prototype attacks both, at different fidelity, and keeps one interface betwe
 |---|---|
 | run the game without a window, many copies | `factorio --start-server save.zip -c <private config.ini> --mod-directory <private>`; one write directory per instance (Factorio locks it); the user's `~/.factorio` is never touched (`factorio_rl/instance.py`) |
 | commands in, data out | RCON on 127.0.0.1; one custom console command registered by the mod (`commands.add_command("rl", …)`) takes a JSON request and answers with `rcon.print(helpers.table_to_json(…))` |
-| exact, synchronous MDP steps | the server stays frozen (`game.tick_paused = true`); a step applies the action and sets `game.ticks_to_run = n`; the engine runs exactly `n` ticks at full speed and freezes again.  Measured: ≈ 11 000 ticks/s on an empty map, 0.06 ms per RCON round trip |
+| exact, synchronous MDP steps | the server stays frozen (`game.tick_paused = true`, set by the mod when the map is created, so every game starts at tick 0); a step applies the action and sets `game.ticks_to_run = n`; the engine runs exactly `n` ticks at full speed and freezes again.  Measured: ≈ 11 000 ticks/s on an empty map, 0.06 ms per RCON round trip |
 | an agent body without a player | `surface.create_entity{name="character"}`; `LuaControl` gives it a crafting queue (`begin_crafting`), `mine_entity`, inventories |
 | acting | `LuaSurface.can_place_entity` / `create_entity`, `LuaEntity.set_recipe`, `get_inventory(defines.inventory.…)`, `insert_fluid`, `LuaForce.add_research`, `LuaEntity.launch_rocket` |
 | observing | inventories, `LuaForce.technologies` / `current_research` / `research_progress`, `LuaForce.get_item_production_statistics`, `LuaEntity.status`, electric network statistics, resource entities |
@@ -407,6 +407,15 @@ at most 20 000 decisions and 12 game hours):
 drifted: its policy hand-crafts inserters for logistic science packs thousands of times per game
 instead of having assemblers make them - each craft useful when made, so the cost per active
 decision does not stop it (`docs/PPO.md` section 12).  The drift is reduced, not eliminated.
+A sixth run (seed 6) drifted to 28.5 %.  Further changes tried from scratch - GAE lambda 0.99, half
+the learning rate, a dearer or a rising action cost, the decision limit as a real end with the
+budget in the observation - each changed which runs drift, not that about one in three does
+(`docs/PPO.md` section 12, findings 5 - 7).  What a drift runs away with is the half-second
+CRAFT decision: a collapsed policy spends 93 % of its decisions on hand crafts nobody needs and
+is out of decisions after five game hours.  With CRAFT decisions of two seconds
+(`--craft-ticks 120`, `docs/MACRO_SPEC.md` section 11) no run of four collapsed, but the games
+are slower (9.6 - 10.4 hours) and 65 - 89 % launch within the 12 hours; it is a variant, not
+part of the recipe.
 
 The first four learn to launch and keep it, where the first recipe ended at 0 % with the same seed 2
 in the default MDP; without the active-decision cost and forced launch the same seeds end at

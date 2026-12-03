@@ -102,6 +102,21 @@ def test_time_advances_by_each_envs_own_action_duration(spec):
     assert sim.raw().t.tolist() == pytest.approx((expect + 1.0).tolist())
 
 
+def test_craft_ticks_lengthens_the_craft_decision_and_the_queue_runs_meanwhile(spec):
+    """MacroSpec(craft_ticks=120): a CRAFT decision lasts two seconds; the craft it queued runs during them."""
+    tspec = MacroSpec(spec.gd, craft_ticks=120)
+    out = {}
+    for name, sp in (("default", spec), ("long", tspec)):
+        sim = make(sp, 1)
+        sim.set_state(stock={"iron-plate": 100})
+        act(sim, "craft", "iron-gear-wheel")
+        raw = sim.raw()
+        out[name] = (raw.t.item(), raw.queue_len.item(), raw.stock[0, sp.item_index["iron-gear-wheel"]].item())
+        sim.close()
+    assert out["default"] == (0.5, 0, 1.0)  # a gear takes half a second by hand: done when the decision ends
+    assert out["long"] == (2.0, 0, 1.0)  # one craft per decision as before, and no more time for the craft than it needs
+
+
 # ----------------------------------------------------------------------------- recipes and flows
 def test_item_conservation_through_a_recipe(spec):
     """2 gear assemblers for 10 s: exactly rate x time cycles, ingredients out == products in, fuel == energy."""

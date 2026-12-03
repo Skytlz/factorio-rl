@@ -4,6 +4,7 @@ import json
 import math
 import sys
 
+import numpy as np
 import pytest
 import torch
 
@@ -358,6 +359,25 @@ def test_force_research_mask(spec, codec, sspec):
         assert torch.equal(fm[~forced], bm[~forced])
         assert torch.equal(fm[forced][:, sl], runnable[forced])
         assert not fm[forced][:, :sl.start].any() and not fm[forced][:, sl.stop:].any()
+
+
+def test_craft_ticks_changes_the_duration_of_craft_decisions_only(spec, codec):
+    """craft_ticks: how long a CRAFT decision lasts.  The default is the MDP as it was (same fingerprint); another
+    value is another timing of the same vocabularies, observation and mask, with a fingerprint of its own."""
+    from factorio_rl.spec import DUR_BUILD, DUR_CRAFT
+
+    assert MacroSpec(spec.gd, craft_ticks=DUR_CRAFT).fingerprint == spec.fingerprint and "craft-ticks" not in spec.summary()
+    tspec = MacroSpec(spec.gd, craft_ticks=DUR_BUILD)
+    assert tspec.fingerprint not in (spec.fingerprint, MacroSpec(spec.gd, craft_ticks=60).fingerprint)
+    assert "craft-ticks=120" in tspec.summary() and tspec.to_json()["craft_ticks"] == DUR_BUILD
+    craft = np.zeros(spec.n_actions, bool)
+    craft[spec.craft_slice] = True
+    assert (tspec.action_durations[craft] == DUR_BUILD).all() and (spec.action_durations[craft] == DUR_CRAFT).all()
+    assert (tspec.action_durations[~craft] == spec.action_durations[~craft]).all()
+    tcodec = MacroCodec(tspec)
+    assert tcodec.obs_dim == codec.obs_dim and torch.equal(tcodec.action_ticks[craft], torch.full((spec.n_hand,), DUR_BUILD))
+    with pytest.raises(ValueError):
+        MacroSpec(spec.gd, craft_ticks=0)
 
 
 def test_craft_cap_and_force_launch_masks(spec, codec):
@@ -1729,3 +1749,12 @@ def test_base_of_forced_passes_the_job_settings_through(spec, tmp_path):
         assert _base_of_forced(env, ck) is True
         torch.save({"spec_fingerprint": MacroSpec(spec.gd, force_research=True).fingerprint}, ck)  # the base WITHOUT the settings: another MDP
         assert _base_of_forced(env, ck) is False
+
+
+def test_build_env_refuses_craft_ticks_zero_like_the_spec_does():
+    import torch
+    from factorio_rl import train_macro
+    with pytest.raises(ValueError, match="craft_ticks"):
+        train_macro.build_env({"backend": "sim", "num_envs": 2, "craft_ticks": 0}, 2, torch.device("cpu"), 0)
+    env = train_macro.build_env({"backend": "sim", "num_envs": 2, "craft_ticks": 90}, 2, torch.device("cpu"), 0)
+    assert env.spec.craft_ticks == 90
