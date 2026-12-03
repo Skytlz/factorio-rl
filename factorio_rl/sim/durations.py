@@ -325,8 +325,8 @@ def fit_table(records: list[dict], *, n_buckets: int = 6, min_jobs: int = DEFAUL
     housekeeping rate counts every arrival.  ``n_jobs`` counts the jobs that did not time out, ``n_timeout`` those that did, and
     ``n_ticks`` the jobs behind ``ticks_q`` (the connected ones): a bucket borrows its durations from a neighbour unless both ``n_jobs``
     and ``n_ticks`` reach ``min_jobs``, and its success shares unless ``n_jobs + n_timeout`` does.  In the ``connect`` row ``items_mean``
-    is the mean pieces of the runs of the item's own target class that use it (belt runs for belts, pipe runs for pipes, runs that
-    spent only poles for poles)."""
+    is the mean pieces of the runs of the item's own target class that use it (belt runs for belts, pipe runs for pipes, connected
+    runs that spent only poles for poles)."""
     if not records:
         raise DurationError("no jobs to fit")
     typ = lambda r: r.get("job_type", "build")
@@ -380,7 +380,10 @@ def fit_table(records: list[dict], *, n_buckets: int = 6, min_jobs: int = DEFAUL
                     if it in CONNECT_MOVERS:  # ... and of a run of the item's own target class: the 2 poles of each of 180 belt runs
                         # are not those of the 20 power runs of 12 (the mean over the runs that spend poles would be 3); no run of
                         # the class in the bucket: 0, the simulator then draws the run (docs/SIM.md 14.12)
-                        spent = [x for r, x in zip(sel, spent) if connect_run_class(r["items_spent"]) == CONNECT_MOVERS[it]]
+                        # (a failed or partial belt run that put up only its poles before it stopped looks like a power run: the pole
+                        # figure comes from connected runs alone; the belts and pipes name their own class by being spent)
+                        spent = [x for r, x in zip(sel, spent) if connect_run_class(r["items_spent"]) == CONNECT_MOVERS[it]
+                                 and (CONNECT_MOVERS[it] != "power" or r["status"] == "connected")]
                     spent = [x for x in spent if x > 0] or [0.0]
                 v[b] = np.mean(spent)
         rate = None
@@ -425,8 +428,8 @@ class BoundDurations:
         self.table, self.K, self.R, self.nb = table, K, R, nb
         self.report = {"kind_rows": 0, "role_rows": 0, "pooled_rows": 0, "class_rows_missing": [], "row_fallbacks": [],
                        "borrowed_buckets": 0, "return_share_assumed": False, "housekeeping_rate_missing": []}
+        table.validate()  # a table built in memory has not been through ``from_dict`` (first: a table without the pooled row is its error)
         pooled = table.rows[POOLED]
-        table.validate()  # a table built in memory has not been through ``from_dict``
 
         def pick(names: list[str]) -> tuple[Row, str]:
             for n in names:

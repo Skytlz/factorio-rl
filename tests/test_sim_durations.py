@@ -100,11 +100,11 @@ SUM_RTOL, SUM_ATOL = 6e-7, 6e-8  # atol is a share of the scale (1 + the largest
 # the series pays (the sum of its positive terms: what the potential has gained) plus the time potential, and its tolerance a share
 # (REWARD_ATOL) of that.  (On CUDA the old rule, a share of the largest reward, was exceeded 13 times at step 38 of
 # defence+research_switch.)
-REWARD_ATOL = 1e-6
+REWARD_ATOL = 1e-7
 # ``raw.stock`` is the stock rounded down to whole items (the codec's ``whole_stock``): a stock of 4e4 items has a float32 spacing of 0.004, so
 # the same game on another implementation can put a stock on the other side of a whole number, and that is a unit of the sum, not a part
-# in 1e-7 of it (one unit in 657 381 at step 74 of ``late-start`` on CUDA).  Its tolerance is a few whole items.
-STOCK_FLIPS = 4.0
+# in 1e-7 of it (one unit in 657 381 at step 74 of ``late-start`` on CUDA).  Its tolerance is two whole items.
+STOCK_FLIPS = 2.0
 
 
 def trace(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, device="cpu", init=None, prefer=(), per_step=None, max_steps=40,
@@ -175,7 +175,7 @@ def trace(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, device="cpu", 
 def series_atol(name, ref):
     """The absolute tolerance of a series of float sums: a share of the scale of what its noise scales with, taken from the REFERENCE
     (a game that has gone wrong does not widen its own tolerance).  A field or an observation: the largest |sum|.  The reward: the potential
-    it is a difference of (the progress paid, the sum of its positive terms, and the time term of ``raw.t``).  ``raw.stock``: a few whole
+    it is a difference of (the progress paid, the sum of its positive terms, and the time term of ``raw.t``).  ``raw.stock``: two whole
     items (STOCK_FLIPS)."""
     r = np.asarray(ref["sums"][name], np.float64)
     if name == "raw.stock":
@@ -1423,6 +1423,8 @@ def test_the_connect_row_fits_the_pieces_per_target_class():
     row = fit_table(recs + runs, n_buckets=1, min_jobs=10).rows["connect"]
     assert float(row.items_mean["small-electric-pole"][0]) == 12.0 and float(row.items_mean["transport-belt"][0]) == 30.0
     assert float(row.items_mean["pipe"][0]) == 20.0
+    stopped = jobs("-", 5, 0, 100, job_type="connect", spent={"small-electric-pole": 2})  # failed belt runs that only got their poles up
+    assert float(fit_table(recs + runs + stopped, n_buckets=1, min_jobs=10).rows["connect"].items_mean["small-electric-pole"][0]) == 12.0
     belts_only = jobs("-", 5, 180, job_type="connect", spent={"transport-belt": 30, "small-electric-pole": 2})
     assert float(fit_table(recs + belts_only, n_buckets=1, min_jobs=10).rows["connect"].items_mean["small-electric-pole"][0]) == 0.0
 
@@ -1439,6 +1441,7 @@ def test_the_bucket_edges_min_jobs_and_every_row_array_of_a_table_are_checked(ls
 
     refused(lambda t: setattr(t, "bucket_edges", np.array([float("nan")])), "finite")
     refused(lambda t: setattr(t, "bucket_edges", np.array([float("inf")])), "finite")
+    refused(lambda t: t.rows.pop("*"), "pooled")  # (a DurationError, not the KeyError of the lookup)
     refused(lambda t: setattr(t, "min_jobs", 0), "min_jobs")
     refused(lambda t: setattr(t, "min_jobs", -3), "min_jobs")
     refused(lambda t: setattr(t, "min_jobs", 2.5), "min_jobs")

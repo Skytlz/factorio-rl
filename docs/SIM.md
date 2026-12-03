@@ -897,7 +897,10 @@ jobs that did not time out, `n_ticks` those behind `ticks_q`.  In the `connect` 
 item's own target class that use it (a record names no target, so the class is read from what the run spent: a run that spent belts is
 a belt run, one that spent pipes a pipe run, one that spent only poles a power run): 180 belt runs that put up 2 poles and 20 power runs
 of 12 fit 12 poles for a power run (the mean over the runs that spend poles was 3), and a bucket without a power run has 0 poles, so the
-simulator draws that run (14.12).  `partial` is kept as `p_partial` and the simulator counts it as not
+simulator draws that run (14.12).  A run that did not connect is never classed as a power run: a belt run that failed after putting up its poles
+looks like one and would pull the pole count down, so the pole figure comes from connected runs alone.  The proper fix is for the `logi-job`
+record of a `connect` job to carry its target (a `target` field: the CONNECT target name, an item or `power`, as `MacroSpec.connect_items`
+names it; `trace.py`, the mod and `fit_table` would read it); until then the class is inferred from the bill.  `partial` is kept as `p_partial` and the simulator counts it as not
 connected (its bill returns); a partial machine is not modelled.  Open: the cap as a (censored) failed duration was tried and left out,
 it makes the top knot of every failed quantile function the cap itself; the owner decides.  In the `connect` row `items_mean[item]` is
 the mean over the runs that USE the item (180 belt runs and 20 pipe runs of 20 pipes fit `pipe = 20`; the mean over all 200 jobs was 2).
@@ -1015,16 +1018,22 @@ origin commit `6026e5f`, before slice M) and for `research_switch`, `defence+res
      game is float32 adds and compares, and since an action is drawn from the mask a different flag sends the game elsewhere.
    * *Floats, at every step, to `rtol` 6e-7.*  The observations, rewards and float `RawObs` fields as their sum over the batch at EVERY
      step (10 significant digits in the file), compared at `rtol = 6e-7` plus 6e-8 of the series' scale.  Measured between Windows and
-     Linux: at most 1.7e-7 of a value and 1.0e-8 of the scale; between the CPU and CUDA of one PC: at most 0.3 of this tolerance (slice D3,
-     table below).  The reward is a difference of potentials, so its noise scales with the potential and not with the reward of a step:
-     its tolerance is a share (`REWARD_ATOL` 1e-6) of the progress the series pays (the sum of its positive terms plus the time
+     Linux: at most 1.7e-7 of a value and 1.0e-8 of the scale; the worst share of the tolerance that any series of the 11 reference games uses
+     (1.0 is the edge of a pass; slice D3, `tolerance_share` in the test file): Windows CPU with AVX-512 0.0015 (the 10 digits of the
+     file), Windows with the generic kernels (`ATEN_CPU_CAPABILITY=default`) 0.03, Linux CPU (torch 2.15, AVX-512) 0.25, CUDA (RTX 4080) 0.46
+     with the reward at most 0.37.  The reward is a difference of potentials, so its noise scales with the potential and not with the reward of a step:
+     its tolerance is a share (`REWARD_ATOL` 1e-7) of the progress the series pays (the sum of its positive terms plus the time
      potential), taken from the reference.  (With the old rule, a share of the largest reward, `defence+research_switch` failed on CUDA at
      step 38 by 13 times the tolerance with the integer layer equal.)  `raw.stock` is the stock rounded down to whole items, and a stock of
      4e4 has a float32 spacing of 0.004: another implementation can put one on the other side of a whole number (one unit in 657 381 at
-     step 74 of `late-start` on CUDA), so its tolerance is a few whole items (`STOCK_FLIPS` = 4), not a part in 1e7 of the sum.  Mutations of the default path were run by hand and fail every case that
-     exercises them: one recipe rate x 1.0001 (the iron-plate furnace), the `working` clamp of boilers and generators 1.0 -> 0.9999, a
-     counter 0.1 % high, a threshold of the build clause; and of the job path: the refund's floor, one tick on every draw.  (An earlier
-     version of this section compared every 15th step at 1e-5 and let the first two through.)
+     step 74 of `late-start` on CUDA), so its tolerance is two whole items (`STOCK_FLIPS` = 2), not a part in 1e7 of the sum.  What the games catch (mutations made in memory
+     in slice D3 and run on the 11 games; the table of 28 is below): any rate change down to x1.00001 is caught by all 11; the `working`
+     clamp of the generators 1.0 -> 0.9999 by all 11, that of the boilers by 7 (not by `inserters`, `belts` and the two job games); reward
+     coefficients: research x1.001 by 3 games (`force`, `late-start`, `belts+remove+bill+jobs`) and x1.003 by 4, time cost x1.001 by 10, rocket
+     part x1.001 by 6, machine lost x1.001 by 1 (`defence+attack`), an action cost + 1e-4 by 1 (`force`); the time cost x1.0001, a change of
+     1e-8 per second, by none.  Catching smaller reward errors needs each reward term compared on its own, and `MacroVecEnv.step` does not
+     give the terms back (`MacroCodec.step_state` does): that would be a change to `macro_vec.py` or a second shaping state in the test.
+     (An earlier version of this section compared every 15th step at 1e-5 and let the first two through.)
 2. **No byte-for-byte layer.**  There was one (a sha256 of every float byte, asserted where `sys.platform` and the torch version were those
    recorded): it is gone, with its nine digests, because the bytes of a float32 game also depend on the number of threads and on the CPU's
    vector width.  On one Linux machine the defence game gave `55242ac9deb5a2d1` with 1, 4, 8, 9 or 12 threads and `07c1d7cb3f2c03a1` with 16, and
@@ -1054,6 +1063,12 @@ fingerprints are the origin's (`55897a13be6c`, `b6eec2a0d3cf`, `cf2b31eaa26b`; t
 `force_research+force_launch+action_cost` and `belts`.  The settings that play the job path have no origin to compare with; their games
 pin this implementation (`inserters+remove+bill+jobs`, `belts+remove+bill+jobs`, stub prior `812b17de7b3c`) with the same layers.  The
 slice D2 fixes (MINE while busy, REMOVE of a drill, `working`, the table's rows) do not move them: those paths are not in the seeded games.
+
+**Known limits of the reference (slice D3).**  The scripted defence strategist's decisions are no longer pinned to a recording (the
+platform-gated pin of `tests/test_scripted_jobs.py` is gone: those decisions change with the CPU's vector kernels); only the same-run guard
+remains, that the job settings left off do not change them.  Every defence mutation of the table rests on the one `defence+attack`
+game.  The `repaired` counter of the threat model is observed by no reference game (no game stocks repair packs).  The changes of the job
+path (a removed drill taking 1/(n+1) of the reach, the MINE gate, the housekeeping rate) are checked by unit tests only.
 
 **What the origin games never do, and the two games that do (slice D3, issue 14).**  The nine origin and job games of 16 random envs for 90
 steps complete no research and no lab works at all in the default and research-switch cases (doubling the lab speed passed those two),
