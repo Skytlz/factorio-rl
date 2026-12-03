@@ -379,6 +379,15 @@ class RealBackend:
             time.sleep(min(max(0.9 * left / rate, 0.0001), 0.5))
 
     # ------------------------------------------------------------------ counters and measured features (slice E)
+    def _final_marker(self, i: int, failed: list[tuple[str, Exception]], last_t: float | None) -> dict:
+        """The marker ``{"what", "error", "last_report_t", "game_t"}`` of a game whose final counters report or job abort failed, and a WARNING in the log for
+        each failure (used by ``_close_game_records`` and by ``write_sidecars`` of a game that is still running)."""
+        for what, e in failed:
+            _LOG.warning("env %d: the %s of the game failed (%s: %s); the game's counters end at t=%s, so the audit cannot see its last "
+                         "stretch", i, what, type(e).__name__, e, last_t, exc_info=e)
+        return {"what": ", ".join(w for w, _ in failed), "error": "; ".join(f"{type(e).__name__}: {e}" for _, e in failed),
+                "last_report_t": last_t, "game_t": float(self._obs[i]["t"]) if self._obs[i] is not None and "t" in self._obs[i] else None}
+
     def _close_game_records(self, i: int) -> None:
         """Before a game's server is stopped: take its last counters report and archive its records.
 
@@ -403,11 +412,7 @@ class RealBackend:
                     failed.append(("job abort", e))
         marker = None
         if failed:
-            for what, e in failed:
-                _LOG.warning("env %d: the %s of the game failed (%s: %s); the game's counters end at t=%s, so the audit cannot see its last "
-                             "stretch", i, what, type(e).__name__, e, last_t, exc_info=e)
-            marker = {"what": ", ".join(w for w, _ in failed), "error": "; ".join(f"{type(e).__name__}: {e}" for _, e in failed),
-                      "last_report_t": last_t, "game_t": float(self._obs[i]["t"]) if self._obs[i] is not None and "t" in self._obs[i] else None}
+            marker = self._final_marker(i, failed, last_t)
             self.job_stats[i] = {**self.job_stats[i], "final_report_missing": marker["error"]}
         drv = self._drivers[i]
         if self.job_stats[i] and drv is not None:
@@ -562,9 +567,22 @@ class RealBackend:
         from ..trace import sidecar_path
 
         out: dict = {"counters": None, "jobs": None}
+        running = episode == len(self.counter_archive[env])  # the game in progress: nothing has closed its records yet
+        failed: list[tuple[str, Exception]] = []
         if self.spec.logistics and self._job_running[env]:  # the game is still on: a running job ends with its record
-            self._poll_jobs(env, abort=True)
-        recs = self.episode_counters(env, episode)
+            try:
+                self._poll_jobs(env, abort=True)
+            except Exception as e:  # a game that cannot report is MARKED (below), never lost: play.py goes on to save the trace
+                if not running:
+                    raise
+                failed.append(("job abort", e))
+        try:
+            recs = self.episode_counters(env, episode)
+        except Exception as e:  # (the same: the server may be gone; the lines already taken stay)
+            if not running:
+                raise
+            failed.append(("final counters report", e))
+            recs = list(self._counters[env])
         if recs:
             p = sidecar_path(trace_path, ".counters.jsonl")
             p.write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
@@ -575,6 +593,9 @@ class RealBackend:
             p.write_text("".join(json.dumps(r) + "\n" for r in jobs), encoding="utf-8")
             out["jobs"] = p
         miss = self.episode_final_report(env, episode)
+        if failed:  # a running game whose report or job abort failed: the same marker as when a game is closed (the audit reads it: UNAUDITED, not a crash)
+            miss = self._final_marker(env, failed, float(recs[-1]["t"]) if recs else None)
+            self.job_stats[env] = {**self.job_stats[env], "final_report_missing": miss["error"]}
         if miss:  # the counters of this game end early: say so beside them (an absent key means the report was taken)
             p = sidecar_path(trace_path, ".final_report_missing.json")
             p.write_text(json.dumps(miss, indent=1) + "\n", encoding="utf-8")
