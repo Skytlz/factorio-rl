@@ -975,9 +975,9 @@ N = 1 to 4; spec fingerprint `ef959eda916d` (the default MDP is `55897a13be6c`).
 
 **Seed 4 is not a full run.**  `runs/stab4_owner_s4.log` has no END line: it stops at update 212 (55.57 M decisions), its last
 checkpoint (`ckpt_latest.pt` and `ckpt_best.pt`) holds `global_step` 52 428 800 (update 200), and the run started at 00:15 and the queue logged it done at 00:25.  The training process was therefore ended from outside after about 10 minutes (inferred); the queue then logged "done TRAIN" and went on to evaluate
-the checkpoints that existed.  I do not know what ended it (the log shows no error), and I did not run it again.  So for seed 4 the "final" and "best"
+the checkpoints that existed.  The likely cause is an unrelated process kill on the machine at about 00:25 (reported by the coordinator; not proven, and the log shows no error).  A rerun as `stab4_owner_s4b` (seed 4, same recipe and 1.2e8 schedule) is queued behind the 200 M set (`runs/stab_tools/watch6.ps1`, log `runs/stab6_watch.log`) and will be added when done.  So for seed 4 the "final" and "best"
 rows below are both the 52.4 M snapshot, the snapshots at 78.6 and 104.9 M do not exist, and seed 4 says nothing about 120 M.  It is shown only as the first 52 M of a run.  A rerun of
-seed 4 at 1.2e8 is needed for a complete set and has not been started.
+seed 4 at 1.2e8 is needed for a complete set and is queued (not yet run).
 
 Evaluation (`runs/stab_tools/eval3.py`, the same as phase 1b with the masks added): 256 fresh games, sampled actions, evaluation seed =
 run seed + 10 000, 20 game hours, no stall rule, 20 000 decisions; the 9 000-decision view is read off the same games.  The reward is the
