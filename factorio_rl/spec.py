@@ -113,6 +113,14 @@ class RewardConfig:
     # busy work (hand crafts of items the stockpile is full of, machines nobody needs) costs more than waiting,
     # while useful work still pays far more than the cost (docs/PPO.md 12).
     action_cost: float = 0.0
+    # A schedule of action_cost over training (0 = off: action_cost throughout).  With action_cost_final > 0 the
+    # trainer moves the cost linearly from action_cost to action_cost_final between the training-progress fractions
+    # action_cost_ramp_start and action_cost_ramp_end (MacroCodec.set_progress).  A cost that stops the late drift
+    # into busy play (0.01) slows the early learning; a cheap cost first and the dear one once the launch is
+    # learned gets both (docs/PPO.md section 12).
+    action_cost_final: float = 0.0
+    action_cost_ramp_start: float = 0.0
+    action_cost_ramp_end: float = 0.0
 
 
 @dataclass
@@ -189,7 +197,8 @@ class MacroSpec:
 
     def __init__(self, gd: GameData | None = None, *, goal_tech: str = "rocket-silo",
                  optional_techs: tuple[str, ...] = OPTIONAL_TECHS, defence: bool = False, research_switch: bool = False,
-                 force_research: bool = False, craft_cap: bool = False, force_launch: bool = False):
+                 force_research: bool = False, craft_cap: bool = False, force_launch: bool = False,
+                 craft_ticks: int = DUR_CRAFT):
         self.gd = gd or GameData.load()
         gd = self.gd
         self.goal_tech = goal_tech
@@ -220,6 +229,15 @@ class MacroSpec:
         # advantage is the reward minus the critic's value of the ready rocket, and a critic that is slightly too
         # high there teaches the policy to wait (docs/PPO.md 12).
         self.force_launch = bool(force_launch)
+        # craft_ticks: game ticks a CRAFT decision lasts (default DUR_CRAFT, half a second).  The craft itself runs in
+        # the queue as before; only the time until the next decision changes.  With the default a policy can decide
+        # twenty times in the ten seconds of a WAIT or a MINE, and policies drift into doing so with crafts nobody
+        # needs - 20 000 decisions are then gone after five game hours.  With DUR_BUILD (120) no decision but the few
+        # RESEARCH starts is shorter than two seconds (docs/PPO.md 12).  Another timing is another MDP: the value is
+        # part of the fingerprint unless it is the default.
+        self.craft_ticks = int(craft_ticks)
+        if self.craft_ticks < 1:
+            raise ValueError(f"craft_ticks must be at least 1, got {craft_ticks}")
         if self.defence:
             optional_techs = tuple(optional_techs) + tuple(t for t in DEFENCE_TECHS if t in gd.techs)
 
@@ -594,7 +612,7 @@ class MacroSpec:
         if self.mine_slice.start <= a < self.mine_slice.stop:
             return DUR_MINE
         if self.craft_slice.start <= a < self.craft_slice.stop:
-            return DUR_CRAFT
+            return self.craft_ticks
         if self.build_slice.start <= a < self.build_slice.stop:
             return DUR_BUILD
         if self.research_slice.start <= a < self.research_slice.stop:
@@ -676,6 +694,7 @@ class MacroSpec:
             "force_research": self.force_research,
             "craft_cap": self.craft_cap,
             "force_launch": self.force_launch,
+            "craft_ticks": self.craft_ticks,
             "ammo_priority": [a for a in AMMO_PRIORITY if a in self.item_index],
             "turret_fluid_priority": [f for f in TURRET_FLUID_PRIORITY if f in self.item_index],
             "repair_item": REPAIR_ITEM if REPAIR_ITEM in self.item_index else None,
@@ -693,13 +712,16 @@ class MacroSpec:
             parts["craft_cap"] = True
         if self.force_launch:
             parts["force_launch"] = True
+        if self.craft_ticks != DUR_CRAFT:  # another timing of the same actions
+            parts["craft_ticks"] = self.craft_ticks
         blob = json.dumps(parts, sort_keys=True)
         return hashlib.sha1(blob.encode()).hexdigest()[:12]
 
     def summary(self) -> str:
         variant = ((" +defence" if self.defence else "") + (" +research-switch" if self.research_switch else "")
                    + (" +force-research" if self.force_research else "") + (" +craft-cap" if self.craft_cap else "")
-                   + (" +force-launch" if self.force_launch else ""))
+                   + (" +force-launch" if self.force_launch else "")
+                   + (f" craft-ticks={self.craft_ticks}" if self.craft_ticks != DUR_CRAFT else ""))
         return (f"MacroSpec[{self.gd.version}{variant}] items={self.n_items} kinds={self.n_kinds} hand={self.n_hand} "
                 f"techs={self.n_techs} (researchable {len(self.research_techs)}) actions={self.n_actions} "
                 f"fingerprint={self.fingerprint}")
@@ -712,6 +734,7 @@ class MacroCodec:
 
     def __init__(self, spec: MacroSpec, device: torch.device | str = "cpu", reward: RewardConfig | None = None):
         self.spec, self.device, self.rw = spec, torch.device(device), reward or RewardConfig()
+        self.cur_action_cost = float(self.rw.action_cost)  # action_cost now (moved by set_progress)
         t = lambda a, dtype=None: torch.as_tensor(np.asarray(a), device=self.device, dtype=dtype)
         s = spec
         self.kind_in, self.kind_out, self.kind_rate = t(s.kind_in), t(s.kind_out), t(s.kind_rate)
@@ -919,13 +942,22 @@ class MacroCodec:
             rate_kills=torch.zeros_like(raw.t), rate_losses=torch.zeros_like(raw.t),
         )
 
+    def set_progress(self, frac: float) -> float:
+        """Move the action cost along RewardConfig's schedule to training progress ``frac`` in [0, 1]; returns it."""
+        rw = self.rw
+        if rw.action_cost_final > 0:
+            a, b = float(rw.action_cost_ramp_start), float(rw.action_cost_ramp_end)
+            x = 1.0 if frac >= b else 0.0 if frac <= a else (frac - a) / (b - a)
+            self.cur_action_cost = float(rw.action_cost) + x * (float(rw.action_cost_final) - float(rw.action_cost))
+        return self.cur_action_cost
+
     def action_cost(self, actions: torch.Tensor) -> torch.Tensor | None:
         """[B] reward term of RewardConfig.action_cost for the actions just taken (None when it is off)."""
-        if not self.rw.action_cost:
+        if not self.cur_action_cost:
             return None
         s = self.spec
         active = (actions != s.A_WAIT) & (actions != s.A_WAIT_LONG)
-        return active.float() * -self.rw.action_cost
+        return active.float() * -self.cur_action_cost
 
     def step_state(self, st: ShapingState, raw: RawObs) -> tuple[torch.Tensor, ShapingState, dict]:
         """Reward for the transition ``st -> raw`` plus the updated shaping state."""

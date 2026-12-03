@@ -817,10 +817,13 @@ understates BUILD by 0.104, research starts by 0.148 and MINE by 0.079 and overs
 crafts by 0.068, where the real return changes by at most 0.03; for seed 4 the same errors are
 at most 0.061.  `scripts/advantage_check.py` shows BUILD with the most negative advantage of the
 ordinary actions (-0.071 standard deviations; seed 4: -0.015).  GAE with lambda 0.95 per
-decision looks about 20 decisions ahead - ten game seconds of hand crafts - so the advantage
-is mostly r + V(s') - V(s), and an error of V(s') that depends on the action becomes the
-action's advantage.  With lambda near 1 the advantage is the real return minus V(s), which is
-the same for all actions in a state.  Continued from seed 5's best checkpoint to 200 M:
+decision looks about 20 decisions ahead - ten game seconds of hand crafts.  Beyond them the
+advantage rests on the critic: it is the rewards of those decisions plus a lambda-weighted mean
+of the values of the states they pass through, minus V(s).  An error of the critic that the
+action leaves in the state for longer than that (a stock it raised, say) enters the action's
+advantage almost in full; one that is gone at the next decision enters with weight 1 - lambda,
+5 %.  With lambda near 1 the advantage is the real return minus V(s), and no error of a later
+value enters.  Continued from seed 5's best checkpoint to 200 M:
 
 | lambda | evaluation at 200 M | decisions per game |
 |---|---|---|
@@ -835,3 +838,83 @@ seed 3 75.4 % (92.6 %), seed 5 68.0 % (61.7 %), seed 6 4.3 %.  All four peaked a
 the training games between 96 M and 177 M and drifted after it, while their decisions per game
 rose to 9 300 - 16 300.  So lambda 0.99 rescues a drifted policy but does not keep a policy
 from drifting; the recipe keeps lambda 0.95.
+
+**6. From scratch, about one run in three drifts, whatever is changed.**  Each line is the
+recipe with one change, trained from scratch for 2.0e8 steps and evaluated in 256 games
+(launches, decisions per game, game hours; the recipe's own results: seeds 1 - 4 91.4 - 98.4 %,
+seed 5 61.7 %, seed 6 28.5 % with 13 760 decisions and 11.4 hours, `runs/sim_rec_s6`):
+
+| change | runs | seed: evaluation at 200 M |
+|---|---|---|
+| `--learning-rate 1.5e-4` | `sim_lr15_s*` | 5: 83.2 %, 6 420, 9.1 h · 6: 98.4 %, 7 950, 8.3 h · 1: 7.4 %, 18 860, 10.6 h |
+| `action_cost` 0.01 | `sim_ac10_s*` | 5: 77.7 %, 4 880, 9.4 h · 6: 43.8 %, 3 190, 11.3 h |
+| `action_cost` 0.005 and learning rate 1.5e-4 | `sim_ac05lr15_s*` | 5: 66.4 %, 7 730, 10.5 h · 6: 75.8 %, 8 170, 10.0 h |
+| `action_cost` raised from 0.002 to 0.01 between 25 % and 50 % of the training (`action_cost_final`, `action_cost_ramp_start`, `action_cost_ramp_end`) | `sim_ramp_s*` | 1: 99.2 %, 1 900, 7.7 h · 7: 90.6 %, 3 200, 8.9 h · 5: 64.8 %, 7 880, 9.8 h · 6: 12.1 %, 6 850, 11.9 h |
+| the decision limit as a real end, the budget used in the observation (`--env-cfg step_limit_terminal=True`, below) | `sim_slt_s*` | 1: 99.2 %, 5 730, 7.5 h · 3: 0.4 %, 20 000, 4.7 h · 4: 46.9 %, 10 250, 11.2 h · 5: 97.3 %, 4 220, 8.5 h · 6: 82.4 %, 8 680, 9.6 h · 7: 94.9 %, 5 980, 8.4 h |
+| the same and the 12-hour limit as a real end (`time_limit_terminal=True`) | `sim_slt_tlt_s*` | 5: 63.7 %, 9 400, 10.6 h · 6: 0 %, 20 000, 6.5 h |
+
+Two ways to fail show: games that run out of decisions long before the 12 hours (20 000
+decisions after 4.7 - 8.4 game hours), and games with few decisions that are too slow for the 12
+hours (a dear action cost removes the first and leaves the second).  The seed decides little:
+the decision limit as a real end took seeds 5 and 6 from 61.7 % and 28.5 % to 97.3 % and 82.4 %
+and seeds 3 and 4 from 92.6 % and 98.4 % to 0.4 % and 46.9 %.  A change has to be judged on
+many runs; two prove nothing here.  The curve of the training games is no guide either: it
+counts the games that end, lags the policy by a game's length times the number of envs, and
+read 64 % for the run that evaluated at 0.4 %.
+
+The decision limit as a real end was the fix a reading of the code suggested.  Both limits are
+truncations: the return of a cut game is bootstrapped from the critic (section 3.3), and the
+number of decisions taken is not in the observation, so a game that runs out of decisions costs
+the policy nothing it can see.  With `EnvConfig.step_limit_terminal` the limit terminates the
+episode (value 0 after it) and the share of the budget used is one more observation feature;
+the staggered first episodes are then cut through `MacroVecEnv.truncate_next`.  It does not
+stop the drift (table), so the cause is not that the limit is invisible.
+
+**7. The half-second craft is what a drift runs away with.**  The seed-3 policy that ends every
+game on the decision limit (`runs/sim_slt_s3`, 256 simulated games of its last checkpoint)
+spends 93 % of its decisions on hand crafts - 36 % on `craft(stone-furnace)`, then poles,
+pipes, chests - where the 99 % policy of seed 1 passes the time with MINE (28 % of its
+decisions `mine(iron-ore)`).  It decides 4 600 times per game hour against 700, and it is slower in
+game time as well: 25 technologies at hour 2 against 36 for seed 1 and 37 for its own best
+checkpoint.  So busy play is not what the objective asks for.  Nor does the trainer push
+against it: at that checkpoint `scripts/advantage_check.py` gives hand crafts an advantage of
++0.001 standard deviations relative to the batch and MINE -0.022.  Between a craft nobody needs
+and ten seconds of mining the estimate is flat, and a policy may wander along a flat direction.
+What makes this one fatal is the arithmetic of durations: when a share q of the decisions takes
+half a second and the rest ten, a game takes about 1 / (1 - q) decisions per ten seconds - 5 at
+q = 0.8, 14 at q = 0.93 - so a modest shift of the policy multiplies the decisions per game.
+
+`MacroSpec(craft_ticks=120)` (`--craft-ticks 120`, `docs/MACRO_SPEC.md` section 10) makes a
+CRAFT decision last two seconds, as long as a BUILD; the craft runs in the queue as before.  No
+decision but the few RESEARCH starts is then shorter than two seconds, and 20 000 decisions
+cannot be spent in less than 11.1 game hours.  The recipe with it, and with `--craft-cap` as
+well, from scratch:
+
+| run | training games launching: first 1 % · 50 % · peak · at 200 M | evaluation at 200 M | decisions per game | game hours |
+|---|---|---|---|---|
+| `sim_ct120_s3` | 55 M · 63 M · 78 % (198 M) · 76 % | 84.0 % | 5 740 | 9.8 |
+| `sim_ct120_s4` | 53 M · 82 M · 84 % (156 M) · 64 % | 64.8 % | 7 580 | 10.4 |
+| `sim_ct120_s5` | 67 M · 77 M · 89 % (158 M) · 85 % | 79.3 % | 5 600 | 9.6 |
+| `sim_ct120_s6` | 56 M · 64 M · 83 % (190 M) · 69 % | 88.7 % | 6 360 | 9.7 |
+| `sim_ct120cap_s3`, `_s4`, `_s5` (with `--craft-cap`) | peaks 4 %, 0 %, 15 % | 0 %, 0 %, 2.3 % | 11 280 - 14 870 | 12.0 |
+
+With two-second crafts no run collapses and none passes 90 %.  The filler crafts are gone - the
+last checkpoints of seeds 3 and 4 pass the time with MINE (about half and a third of their
+decisions), 500 - 700 decisions per game hour - and the launch is learned earlier (half of the
+training games launching at 63 - 82 M; the recipe: 101 - 139 M).  But the games are
+slower, 9.6 - 10.4 hours against 7.5 - 8.5 for the recipe's good runs, and every failure is a
+game that runs out of the 12 hours.  The start is nearly as fast as before (21 - 24
+technologies in the second game hour against 24 - 26 with half-second crafts); the policies
+fall behind between hours 2 and 5 (42 - 44 technologies in the fifth hour against 45), and seed
+4 drifts again at the end, into building (about 600 steel furnaces for iron per game, its
+training games launching down from 84 % to 64 %) - the same wandering along a flat direction,
+without the multiplier.  With `--craft-cap` on top the policy never learns
+to launch: it places stone furnaces instead (46 % of the decisions of `sim_ct120cap_s3`), which
+empties the stock below the cap for the next craft.
+
+**Where this leaves the recipe.**  Unchanged: of six runs four reach 91 - 98 % and two drift.
+`--craft-ticks 120` exchanges the collapse for slower games (65 - 89 % in four runs) and is a
+variant, not part of the recipe.  `step_limit_terminal` and the cost schedule are options that
+were tested and are not part of it either.  What the search has not found is the force that
+moves a policy along the flat directions; lambda, the learning rate, the cost and the limits
+each change which runs drift, not whether a run in three does.

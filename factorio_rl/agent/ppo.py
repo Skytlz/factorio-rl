@@ -129,7 +129,9 @@ class EpisodeStagger:
     Needs an env with the bookkeeping of ``MacroVecEnv`` / the toy envs: a ``[B]`` step counter
     ``ep_len`` that truncates the episode when it reaches ``max_steps`` (looked up in ``env.cfg``
     or ``env``; the game-time limit is ``max_game_seconds`` or ``max_seconds``).  A truncation is
-    forced by setting ``ep_len`` to ``max_steps - 1`` right before the step.
+    forced through ``env.truncate_next(mask)`` where the env has it (``MacroVecEnv``: the step counter stays
+    true, and the cut is a truncation even where the step limit is a real end), else by setting ``ep_len``
+    to ``max_steps - 1`` right before the step.
     """
 
     NO_STEP_LIMIT = 10 ** 7  # step limits from here on mean "no step limit"
@@ -178,7 +180,11 @@ class EpisodeStagger:
         if seconds is not None:
             self.secs += seconds
         hit = self.first & ((self.steps >= self.step_budget) | (self.secs >= self.sec_budget))
-        self.env.ep_len.masked_fill_(hit, self.max_steps - 1)  # the env truncates these episodes in this step
+        cut = getattr(self.env, "truncate_next", None)
+        if cut is not None:  # the env truncates them itself (also where its step limit is a real end)
+            cut(hit)
+        else:
+            self.env.ep_len.masked_fill_(hit, self.max_steps - 1)  # the env truncates these episodes in this step
         self.forced |= hit
 
     def after_step(self, done: torch.Tensor) -> None:

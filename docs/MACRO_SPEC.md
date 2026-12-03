@@ -109,6 +109,12 @@ Game time is `t = ticks since episode start / 60`.
 Start: stockpile = `START_ITEMS` (freeplay's `created_items` without the combat gear), no
 technology, nothing built.  An episode terminates when `launched`; `MacroVecEnv` truncates it
 after `EnvConfig.max_game_seconds` / `max_steps`.
+`EnvConfig.time_limit_terminal` and `EnvConfig.step_limit_terminal` make the respective limit a
+real end instead (terminated: no value is bootstrapped after it).  The second also appends the
+share of the decision budget used, decisions so far / `max_steps`, as the last observation
+feature (after the mask bits), so a policy trained with it needs the option and the
+`max_steps` of its training wherever it is played (`play.py --step-limit-terminal`).  Both
+were tested against the drift of `docs/PPO.md` section 12 and are not part of the recipe.
 
 ## 6. Ore, drill slots and what the simulator randomises
 
@@ -189,7 +195,10 @@ actions, observation 952 + mask 243.  Policies are not interchangeable between t
   (default 0; see docs/PPO.md) and, in any variant, `action_cost` per active decision - every
   action but WAIT and WAIT_LONG (default 0; `MacroCodec.action_cost`, added by `MacroVecEnv`,
   which knows the actions; part of the recipe of docs/PPO.md section 12 at 0.002).  Evaluation
-  envs leave both out so that returns stay comparable.
+  envs leave both out so that returns stay comparable.  `action_cost_final` with
+  `action_cost_ramp_start` / `action_cost_ramp_end` moves the cost linearly to another value
+  between two fractions of the training (`MacroCodec.set_progress`, called by the trainer;
+  tested, not part of the recipe).
 * **Real game**: `RealConfig(enemies=True)` - the map generator's default enemy bases,
   pollution, evolution and expansion on.  **Simulator**: `SimConfig.enemies` (default on for
   the defence spec; docs/SIM.md §12).
@@ -228,7 +237,7 @@ the same; what differs:
 * How the backends switch: `docs/SIM.md` (sections 1, 2) and `docs/EXECUTOR.md` (section 4a).
   The scripted strategist does not know the variant (`docs/SIM.md` section 10).
 
-## 10. Mask-only variants: `force_research`, `force_launch`, `craft_cap`
+## 10. Mask-only variants: `force_research`, `force_launch`, `craft_cap`; the timing variant `craft_ticks`
 
 Three opt-in flags of `MacroSpec`, combinable with each other, with `defence` and with
 `research_switch`.  Each changes nothing but the mask: vocabularies, actions and reward stay
@@ -260,6 +269,16 @@ carries the flags).
   `force_research` + `force_launch` (the recipe): `ef959eda916d` peaceful, `91479358c4a4` with
   `research_switch`, `07ab34453fcf` with `defence`.  `summary()` shows `+force-research`,
   `+craft-cap`, `+force-launch`.
+* **`craft_ticks`** (`--craft-ticks N`; not a mask rule): the game ticks a CRAFT decision lasts,
+  30 by default.  The craft is queued and runs as before; only the time until the next decision
+  changes, in both backends (`MacroSpec.action_duration` is where each takes its durations from).
+  With 120, the duration of a BUILD, no decision but a RESEARCH start is shorter than two
+  seconds, so the half-second craft cannot serve as a filler that multiplies the decisions of a
+  game (`docs/PPO.md` section 12, finding 7: no run collapses with it, and the games are
+  slower).  Vocabularies, mask and observation are unchanged; the timing is another MDP, so any
+  value but 30 enters the fingerprint (`d1e413eae47d` for the recipe's flags with 120), and
+  `summary()` shows `craft-ticks=120`.  It is not one of the flags a checkpoint may be trained
+  on with.  `scripts/audit_trace.py` knows the values 30 and 120.
 * **Checkpoints**: a policy of the same MDP with fewer of these flags has the same network and
   observation, so `train_macro --resume ... --force-research` (or the others) trains it on with
   more of them (its new checkpoints carry the new fingerprint); any other mismatch is refused.

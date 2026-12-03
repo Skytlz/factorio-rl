@@ -407,6 +407,15 @@ at most 20 000 decisions and 12 game hours):
 drifted: its policy hand-crafts inserters for logistic science packs thousands of times per game
 instead of having assemblers make them - each craft useful when made, so the cost per active
 decision does not stop it (`docs/PPO.md` section 12).  The drift is reduced, not eliminated.
+A sixth run (seed 6) drifted to 28.5 %.  Further changes tried from scratch - GAE lambda 0.99, half
+the learning rate, a dearer or a rising action cost, the decision limit as a real end with the
+budget in the observation - each changed which runs drift, not that about one in three does
+(`docs/PPO.md` section 12, findings 5 - 7).  What a drift runs away with is the half-second
+CRAFT decision: a collapsed policy spends 93 % of its decisions on hand crafts nobody needs and
+is out of decisions after five game hours.  With CRAFT decisions of two seconds
+(`--craft-ticks 120`, `docs/MACRO_SPEC.md` section 10) no run of four collapsed, but the games
+are slower (9.6 - 10.4 hours) and 65 - 89 % launch within the 12 hours; it is a variant, not
+part of the recipe.
 
 The first four learn to launch and keep it, where the first recipe ended at 0 % with the same seed 2
 in the default MDP; without the active-decision cost and forced launch the same seeds end at

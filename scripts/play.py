@@ -56,6 +56,11 @@ def make_policy(name: str, spec: MacroSpec, env: MacroVecEnv, a: argparse.Namesp
         from factorio_rl.agent.model import Policy
 
         pol = Policy.load(name[5:], device=env.device, spec=spec, seed=a.seed)
+        if pol.obs_dim is not None and pol.obs_dim != env.obs_dim:
+            hint = {1: "it was trained with --env-cfg step_limit_terminal=True: add --step-limit-terminal",
+                    -1: "it was trained without step_limit_terminal: drop --step-limit-terminal"}.get(pol.obs_dim - env.obs_dim, "")
+            raise SystemExit(f"{name[5:]} expects observations of {pol.obs_dim} features, this environment gives {env.obs_dim}"
+                             + (f" ({hint})" if hint else ""))
         # Trained policies are stochastic and must be sampled: the arg-max of the same network
         # gets stuck repeating a quick no-op-like action (measured: 2/256 launches vs 237/256).
         return lambda raw, mask, obs: pol.act(obs, mask, deterministic=a.greedy)
@@ -85,6 +90,12 @@ def main() -> int:
                     help="MacroSpec(craft_cap=True): no hand craft of an item at its stock cap (policies trained with --craft-cap)")
     ap.add_argument("--force-launch", action="store_true",
                     help="MacroSpec(force_launch=True): a ready rocket is launched (policies trained with --force-launch)")
+    ap.add_argument("--craft-ticks", type=int, default=None, metavar="TICKS",
+                    help="MacroSpec(craft_ticks=TICKS): game ticks a CRAFT decision lasts (policies trained with "
+                         "--craft-ticks; default 30)")
+    ap.add_argument("--step-limit-terminal", action="store_true",
+                    help="EnvConfig(step_limit_terminal=True): the decision budget used is part of the observation (policies "
+                         "trained with --env-cfg step_limit_terminal=True; play them with the --max-steps of their training)")
     ap.add_argument("--enemies", action="store_true", help="real backend: generate the map with biters and leave pollution on")
     ap.add_argument("--render", action="store_true", help="real backend: save a picture of the final factory")
     ap.add_argument("--render-radius", type=int, default=600)
@@ -98,11 +109,13 @@ def main() -> int:
                  "never switches a research).")
 
     spec = MacroSpec(defence=a.defence, research_switch=a.research_switch, force_research=a.force_research,
-                     craft_cap=a.craft_cap, force_launch=a.force_launch)
+                     craft_cap=a.craft_cap, force_launch=a.force_launch,
+                     **({"craft_ticks": a.craft_ticks} if a.craft_ticks else {}))
     device = "cpu"
     codec = MacroCodec(spec, device)
     backend = make_backend(a.backend, spec, codec, a)
-    env = MacroVecEnv(backend, codec, EnvConfig(max_game_seconds=a.max_hours * 3600.0, max_steps=a.max_steps))
+    env = MacroVecEnv(backend, codec, EnvConfig(max_game_seconds=a.max_hours * 3600.0, max_steps=a.max_steps,
+                                                step_limit_terminal=a.step_limit_terminal))
     policy = make_policy(a.policy, spec, env, a)
     name = a.name or f"{a.backend}_{a.policy.split(':')[0]}_s{a.seed}"
     out = Path("runs/play") / f"{name}.jsonl"

@@ -24,7 +24,7 @@ from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from factorio_rl.spec import START_ITEMS, MacroSpec  # noqa: E402
+from factorio_rl.spec import DUR_BUILD, DUR_CRAFT, START_ITEMS, MacroSpec  # noqa: E402
 from factorio_rl.trace import Trace  # noqa: E402
 
 NON_MACHINE_ENTITIES = ("wooden-chest", "iron-chest", "small-electric-pole", "medium-electric-pole")
@@ -36,9 +36,11 @@ def main() -> int:
         return 2
     specs, gd = {}, None
     import itertools
-    for defence, research_switch, force_research, craft_cap, force_launch in itertools.product((False, True), repeat=5):
+    # craft_ticks: the default and the one tested value (DUR_BUILD, docs/MACRO_SPEC.md section 10)
+    for (defence, research_switch, force_research, craft_cap, force_launch), craft_ticks in itertools.product(
+            itertools.product((False, True), repeat=5), (DUR_CRAFT, DUR_BUILD)):
         sp = MacroSpec(gd, defence=defence, research_switch=research_switch, force_research=force_research,
-                       craft_cap=craft_cap, force_launch=force_launch)
+                       craft_cap=craft_cap, force_launch=force_launch, craft_ticks=craft_ticks)
         specs[sp.fingerprint], gd = sp, sp.gd  # (the game data is read once)
     worst = 0
     for arg in sys.argv[1:]:
