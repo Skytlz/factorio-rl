@@ -10,8 +10,8 @@ independent validator :func:`validate_fluid_plan`, or raises :class:`FluidError`
 * :func:`plan_oil_field`: pumpjacks plus a refinery (or chemical plant) with every port routed.
 
 Everything about the game comes from the prototype dump (:class:`FluidProtos`): sizes, fluid boxes, port cells and sides per orientation,
-the offshore pump's placement rule, the pipe-to-ground reach, inserter vectors, the recipe to fluid box mapping.  ``GameData`` does not keep
-fluid boxes, so :class:`FluidProtos` reads the cached raw dump itself (a temporary measure, see docs/SOLVER_FLUIDS.md section 6).
+the offshore pump's placement rule, the pipe-to-ground reach, inserter vectors, the recipe to fluid box mapping.  :class:`FluidProtos` is a view
+of ``GameData``'s prototype fields (slice H2; docs/SOLVER_ROUTER.md section 5); it opens the dump only through :func:`load_raw`.
 
 Conventions.  Headings 0 N, 1 E, 2 S, 3 W (the router's).  A :class:`Placed` is anchored at the top-left tile of its rotated footprint
 (``x``, ``y`` in grid tiles); a prototype's direction ``d`` rotates the north-facing prototype clockwise by ``d`` quarter turns.  A pipe-to-ground's
@@ -23,23 +23,22 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from dataclasses import dataclass, field
-from dataclasses import replace as _replace
 from pathlib import Path
 
 import numpy as np
 
 from .. import paths
 from .costs import CostModel, Mover
+from ..gamedata.model import GameData
 from .grid import DIRV, Own, Terrain, WorldGrid
 from .router import Clearing, NoRoute, Piece, Route, _clearings, find_route, validate_route
 
 Tile = tuple
 
-# Measured inserter throughput (items/s) is data, not code: solvers/data/fluid_inserter_rates.json carries the numbers and their source (docs/MICRO.md
-# section 13.1).  Slice J keeps solvers/data/rates.json; the two files are reconciled when both are merged.  Used only to check one fuel inserter per boiler.
-MEASURED_ITEMS_PER_S = json.loads((Path(__file__).parent / "data" / "fluid_inserter_rates.json").read_text(encoding="utf-8"))["items_per_s"]
+# Measured inserter throughput (items/s) is data, not code: the cell solvers' solvers/data/rates.json carries the numbers and their source (docs/MICRO.md
+# section 13.1).  Used only to check one fuel inserter per boiler.
+MEASURED_ITEMS_PER_S = {k: float(v["value"]) for k, v in json.loads((Path(__file__).parent / "data" / "rates.json").read_text(encoding="utf-8"))["inserter_items_per_s"].items()}
 
 
 class FluidError(NoRoute):
@@ -84,25 +83,6 @@ def rot_rect(x: int, y: int, w: int, h: int, W: int, H: int, d: int) -> tuple:
 
 def _opp(s: int) -> int:
     return (s + 2) % 4
-
-
-def _si(s) -> float:
-    """``"1.8MW"`` -> 1.8e6, ``"0.2kJ"`` -> 200.0 (the prefix only; the unit letters are ignored)."""
-    if isinstance(s, (int, float)):
-        return float(s)
-    m = re.match(r"^\s*([0-9.eE+-]+)\s*([kKMGT]?)[JjWw]?\s*$", str(s))
-    if not m:
-        raise ValueError(f"cannot read {s!r}")
-    return float(m.group(1)) * {"": 1.0, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12}[m.group(2)]
-
-
-def _dir4(v) -> int:
-    """A prototype direction (16-way integer in 2.x, or a name) as a heading 0..3."""
-    if isinstance(v, str):
-        return {"north": 0, "east": 1, "south": 2, "west": 3}[v]
-    if v % 4:
-        raise ValueError(f"diagonal fluid connection {v}")
-    return (int(v) // 4) % 4
 
 
 # ------------------------------------------------------------------------------------------------------------------------------ prototypes
@@ -158,35 +138,34 @@ class Rule:
 
 
 class FluidProtos:
-    """Fluid-relevant prototypes read from the raw dump (a temporary accessor: ``GameData`` has no fluid boxes)."""
+    """Fluid-relevant prototypes, a view of ``GameData``'s fields (``fluid_boxes``, ``tile_sizes``, ``build_rules``, ``recipe_io``, ``fluid_protos``,
+    ``tile_fluids``, ``inserter_protos``, ``machines``, ``resources``; added in slice H2).  Built from a ``GameData`` or from a raw dump dict (which is
+    parsed by ``GameData`` and kept as ``raw`` for callers that want to edit a prototype); it opens no file except through :func:`load_raw`."""
 
-    def __init__(self, raw: dict):
-        self.raw = raw
-        self._idx: dict = {}
-        for t in _TYPES:
-            for n, p in raw.get(t, {}).items():
-                self._idx.setdefault(n, (t, p))
+    def __init__(self, source):
+        if isinstance(source, GameData):
+            self.gd, self.raw = source, None
+        else:
+            self.gd, self.raw = GameData(source), source
         self._boxes: dict = {}
 
     @classmethod
     def load(cls, dump=None) -> "FluidProtos":
         return cls(load_raw(dump))
 
-    def proto(self, entity: str) -> dict:
-        if entity not in self._idx:
-            raise KeyError(f"no fluid-relevant prototype {entity!r} in the dump")
-        return self._idx[entity][1]
-
     def type_of(self, entity: str) -> str:
-        return self._idx[entity][0] if entity in self._idx else ""
+        t = self.gd.entity_types.get(entity)
+        if t in _TYPES:
+            return t
+        m = self.gd.machines.get(entity)
+        return m.proto_type if m is not None and m.proto_type in _TYPES else ""
 
     def size(self, entity: str) -> tuple:
-        """Tiles (w, h) of the north-facing footprint: the prototype's ``tile_width`` / ``tile_height`` where given, else the collision box rounded up."""
-        p = self.proto(entity)
-        if "tile_width" in p and "tile_height" in p:
-            return int(p["tile_width"]), int(p["tile_height"])
-        (x0, y0), (x1, y1) = p["collision_box"][:2]
-        return max(1, math.ceil(x1 - x0 - 1e-6)), max(1, math.ceil(y1 - y0 - 1e-6))
+        """Tiles (w, h) of the north-facing footprint: the prototype's ``tile_width`` / ``tile_height`` where given, else the collision box rounded up
+        (``GameData.tile_sizes``)."""
+        if entity not in self.gd.tile_sizes:
+            raise KeyError(f"no fluid-relevant prototype {entity!r} in the dump")
+        return self.gd.tile_sizes[entity]
 
     def tiles(self, entity: str, d: int, x: int, y: int) -> list:
         w, h = rot_dims(*self.size(entity), d)
@@ -196,33 +175,29 @@ class FluidProtos:
     def boxes(self, entity: str) -> tuple:
         if entity in self._boxes:
             return self._boxes[entity]
-        p = self.proto(entity)
         w, h = self.size(entity)
-        raw_boxes = list(p.get("fluid_boxes") or [])
-        for key in ("fluid_box", "output_fluid_box"):
-            if p.get(key):
-                raw_boxes.append(p[key])
+        raw_boxes = [b for b in self.gd.fluid_boxes.get(entity, ()) if b.source in ("fluid_boxes", "fluid_box", "output_fluid_box")]
         out = []
         for i, b in enumerate(raw_boxes):
             conns = []
-            for c in b.get("pipe_connections") or []:
-                if c.get("connection_type") == "underground":
+            for c in b.connections:
+                if c.connection_type == "underground":
                     continue
                 cells, sides = [], []
                 for d in range(4):
                     w2, h2 = rot_dims(w, h, d)
-                    if "positions" in c:
-                        px, py = c["positions"][d]
+                    if c.positions is not None:
+                        px, py = c.positions[d]
                         cells.append(self._cell(px, py, w2, h2, entity))
                     else:
-                        px, py = c["position"]
+                        px, py = c.position
                         cells.append(rot_cell(*self._cell(px, py, w, h, entity), w, h, d))
-                    sides.append((_dir4(c["direction"]) + d) % 4)
-                conns.append(Conn(tuple(cells), tuple(sides), c.get("flow_direction", "input-output")))
+                    sides.append((c.direction + d) % 4)
+                conns.append(Conn(tuple(cells), tuple(sides), c.flow_direction))
             flows = {c.flow for c in conns}
-            tp = b.get("production_type") or ("output" if flows == {"output"} else "input")
+            tp = b.production_type or ("output" if flows == {"output"} else "input")
             group = "pass" if (tp == "input" and flows == {"input-output"}) else tp
-            out.append(Box(i, group, b.get("filter"), tuple(conns)))
+            out.append(Box(i, group, b.filter, tuple(conns)))
         self._boxes[entity] = tuple(out)
         return self._boxes[entity]
 
@@ -236,39 +211,41 @@ class FluidProtos:
     def reach(self, entity: str) -> int:
         """Underground reach (displacement between the two ends) of a pipe-to-ground, from ``max_underground_distance``."""
         best = 0
-        for c in (self.proto(entity).get("fluid_box") or {}).get("pipe_connections") or []:
-            if c.get("connection_type") == "underground":
-                best = max(best, int(c.get("max_underground_distance", 0)))
+        for b in self.gd.fluid_boxes.get(entity, ()):
+            for c in b.connections:
+                if c.connection_type == "underground":
+                    best = max(best, c.max_underground_distance or 0)
         return best
 
     def crafting_categories(self, entity: str) -> tuple:
-        return tuple(self.proto(entity).get("crafting_categories") or ())
+        m = self.gd.machines.get(entity)
+        return tuple(m.crafting_categories) if m is not None else ()
 
     def _recipe_slots(self, entity: str, recipe: str) -> dict:
         """``{box index: fluid}`` of a recipe in a crafting machine: fluid ingredients go to the input boxes (``fluidbox_index`` 1-based where given,
         else the lowest free one in order of appearance), fluid products to the output boxes the same way."""
-        rec = self.raw["recipe"].get(recipe)
+        rec = self.gd.recipe_io.get(recipe)
         if rec is None:
             raise FluidError("recipe", f"no recipe {recipe!r} in the dump")
-        if "optional_fluidbox_indexes" in json.dumps(rec):
+        if rec["optional_fluidbox_indexes"] or any(e["optional_fluidbox_indexes"] for e in rec["ingredients"] + rec["products"]):
             raise FluidError("recipe", f"{recipe} uses optional_fluidbox_indexes (new in 2.1): its fluid box mapping is not modelled, refused")
-        cats = tuple(rec.get("categories") or [rec.get("category", "crafting")])
+        cats = tuple(self.gd.recipes[recipe].categories)
         if not set(cats) & set(self.crafting_categories(entity)):
             raise FluidError("recipe", f"{entity} cannot craft {recipe} (categories {cats})")
         res = {}
-        for group, key in (("input", "ingredients"), ("output", "results")):
+        for group, key in (("input", "ingredients"), ("output", "products")):
             boxes = [b.index for b in self.boxes(entity) if b.group == group]
-            items = [x for x in (rec.get(key) or []) if x.get("type") == "fluid"]
+            items = [x for x in rec[key] if x["type"] == "fluid"]
             slot, used = {}, set()
             for k, it in enumerate(items):
-                if it.get("fluidbox_index"):
+                if it["fluidbox_index"]:
                     slot[k] = int(it["fluidbox_index"]) - 1
                     used.add(slot[k])
             free = [i for i in range(len(boxes)) if i not in used]
             for k, it in enumerate(items):
                 if k not in slot:
                     if not free:
-                        raise FluidError("recipe", f"{recipe} has more fluid {key} than {entity} has fluid boxes")
+                        raise FluidError("recipe", f"{recipe} has more fluid {'ingredients' if group == 'input' else 'results'} than {entity} has fluid boxes")
                     slot[k] = free.pop(0)
             for k, it in enumerate(items):
                 if not 0 <= slot[k] < len(boxes):
@@ -286,22 +263,23 @@ class FluidProtos:
 
     def fluid_heat(self, name: str) -> tuple:
         """``(heat capacity in J per unit and degree, default temperature)`` of a fluid prototype."""
-        p = self.raw.get("fluid", {}).get(name)
-        if p is None or "heat_capacity" not in p or "default_temperature" not in p:
+        p = self.gd.fluid_protos.get(name)
+        if p is None or p["heat_capacity"] is None or p["default_temperature"] is None:
             raise FluidError("layout", f"the fluid prototype {name!r} lacks heat_capacity or default_temperature")
-        return _si(p["heat_capacity"]), float(p["default_temperature"])
+        return p["heat_capacity"], p["default_temperature"]
 
     def water_fluid(self) -> str:
-        return self.raw.get("tile", {}).get("water", {}).get("fluid", "water")
+        return self.gd.tile_fluids.get("water", "water")
 
     def well_fluid(self, entity: str) -> str | None:
         """The fluid a mining drill with an output fluid box pumps: the product of the first resource in its categories."""
-        cats = set(self.proto(entity).get("resource_categories") or ())
-        for n, r in sorted(self.raw.get("resource", {}).items()):
-            if r.get("category", "basic-solid") in cats:
-                for x in (r.get("minable") or {}).get("results") or []:
-                    if x.get("type") == "fluid":
-                        return x["name"]
+        m = self.gd.machines.get(entity)
+        cats = set(m.resource_categories) if m is not None else set()
+        for n, r in sorted(self.gd.resources.items()):
+            if r.category in cats:
+                for name in r.products:
+                    if self.gd.items[name].is_fluid:
+                        return name
         return None
 
     def ports(self, entity: str, d: int = 0, recipe: str | None = None) -> list:
@@ -325,13 +303,7 @@ class FluidProtos:
 
     # ----------------------------------------------------------------------------------------------------- pump rule, inserters
     def pump_rules(self, entity: str) -> tuple:
-        out = []
-        for r in self.proto(entity).get("tile_buildability_rules") or []:
-            (x0, y0), (x1, y1) = r["area"]
-            req = frozenset(((r.get("required_tiles") or {}).get("layers") or {}).keys())
-            col = frozenset(((r.get("colliding_tiles") or {}).get("layers") or {}).keys())
-            out.append(Rule((x0, y0, x1, y1), req, col))
-        return tuple(out)
+        return tuple(Rule(r.area, r.required_layers, r.colliding_layers) for r in self.gd.build_rules.get(entity, ()))
 
     @staticmethod
     def rule_offsets(rule: Rule, d: int) -> list:
@@ -345,9 +317,9 @@ class FluidProtos:
 
     def inserter_tiles(self, entity: str, x: int, y: int, d: int) -> tuple:
         """``(pickup tile, drop tile)`` of an inserter on tile ``(x, y)`` facing ``d`` (the arena's convention: it picks up ahead of the way it faces)."""
-        p = self.proto(entity)
+        p = self.gd.inserter_protos[entity]
         out = []
-        for key in ("pickup_position", "insert_position"):
+        for key in ("pickup", "drop"):
             vx, vy = rot_vec(tuple(p[key]), d)
             out.append((math.floor(x + 0.5 + vx), math.floor(y + 0.5 + vy)))
         return out[0], out[1]
@@ -545,7 +517,7 @@ def validate_fluid_plan(grid: WorldGrid, plan: FluidPlan, data: FluidProtos, gd=
     pts: dict = {}
     info: dict = {}
     ug: dict = {}
-    ug_names = sorted(n for n, (tt, _) in data._idx.items() if tt == "pipe-to-ground")
+    ug_names = sorted(n for n, u in data.gd.undergrounds.items() if u["kind"] == "pipe")
     grid_reach = data.reach(ug_names[0]) if ug_names else None
     neutral = ("pipe", "pipe-to-ground")
     for i, p in enumerate(P):
@@ -793,87 +765,26 @@ def _end_problems(route: Route, a: FluidEnd, b: FluidEnd) -> list:
     return out
 
 
-# Counters of the end rule, for fuzzing (reset by the caller): how many runs had a first route whose underground end did not open towards its neighbour,
-# how many of those the shift in `_fix_ends` repaired, how many were repaired by the hop-free fallback, how many were not.
+# Counters for fuzzing (reset by the caller): ``runs`` pipe runs asked for, ``failed`` runs for which the router found nothing.  The other keys are kept at 0
+# for callers written against slice Q's end repair (``bad_first``, ``fixed_by_shift``, ``fixed_by_fallback``), which no longer exists.
 STATS = {"runs": 0, "bad_first": 0, "fixed_by_shift": 0, "fixed_by_fallback": 0, "failed": 0}
-
-
-def _fix_ends(grid, route: Route, a: FluidEnd, b: FluidEnd, fid: int, mover: Mover, costs) -> Route | None:
-    """A run whose first or last piece is an underground that does not open towards its neighbour is repaired by moving that underground one tile along its hop
-    and putting a plain pipe on the end tile (a pipe joins on all four sides).  Needs a hop of at least 3 tiles and a tile under the hop that can take the
-    underground; the result is checked by the router's own ``validate_route``.  Returns None when it cannot be done."""
-    ps = list(route.pieces)
-    pipe = mover.entity
-    n_added = 0
-    moved = []
-    if ps[0].role == "input" and (a.toward is None or ps[0].direction != a.toward):
-        a0, b0 = ps[0], ps[1]
-        dx, dy = b0.x - a0.x, b0.y - a0.y
-        if abs(dx) + abs(dy) < 3:
-            return None
-        sx, sy = (dx > 0) - (dx < 0), (dy > 0) - (dy < 0)
-        ps[0:1] = [Piece(pipe, a0.x, a0.y, -1, None), Piece(a0.entity, a0.x + sx, a0.y + sy, a0.direction, "input")]
-        moved.append((a0.x + sx, a0.y + sy))
-        n_added += 1
-    if ps[-1].role == "output" and (b.toward is None or ps[-1].direction != b.toward):
-        b0, a0 = ps[-1], ps[-2]
-        dx, dy = b0.x - a0.x, b0.y - a0.y
-        if abs(dx) + abs(dy) < 3:
-            return None
-        sx, sy = (dx > 0) - (dx < 0), (dy > 0) - (dy < 0)
-        ps[-1:] = [Piece(b0.entity, b0.x - sx, b0.y - sy, b0.direction, "output"), Piece(pipe, b0.x, b0.y, -1, None)]
-        moved.append((b0.x - sx, b0.y - sy))
-        n_added += 1
-    for mx, my in moved:     # the conservative rule: a moved underground may not stand beside a different fluid (the router never places one so)
-        for ddx, ddy in DIRV:
-            nx, ny = mx + ddx, my + ddy
-            if grid.in_bounds(nx, ny) and int(grid.own_fluid[ny, nx]) not in (0, fid):
-                return None
-    needs = dict(route.needs)
-    needs[pipe] = needs.get(pipe, 0) + n_added
-    new = _replace(route, pieces=tuple(ps), cost=route.cost + n_added * costs.piece_price(pipe), needs=needs)
-    if _end_problems(new, a, b) or validate_route(grid, new, mover, costs=costs, fluid=fid):
-        return None
-    return new
 
 
 def _connect(grid, a: FluidEnd, b: FluidEnd, fid: int, mover: Mover, costs, stock, banned, params: FluidParams, label: str) -> Route:
     """The cheapest pipe run from ``a`` to ``b`` that also satisfies the end rules.  A pipe-to-ground connects only through its open side, so an underground at
-    an end must open towards its neighbour; the router has no such rule for pipes, so (1) the cheapest run is repaired by :func:`_fix_ends` where it can be,
-    else (2) the cheapest run without underground pairs is used, else (3) the run is refused with ``no_path`` and a reason that names this limit (the remedy is
-    an end rule in the router, slice H's file).  Raises ``FluidError``."""
+    an end must open towards its neighbour: the router's end rule (``src_open`` / ``dst_open``, slice H2) is part of its search, so the run found is the cheapest
+    one that keeps it.  ``toward=None`` at an end means any neighbour, so a plain pipe only (``src_open=-1``; at the sink no underground is ever placed
+    without ``dst_open``).  Raises ``FluidError``."""
     STATS["runs"] += 1
-    first_np, bad_msgs, counted = None, [], False
-    for hops in (None, 0):
-        try:
-            r = find_route(grid, mover, a.tile, b.tile, costs=costs, stock=stock, banned=banned, fluid=fid, max_hops=hops)
-        except NoRoute as e:
-            first_np = first_np or e
-            if e.code == "blocked_endpoint":
-                break
-            continue
-        bad = _end_problems(r, a, b)
-        if bad and not counted:
-            STATS["bad_first"] += 1
-            counted = True
-        if bad:
-            fixed = _fix_ends(grid, r, a, b, fid, mover, costs) if hops is None else None
-            if fixed is None:
-                bad_msgs = bad_msgs or bad
-                continue
-            r = fixed
-            STATS["fixed_by_shift"] += 1
-        elif counted and hops == 0:
-            STATS["fixed_by_fallback"] += 1
-        if params.max_run_tiles is not None and _run_tiles(r) > params.max_run_tiles:
-            first_np = first_np or FluidError("capacity", f"the run is {_run_tiles(r)} tiles, more than max_run_tiles={params.max_run_tiles} [designed]")
-            continue
-        return r
-    if counted:
+    try:
+        r = find_route(grid, mover, a.tile, b.tile, costs=costs, stock=stock, banned=banned, fluid=fid,
+                       src_open=-1 if a.toward is None else a.toward, dst_open=b.toward)
+    except NoRoute as e:
         STATS["failed"] += 1
-    if bad_msgs and (first_np is None or first_np.code == "no_path"):
-        raise FluidError("no_path", f"{label}: the cheapest run {'; '.join(bad_msgs)} and no run without pipe-to-ground exists (the router has no end rule for pipes)")
-    raise FluidError(first_np.code, f"{label}: {first_np.reason}", first_np.needs)
+        raise FluidError(e.code, f"{label}: {e.reason}", e.needs)
+    if params.max_run_tiles is not None and _run_tiles(r) > params.max_run_tiles:
+        raise FluidError("capacity", f"{label}: the run is {_run_tiles(r)} tiles, more than max_run_tiles={params.max_run_tiles} [designed]")
+    return r
 
 
 def _run_placed(route: Route, tag: str) -> list:
@@ -923,13 +834,13 @@ def boiler_rates(data: FluidProtos, gd, pump: str, boiler: str, engine: str) -> 
     Every number on the right is read from the dump (fluid heat capacities and temperatures, boiler power and target temperature, the engine's fluid usage,
     the pump's pumping speed); the right-hand values are what the current dump gives.  The cap that the planners apply on top of 200 is not from the
     dump (see ``FluidParams.pipe_throughput_cap``)."""
-    bm = gd.machines[boiler]
+    bp = gd.boiler_protos[boiler]
     f_in, f_out = data.boiler_fluids(boiler)
     c_in, t_in = data.fluid_heat(f_in)
     c_out, _ = data.fluid_heat(f_out)
-    water_s = bm.energy_w / ((float(bm.extra["target_temperature"]) - t_in) * c_in)
+    water_s = bp["energy_consumption_w"] / ((float(bp["target_temperature"]) - t_in) * c_in)
     steam_s = water_s * c_in / c_out
-    return {"water_per_s": water_s, "steam_per_s": steam_s, "engines_per_boiler": max(1, int(steam_s / float(gd.machines[engine].extra["fluid_per_s"]) + 1e-9)),
+    return {"water_per_s": water_s, "steam_per_s": steam_s, "engines_per_boiler": max(1, int(steam_s / (gd.generator_protos[engine]["fluid_usage_per_tick"] * 60.0) + 1e-9)),
             "boilers_per_pump": max(1, int(float(gd.machines[pump].extra["pumping_speed_per_s"]) / water_s + 1e-9)), "water": f_in, "steam": f_out}
 
 

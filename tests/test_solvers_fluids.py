@@ -769,29 +769,36 @@ def test_an_underground_that_cannot_open_towards_its_neighbour_is_repaired_or_th
     assert F.STATS["runs"] == 2 and F.STATS["failed"] == 0
 
 
-def test_a_shifted_underground_end_never_lands_beside_another_fluid_and_the_hop_free_fallback_takes_over(gd, data):
+def test_the_router_end_rule_keeps_underground_ends_open_towards_their_neighbours_and_away_from_another_fluid(gd, data):
+    """Slice H2: the end rule is part of the router's search (it replaced the shift of an end underground and the hop-free fallback of slice Q).  Both ends
+    are checked in a world with a cliff wall that only an underground crosses cheaply, with and without a foreign pipe beside the tile where a shifted end
+    would have stood; the run found is valid, never touches the foreign pipe and every underground end opens towards its neighbour."""
     import factorio_rl.solvers.fluids as F
     from factorio_rl.solvers.costs import CostModel, Mover
+    from factorio_rl.solvers.router import validate_route
     costs, mover = CostModel.from_gamedata(gd), Mover.pipe(gd)
+    a, b = F.FluidEnd((8, 10), E_), F.FluidEnd((17, 10), W_)
 
     def world(foreign):
         g = WorldGrid.empty(40, 20)
         g.terrain[1:, 12:14] = int(Terrain.CLIFF)            # a wall with one gap in the top row
         if foreign:
-            net(g, 9, 11, 77)                                  # beside the tile that the first underground would be shifted to
+            net(g, 9, 11, 77)
         return g
-    runs = {}
     for foreign in (False, True):
-        F.STATS.update(runs=0, bad_first=0, fixed_by_shift=0, fixed_by_fallback=0, failed=0)
+        F.STATS.update(runs=0, failed=0)
         g = world(foreign)
-        r = F._connect(g, F.FluidEnd((8, 10), E_), F.FluidEnd((17, 10), W_), 6, mover, costs, None, (), F.FluidParams(), "t")
-        runs[foreign] = (r, dict(F.STATS))
-    assert any(p.entity == "pipe-to-ground" for p in runs[False][0].pieces) and runs[False][1]["fixed_by_shift"] == 1
-    r, st = runs[True]
-    assert st["bad_first"] == 1 and st["fixed_by_shift"] == 0 and st["fixed_by_fallback"] == 1
-    assert all(p.entity != "pipe-to-ground" for p in r.pieces)
-    for p in r.pieces:                                           # nothing of the run touches the foreign pipe
-        assert abs(p.x - 9) + abs(p.y - 11) > 1
+        r = F._connect(g, a, b, 6, mover, costs, None, (), F.FluidParams(), "t")
+        assert F.STATS["runs"] == 1 and F.STATS["failed"] == 0
+        assert F._end_problems(r, a, b) == [] and validate_route(g, r, mover, costs=costs, fluid=6, src_open=E_, dst_open=W_) == []
+        assert (r.pieces[0].role, r.pieces[-1].role) in ((None, None), ("input", None), (None, "output"), ("input", "output"))
+        for p in r.pieces:
+            assert not foreign or abs(p.x - 9) + abs(p.y - 11) > 1
+    free = F._connect(world(False), a, b, 6, mover, costs, None, (), F.FluidParams(), "t")
+    assert any(p.entity == "pipe-to-ground" for p in free.pieces)          # the wall is crossed under, ends open the right way
+    # an end with no direction (toward=None) never gets an underground, whatever is cheaper
+    plain = F._connect(world(False), F.FluidEnd((8, 10), None), F.FluidEnd((17, 10), None), 6, mover, costs, None, (), F.FluidParams(), "t")
+    assert plain.pieces[0].role is None and plain.pieces[-1].role is None
 
 
 def test_validator_flags_a_pipe_to_ground_beside_a_pipe_of_another_fluid(data):

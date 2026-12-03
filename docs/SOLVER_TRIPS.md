@@ -52,7 +52,7 @@ finishes.  Every constant comes from `walk_mine.json` (measured facts with sourc
 
 `Inventory(slots, stack_of)`: `slots` is `GameData.character["inventory_size"]` (80) less a designed reserve of 0, a slot holds one item up to its `GameData` stack size, a partial stack takes a whole slot.  A fluid cannot be
 carried (`Infeasible('capacity')`).  A trip's load is chosen against an upper bound of its peak: everything carried at once, plus the yield of every clearing of the trip (wood 4 per tree, 20 stone per big rock, 50 stone and 50 coal
-per huge rock: the dump's MAXIMUM amounts, so the bound holds for the luckiest mining; the expected amounts are lower), plus pick-ups, plus the surplus of hand crafts; for hand crafts the larger of the ingredient stage and the product stage.  The bound is conservative: items leave the
+per huge rock: the dump's MAXIMUM amounts, `GameData.mining_max` since slice H2 (before, `clearing.py` opened the dump itself), so the bound holds for the luckiest mining; the expected amounts are lower), plus pick-ups, plus the surplus of hand crafts; for hand crafts the larger of the ingredient stage and the product stage.  The bound is conservative: items leave the
 inventory as they are placed.  The plan is then **replayed through an independent `Inventory`** in time order, and each trip's recorded peak is the replay's, never above the slots (a test).  A bill of 20 000 iron plates is three trips
 (8 000, 8 000, 4 000: 80 stacks of 100); 8 001 is two; 4 100 stone furnaces (stack 50) are two trips of 80 and 2 slots (planned in 41 ms; the test uses a 10-slot inventory for speed).
 

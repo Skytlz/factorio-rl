@@ -1,9 +1,0 @@
-{
-  "source": "docs/MICRO.md section 13.1 (slice A): measured in the game, chest to chest, 3 repetitions, Factorio 2.1.25.  A copy for slice Q's fuel-inserter check; slice J keeps rates.json, reconcile into one file when both are merged.",
-  "items_per_s": {
-    "inserter": 0.857,
-    "burner-inserter": 0.79,
-    "long-handed-inserter": 1.25,
-    "fast-inserter": 2.5
-  }
-}

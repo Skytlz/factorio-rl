@@ -921,3 +921,243 @@ def test_pair_clash_rule():
     assert not _pair_clash(ix(2, 1), ix(8, 1), ix(4, 2), ix(10, 2), W)   # next rows
     assert not _pair_clash(ix(2, 1), ix(8, 1), ix(5, 0), ix(5, 3), W)    # crossing axes
 
+
+
+# ============================================================================================ the pipe end rule (slice H2)
+def _row(n, h=5):
+    return WorldGrid.empty(n, h)
+
+
+def _ends(r):
+    return r.pieces[0], r.pieces[-1]
+
+
+@pytest.mark.parametrize("heading", [0, 1, 2, 3])
+def test_pipe_end_rule_at_the_source_for_each_heading(gd, heading):
+    pm, cm = Mover.pipe(gd), CostModel.unit(gd)
+    g = _row(14)
+    src, dst = (0, 2), (11, 2)
+    free = check(g, find_route(g, pm, src, dst, costs=cm), pm)
+    assert free.pieces[0].role == "input" and free.pieces[0].direction == 3 and free.cost == 3  # the cheapest run opens its first end WEST
+    r = check(g, find_route(g, pm, src, dst, costs=cm, src_open=heading), pm, src_open=heading)
+    first = r.pieces[0]
+    if heading == 3:  # the port is west of the source: the cheap entry is right
+        assert first.role == "input" and first.direction == 3 and r.cost == 3 and r.pieces == free.pieces
+    else:             # a pipe-to-ground there would open the wrong way: a plain pipe takes the end, the hop starts one tile on
+        assert first.role is None and first.entity == PIPE and r.pieces[1].role == "input" and r.cost == 4
+    plain = find_route(g, pm, src, dst, costs=cm, src_open=-1)
+    assert plain.pieces[0].role is None and plain.cost == 4
+    bad = validate_route(g, free, pm, src_open=heading)
+    assert (bad == []) == (heading == 3)
+    assert validate_route(g, free, pm, src_open=-1) != [] and validate_route(g, free, pm) == []
+
+
+@pytest.mark.parametrize("heading", [0, 1, 2, 3])
+def test_pipe_end_rule_at_the_sink_for_each_heading(gd, heading):
+    pm, cm = Mover.pipe(gd), CostModel.unit(gd)
+    g = _row(14)
+    src, dst = (0, 2), (10, 2)
+    base = find_route(g, pm, src, dst, costs=cm)           # without the keyword the run never ends in a pipe-to-ground (as before)
+    assert base.pieces[-1].role is None and base.cost == 3
+    r = check(g, find_route(g, pm, src, dst, costs=cm, dst_open=heading), pm, dst_open=heading)
+    last = r.pieces[-1]
+    if heading == 1:  # the hop runs east: its exit opens east, towards the port, and may stand on the sink tile itself
+        assert last.role == "output" and last.direction == 1 and last.tile == dst and r.cost == 2
+    else:
+        assert last.role is None and r.cost == 3
+    for kw in ({"dst_open": None}, {"dst_open": -1}):
+        assert find_route(g, pm, src, dst, costs=cm, **kw).pieces == base.pieces
+    from factorio_rl.solvers import Piece, Route
+    ug_end = Route("pipe", (Piece(PTG, 0, 2, 3, "input"), Piece(PTG, 10, 2, 1, "output")), 2.0)
+    assert (validate_route(g, ug_end, pm, dst_open=heading) == []) == (heading == 1)
+    assert validate_route(g, ug_end, pm) == [] and validate_route(g, ug_end, pm, dst_open=-1) != []
+
+
+def test_the_constrained_optimum_is_not_the_repaired_unconstrained_one(gd):
+    """The cheapest run opens the wrong way at both ends.  The constrained search must find a different, dearer run, and it must be the true
+    optimum (the brute force below checks the equality on many maps; here one named case)."""
+    pm, cm = Mover.pipe(gd), CostModel.unit(gd)
+    g = _row(16, 7)
+    src, dst = (1, 3), (11, 3)
+    free = find_route(g, pm, src, dst, costs=cm)
+    a, b = _ends(free)
+    assert a.role == "input" and a.direction == 3 and free.cost == 3  # the entry opens west and the run is 2 pipe-to-grounds and a pipe
+    r = find_route(g, pm, src, dst, costs=cm, src_open=1, dst_open=3)
+    assert validate_route(g, r, pm, src_open=1, dst_open=3) == [] and r.cost == 4 > free.cost
+    assert validate_route(g, free, pm, src_open=1, dst_open=3) != []
+    assert r.pieces[0].role is None and r.pieces[-1].role is None
+    assert r.hops == 1 and len(r.pieces) == 4  # a plain pipe, a pair, a plain pipe
+
+
+def test_pipe_end_rule_keywords_default_to_none_and_belts_refuse_them(gd, belt):
+    pm, cm = Mover.pipe(gd), CostModel.unit(gd)
+    rng = random.Random(21)
+    for _ in range(25):
+        g = grid(*["".join(rng.choice("...........~#=") for _ in range(12)) for _ in range(9)])
+        g.own_fluid[g.own == int(Own.PIPE)] = 5
+        a, b = (rng.randrange(12), rng.randrange(9)), (rng.randrange(12), rng.randrange(9))
+        res = []
+        for kw in ({}, {"src_open": None, "dst_open": None}):
+            try:
+                res.append(find_route(g, pm, a, b, costs=cm, fluid=1, **kw))
+            except NoRoute as e:
+                res.append((e.code, e.reason))
+        assert res[0] == res[1]
+    with pytest.raises(ValueError):
+        find_route(_row(6), belt, (0, 2), (5, 2), costs=cm, src_open=1)
+    for bad in (4, -2):
+        with pytest.raises(ValueError):
+            find_route(_row(6), pm, (0, 2), (5, 2), costs=cm, dst_open=bad)
+
+
+def _brute_pipe_cost(g, pm, cm, src, dst, fluid, src_open, dst_open):
+    """Independent reference: plain Dijkstra over (tile, heading, inside a hop), no heuristic, written from the rules of the docstring and not from the
+    router's code.  Returns (cost, piece tiles of one optimal path) or (None, None)."""
+    import heapq
+    base, _, cliff = cm.tile_arrays(g)
+    W, H = g.W, g.H
+    DX, DY = (0, 1, 0, -1), (-1, 0, 1, 0)
+    price = {}
+    for y in range(H):
+        for x in range(W):
+            p = float(base[y, x])
+            if not np.isfinite(p) or cliff[y, x]:
+                p = math.inf
+            for dx, dy in zip(DX, DY):
+                if 0 <= x + dx < W and 0 <= y + dy < H and g.own_fluid[y + dy, x + dx] not in (0, fluid):
+                    p = math.inf
+            price[(x, y)] = p
+    pb, pug, reach = cm.piece_price(PIPE), cm.piece_price(PTG), pm.hop_reach
+    src_hop = None if src_open is None else (-1 if src_open == -1 else (src_open + 2) % 4)
+    dst_hop = None if dst_open in (None, -1) else dst_open
+    if price[src] == math.inf or price[dst] == math.inf:
+        return None, None
+    heap, best, prev = [], {}, {}
+    for h in range(4):
+        best[(src, h, False)], prev[(src, h, False)] = pb + price[src], None
+        heap.append((pb + price[src], (src, h, False)))
+    heapq.heapify(heap)
+    while heap:
+        c, n = heapq.heappop(heap)
+        if c > best[n]:
+            continue
+        (x, y), h, via = n
+        if (x, y) == dst and (not via or dst_hop is not None):
+            path, k = [], n
+            while k is not None:
+                path.append(k[0])
+                k = prev[k]
+            return c, path[::-1]
+        for m in range(4):
+            if via and m != h:
+                continue
+            q = (x + DX[m], y + DY[m])
+            if q in price and price[q] < math.inf and q != src:
+                nn, nc = (q, m, False), c + pb + price[q]
+                if nc < best.get(nn, math.inf) - 1e-12:
+                    best[nn], prev[nn] = nc, n
+                    heapq.heappush(heap, (nc, nn))
+        can_hop = not via and not ((x, y) == src and src_hop is not None and h != src_hop)
+        for k in range(2, reach + 1) if can_hop else ():
+            e = (x + k * DX[h], y + k * DY[h])
+            if e not in price or price[e] == math.inf or e == src or (e == dst and dst_hop != h):
+                continue
+            nn, nc = (e, h, True), c + 2 * pug - pb + price[e]
+            if nc < best.get(nn, math.inf) - 1e-12:
+                best[nn], prev[nn] = nc, n
+                heapq.heappush(heap, (nc, nn))
+    return None, None
+
+
+@pytest.mark.parametrize("model", ["unit", "priced"])
+def test_constrained_pipe_cost_equals_an_independent_dijkstra(gd, model):
+    pm = Mover.pipe(gd)
+    cm = CostModel.unit(gd) if model == "unit" else CostModel.from_gamedata(gd)
+    rng = random.Random(11 if model == "unit" else 12)
+    compared = hops_at_ends = routed = 0
+    while compared < 200:
+        n = rng.randint(6, 12)
+        g = grid(*["".join(rng.choice(".............~~#=T") for _ in range(n)) for _ in range(rng.randint(5, 11))])
+        g.own_fluid[g.own == int(Own.PIPE)] = 5
+        free = [(x, y) for y in range(g.H) for x in range(g.W) if g.terrain[y, x] == 0 and g.own[y, x] == 0]
+        if len(free) < 2:
+            continue
+        a, b = rng.choice(free), rng.choice(free)
+        so, do = rng.choice([None, -1, 0, 1, 2, 3]), rng.choice([None, -1, 0, 1, 2, 3])
+        ref, path = _brute_pipe_cost(g, pm, cm, a, b, 1, so, do)
+        try:
+            r = find_route(g, pm, a, b, costs=cm, fluid=1, src_open=so, dst_open=do)
+        except NoRoute as e:
+            assert ref is None or len(set(path)) != len(path), (a, b, so, do, e)
+            continue
+        if ref is None or len(set(path)) != len(path):  # the reference path stands on a tile twice: the router's rule differs there
+            continue
+        compared += 1
+        routed += 1
+        assert r.cost == pytest.approx(ref, abs=1e-9), (a, b, so, do)
+        assert validate_route(g, r, pm, fluid=1, src_open=so, dst_open=do) == []
+        hops_at_ends += bool(r.pieces[0].role or r.pieces[-1].role)
+    assert hops_at_ends >= (20 if model == "unit" else 5)  # the end rule was exercised, not only avoided (pairs are dear in the priced model)
+
+
+def test_the_end_rule_costs_something_and_is_never_cheaper(gd):
+    pm, cm = Mover.pipe(gd), CostModel.unit(gd)
+    rng = random.Random(5)
+    dearer = n = 0
+    for _ in range(120):
+        g = _row(rng.randint(8, 16), 6)
+        a, b = (rng.randrange(g.W), rng.randrange(6)), (rng.randrange(g.W), rng.randrange(6))
+        if a == b:
+            continue
+        so, do = rng.randrange(4), rng.randrange(4)
+        r0 = find_route(g, pm, a, b, costs=cm)
+        r1 = find_route(g, pm, a, b, costs=cm, src_open=so, dst_open=do)
+        assert r1.cost >= r0.cost - 1e-9 or r1.pieces[-1].role == "output"  # an exit on the sink is a new option, never available before
+        dearer += r1.cost > r0.cost
+        n += 1
+    assert n > 80 and dearer > 5
+
+
+def _rot_tile(t, n, k):
+    for _ in range(k):
+        t = (n - 1 - t[1], t[0])
+    return t
+
+
+@pytest.mark.parametrize("quarter_turns", [0, 1, 2, 3])
+def test_a_refinery_with_five_networks_routes_in_every_orientation(gd, quarter_turns):
+    """The fluid slice's hard case as a pure router test: an advanced-oil refinery (5x5 at (12..16, 12..16)) has three output ports on its north
+    side and two input ports on its south side; five existing networks of five different fluids lie to the west.  Each run starts on the stub tile in
+    front of its port (a pipe-to-ground there must open TOWARDS the machine) and ends beside its network (open TOWARDS the pipe).  All five are
+    routed one after the other, each stamped on the grid; no two fluids may touch; the same in all four orientations (the whole scene turned)."""
+    pm, cm = Mover.pipe(gd), CostModel.unit(gd)
+    N, k = 30, quarter_turns
+    g = WorldGrid.empty(N, N)
+    T = lambda t: _rot_tile(t, N, k)
+    D = lambda h: (h + k) % 4
+    put = lambda t, fl, own=Own.OTHER: (g.own.__setitem__((T(t)[1], T(t)[0]), int(own)), g.own_fluid.__setitem__((T(t)[1], T(t)[0]), fl))
+    for x in range(12, 17):
+        for y in range(12, 17):
+            put((x, y), 0)
+    ports = [((12, 12), (12, 11), 2, 1), ((14, 12), (14, 11), 2, 2), ((16, 12), (16, 11), 2, 3),   # outputs: cell, stub tile, heading stub -> machine, fluid
+             ((13, 16), (13, 17), 0, 4), ((15, 16), (15, 17), 0, 5)]                                  # inputs
+    nets = {1: (2, 3), 2: (2, 9), 3: (2, 15), 4: (2, 21), 5: (2, 27)}                                 # one pipe tile each, west of the machine
+    for cell, stub, hd, fl in ports:
+        put(cell, fl)
+    for fl, t in nets.items():
+        put(t, fl, Own.PIPE)
+    routes = {}
+    cell, stub, hd, fl = ports[0]  # without the rule the cheapest first run starts with a pipe-to-ground that opens away from its port
+    first = find_route(g, pm, T(stub), T((nets[fl][0] + 1, nets[fl][1])), costs=cm, fluid=fl)
+    assert validate_route(g, first, pm, fluid=fl, src_open=D(hd), dst_open=D(3)) != []
+    for cell, stub, hd, fl in ports:
+        a, b = T(stub), T((nets[fl][0] + 1, nets[fl][1]))
+        r = find_route(g, pm, a, b, costs=cm, fluid=fl, src_open=D(hd), dst_open=D(3))
+        assert validate_route(g, r, pm, fluid=fl, src_open=D(hd), dst_open=D(3)) == []
+        g = g.with_route(r, fluid=fl)
+        routes[fl] = r
+    fl_at = {(x, y): int(g.own_fluid[y, x]) for y in range(N) for x in range(N) if g.own_fluid[y, x]}
+    for (x, y), f in fl_at.items():
+        for dx, dy in ((1, 0), (0, 1)):
+            assert fl_at.get((x + dx, y + dy), f) == f, ((x, y), f, fl_at[(x + dx, y + dy)])
+    assert len(routes) == 5

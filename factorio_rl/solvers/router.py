@@ -158,9 +158,13 @@ def _pair_clash(a, b, c, d, W) -> bool:
     return any(lo1 < v < hi1 for v in (lo2, hi2)) or any(lo2 < v < hi2 for v in (lo1, hi1))
 
 
-def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, max_u, max_k, simple, start_heads=(0, 1, 2, 3)):
+def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, max_u, max_k, simple, start_heads=(0, 1, 2, 3),
+            src_hop=None, dst_hop=None):
     """Cheapest run, or None.  Node = (tile index, heading, inside a hop, hops used, capsules used, blast cover left); the last three are
-    carried only where they matter: ``max_u`` / ``max_k`` None means the count is not tracked (it is checked afterwards)."""
+    carried only where they matter: ``max_u`` / ``max_k`` None means the count is not tracked (it is checked afterwards).
+    Pipe end rule (``src_hop`` / ``dst_hop``, both None for belts and for the default): ``src_hop`` is the only heading in which a hop may start on the
+    source tile (-1: none), ``dst_hop`` the only heading in which a hop may end on the sink tile (None: none, as always).  They restrict the moves of
+    the one search, so the result is the cheapest run that keeps the rule."""
     DX, DY = (0, 1, 0, -1), (-1, 0, 1, 0)
     pidx, tidx, tx, ty = P[1] * W + P[0], T[1] * W + T[0], T[0], T[1]
     hop = reach >= 2 and pug is not None and (max_u is None or max_u >= 1)
@@ -203,7 +207,7 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
         if g > best[node]:
             continue
         idx, h, via, u, k, c = node
-        if idx == tidx and not via:
+        if idx == tidx and (not via or dst_hop is not None):
             goal = node
             break
         x, y = idx % W, idx // W
@@ -234,7 +238,7 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
                 best[nn], prev[nn] = ng, (node, "step")
                 heapq.heappush(heap, (ng + hs * (abs(nx - tx) + abs(ny - ty)), hs * (abs(nx - tx) + abs(ny - ty)), cnt, ng, nn))
                 cnt += 1
-        if hop and not via and (max_u is None or u < max_u) and not bad[h % 2][idx]:
+        if hop and not via and (max_u is None or u < max_u) and not bad[h % 2][idx] and not (idx == pidx and src_hop is not None and h != src_hop):
             ax, bd, pcs = h % 2, bad[h % 2], pc[h % 2]
             ex, ey = x, y
             for kk in range(1, reach + 1):
@@ -244,7 +248,7 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
                 e = ey * W + ex
                 if kk >= 2:
                     s = surch[e]
-                    if s < INF and e != tidx and e != pidx and not bd[e] and not (simple and (on_path(node, e) or pair_clash(node, idx, e))):  # the sink is entered by a belt, never left behind
+                    if s < INF and (e != tidx or dst_hop == h) and e != pidx and not bd[e] and not (simple and (on_path(node, e) or pair_clash(node, idx, e))):  # the sink is entered by a belt, never left behind
                         add, nk, nc, ok = 2 * pug - pb + s, k, 0, True
                         if cliff is not None and cliff[e]:
                             if max_k is not None and k >= max_k:
@@ -293,7 +297,7 @@ def _capsule_idx(chain, kinds, cliff_l) -> list:
 
 def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: CostModel, stock=None, end_heading: int | None = None,
                banned: Iterable = (), max_hops: int | None = None, fluid: int = 1, src_feed: int | None = None,
-               allow_fed_dst: bool = False) -> Route:
+               allow_fed_dst: bool = False, src_open: int | None = None, dst_open: int | None = None) -> Route:
     """Cheapest belt or pipe run from ``src`` to ``dst`` (grid tiles; both get a piece; ``src == dst`` gives one piece).
 
     ``stock``: a mapping item -> count, or None.  Items not listed are unlimited, except the cliff explosive, which is 0 unless listed (the
@@ -307,10 +311,25 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
     continues that belt: the source is then exempt from the "an own belt feeds in" rule, and an underground entry at the source may only
     face that heading, otherwise it would be side-loaded); ``allow_fed_dst`` exempts the sink tile in the same way (an own belt feeds it: the
     run merges into it).  To end by joining a belt, put the sink on the tile before that belt and give ``end_heading`` towards it.
+    Pipe end rule (additive keywords, pipes only; a belt mover raises ``ValueError``): a pipe-to-ground connects only through its open side, which
+    is its ``direction``.  ``src_open`` / ``dst_open`` are the headings (0 N, 1 E, 2 S, 3 W) from the source / sink tile to the thing the run must
+    join there (a machine port, an existing pipe).  A plain pipe at an end satisfies any heading.  A pipe-to-ground at the source (the entry of a
+    first hop) is allowed only if its open side faces ``src_open``, so the hop runs the other way (``src_open=-1``: no pipe-to-ground at the
+    source).  At the sink a pipe-to-ground (the exit of a last hop) is allowed only if ``dst_open`` is given and its open side, which is the
+    heading the hop runs in, equals ``dst_open``; with ``dst_open=None`` (or -1) the run ends in a plain pipe, as before.  None means "no rule" and
+    gives exactly the results of a call without the keyword.  The search itself keeps the rule (it finds the cheapest run that satisfies it, it
+    does not repair a cheaper one), and ``validate_route`` checks it with the same keywords.
     Raises ``NoRoute``; for ``stock`` its ``needs`` says what the run would consume.
     """
     if mover.kind not in ("belt", "pipe"):
         raise ValueError("find_route routes belts and pipes; poles go through find_pole_line")
+    if mover.kind != "pipe" and (src_open is not None or dst_open is not None):
+        raise ValueError("src_open and dst_open are the pipe end rule; a belt takes end_heading")
+    for name, v in (("src_open", src_open), ("dst_open", dst_open)):
+        if v is not None and not -1 <= int(v) <= 3:
+            raise ValueError(f"{name} is a heading 0..3 (or -1: plain pipe only)")
+    src_hop = None if src_open is None else (-1 if int(src_open) == -1 else (int(src_open) + 2) % 4)
+    dst_hop = None if dst_open is None or int(dst_open) == -1 else int(dst_open)
     W, H = grid.W, grid.H
     src, dst = (int(src[0]), int(src[1])), (int(dst[0]), int(dst[1]))
     for name, t in (("source", src), ("sink", dst)):
@@ -387,7 +406,7 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
     res = None
     for _ in range(4):
         res = _search(W, H, surch_l, cliff_l, bad, pc, nogap, src, dst, pb, pug, reach, tpc, cap_price,
-                      cap_ug if track_u else None, cap_k if track_k else None, simple, starts)
+                      cap_ug if track_u else None, cap_k if track_k else None, simple, starts, src_hop, dst_hop)
         if res is None:
             break
         chain, kinds, cost = res
@@ -410,7 +429,7 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
             full = mover.hop_reach >= 2 and mover.hop_entity is not None
             r2 = _search(W, H, sl_on, cl_all, bad, pc, nogap, src, dst, pb, costs.piece_price(mover.hop_entity) if full else None,
                          mover.hop_reach if full else 0, tpc, costs.capsule_price() if costs.explosive or costs.unit_prices else 0.0,
-                         None, None, False)
+                         None, None, False, (0, 1, 2, 3), src_hop, dst_hop)
             if r2 is not None:
                 h2 = sum(1 for k in r2[1] if k == "hop")
                 c2 = len(_capsule_idx(r2[0], r2[1], cl_all))
@@ -654,9 +673,11 @@ def find_pole_line(grid: WorldGrid, mover: Mover, sources: Iterable, targets: It
 
 # ---------------------------------------------------------------------------------------------------------------- independent check
 def validate_route(grid: WorldGrid, route: Route, mover: Mover, *, costs: CostModel | None = None, fluid: int = 1,
-                   end_heading: int | None = None, sources: Iterable = (), targets: Iterable = (), endpoints_fed_ok: bool = False) -> list:
+                   end_heading: int | None = None, sources: Iterable = (), targets: Iterable = (), endpoints_fed_ok: bool = False,
+                   src_open: int | None = None, dst_open: int | None = None) -> list:
     """Every rule of the module docstring, re-checked from the pieces alone (not from the search).  Returns the violations, [] if valid.
-    ``endpoints_fed_ok`` mirrors ``src_feed`` / ``allow_fed_dst`` of ``find_route``: the first and last tile may be fed by an own belt."""
+    ``endpoints_fed_ok`` mirrors ``src_feed`` / ``allow_fed_dst`` of ``find_route``: the first and last tile may be fed by an own belt.
+    ``src_open`` / ``dst_open`` mirror the pipe end rule of ``find_route`` (None: not checked)."""
     errs, pcs = [], list(route.pieces)
     if not pcs:
         return errs
@@ -749,6 +770,11 @@ def validate_route(grid: WorldGrid, route: Route, mover: Mover, *, costs: CostMo
                 if not belt and b.role == "input" and b.direction != (d + 2) % 4:
                     errs.append(f"pipe-to-ground {i + 1} does not open towards the run")
         last = pcs[-1]
+        if not belt:
+            if src_open is not None and pcs[0].role and pcs[0].direction != src_open:
+                errs.append(f"the pipe-to-ground at the source opens towards {pcs[0].direction}, the end rule asks for {src_open}")
+            if dst_open is not None and last.role and last.direction != dst_open:
+                errs.append(f"the pipe-to-ground at the sink opens towards {last.direction}, the end rule asks for {dst_open}")
         if belt and last.role is None and end_heading is None:
             fx, fy = last.x + DIRV[last.direction][0], last.y + DIRV[last.direction][1]
             if (fx, fy) in set(tiles):
