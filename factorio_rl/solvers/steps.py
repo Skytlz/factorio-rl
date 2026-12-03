@@ -54,6 +54,16 @@ def load_facts(path=None) -> dict:
     return _facts(str(path or DATA_FILE))
 
 
+def _probe_ore_ticks(gd, measured: Mapping, mining_speed: float) -> int:
+    """The ticks per unit that the game data derives for the ore the E0 probe mined (``measured.ore_probe_resource``, a condition of the measurement),
+    from ``GameData`` (the resource's mining time, the character's mining speed): the one tick the probe saw on top of it is ``ore_extra_ticks``."""
+    name = measured["ore_probe_resource"]
+    res = gd.resources.get(name)
+    if res is None:
+        raise Infeasible("clearing", f"the ore probe of the data file mined {name!r}, which the game data does not have")
+    return _ceil(float(res.mining_time) / mining_speed * TICKS_PER_SECOND)
+
+
 @dataclass(frozen=True)
 class Params:
     """Every number a step time needs.  ``Params.load(gd)`` reads them: measured ones from the data file, the character's from ``GameData``,
@@ -98,7 +108,7 @@ class Params:
                 throw_range=float(cliff.get("range", 0.0)), throw_cooldown_ticks=int(math.ceil(float(cliff.get("cooldown_ticks", 0.0)))),
                 reach_entity=dict(d["reach_used"]), return_home=bool(d["return_home"]),
                 source=f"{Path(path or DATA_FILE).name}: {m['source']}", rock_class=dict(d["rock_reach_class"]),
-                ore_extra_ticks=int(m["mining_ticks"]["ore_per_unit"]) - _ceil(float(f["dump"]["ore_mining_time_s"]) / float(f["dump"]["mining_speed"]) * TICKS_PER_SECOND),
+                ore_extra_ticks=int(m["mining_ticks"]["ore_per_unit"]) - _probe_ore_ticks(gd, m, float(ch["mining_speed"])),
                 facts_hash=hashlib.sha256(Path(path or DATA_FILE).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12])
         return replace(p, **override) if override else p
 
@@ -192,6 +202,12 @@ class StraightMetric:
     def walk(self, a: Tile, b: Tile) -> float:
         return self.ratio * math.hypot(b[0] - a[0], b[1] - a[1])
 
+    def along(self, a: Tile, b: Tile, s: float) -> Tile:
+        """The point after ``s`` tiles of the walk from ``a`` to ``b``: with no grid the path is taken to run along the straight line."""
+        length = self.walk(a, b)
+        f = min(1.0, s / length) if length > 0 else 1.0
+        return (a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1]))
+
 
 _SQ2 = math.sqrt(2.0)
 _MOVES = ((1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, _SQ2), (1, -1, _SQ2), (-1, 1, _SQ2), (-1, -1, _SQ2))
@@ -232,24 +248,46 @@ class GridMetric:
         if got is None:
             got = self._search(key[0], key[1])
             self._cache[key] = got
-        if math.isinf(got):
+        if math.isinf(got[0]):
             raise Unreachable(f"no walking path from {ta} to {tb}")
-        return got
+        return got[0]
 
-    def _search(self, a: tuple, b: tuple) -> float:
+    def along(self, a: Tile, b: Tile, s: float) -> Tile:
+        """The point after ``s`` tiles of the walk from ``a`` to ``b`` ALONG THE PATH that ``walk`` measured (tile coordinates, on the segments between
+        the path's tiles, so never on water or rock); ``s`` of the whole length or more is ``b`` itself, ``s`` <= 0 is ``a``."""
+        if s <= 0:
+            return (float(a[0]), float(a[1]))
+        ta, tb = self._tile(a), self._tile(b)
+        if ta == tb:
+            return (float(b[0]), float(b[1]))
+        self.walk(a, b)                       # fills the cache (or raises Unreachable)
+        key = (ta, tb) if ta <= tb else (tb, ta)
+        path = self._cache[key][1]
+        if key[0] != ta:
+            path = path[::-1]
+        acc = 0.0
+        for p, q in zip(path, path[1:]):
+            seg = math.hypot(q[0] - p[0], q[1] - p[1])
+            if acc + seg >= s - 1e-9:
+                f = (s - acc) / seg
+                return (p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1]))
+            acc += seg
+        return (float(b[0]), float(b[1]))
+
+    def _search(self, a: tuple, b: tuple) -> tuple:
         g = self.grid
         margin = self.margin
         while True:
             x0, x1 = max(0, min(a[0], b[0]) - margin), min(g.W - 1, max(a[0], b[0]) + margin)
             y0, y1 = max(0, min(a[1], b[1]) - margin), min(g.H - 1, max(a[1], b[1]) + margin)
             full = x0 == 0 and y0 == 0 and x1 == g.W - 1 and y1 == g.H - 1
-            cost, geo = self._astar(a, b, x0, y0, x1, y1)
+            cost, geo, path = self._astar(a, b, x0, y0, x1, y1)
             if full:
-                return geo
+                return geo, path
             # a path inside the window is final only if no path through the ring just outside it can be cheaper: the cheapest possible one is
             # octile(a, p) + octile(p, b) (every tile costs at least 1), minimised over the ring
             if cost <= self._ring_bound(a, b, x0, y0, x1, y1) + 1e-9:
-                return geo
+                return geo, path
             margin *= 2
 
     def _ring_bound(self, a, b, x0, y0, x1, y1) -> float:
@@ -283,6 +321,7 @@ class GridMetric:
         start, goal = (a[0] - x0, a[1] - y0), (b[0] - x0, b[1] - y0)
         best = [inf] * (w * h)       # penalised cost
         geo = [0.0] * (w * h)        # geometric length along the best path
+        par = [-1] * (w * h)         # the tile before it on the best path
         si = start[1] * w + start[0]
         best[si] = 0.0
 
@@ -293,7 +332,11 @@ class GridMetric:
         while heap:
             f, gc, x, y = heapq.heappop(heap)
             if (x, y) == goal:
-                return gc, geo[y * w + x]
+                path, i = [], y * w + x
+                while i >= 0:
+                    path.append((x0 + i % w, y0 + i // w))
+                    i = par[i]
+                return gc, geo[y * w + x], path[::-1]
             if gc > best[y * w + x] + 1e-12:
                 continue
             for dx, dy, ln in _MOVES:
@@ -310,14 +353,16 @@ class GridMetric:
                 if g2 < best[ni] - 1e-12:
                     best[ni] = g2
                     geo[ni] = geo[y * w + x] + ln
+                    par[ni] = y * w + x
                     heapq.heappush(heap, (g2 + hfun(nx, ny), g2, nx, ny))
-        return inf, inf
+        return inf, inf, None
 
 
 # ---------------------------------------------------------------------------------------------------------------- the timeline
 class Timeline:
     """The builder's one timeline plus the hand-craft queue.  ``walk_to`` stops at ``reach`` from the target (straight line: a target within reach
-    needs no walk), moving the character along the straight line by the fraction walked (an approximation when the path detours).  ``craft`` queues
+    needs no walk) and puts the character where the walk ends ALONG THE PATH the metric measured (``metric.along``; a metric with no grid runs it
+    along the straight line).  ``craft`` queues
     a hand craft at the builder's present tick; the queue is serial, runs beside everything else, and ``wait_until`` makes the builder wait for it."""
 
     def __init__(self, params: Params, metric, pos: Tile, *, trip: int = 0):
@@ -343,8 +388,13 @@ class Timeline:
         walk = max(0.0, length - reach)
         if walk <= 1e-9:
             return 0
-        frac = min(1.0, walk / length) if length > 0 else 1.0
-        new = (self.pos[0] + frac * (tx - self.pos[0]), self.pos[1] + frac * (ty - self.pos[1]))
+        along = getattr(self.metric, "along", None)
+        if along is not None:      # the point on the path that was measured (a path that detours must not be cut across water or rock)
+            new = along(self.pos, (tx, ty), walk)
+            new = (float(new[0]), float(new[1]))
+        else:                      # a metric that only measures: the straight line by the fraction walked
+            frac = min(1.0, walk / length) if length > 0 else 1.0
+            new = (self.pos[0] + frac * (tx - self.pos[0]), self.pos[1] + frac * (ty - self.pos[1]))
         ticks = walk_ticks(walk, self.params)
         self.add("walk", ticks, to=new, tiles=walk, note=note)
         self.pos = new

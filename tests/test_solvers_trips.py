@@ -527,3 +527,65 @@ def test_the_params_header_carries_a_hash_of_the_facts(gd, P):
     h = P.header()
     assert h["place_ticks"] == 30 and h["walk_speed"] == pytest.approx(V) and len(h["facts_hash"]) == 12
     assert h["rock_class"]["big-sand-rock"] == "big-rock"
+
+
+# ------------------------------------------------------------------------------------------------------------------- review 2, bug 7: the walk follows the path
+def _lake():
+    """80 x 40, a lake at columns 10-63 and rows 5-34: the way from (2, 20) to (66, 20) leads round it, north or south."""
+    t = np.zeros((40, 80), np.uint8)
+    t[5:35, 10:64] = int(Terrain.WATER)
+    return WorldGrid(t)
+
+
+def test_walk_to_parks_the_builder_on_the_path_and_never_in_the_lake(gd, P):
+    from factorio_rl.solvers.steps import Timeline
+    g = _lake()
+    home, chest = (2.0, 20.0), (66.0, 20.0)
+    m = GridMetric(g, P)
+    full = m.walk(home, chest)
+    assert full > 64 + 10                                    # the straight line is 64 tiles, the way round is much longer
+    tl = Timeline(P, m, home)
+    tl.walk_to(chest, P.chest_reach, note="to a store")      # stops 10 tiles (the chest reach) before the end of the PATH
+    x, y = tl.pos
+    assert int(g.terrain[int(math.floor(y)), int(math.floor(x))]) != int(Terrain.WATER)
+    assert math.hypot(chest[0] - x, chest[1] - y) <= P.chest_reach + 1e-6           # within reach of the chest, as the path length said
+    assert tl.steps[-1].tiles == pytest.approx(full - P.chest_reach)
+    tl.walk_to(home, P.chest_reach, note="to the stockpile")  # raised Unreachable when the builder had been parked in the middle of the lake
+    for s in tl.steps:
+        assert int(g.terrain[int(math.floor(s.to[1])), int(math.floor(s.to[0]))]) != int(Terrain.WATER)
+
+
+def test_a_job_across_the_lake_is_planned_and_walks_home(gd, P):
+    g = _lake()
+    job = JobSpec.build((66.0, 20.0), [Placement(FURN, 66.0, 20.0)], home=(2.0, 20.0))
+    plan = plan_job(job, gd, grid=g)
+    assert plan.end_pos == pytest.approx((2.0, 20.0), abs=P.chest_reach)
+    for s in plan.steps:
+        if s.kind == "walk":
+            assert int(g.terrain[int(math.floor(s.to[1])), int(math.floor(s.to[0]))]) != int(Terrain.WATER)
+    check(plan, gd, P)
+
+
+def test_the_straight_metric_still_walks_the_straight_line(gd, P):
+    from factorio_rl.solvers.steps import Timeline
+    m = StraightMetric(P.path_ratio)
+    tl = Timeline(P, m, (0.0, 0.0))
+    tl.walk_to((30.0, 40.0), 10.0)                           # 50 tiles straight, 57.5 of path: stop after 47.5 of them, i.e. at 47.5 / 57.5 of the line
+    f = (P.path_ratio * 50 - 10) / (P.path_ratio * 50)
+    assert tl.pos == pytest.approx((30 * f, 40 * f))
+
+
+def test_the_ore_probe_is_derived_from_gamedata_and_the_dump_group_is_never_read(gd, tmp_path):
+    import json
+    from factorio_rl.solvers.steps import DATA_FILE
+    f = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+    assert f["measured"]["ore_probe_resource"] in gd.resources
+    del f["dump"]                                            # a facts file without the "dump" group (listed there only for checking) loads the same way
+    q = tmp_path / "walk_mine.json"
+    q.write_text(json.dumps(f), encoding="utf-8")
+    assert Params.load(gd, path=q).ore_extra_ticks == Params.load(gd).ore_extra_ticks == 1
+    f["measured"]["ore_probe_resource"] = "no-such-ore"
+    q = tmp_path / "other_probe.json"                        # (the facts are cached per path)
+    q.write_text(json.dumps(f), encoding="utf-8")
+    with pytest.raises(Infeasible):
+        Params.load(gd, path=q)
