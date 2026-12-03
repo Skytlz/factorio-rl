@@ -146,6 +146,7 @@ class Step:
     queued: int = -1
     trip: int = 0
     note: str = ""
+    via: tuple = ()                 # walk: the polyline the builder followed, from ``at`` to ``to`` (points; the segments between them are on walkable ground)
     target: Optional[Tile] = None   # walk: the point the walk was to get within ``reach`` of
     reach: float = 0.0              # the reach the step relies on (walk: to ``target``; place, pick, take, give, mine, throw: from ``at`` to ``to``); 0 = none
 
@@ -259,6 +260,7 @@ class GridMetric:
         self.cost = cost
         self._cache: dict = {}
         self._acache: dict = {}
+        self.last_via: tuple = ()      # the polyline of the last ``approach``
         self.searches = 0
 
     def _tile(self, p: Tile) -> tuple:
@@ -308,7 +310,7 @@ class GridMetric:
         path to the target less ``r``.  ``hw`` is the character's half width: the walk never ends nearer than ``hw`` to the edge of the tile it
         is in, so the end point is at least ``hw`` from every blocked tile (a tile is a goal only if its part ``hw`` inside reaches within ``r``).
         Raises ``Unreachable``."""
-        ta = self._tile(a)
+        ta = self._start_tile(a)
         tx, ty, r, hw = float(target[0]), float(target[1]), float(r), float(hw)
         key = (ta, (tx, ty), r, hw)
         path = self._acache.get(key, 0)
@@ -334,9 +336,30 @@ class GridMetric:
             else:
                 t = _first_within(p, q, (tx, ty), r)
             if t is not None:
-                return walked + t * seg, (p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]))
+                e = (p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]))
+                self.last_via = tuple(pts[:i + 1]) + (e,)
+                return walked + t * seg, e
             walked += seg
+        self.last_via = tuple(pts)
         return walked, pts[-1]
+
+    def _start_tile(self, a: Tile) -> tuple:
+        """The tile a walk starts in.  ``_tile`` floors, so a start ON a tile edge (a whole-number coordinate: homes and stores are such points) belongs to
+        the tile on its upper side even when that tile is water and the lower one is land.  When the floored tile is blocked and a coordinate is whole,
+        use the walkable tile on the other side of that edge (the up to four tiles that meet there, in the order x - 1 then x, y - 1 then y, the floored
+        one last); with none walkable raise ``Unreachable``.  A blocked start tile with no whole coordinate is kept (the start tile is always allowed)."""
+        ta = self._tile(a)
+        if math.isfinite(self.cost[ta[1], ta[0]]):
+            return ta
+        xs = [ta[0] - 1, ta[0]] if abs(a[0] - round(a[0])) < 1e-9 and ta[0] > 0 else [ta[0]]
+        ys = [ta[1] - 1, ta[1]] if abs(a[1] - round(a[1])) < 1e-9 and ta[1] > 0 else [ta[1]]
+        if len(xs) == 1 and len(ys) == 1:
+            return ta
+        for y in ys:
+            for x in xs:
+                if math.isfinite(self.cost[y, x]):
+                    return (x, y)
+        raise Unreachable(f"the start {tuple(a)} is on an edge where every tile that meets is blocked")
 
     def _approach_search(self, ta: tuple, tx: float, ty: float, r: float, hw: float = 0.0):
         g = self.grid
@@ -508,9 +531,11 @@ class Timeline:
             m = self.params.reach_margin
             walk, new = approach(self.pos, (tx, ty), reach - m if reach > 2 * m else reach, self.params.char_half_width)
             new = (float(new[0]), float(new[1]))
+            via = tuple((float(x), float(y)) for x, y in self.metric.last_via)
             if walk <= 1e-9:
                 return 0
         else:
+            via = ()
             length = self.metric.walk(self.pos, (tx, ty))
             walk = max(0.0, length - reach)
             if walk <= 1e-9:
@@ -523,7 +548,7 @@ class Timeline:
                 frac = min(1.0, walk / length) if length > 0 else 1.0
                 new = (self.pos[0] + frac * (tx - self.pos[0]), self.pos[1] + frac * (ty - self.pos[1]))
         ticks = walk_ticks(walk, self.params)
-        self.add("walk", ticks, to=new, tiles=walk, note=note, target=(tx, ty), reach=float(reach))
+        self.add("walk", ticks, to=new, tiles=walk, note=note, target=(tx, ty), reach=float(reach), via=via)
         self.pos = new
         return ticks
 

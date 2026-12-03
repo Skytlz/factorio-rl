@@ -674,9 +674,23 @@ def validate_plan(plan, *, tol: float = 1e-6) -> list:
             if s.target is not None and math.hypot(s.to[0] - s.target[0], s.to[1] - s.target[1]) > s.reach + tol:
                 errs.append(f"step {i} ({s.note}): the walk ends at {s.to}, {math.hypot(s.to[0] - s.target[0], s.to[1] - s.target[1]):.3f} from {s.target}, reach {s.reach}")
             if cost is not None:
-                ix, iy = int(math.floor(s.to[0] + 1e-9)), int(math.floor(s.to[1] + 1e-9))
-                if not (0 <= ix < cost.shape[1] and 0 <= iy < cost.shape[0]) or not math.isfinite(cost[iy, ix]):
+                def ok(pt):          # on walkable ground: the tile it floors to, or (on a tile edge) any of the tiles that meet there
+                    ix, iy = int(math.floor(pt[0] + 1e-9)), int(math.floor(pt[1] + 1e-9))
+                    xs = [ix - 1, ix] if abs(pt[0] - round(pt[0])) < 1e-9 else [ix]
+                    ys = [iy - 1, iy] if abs(pt[1] - round(pt[1])) < 1e-9 else [iy]
+                    return any(0 <= x < cost.shape[1] and 0 <= y < cost.shape[0] and math.isfinite(cost[y, x]) for x in xs for y in ys)
+                if not ok(s.to):
                     errs.append(f"step {i} ({s.note}): the builder is parked at {s.to}, which is not walkable ground")
+                if not ok(s.at):
+                    errs.append(f"step {i} ({s.note}): the walk starts at {s.at}, which is not walkable ground")
+                pts = list(s.via) or [s.at, s.to]
+                for p, q in zip(pts, pts[1:]):
+                    n = max(1, int(math.ceil(math.hypot(q[0] - p[0], q[1] - p[1]) / 0.25)))
+                    for k in range(1, n):
+                        m = (p[0] + (q[0] - p[0]) * k / n, p[1] + (q[1] - p[1]) * k / n)
+                        if not ok(m):
+                            errs.append(f"step {i} ({s.note}): the walk passes {m}, which is not walkable ground")
+                            break
         elif s.to is not None and math.hypot(s.to[0] - s.at[0], s.to[1] - s.at[1]) > s.reach + tol:
             errs.append(f"step {i} ({s.kind}): done from {s.at}, {math.hypot(s.to[0] - s.at[0], s.to[1] - s.at[1]):.3f} from {s.to}, reach {s.reach}")
     return errs

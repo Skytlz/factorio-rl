@@ -835,3 +835,19 @@ def test_picking_up_uses_the_reach_distance_and_building_the_build_distance(gd, 
     picked = plan_job(JobSpec.build((40.0, 0.0), [Placement(FURN, 40.0, 0.0)], home=(0.0, 0.0), kind="remove"), gd, params=p2)
     assert kinds(built, "place")[0].reach == 6.0 and kinds(picked, "pick")[0].reach == P.chest_reach == gd.character["reach_distance"]
     assert kinds(picked, "walk")[0].tiles < kinds(built, "walk")[0].tiles            # the pick-up walk stops 4 tiles earlier
+
+
+def test_a_start_on_a_tile_edge_next_to_water_starts_on_the_land_side(gd, P):
+    from dataclasses import replace
+    from factorio_rl.solvers.steps import Timeline
+    g = _river()                                           # water at columns 12 to 14, rows 0 to 29
+    plan = plan_job(JobSpec.build((5.0, 20.0), [Placement(FURN, 5.0, 20.0)], home=(12.0, 10.0)), gd, grid=g)   # the home is the east edge of land column 11
+    assert validate_plan(plan) == []
+    w = next(s for s in plan.steps if s.kind == "walk")
+    assert w.at == (12.0, 10.0) and w.via[0] == w.at and all(p[0] < 12.0 for p in w.via[1:])      # it steps west onto the land, never east into the water
+    bad = replace(w, via=(w.at, (12.2, 10.0), w.to))                                          # the old step in: (12.2, 10) is water
+    assert any("passes" in e for e in validate_plan(replace(plan, steps=(bad,) + tuple(s for s in plan.steps if s is not w))))
+    t = np.zeros((20, 20), np.uint8)
+    t[9:11, 11:13] = int(Terrain.WATER)                    # all four tiles that meet at (12, 10) are water
+    with pytest.raises(Unreachable):
+        Timeline(P, GridMetric(WorldGrid(t), P), (12.0, 10.0)).walk_to((2.5, 10.5), 3.0)
