@@ -470,7 +470,7 @@ balancing.
 machines: the belt, pipe or pole run with splitters for branching, trunk size from the item's rate over the measured 15.0 items/s, a
 corridor-aware route, and port selection by route length among ports with positive flow.  *Done means.*  Pure tests on synthetic grids with
 obstacles: every run connects source to target; a trunk has ceil(rate / 15.0) belts; a merge or split by splitter never puts two items on one
-input lane; a pole run equals H's pole mover; the nearest-by-route port wins.
+input lane; a pole run equals H's pole mover; the nearest-by-route port wins. *Status (wave 2):* built on branch `wave2-slice-R`; interface, rules, the port conversion, the masks, measurements and the unverified list are in `docs/SOLVER_CONNECT.md`; one item per belt, no splitters or lane logic (a merge is a side-load onto a belt of the same item), fluids refused until slice Q lands (the call is defined); on a 50-cell synthetic world 100 random CONNECT decisions gave 30 valid plans; nothing here has run in the game.
 
 **E5, belts, pipes, routed poles (R4).**  *Goal.*  The real game executes R's and Q's plans over large grids; the daemon loses its water and steam
 rules; poles are routed; a lost entity is rebuilt by a job; the throw primitive and the cliff crossing when the map has cliffs.  *Done means.*

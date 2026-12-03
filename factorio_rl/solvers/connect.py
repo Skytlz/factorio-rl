@@ -28,8 +28,10 @@ docs/SOLVER_CONNECT.md.  Not covered: splitters, lane logic, balancing, a belt o
 """
 from __future__ import annotations
 
+import heapq
 import json
 import math
+import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -124,6 +126,8 @@ class Removal:
     slot: int
     role: str
     items: tuple = ()
+    w: int = 1
+    h: int = 1
 
 
 @dataclass(frozen=True)
@@ -207,28 +211,794 @@ class ConnectWorld:
     cells: tuple
     links: tuple = ()
     power_sources: tuple | None = None
+    _idx: object = field(default=None, init=False, repr=False, compare=False)
 
     @classmethod
     def from_layout(cls, layout, kit: ConnectKit, power_sources: Iterable | None = None) -> "ConnectWorld":
         """From a ``CellLayout`` (its grid already holds every cell)."""
         return cls(kit, layout.grid, tuple(layout.cells), (), None if power_sources is None else tuple((int(x), int(y)) for x, y in power_sources))
 
+    @property
+    def index(self) -> "_Index":
+        if self._idx is None:
+            self._idx = _Index(self)
+        return self._idx
 
+    def slot(self, ref: SlotRef) -> PortSlot:
+        return self.cells[ref.cell].slots[ref.slot]
+
+    def fed(self, ref: SlotRef) -> float:
+        """The share (0..1) of a consumer slot's planned rate that the runs into it carry (their flows, capped by one belt's capacity)."""
+        s = self.slot(ref)
+        got = min(self.kit.capacity, sum(self.links[i].flow for i in self.index.into.get(ref, ())))
+        return 1.0 if s.rate <= _EPS else min(1.0, got / s.rate)
+
+    def chest_at(self, ref: SlotRef):
+        """The depot chest (a ``CellEntity``) that stands on the slot's far tile, or None (belt mode, a drill's drop tile, a slot already converted)."""
+        s = self.slot(ref)
+        if not s.chest or ref in self.index.converted:
+            return None
+        for e in self.cells[ref.cell].entities:
+            if e.role.startswith("chest") and tuple(s.tile) in e.tiles:
+                return e
+        return None
+
+
+class _Index:
+    """Lookups over the slots and runs of a world, built once per world."""
+
+    def __init__(self, w: ConnectWorld):
+        self.producers: dict = {}      # item -> [SlotRef] of single-item output slots
+        self.consumers: dict = {}      # item -> [SlotRef] of single-item input and fuel slots
+        self.mixed: dict = {}          # (item, is_output) -> [SlotRef] of slots that serve several items (one belt carries one item)
+        self.slot_tiles: set = set()   # every far tile of every slot: a belt that is not meant for it must stay off it
+        for ci, plan in enumerate(w.cells):
+            for si, s in enumerate(plan.slots):
+                ref = SlotRef(ci, si)
+                self.slot_tiles.add(tuple(s.tile))
+                side = self.producers if s.kind == "out" else self.consumers
+                if len(s.items) == 1:
+                    side.setdefault(s.items[0], []).append(ref)
+                else:
+                    for it in s.items:
+                        self.mixed.setdefault((it, s.kind == "out"), []).append(ref)
+        self.src_of: dict = {l.src: i for i, l in enumerate(w.links)}            # producer slot -> index of its run
+        self.into: dict = {}                                                      # consumer slot -> indices of the runs that end there
+        for i, l in enumerate(w.links):
+            self.into.setdefault(l.dst, []).append(i)
+        self.tile_item: dict = {t: l.item for l in w.links for t in l.tiles}      # belt tile -> item
+        self.cache: dict = {}
+        self.converted: set = {l.src for l in w.links} | {l.dst for l in w.links if l.joins is None}   # slots whose chest is gone
+
+
+# ------------------------------------------------------------------------------------------------------------ helpers of the planner
+def _man(a: Tile, b: Tile) -> int:
+    return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+
+def _lb_factor(kit: ConnectKit) -> float:
+    """The router's own per-tile lower bound of a belt run's price (``find_route``'s heuristic): a run of Manhattan distance D costs at least this x D."""
+    m, c = kit.belt_mover, kit.costs
+    pb = c.piece_price(m.entity)
+    if m.hop_entity and m.hop_reach >= 2:
+        pug = c.piece_price(m.hop_entity)
+        return max(0.0, min(pb, (2 * pug - pb) / m.hop_reach))
+    return pb
+
+
+def _is_electric(kit: ConnectKit, name: str) -> bool:
+    m = kit.gd.machines.get(name)
+    return m.energy_source == "electric" if m is not None else kit.is_electric_inserter(name)
+
+
+def _clear_tiles(g: WorldGrid, tiles: Iterable) -> list:
+    saved = []
+    for x, y in tiles:
+        saved.append((x, y, int(g.own[y, x]), int(g.proto[y, x])))
+        g.own[y, x], g.proto[y, x] = int(Own.NONE), -1
+    return saved
+
+
+def _restore(g: WorldGrid, saved: list) -> None:
+    for x, y, o, pr in saved:
+        g.own[y, x], g.proto[y, x] = o, pr
+
+
+def _toward(a: Tile, b: Tile) -> int | None:
+    """The heading from tile a towards tile b when they share a row or a column, else None."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    if (dx == 0) == (dy == 0):
+        return None
+    return DIRV.index(((dx > 0) - (dx < 0), (dy > 0) - (dy < 0)))
+
+
+def _open_side(g: WorldGrid, banned: set, tile: Tile) -> bool:
+    """Has the end tile a neighbour a belt could stand on (free, not water, cliff, foreign, enemy or unexplored, not another port's far tile)?  An end
+    shut in on all four sides (a far tile between two cells' inserters and ports) is skipped without a search: the router would explore the whole grid
+    to say no_path, and the only run it could find starts or ends with an underground belt under the neighbours, next to an inserter (**[unverified]**)."""
+    for dx, dy in DIRV:
+        x, y = tile[0] + dx, tile[1] + dy
+        if g.in_bounds(x, y) and (x, y) not in banned and int(g.own[y, x]) == int(Own.NONE) and \
+                int(g.terrain[y, x]) not in (int(Terrain.WATER), int(Terrain.FOREIGN), int(Terrain.ENEMY), int(Terrain.UNEXPLORED), int(Terrain.CLIFF)):
+            return True
+    return False
+
+
+def _components(world: ConnectWorld, cliff_ok: bool) -> np.ndarray:
+    """A conservative map of where a belt run could go: connected parts of the ground a belt may stand on (free of own entities, other ports' far tiles,
+    water, foreign, enemy and unexplored ground, and cliffs unless explosives are in stock), joined across any straight gap of at most the underground
+    reach.  It over-approximates the router (an underground really needs its gap free of an own underground of the same axis and so on), so two ends in
+    different parts surely have no run: the search for them, which explores the whole grid before it says no, is skipped.  Cached per world."""
+    key = ("comp", cliff_ok)
+    c = world.index.cache
+    if key in c:
+        return c[key]
+    g, kit = world.grid, world.kit
+    H, W = g.H, g.W
+    bad = [int(Terrain.WATER), int(Terrain.FOREIGN), int(Terrain.ENEMY), int(Terrain.UNEXPLORED)] + ([] if cliff_ok else [int(Terrain.CLIFF)])
+    ok = ~np.isin(g.terrain, bad) & (g.own == int(Own.NONE))
+    for x, y in world.index.slot_tiles:
+        if g.in_bounds(x, y):
+            ok[y, x] = False
+    flat = ok.ravel().tolist()
+    lab, n, N = [-1] * (H * W), 0, H * W
+    for s in range(N):
+        if flat[s] and lab[s] < 0:
+            lab[s] = n
+            stack = [s]
+            while stack:
+                v = stack.pop()
+                x = v % W
+                for u in (v - W if v >= W else -1, v + W if v + W < N else -1, v - 1 if x > 0 else -1, v + 1 if x < W - 1 else -1):
+                    if u >= 0 and flat[u] and lab[u] < 0:
+                        lab[u] = n
+                        stack.append(u)
+            n += 1
+    L = np.array(lab, np.int32).reshape(H, W)
+    parent = list(range(n))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+    for k in range(2, kit.belt_mover.hop_reach + 1 if kit.belt_mover.hop_entity else 1):
+        for a, b in ((L[:, :-k], L[:, k:]), (L[:-k, :], L[k:, :])):
+            m = (a >= 0) & (b >= 0) & (a != b)
+            if m.any():
+                for p, q in np.unique(np.stack([a[m], b[m]], 1), axis=0).tolist():
+                    rp, rq = find(p), find(q)
+                    if rp != rq:
+                        parent[rp] = rq
+    root = np.array([find(i) for i in range(n)] + [-1], np.int32)
+    out = root[L]          # label -1 indexes the appended -1
+    c[key] = out
+    return out
+
+
+def _near_labels(comp: np.ndarray, tile: Tile, reach: int) -> set:
+    """The parts a run can enter from an end tile: the parts of its neighbours, and of the tiles an underground starting there could surface on."""
+    H, W = comp.shape
+    out = set()
+    for dx, dy in DIRV:
+        for k in range(1, reach + 1):
+            x, y = tile[0] + dx * k, tile[1] + dy * k
+            if 0 <= x < W and 0 <= y < H and comp[y, x] >= 0:
+                out.add(int(comp[y, x]))
+    return out
+
+
+def _end_ok(world: ConnectWorld, ref: SlotRef):
+    """(chest entity or None, error or None) for a port end: a chest still stands there (it is removed), or the tile is empty (belt mode, a drill's drop)."""
+    s = world.slot(ref)
+    ch = world.chest_at(ref)
+    if ch is not None:
+        return ch, None
+    x, y = s.tile
+    if not world.grid.in_bounds(x, y) or int(world.grid.own[y, x]) != int(Own.NONE):
+        return None, f"the port tile {tuple(s.tile)} is neither a depot chest of the cell nor empty"
+    return None, None
+
+
+def _pole_net(world: ConnectWorld) -> list:
+    """The powered poles as (x, y, supply, wire): the poles reachable by wire from ``power_sources`` (every own pole when it is None)."""
+    g, kit = world.grid, world.kit
+    ys, xs = np.nonzero(g.own == int(Own.POLE))
+    poles = []
+    for x, y in zip(xs.tolist(), ys.tolist()):
+        prm = kit.gd.poles.get(g.proto_name(x, y))
+        poles.append((x, y, float(prm["supply"]) if prm else kit.pole_mover.supply, float(prm["wire"]) if prm else kit.pole_mover.wire))
+    if world.power_sources is None:
+        return poles
+    src = {tuple(t) for t in world.power_sources}
+    powered = [p for p in poles if (p[0], p[1]) in src]
+    rest = [p for p in poles if (p[0], p[1]) not in src]
+    grew = True
+    while grew and rest:
+        grew = False
+        for p in list(rest):
+            if any(math.hypot(p[0] - q[0], p[1] - q[1]) <= min(p[3], q[3]) + _EPS for q in powered):
+                powered.append(p)
+                rest.remove(p)
+                grew = True
+    return powered
+
+
+def _covered(e, net: list) -> bool:
+    """Is the footprint of cell entity ``e`` overlapped (edges touching do not count) by the supply area of a pole of ``net``?"""
+    for px, py, s, _ in net:
+        cx, cy = px + 0.5, py + 0.5
+        if cx - s < e.x + e.w - _EPS and cx + s > e.x + _EPS and cy - s < e.y + e.h - _EPS and cy + s > e.y + _EPS:
+            return True
+    return False
+
+
+def _unpowered(world: ConnectWorld, net: list) -> dict:
+    """cell index -> its electric entities that no powered pole supplies."""
+    out = {}
+    for ci, plan in enumerate(world.cells):
+        unc = [e for e in plan.entities if e.role != "pole" and _is_electric(world.kit, e.entity) and not _covered(e, net)]
+        if unc:
+            out[ci] = unc
+    return out
+
+# ------------------------------------------------------------------------------------------------------------ belts
+_MAX_ROUTES = 80   # route searches per call; candidates are searched in order of their lower bound and the loop stops when no later one can win
+
+
+@dataclass
+class _Cand:
+    kind: str                 # run | merge
+    p: SlotRef                # the producer slot
+    c: SlotRef | None         # run: the consumer slot
+    li: int | None            # merge: the run joined
+    tile: Tile                # the sink tile of the search
+    heading: int | None       # heading of the last belt
+    sink: Tile | None = None  # merge: the belt tile joined
+
+
+def _pick_error(errors: list, what: str) -> NoConnect:
+    """One refusal from the router errors of all candidates: a stock shortage (the smallest bill) beats no_path beats blocked_endpoint."""
+    st = [e for e in errors if e.code == "stock"]
+    if st:
+        e = min(st, key=lambda e: (sum(e.needs.values()), sorted(e.needs.items())))
+        return NoConnect("stock", e.reason, e.needs)
+    for code in ("no_path", "conflict", "blocked_endpoint"):
+        c = [e for e in errors if e.code == code]
+        if c:
+            return NoConnect(code, c[0].reason)
+    return NoConnect("no_path", f"no candidate for {what}")
+
+
+def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = None, join: int | None = None) -> ConnectPlan:
+    kit, idx, g = world.kit, world.index, world.grid
+    cap = kit.capacity
+    cons = idx.consumers.get(item, [])
+    if not cons:
+        if (item, False) in idx.mixed:
+            raise NoConnect("mixed_slot", f"every input slot that takes {item} serves several items; one belt carries one item (plan the cell with mix=False)")
+        raise NoConnect("no_target", f"no placed cell consumes {item}")
+    direct = [r for r in cons if r not in idx.into] if join is None else []
+    merge_links = []
+    for i, l in enumerate(world.links):
+        if (join is None or i == join) and l.item == item and world.fed(l.dst) < 1 - 1e-9 and sum(world.links[j].flow for j in idx.into[l.dst]) < cap - 1e-9:
+            merge_links.append(i)
+    if not direct and not merge_links:
+        raise NoConnect("fed", f"every consumer slot of {item} is fully fed (or its belt is at capacity)")
+    prods = [r for r in idx.producers.get(item, []) if r not in idx.src_of and (src is None or r == src)]
+    if not prods:
+        if (item, True) in idx.mixed:
+            raise NoConnect("mixed_slot", f"every output slot that makes {item} serves several items; one belt carries one item")
+        raise NoConnect("no_source", f"no free producer slot makes {item} (every one already feeds a run, or none exists)")
+    sinks = []   # existing belt tiles of the item that a new run may join: (tile before it, heading into it, run, the tile joined)
+    for li in merge_links:
+        for pc in world.links[li].pieces:
+            if pc.role is not None:
+                continue
+            for d in range(4):
+                if pc.direction == (d + 2) % 4:       # the belt faces the sink tile: head on
+                    continue
+                t = (pc.x - DIRV[d][0], pc.y - DIRV[d][1])
+                if g.in_bounds(*t) and int(g.own[t[1], t[0]]) == int(Own.NONE) and t not in idx.slot_tiles:
+                    sinks.append((t, d, li, pc.tile))
+    lbf = _lb_factor(kit)
+    cands, heap = [], []
+    for p in prods:
+        pt = tuple(world.slot(p).tile)
+        for c in direct:
+            if c.cell == p.cell:
+                continue
+            cs = world.slot(c)
+            ct = tuple(cs.tile)
+            head = _toward(ct, tuple(cs.inserter)) if cs.inserter is not None else None
+            cands.append(_Cand("run", p, c, None, ct, head))
+            heapq.heappush(heap, (lbf * _man(pt, ct), (p.cell, p.slot, 0, c.cell, c.slot, -1, -1, -1), len(cands) - 1))
+        for t, d, li, b in sinks:
+            dst = world.links[li].dst
+            if dst.cell == p.cell:
+                continue
+            cands.append(_Cand("merge", p, None, li, t, d, b))
+            heapq.heappush(heap, (lbf * _man(pt, t), (p.cell, p.slot, 1, dst.cell, dst.slot, t[0], t[1], d), len(cands) - 1))
+    work = g.copy()
+    errors, dead, best, n = [], set(), None, 0
+    # a search that fails is the dear one (it explores the whole grid): a sink or a source that fails against two different partners and has never
+    # succeeded is treated as shut in (a pocket of the layout) and skipped.  [designed]: a heuristic, so "nearest" is exact only among reachable ends
+    fail_src, fail_dst, ok_src, ok_dst, dead_dst = {}, {}, set(), set(), set()
+    banned_all = idx.slot_tiles
+    reach = kit.belt_mover.hop_reach if kit.belt_mover.hop_entity else 1
+    comp = _components(world, Stock.of(stock, kit.costs.explosive)[kit.costs.explosive] >= 1)
+    while heap and n < _MAX_ROUTES:
+        lb, key, ci = heapq.heappop(heap)
+        if best is not None and lb > best[0][0] + 1e-9:
+            break
+        cd = cands[ci]
+        if cd.p in dead or cd.tile in dead_dst:
+            continue
+        pch, perr = _end_ok(world, cd.p)
+        cch, cerr = _end_ok(world, cd.c) if cd.kind == "run" else (None, None)
+        if perr or cerr:
+            errors.append(NoRoute("blocked_endpoint", perr or cerr))
+            if perr:
+                dead.add(cd.p)
+            continue
+        src, dst = tuple(world.slot(cd.p).tile), cd.tile
+        if not (_open_side(work, banned_all, src) and (cd.kind == "merge" or _open_side(work, banned_all, dst))):
+            errors.append(NoRoute("no_path", f"the port tile {src if not _open_side(work, banned_all, src) else dst} is shut in by cell entities and ports"))
+            continue
+        if not (_near_labels(comp, src, reach) & _near_labels(comp, dst, reach)):
+            errors.append(NoRoute("no_path", f"no belt run can join {src} and {dst}: they lie in separate parts of the ground (water, cell entities, ports)"))
+            continue
+        saved = _clear_tiles(work, [t for ch in (pch, cch) if ch is not None for t in ch.tiles])
+        try:
+            route = find_route(work, kit.belt_mover, src, dst, costs=kit.costs, stock=stock, end_heading=cd.heading, banned=banned_all - {src, dst})
+        except NoRoute as e:
+            weight = 1
+            if e.code == "stock" and e.needs and all(Stock.of(stock, kit.costs.explosive)[k] == INF for k in e.needs):
+                # the router reports a run that stands on one tile twice as a "stock" shortage even when the stock is unlimited (found by this slice's
+                # random worlds, reported to slice H, router.py is not ours): that is no run at all
+                e = NoRoute("no_path", "the router finds no valid run (it offers only one that stands on a tile twice): " + e.reason)
+                weight = 2          # and it took the router's slowest search to say so: one such failure shuts the ends
+            errors.append(e)
+            if e.code == "blocked_endpoint" and "source" in e.reason:
+                dead.add(cd.p)
+            elif e.code == "no_path":
+                fail_src[cd.p], fail_dst[cd.tile] = fail_src.get(cd.p, 0) + weight, fail_dst.get(cd.tile, 0) + weight
+                if fail_src[cd.p] >= 2 and (cd.p not in ok_src or weight == 2):
+                    dead.add(cd.p)
+                if fail_dst[cd.tile] >= 2 and (cd.tile not in ok_dst or weight == 2):
+                    dead_dst.add(cd.tile)
+            continue
+        finally:
+            _restore(work, saved)
+            n += 1
+        ok_src.add(cd.p)
+        ok_dst.add(cd.tile)
+        last = route.pieces[-1]
+        if cd.kind == "merge" and last.direction != cd.heading:
+            errors.append(NoRoute("no_path", "the run could only end by an underground exit that does not face the belt to join"))
+            continue
+        k = (round(route.cost, 9), key)
+        if best is None or k < best[0]:
+            best = (k, cd, route, pch, cch)
+    if best is None:
+        raise _pick_error(errors, f"a {item} run")
+    _, cd, route, pch, cch = best
+    ps = world.slot(cd.p)
+    last = route.pieces[-1]
+    removed = []
+    for ref, ch, role in ((cd.p, pch, "source"), (cd.c, cch, "sink")):
+        if ch is not None:
+            removed.append(Removal(ch.entity, ch.x, ch.y, ref.cell, ref.slot, role, tuple(ch.items), ch.w, ch.h))
+    flow = min(ps.rate, cap)
+    if cd.kind == "run":
+        dst_ref, need = cd.c, world.slot(cd.c).rate
+        carried, got = flow, 0.0
+        remaining = need
+    else:
+        dst_ref = world.links[cd.li].dst
+        need = world.slot(dst_ref).rate
+        got = min(cap, sum(world.links[j].flow for j in idx.into[dst_ref]))
+        carried = max(0.0, min(flow, cap - got))
+        remaining = need * (1.0 - world.fed(dst_ref))
+    fraction = 1.0 if remaining <= _EPS else min(1.0, carried / remaining)
+    fed_after = 1.0 if need <= _EPS else min(1.0, (got + carried) / need)
+    notes = [f"one item per belt; {kit.lanes} lane(s) counted at {kit.lane_rate:.3f} items/s per lane (belt speed {kit.belt_speed} tiles/tick from the prototype)",
+             "[unverified] the lane an inserter drops onto, an inserter picking from a belt end, and the side-load of a merge fill one lane (probes in docs/SOLVER_CONNECT.md)"]
+    if route.pieces[0].role or last.role:
+        notes.append("[unverified] the run starts or ends on an underground belt end next to an inserter")
+    if carried < ps.rate - 1e-9:
+        notes.append(f"the producer slot makes {ps.rate:.3f} items/s, the run carries {carried:.3f}")
+    bill = dict(route.needs)
+    return ConnectPlan(
+        target=item, kind=cd.kind, mover=kit.belt, item=item, src=cd.p, dst=dst_ref, routes=(route,), pieces=tuple(route.pieces), removed=tuple(removed),
+        bill=bill, returned=dict(Counter(r.entity for r in removed)), mover_count=int(bill.get(kit.belt, 0)), joins=cd.li, merge_tile=cd.sink,
+        end_heading=cd.heading, clearings=tuple(route.clearings), capsules=tuple(route.capsules), builder_seconds=float(route.builder_seconds),
+        cost=float(route.cost), capacity=cap, carried=float(carried), fraction=float(fraction), fed_after=float(fed_after), notes=tuple(notes))
+
+# ------------------------------------------------------------------------------------------------------------ power
+def _rect_gap(e, pole: tuple) -> float:
+    """Distance from a pole tile to the tile rectangle of cell entity ``e`` (zero inside)."""
+    dx = max(e.x - pole[0], 0, pole[0] - (e.x + e.w - 1))
+    dy = max(e.y - pole[1], 0, pole[1] - (e.y + e.h - 1))
+    return math.hypot(dx, dy)
+
+
+def _power_cell(world: ConnectWorld, ents: list, net: list):
+    """Pole lines for one cell, greedy (farthest uncovered entity first, as ``cells._power``).  Stock is checked by the caller."""
+    kit, mv = world.kit, world.kit.pole_mover
+    gg, netl, routes = world.grid, list(net), []
+    banned = world.index.slot_tiles
+    while True:
+        unc = [e for e in ents if not _covered(e, netl)]
+        if not unc:
+            return routes
+        e = max(unc, key=lambda e: (min(math.hypot(e.x + e.w / 2 - px - 0.5, e.y + e.h / 2 - py - 0.5) for px, py, _, _ in netl), -e.y, -e.x))
+        r = find_pole_line(gg, mv, [(px, py) for px, py, _, _ in netl], e.tiles, costs=kit.costs, banned=banned)
+        if not r.pieces:
+            raise NoConnect("conflict", "the router reports the entity as covered but the supply rule does not")
+        routes.append(r)
+        netl += [(pc.x, pc.y, mv.supply, mv.wire) for pc in r.pieces]
+        gg = gg.with_route(r)
+
+
+def _plan_power(world: ConnectWorld, stock) -> ConnectPlan:
+    kit, mv = world.kit, world.kit.pole_mover
+    if not world.cells:
+        raise NoConnect("no_target", "no placed cell")
+    net = _pole_net(world)
+    unp = _unpowered(world, net)
+    if not unp:
+        raise NoConnect("fed", "every placed cell is powered")
+    if not net:
+        raise NoConnect("no_source", "no powered pole exists to wire from")
+    pp = kit.costs.piece_price(mv.entity)
+    order = []
+    for ci, ents in unp.items():
+        lbs = []
+        for e in ents:
+            d = min(_rect_gap(e, (px, py)) for px, py, _, _ in net) - mv.cover * math.sqrt(2.0)
+            lbs.append(pp * math.ceil(d / mv.wire - 1e-9) if d > 0 else 0.0)
+        order.append((0.999 * max(lbs), ci))
+    order.sort()
+    best, errors = None, []
+    for lb, ci in order:
+        if best is not None and lb > best[0][0] + 1e-9:
+            break
+        try:
+            routes = _power_cell(world, unp[ci], net)
+        except NoRoute as e:
+            errors.append(e)
+            continue
+        k = (round(sum(r.cost for r in routes), 9), ci)
+        if best is None or k < best[0]:
+            best = (k, ci, routes)
+    if best is None:
+        raise _pick_error(errors, "a pole line")
+    (cost, _), ci, routes = best
+    pieces = tuple(p for r in routes for p in r.pieces)
+    total = len(pieces)
+    if Stock.of(stock, kit.costs.explosive)[mv.entity] < total:
+        raise NoConnect("stock", f"the lines need {total} {mv.entity}", {mv.entity: total})
+    clr = tuple({c.entity_id: c for r in routes for c in r.clearings}.values())
+    notes = ("the powered network is assumed to have the generation for the cell (generation is not modelled)",
+             f"{len(routes)} line(s) from the powered network, greedy per uncovered entity (not the exact Steiner set)")
+    return ConnectPlan(
+        target=POWER, kind="power", mover=mv.entity, item=None, src=None, dst=SlotRef(ci, -1), routes=tuple(routes), pieces=pieces, removed=(),
+        bill={mv.entity: total}, returned={}, mover_count=total, clearings=clr, builder_seconds=float(sum(c.seconds for c in clr)), cost=float(cost),
+        capacity=0.0, carried=0.0, fraction=1.0, fed_after=1.0, notes=notes)
+
+
+def plan_join(world: ConnectWorld, src: SlotRef, joins: int, *, stock: Mapping | None = None) -> ConnectPlan:
+    """The run from producer slot ``src`` that joins the existing run ``world.links[joins]`` (a merge by side-load or from behind, ``end_heading`` always
+    passed).  One belt carries one item: a producer of another item raises ``NoConnect("mixed_items")``; this solver has no splitter and no lane logic."""
+    ps = world.slot(src)
+    link = world.links[joins]
+    if tuple(ps.items) != (link.item,):
+        raise NoConnect("mixed_items", f"slot {src} makes {tuple(ps.items)}, the run it would join carries {link.item}: one belt carries one item")
+    try:
+        return _plan_belt(world, link.item, stock, src=src, join=joins)
+    except NoConnect:
+        raise
+    except NoRoute as e:
+        raise NoConnect(e.code, e.reason, e.needs) from e
+
+
+# ------------------------------------------------------------------------------------------------------------ the solver call
 def plan_connect(world: ConnectWorld, target: str, *, stock: Mapping | None = None, fluid_solver: Callable | None = None) -> ConnectPlan:
-    """The cheapest connection for ``target`` (see the module docstring).  ``stock``: item -> count, items not listed unlimited (as the router)."""
-    raise NotImplementedError
-
-
-def validate_connect(world: ConnectWorld, plan: ConnectPlan, *, stock: Mapping | None = None) -> list:
-    """An independent check of ``plan`` against ``world`` (not sharing the planner's geometry helpers): [] means valid."""
-    raise NotImplementedError
+    """The cheapest connection for ``target`` (see the module docstring).  ``stock``: item -> count, items not listed unlimited (as the router).  The
+    plan is deterministic: candidates are compared by route cost, then by (producer cell, producer slot, kind, consumer cell, consumer slot, sink tile)."""
+    gd = world.kit.gd
+    try:
+        if target == POWER:
+            return _plan_power(world, stock)
+        it = gd.items.get(target)
+        if it is None:
+            raise NoConnect("unsupported", f"{target!r} is not an item or fluid of the data")
+        if it.is_fluid:
+            if fluid_solver is None:
+                raise NoConnect("unsupported", f"{target} is a fluid: its pipe run belongs to slice Q (solvers/fluids.py, not merged); "
+                                               "pass fluid_solver(world, target, stock) -> ConnectPlan")
+            return fluid_solver(world, target, stock)
+        return _plan_belt(world, target, stock)
+    except NoConnect:
+        raise
+    except NoRoute as e:
+        raise NoConnect(e.code, e.reason, e.needs) from e
 
 
 def apply_connect(world: ConnectWorld, plan: ConnectPlan) -> ConnectWorld:
-    """The world after ``plan`` is built: chests removed, the run or the poles stamped, the link recorded."""
-    raise NotImplementedError
+    """The world after ``plan`` is built: the depot chests removed, the run or the poles stamped on the grid, the run recorded as a ``Link``."""
+    g = world.grid.copy()
+    for r in plan.removed:
+        for dy in range(r.h):
+            for dx in range(r.w):
+                g.own[r.y + dy, r.x + dx], g.proto[r.y + dy, r.x + dx] = int(Own.NONE), -1
+    for rt in plan.routes:
+        g = g.with_route(rt)
+    links, ps = world.links, world.power_sources
+    if plan.kind == "power":
+        if ps is not None:
+            ps = tuple(ps) + tuple(p.tile for p in plan.pieces)
+    else:
+        links = links + (Link(plan.item, plan.src, plan.dst, tuple(p.tile for p in plan.pieces), tuple(plan.pieces), float(plan.carried), plan.joins,
+                              tuple(plan.removed)),)
+    return ConnectWorld(world.kit, g, world.cells, links, ps)
 
 
 def connect_masks(world: ConnectWorld, targets: Sequence[str], *, stock: Mapping | None = None, fluid_solver: Callable | None = None) -> ConnectMasks:
-    """``connect_ok`` and ``connect_need`` for every target: plan each one from the current world; ``ok`` exactly when a plan exists, ``need`` its ``mover_count``."""
-    raise NotImplementedError
+    """``connect_ok`` and ``connect_need`` for every target: plan each one from the current world; ``ok`` exactly when a plan exists, ``need`` its
+    ``mover_count`` (pieces of the mover entity).  The plans are kept (``plans``) so the chosen target is not planned twice."""
+    t0 = time.perf_counter()
+    m = ConnectMasks(tuple(targets), np.zeros(len(targets), bool), np.zeros(len(targets), np.float32))
+    for i, t in enumerate(targets):
+        try:
+            pl = plan_connect(world, t, stock=stock, fluid_solver=fluid_solver)
+        except NoConnect as e:
+            m.codes[t], m.reasons[t] = e.code, e.reason
+            continue
+        m.ok[i], m.need[i], m.plans[t] = True, float(pl.mover_count), pl
+    m.seconds = time.perf_counter() - t0
+    return m
+
+# ------------------------------------------------------------------------------------------------------------ the independent validator
+# Nothing below calls a helper of the planner above.  It turns vectors with its own matrices (the cell slice's validator was a different routine from
+# its planner's for the same reason: a shared rotation let a bug through), covers poles by tile arithmetic, chases wires on its own, and reads the cells'
+# entities itself.  The run is checked by the router's own ``validate_route`` (written independently of ``find_route``).
+_ROT = (((1, 0), (0, 1)), ((0, -1), (1, 0)), ((-1, 0), (0, -1)), ((0, 1), (-1, 0)))   # clockwise quarter turns as matrices
+
+
+def _v_tile(x: int, y: int, w: int, h: int, vec, d: int) -> Tile:
+    (a, b), (c, e) = _ROT[d % 4]
+    vx, vy = a * vec[0] + b * vec[1], c * vec[0] + e * vec[1]
+    return math.floor(x + w / 2.0 + vx + 1e-9), math.floor(y + h / 2.0 + vy + 1e-9)
+
+
+def _v_belt_tiles(g: WorldGrid) -> dict:
+    ys, xs = np.nonzero((g.own == int(Own.BELT)) | (g.own == int(Own.UNDERGROUND)))
+    return {(int(x), int(y)): int(g.own_dir[y, x]) for x, y in zip(xs, ys)}
+
+
+def _v_ends(world: ConnectWorld, plan: ConnectPlan, errs: list):
+    """The slots, the endpoints of the run and the join; returns (ps, cs, cell_p, cell_c, first, last) or None."""
+    kit, g = world.kit, world.grid
+    item = plan.item
+    try:
+        ps, cs = world.slot(plan.src), world.slot(plan.dst)
+        cell_p, cell_c = world.cells[plan.src.cell], world.cells[plan.dst.cell]
+    except (IndexError, KeyError):
+        errs.append("a slot reference is outside the world")
+        return None
+    if ps.kind != "out" or tuple(ps.items) != (item,):
+        errs.append(f"the source slot is not a single-item output of {item}")
+    if any(l.src == plan.src for l in world.links):
+        errs.append("the source slot already feeds a run")
+    if cs.kind not in ("in", "fuel") or tuple(cs.items) != (item,):
+        errs.append(f"the destination slot is not a single-item input of {item}")
+    if plan.src.cell == plan.dst.cell:
+        errs.append("a cell is connected to itself")
+    if not plan.pieces:
+        errs.append("the plan has no pieces")
+        return None
+    first, last = plan.pieces[0], plan.pieces[-1]
+    dirs = _v_belt_tiles(g)
+    if plan.kind == "run":
+        if any(l.dst == plan.dst for l in world.links):
+            errs.append("a run already ends at the consumer slot (join it instead)")
+        want_last = tuple(cs.tile)
+        if (plan.joins, plan.merge_tile) != (None, None):
+            errs.append("a run has no join")
+    else:
+        if plan.joins is None or not (0 <= plan.joins < len(world.links)) or plan.end_heading is None or plan.merge_tile is None:
+            errs.append("a merge needs the run it joins, the tile it joins and a heading")
+            return None
+        jl = world.links[plan.joins]
+        if jl.item != item:
+            errs.append(f"mixed items: the run joins a belt of {jl.item}, the run carries {item}")
+        if jl.dst != plan.dst:
+            errs.append("the merge names a destination that is not the destination of the run it joins")
+        if world.fed(plan.dst) >= 1 - 1e-9:
+            errs.append("the consumer slot of the run it joins is already fully fed")
+        mt = tuple(plan.merge_tile)
+        if mt not in jl.tiles or mt not in dirs or int(g.own[mt[1], mt[0]]) != int(Own.BELT):
+            errs.append("the merge tile is not a belt tile of the run it joins")
+        elif dirs[mt] == (plan.end_heading + 2) % 4:
+            errs.append("the merge is head on: the belt it joins faces the new run")
+        want_last = (mt[0] - DIRV[plan.end_heading][0], mt[1] - DIRV[plan.end_heading][1])
+        if last.direction != plan.end_heading:
+            errs.append("the last piece does not face the belt it joins")
+    if first.tile != tuple(ps.tile):
+        errs.append(f"the run starts at {first.tile}, the source slot's tile is {tuple(ps.tile)}")
+    if last.tile != want_last:
+        errs.append(f"the run ends at {last.tile}, it should end at {want_last}")
+    return ps, cs, cell_p, cell_c, first, last, dirs
+
+
+def _v_belt(world: ConnectWorld, plan: ConnectPlan, stock) -> list:
+    errs: list = []
+    kit, g = world.kit, world.grid
+    item = plan.item
+    if plan.kind not in ("run", "merge") or item is None or plan.src is None:
+        return ["a belt plan needs kind run or merge, an item and a source slot"]
+    r = _v_ends(world, plan, errs)
+    if r is None:
+        return errs
+    ps, cs, cell_p, cell_c, first, last, dirs = r
+    # the chests: every chest on an end is removed, nothing else is
+    ends = [("source", cell_p, ps)] + ([("sink", cell_c, cs)] if plan.kind == "run" else [])
+    expect = set()
+    for role, cell, s in ends:
+        for e in cell.entities:
+            if e.role.startswith("chest") and tuple(s.tile) in e.tiles:
+                expect.add((e.entity, e.x, e.y, role))
+        if not s.chest and int(g.own[s.tile[1], s.tile[0]]) != int(Own.NONE):
+            errs.append(f"the {role} port tile {tuple(s.tile)} is not empty")
+    got = {(r.entity, r.x, r.y, r.role) for r in plan.removed}
+    if got != expect or len(got) != len(plan.removed):
+        errs.append(f"the chests removed {sorted(got)} differ from the depot chests at the ports {sorted(expect)}")
+    g2 = g.copy()
+    for rm in plan.removed:
+        for dy in range(rm.h):
+            for dx in range(rm.w):
+                g2.own[rm.y + dy, rm.x + dx], g2.proto[rm.y + dy, rm.x + dx] = int(Own.NONE), -1
+    if tuple(p for rt in plan.routes for p in rt.pieces) != tuple(plan.pieces):
+        errs.append("the pieces are not the pieces of the routes")
+    for rt in plan.routes:
+        errs += ["route: " + e for e in validate_route(g2, rt, kit.belt_mover, costs=kit.costs, end_heading=plan.end_heading)]
+    # the inserters, by the prototype vectors and this module's own turning
+    ents = cell_p.entities
+    mach = ents[0]
+    if ps.inserter is not None:
+        ins = [e for e in ents if (e.x, e.y) == tuple(ps.inserter) and e.role == "output"]
+        if len(ins) != 1:
+            errs.append(f"no output inserter at {tuple(ps.inserter)} in the producer cell")
+        else:
+            pick, drop = kit.inserter_vectors(ins[0].entity)
+            if _v_tile(ins[0].x, ins[0].y, 1, 1, drop, ins[0].direction) != first.tile:
+                errs.append("the loading inserter does not drop onto the first belt tile")
+            if _v_tile(ins[0].x, ins[0].y, 1, 1, pick, ins[0].direction) not in mach.tiles:
+                errs.append("the loading inserter does not pick up from the producer machine")
+            if item not in ins[0].items:
+                errs.append("the loading inserter does not carry the item")
+    else:
+        vec = (kit.gd.machines[mach.entity].extra or {}).get("vector_to_place_result")
+        if not vec or _v_tile(mach.x, mach.y, mach.w, mach.h, vec, mach.direction) != first.tile:
+            errs.append("the drill does not drop onto the first belt tile")
+    if plan.kind == "run":
+        ins = [e for e in cell_c.entities if cs.inserter is not None and (e.x, e.y) == tuple(cs.inserter) and e.role in ("input", "fuel")]
+        if len(ins) != 1:
+            errs.append(f"no input inserter at {cs.inserter} in the consumer cell")
+        else:
+            pick, drop = kit.inserter_vectors(ins[0].entity)
+            if _v_tile(ins[0].x, ins[0].y, 1, 1, pick, ins[0].direction) != last.tile:
+                errs.append("the unloading inserter does not pick up from the last belt tile")
+            if _v_tile(ins[0].x, ins[0].y, 1, 1, drop, ins[0].direction) not in cell_c.entities[0].tiles:
+                errs.append("the unloading inserter does not drop into the consumer machine")
+            if item not in ins[0].items:
+                errs.append("the unloading inserter does not carry the item")
+    # items never share a tile, a belt of one item never feeds a belt of another
+    new = {p.tile for p in plan.pieces}
+    other_slots = {tuple(s.tile) for ci, c in enumerate(world.cells) for si, s in enumerate(c.slots) if SlotRef(ci, si) not in (plan.src, plan.dst)}
+    for t in new:
+        if t in world.index.tile_item:
+            errs.append(f"tile {t} already carries {world.index.tile_item[t]}")
+        if t in other_slots:
+            errs.append(f"tile {t} is the far tile of another port")
+    for i, p in enumerate(plan.pieces):
+        if p.direction < 0 or p.role == "input":   # an underground entry passes UNDER the tiles in front of it
+            continue
+        f = (p.x + DIRV[p.direction][0], p.y + DIRV[p.direction][1])
+        if f in dirs and not (plan.kind == "merge" and i == len(plan.pieces) - 1 and f == tuple(plan.merge_tile)):
+            errs.append(f"the piece at {p.tile} faces the belt at {f}: items would pass between runs")
+    for q, d in dirs.items():
+        if (q[0] + DIRV[d][0], q[1] + DIRV[d][1]) in new:
+            errs.append(f"the belt at {q} feeds a new piece")
+    # the bill and the numbers
+    cnt = Counter(p.entity for p in plan.pieces)
+    if dict(cnt) != {k: v for k, v in plan.bill.items() if k != kit.costs.explosive}:
+        errs.append(f"the bill {plan.bill} differs from the pieces {dict(cnt)}")
+    if plan.mover_count != cnt.get(kit.belt, 0):
+        errs.append("mover_count is not the number of belt pieces")
+    if plan.returned != dict(Counter(rm.entity for rm in plan.removed)):
+        errs.append("returned is not the chests removed")
+    if stock is not None:
+        st = Stock.of(stock, kit.costs.explosive)
+        errs += [f"the stock holds {st[k]} {k}, the plan needs {v}" for k, v in plan.bill.items() if st[k] < v]
+    cap = kit.belt_speed * 60.0 * float(kit.flow["belt"]["items_per_lane_per_tile"]["value"]) * kit.lanes
+    flow = min(ps.rate, cap)
+    need = cs.rate
+    if plan.kind == "run":
+        carried, remaining = flow, need
+    else:
+        got = min(cap, sum(l.flow for l in world.links if l.dst == plan.dst))
+        carried = max(0.0, min(flow, cap - got))
+        remaining = need * (1.0 - min(1.0, got / need if need > _EPS else 1.0))
+    if abs(plan.capacity - cap) > 1e-6 or abs(plan.carried - carried) > 1e-6:
+        errs.append(f"capacity/carried {plan.capacity}/{plan.carried} differ from {cap}/{carried}")
+    if abs(plan.fraction - (1.0 if remaining <= _EPS else min(1.0, carried / remaining))) > 1e-6:
+        errs.append("fraction differs from carried over the consumer's remaining need")
+    if carried <= _EPS:
+        errs.append("the run carries nothing")
+    return errs
+
+def _v_power(world: ConnectWorld, plan: ConnectPlan, stock) -> list:
+    errs: list = []
+    kit, g = world.kit, world.grid
+    gd, mv = kit.gd, kit.pole_mover
+    if plan.kind != "power" or not (0 <= plan.dst.cell < len(world.cells)):
+        return ["a power plan needs kind power and a cell"]
+    cell = world.cells[plan.dst.cell]
+
+    def prm(name):
+        p = gd.poles.get(name)
+        return (float(p["supply"]), float(p["wire"])) if p else (mv.supply, mv.wire)
+    ys, xs = np.nonzero(g.own == int(Own.POLE))
+    poles = {(int(x), int(y)): prm(g.proto_name(int(x), int(y))) for x, y in zip(xs, ys)}
+    powered = dict(poles) if world.power_sources is None else {t: poles[t] for t in map(tuple, world.power_sources) if t in poles}
+    if world.power_sources is not None:   # the powered network: the sources and every pole chained to them by wire
+        todo = {t: v for t, v in poles.items() if t not in powered}
+        moved = True
+        while moved:
+            moved = False
+            for t, v in list(todo.items()):
+                if any(math.hypot(t[0] - q[0], t[1] - q[1]) <= min(v[1], w[1]) + 1e-9 for q, w in powered.items()):
+                    powered[t] = todo.pop(t)
+                    moved = True
+
+    def supplied(tile, net):
+        return any(abs(tile[0] - q[0]) < w[0] + 0.5 - 1e-9 and abs(tile[1] - q[1]) < w[0] + 0.5 - 1e-9 for q, w in net.items())
+    elec = [e for e in cell.entities if e.role != "pole" and _is_electric(kit, e.entity)]
+    if not any(not any(supplied(t, powered) for t in e.tiles) for e in elec):
+        errs.append("the cell has no unpowered electric entity")
+    if not powered:
+        errs.append("no powered pole to wire from")
+    if tuple(p for r in plan.routes for p in r.pieces) != tuple(plan.pieces):
+        errs.append("the pieces are not the pieces of the routes")
+    net, gg = dict(powered), g
+    slots = {tuple(s.tile) for c in world.cells for s in c.slots}
+    for rt in plan.routes:
+        errs += ["route: " + e for e in validate_route(gg, rt, mv, costs=kit.costs, sources=list(net))]
+        for p in rt.pieces:
+            if p.entity != mv.entity:
+                errs.append(f"piece {p.entity} is not the pole mover {mv.entity}")
+            if p.tile in slots:
+                errs.append(f"the pole at {p.tile} stands on a port tile")
+            if not any(math.hypot(p.x - q[0], p.y - q[1]) <= min(mv.wire, w[1]) + 1e-9 for q, w in net.items()):
+                errs.append(f"the pole at {p.tile} is out of wire reach of every earlier powered pole")
+            net[p.tile] = (mv.supply, mv.wire)
+        gg = gg.with_route(rt)
+    for e in elec:
+        if not any(supplied(t, net) for t in e.tiles):
+            errs.append(f"{e.entity} at {(e.x, e.y)} is still unpowered after the plan")
+    n = len(plan.pieces)
+    if plan.bill != {mv.entity: n} or plan.mover_count != n:
+        errs.append("the bill or mover_count is not the pole count")
+    if stock is not None and Stock.of(stock, kit.costs.explosive)[mv.entity] < n:
+        errs.append(f"the stock holds fewer than {n} {mv.entity}")
+    return errs
+
+
+def validate_connect(world: ConnectWorld, plan: ConnectPlan, *, stock: Mapping | None = None) -> list:
+    """An independent check of ``plan`` against ``world`` (see above): the run through the router's validator, the ports, the inserters' pickup and drop
+    tiles from the prototype vectors, the chests removed, the items on every tile, the bill and the throughput numbers; for power the wire chain and the
+    supply of every electric entity.  [] means valid."""
+    return _v_power(world, plan, stock) if plan.kind == "power" else _v_belt(world, plan, stock)
