@@ -273,9 +273,12 @@ def test_the_job_path_is_the_setting_and_the_table_one_the_others_condition(spec
         lsim(spec, hand_table())
     with pytest.raises(ValueError, match="duration table"):  # the setting without a table
         FactorySim(lspec, 1, "cpu", SimConfig.deterministic())
-    for sp in (fullspec, rspec, MacroSpec(spec.gd, bill=True), MacroSpec(spec.gd, logistics="inserters", remove=True)):
-        with pytest.raises(ValueError, match="builder_jobs"):  # REMOVE and the bill are played as jobs of the builder, never without
+    for sp in (fullspec, rspec):
+        with pytest.raises(ValueError, match="builder_jobs"):  # the setting needs its table
             FactorySim(sp, 1, "cpu", SimConfig.deterministic())
+    for kw in (dict(bill=True), dict(logistics="inserters", remove=True)):
+        with pytest.raises(ValueError, match="builder_jobs"):  # REMOVE and the bill are jobs of the builder, never without: the spec itself refuses them
+            MacroSpec(spec.gd, **kw)
     sim = FactorySim(fspec, 2, "cpu", SimConfig.deterministic())  # the wave 1 variant plays the flat guess and says so
     assert sim.job_meta() == {"duration_table": None, "flat_build_time": True, "ranges": None}
     assert FactorySim(spec, 1, "cpu", SimConfig.deterministic()).job_meta()["flat_build_time"] is False

@@ -789,7 +789,7 @@ The scripted strategist's defence then launches in 6 of 8 simulated games (seeds
 Slices M and M2 of wave 2 (`docs/SCRIPTED_EXECUTOR.md` sections 6 and 8).  **Off unless the spec says so: `MacroSpec(builder_jobs=True)`
 and a table, one the other's condition** (the constructor refuses a table without the setting and the setting without a table, and
 refuses `remove=True` and `bill=True` without the setting: REMOVE and the bill of a BUILD are played as jobs of the builder, never
-without).  Without them nothing of this section exists (no tensor, no draw, no branch taken) and the simulator plays sections 1 to 13 bit
+without; since slice O `MacroSpec` refuses those two itself, so the simulator's own check is a second guard).  Without them nothing of this section exists (no tensor, no draw, no branch taken) and the simulator plays sections 1 to 13 bit
 for bit (14.6).  With them a BUILD stops being a flat 120 ticks and becomes a *job* of the one builder, and the settings of slice N
 (`docs/MACRO_SPEC.md` section 10) are played: the bill of a BUILD is the codec's plan (14.13), REMOVE pays its share of the bill (14.4),
 CONNECT has a route and a run of pieces drawn from data (14.12), `RawObs.pending_job` names the job on the builder, and a job
@@ -915,6 +915,8 @@ only as a busy builder.  The simulator keeps them as work that arrives and waits
   design's rule ("when the builder is idle and the strategist started no job in its last step"); it means a policy that builds back to
   back gets no housekeeping and builds up a debt, which is real work the executor would also owe.  The backlog has no `RawObs` field
   (slice N's `pending_job` carries -2 only while a housekeeping job runs); `hk_backlog_ticks` is the hook to read it.
+* **Housekeeping from the backlog starts only at a step end** (`_housekeeping_take` runs once per step), never in the middle of one: a strategist that
+  issues a job and then a long WAIT sees the backlog served after the WAIT, not during it.
 * **Busy share**: `occ_ticks` and `hk_ticks` count a housekeeping job when it starts.  With the strategist idle the long-run share is
   `lambda x mean ticks / window ticks`; a test checks 1/6 at lambda = 2 arrivals of 300 ticks per one-minute step against the Poisson
   closed form (the earlier one-arrival-per-step draw gave 0.144).  A test with a strategist building every step checks the backlog
@@ -927,7 +929,7 @@ only as a busy builder.  The simulator keeps them as work that arrives and waits
 
 Both are accepted only while the builder is idle and take the pending slot like a BUILD.  Their actions are read from the spec
 (`spec.remove_slice`, `spec.connect_slice`, `spec.decode_action`; an assertion says that `remove` / the belts stage imply non-empty
-slices; there is no `getattr` seam any more).  A spec with `remove` or `bill` and no `builder_jobs` is refused at construction.  A spec
+slices; there is no `getattr` seam any more).  A spec with `remove` or `bill` and no `builder_jobs` is refused at construction (since slice O by `MacroSpec` itself, `docs/MACRO_SPEC.md` 10.1).  A spec
 with belts and no `builder_jobs` has CONNECT actions that no mask offers (nothing is reported, 14.12) and that the simulator refuses
 as invalid if they are forced, rather than playing them as no-ops.
 
