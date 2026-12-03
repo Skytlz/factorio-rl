@@ -148,7 +148,7 @@ Real-dump tests (skipped without the cache): every solid kind of three specs (12
 * Several cells sharing one chest (a bus) or one inserter feeding two machines are not planned.
 
 **Known limits (listed by the second review's reviewers, not fixed in slice J2).**  Fluid ports are read for the machine's north orientation only (no rotation of the port tiles with a machine's direction);
-the pole supply and wire rules carry about 0.7 tile of slack against the game's exact test; a big pole or substation standing at the edge of the grid is read from the tiles inside the grid only; the router's pole line
+a big pole or substation standing at the edge of the grid is read from the tiles inside the grid only; the router's pole line
 measures wires and coverage from the tile of an existing pole, not from its footprint centre (`find_pole_line` in `router.py` is another slice's), so a site next to a big pole can be refused as `no_power` (never planned wrongly,
 because the wires are checked again between centres).
 
