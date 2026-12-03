@@ -50,7 +50,9 @@ def make_policy(name: str, spec: MacroSpec, env: MacroVecEnv, a: argparse.Namesp
     if name == "scripted":
         from factorio_rl.baselines.scripted import ScriptedStrategist
 
-        strat = ScriptedStrategist(spec)
+        from factorio_rl.baselines.scripted import ScriptedConfig
+
+        strat = ScriptedStrategist(spec, ScriptedConfig(job_materials=bool(getattr(a, "job_materials", False))))
         return lambda raw, mask, obs: strat.act(raw, mask)
     if name.startswith("ckpt:"):
         from factorio_rl.agent.model import Policy
@@ -91,8 +93,13 @@ def main() -> int:
     ap.add_argument("--enemies", action="store_true", help="real backend: generate the map with biters and leave pollution on")
     ap.add_argument("--render", action="store_true", help="real backend: save a picture of the final factory")
     ap.add_argument("--render-radius", type=int, default=600)
+    ap.add_argument("--job-materials", action="store_true",
+                    help="real backend, --logistics inserters, --policy scripted: the strategist crafts a furnace cell's bill and waits for the builder, so that furnace "
+                         "BUILDs run as jobs (docs/SCRIPTED_EXECUTOR.md 8, O).  Off by default: not yet shown to launch in 20 h games (docs/EXECUTOR.md 14.4)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
+    if a.job_materials and not (a.backend == "real" and a.logistics == "inserters" and a.policy == "scripted"):
+        ap.error("--job-materials needs --backend real --logistics inserters --policy scripted (the simulator's jobs are the spec's builder_jobs)")
     if a.research_switch and a.policy == "scripted":
         # ScriptedStrategist._research takes the best technology the mask offers and counts on a mask that offers
         # none while a research runs.  With research switching it offers one at nearly every decision.
@@ -183,6 +190,8 @@ def main() -> int:
             from factorio_rl.trace import EXECUTOR_PIECES
 
             tr.meta["executor_step"] = "R1"
+            if a.job_materials:
+                tr.meta["job_materials"] = True
             tr.meta["pieces"] = {p: "scripted" for p in EXECUTOR_PIECES}  # the cell skill is the scripted oracle (oracle_skill_stub)
         if a.backend == "real" and a.logistics:  # how many furnace BUILDs ran as jobs and how many fell back to the flat build
             tr.meta["job_stats"] = dict(backend.job_stats_archive[0][-1] if backend.job_stats_archive[0] else backend.job_stats[0])

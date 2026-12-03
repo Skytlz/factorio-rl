@@ -16,7 +16,7 @@ from factorio_rl.baselines import ScriptedConfig, ScriptedStrategist
 from factorio_rl.baselines.scripted import _Cand, _Memory
 from factorio_rl.sim import FactorySim, SimConfig
 from factorio_rl.sim.durations import DurationTable
-from factorio_rl.spec import PENDING_HOUSEKEEPING, PENDING_NONE, MacroCodec, MacroSpec
+from factorio_rl.spec import PENDING_HOUSEKEEPING, PENDING_NONE, RESOURCES, MacroCodec, MacroSpec
 
 FURNACE = "stone-furnace:iron-plate"
 
@@ -188,7 +188,7 @@ def test_the_stock_caps_are_the_codecs_and_caps_off_is_honoured():
 
 
 # ----------------------------------------------------------------------------- the default is untouched
-@pytest.mark.parametrize("name", ["default", "defence", "research_switch"])
+@pytest.mark.parametrize("name", ["default", "defence", "research_switch", "inserters"])
 def test_the_default_decisions_are_those_of_origin(name):
     """Stored action sequences from origin e6eb835 (the strategist before slice O), simulator, SimConfig() randomised maps, two seeded envs."""
     stored = json.loads(gzip.open(seq_baseline.DATA, "rt").read())[name]
@@ -199,7 +199,7 @@ def test_the_default_decisions_are_those_of_origin(name):
         assert first is None, (name, e, first)
 
 
-def test_the_plain_inserters_game_is_origins_without_the_job_materials_and_differs_with_them():
+def test_the_job_materials_are_off_by_default_and_change_the_plain_inserters_game_when_on():
     stored = json.loads(gzip.open(seq_baseline.DATA, "rt").read())["inserters"]
     kw, seed, cap = seq_baseline.CASES["inserters"]
 
@@ -219,7 +219,8 @@ def test_the_plain_inserters_game_is_origins_without_the_job_materials_and_diffe
             _, mask, _, _, _ = env.step(a)
         return seqs
 
-    off, on = run(ScriptedConfig(job_materials=False)), run(ScriptedConfig())
+    assert ScriptedConfig().job_materials is False  # opt-in (scripts/play.py --job-materials): the plain game is origin's
+    off, on = run(ScriptedConfig()), run(ScriptedConfig(job_materials=True))
     assert off == [x[:600] for x in stored]  # the first 600 decisions of the stored games
     assert on != off  # the real game's job materials change what the simulator's plain inserters game does
 
@@ -240,7 +241,8 @@ def decide_many(spec, agent, sim, raw, kinds):
 
 def test_real_game_the_furnace_bill_is_crafted_and_the_job_waits_for_the_builder(rspec_real):
     sp = rspec_real
-    agent = ScriptedStrategist(sp)
+    assert not ScriptedStrategist(sp).real_jobs  # off unless asked for
+    agent = ScriptedStrategist(sp, ScriptedConfig(job_materials=True))
     assert agent.real_jobs and not agent.jobs and agent.tb.job_kind[sp.kind_index[FURNACE]] and not agent.tb.job_kind[sp.kind_index["electric-mining-drill:iron-ore"]]
     names = {sp.kinds[k].name for k in range(sp.n_kinds) if agent.tb.job_kind[k]}  # the entry-tier furnace only: a steel furnace is a flat build
     assert names == {f"stone-furnace:{r}" for r in ("iron-plate", "copper-plate", "steel-plate", "stone-brick")}
@@ -260,7 +262,7 @@ def test_real_game_the_furnace_bill_is_crafted_and_the_job_waits_for_the_builder
 
 def test_real_game_what_hand_crafting_cannot_make_yet_is_not_waited_for_and_patience_ends(rspec_real):
     sp = rspec_real
-    agent = ScriptedStrategist(sp)
+    agent = ScriptedStrategist(sp, ScriptedConfig(job_materials=True))
     kw = rich(sp)
     kw["techs"] = []  # no electronics: no inserter, no wooden chest recipe worth waiting for ... the first furnaces are flat builds
     sim, raw = state(sp, agent, None, **kw)
@@ -268,7 +270,7 @@ def test_real_game_what_hand_crafting_cannot_make_yet_is_not_waited_for_and_pati
     # inserters are craftable but the iron for them is not there: wait, craft what can be crafted, then (after the patience) build flat
     kw = rich(sp, **{"iron-plate": 0.0})
     sim, raw = state(sp, agent, None, **kw)
-    agent = ScriptedStrategist(sp)
+    agent = ScriptedStrategist(sp, ScriptedConfig(job_materials=True))
     first, _ = decide_many(sp, agent, sim, raw, [FURNACE])
     assert first is None or first[0] != "build"
     raw.t[:] = raw.t + agent.cfg.bill_patience + 1
@@ -285,3 +287,22 @@ def test_real_game_decisions_without_builder_fields_are_unchanged(rspec_real):
     plain = ScriptedStrategist(MacroSpec())
     sim, raw = state(MacroSpec(), plain)
     assert plain._busy(view(plain, raw)[0]) == 0.0 and not plain.job_aware
+
+
+# ----------------------------------------------------------------------------- under bill: the start deadlock does not freeze the strategist
+def test_an_uncraftable_bill_is_left_after_the_patience_and_other_work_goes_on(jspec, table):
+    """Under bill a furnace needs inserters that hand crafting cannot make yet (no electronics): the BUILD is masked for ever.  The strategist
+    does not wait on it: after bill_patience it skips the candidate for bill_skip seconds.  (The deadlock itself stays open: MACRO_SPEC 10.9.)"""
+    agent = ScriptedStrategist(jspec)
+    kw = rich(jspec)
+    kw["techs"] = []
+    kw["stock"] = {"stone-furnace": 1.0, "wood": 10.0, "iron-plate": 8.0, "burner-mining-drill": 1.0, "wooden-chest": 1.0}
+    sim, raw = state(jspec, agent, table, **kw)
+    drill = "burner-mining-drill:iron-ore"
+    first, _ = decide_many(jspec, agent, sim, raw, [FURNACE, drill])
+    assert first == ("craft", "wooden-chest")  # it keeps working on the furnace's bill (the chests), the inserters it cannot make
+    raw.t[:] = raw.t + agent.cfg.bill_patience + 1
+    got, _ = decide_many(jspec, agent, sim, raw, [FURNACE, drill])
+    assert got == ("build", drill)  # the furnace is left, the drill (a chest, no inserter) goes on
+    mem = agent._memory(0, view(agent, raw)[0])
+    assert mem.bill_skip[jspec.kind_index[FURNACE]] > float(raw.t[0])

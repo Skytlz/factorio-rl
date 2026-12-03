@@ -441,7 +441,7 @@ def test_the_scripted_strategist_under_the_variant_keeps_what_it_reaches_without
     """B1 regression and slice O: the first version of the job (7720bd8) stalled the scripted strategist at 0 of 62 technologies because a furnace
     BUILD that could not become a cell was refused; a furnace BUILD without its bill is the flat build.  Since slice O the strategist crafts the bill
     of a cell (the spec's, a superset of the real job's) before a furnace BUILD and waits while the builder is busy, so furnace BUILDs run as jobs.
-    After one game hour on seed 100 with enemies and defence: 12 technologies and 17 to 18 iron furnaces, 7 to 8 jobs started (of 28 to 29 furnace builds,
+    After one game hour on seed 100 with enemies and defence, with `--job-materials` (job play is opt-in): 12 technologies and 17 to 18 iron furnaces, 7 to 8 jobs started (of 28 to 29 furnace builds,
     the rest flat fall-backs: before a steam engine stands, and while the iron for the inserters is short), no BUILD refused for a busy builder, in two
     measurements on this loaded PC (3 h games of the same code gave 12, 18 and 8 at the 1 h mark twice; the real game is not deterministic under load).  Origin
     97c110e had 14 and 44 at 1 h with 0 jobs: the cost is a slower first hour (the builder works one job at a time, inserters and chests come out of the
@@ -454,7 +454,7 @@ def test_the_scripted_strategist_under_the_variant_keeps_what_it_reaches_without
     name = "b1_regression_tmp"
     out = root / "runs" / "play" / f"{name}.jsonl"
     cmd = [sys.executable, "scripts/play.py", "--backend", "real", "--policy", "scripted", "--seed", "100", "--max-hours", "1", "--max-steps", "3000",
-           "--instance", "93", "--name", name, "--enemies", "--defence", "--logistics", "inserters", "--quiet"]
+           "--instance", "93", "--name", name, "--enemies", "--defence", "--logistics", "inserters", "--job-materials", "--quiet"]
     done = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=900)
     assert done.returncode == 0, done.stderr[-2000:]
     try:

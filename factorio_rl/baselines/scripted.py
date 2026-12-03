@@ -99,12 +99,13 @@ class ScriptedConfig:
     # ---- jobs (docs/SCRIPTED_EXECUTOR.md section 8, slice O).  Under MacroSpec(builder_jobs=True) (simulator) every BUILD is a job of the one builder;
     # under MacroSpec(logistics=...) without it (the real game, step R1) a furnace BUILD is one when its materials are in stock.  Neither is read
     # by the default game, whose decisions this block does not touch.
-    job_materials: bool = True  # craft the bill of a cell's BUILD before it (the real job takes it from the stock; the bill mask asks for it)
+    job_materials: bool = False  # real game only (scripts/play.py --job-materials): craft a furnace cell's bill before its BUILD.  Under spec.bill (simulator) the bill is always crafted
     bill_patience: float = 90.0  # real game: seconds a BUILD waits for bill items that hand crafting is still to deliver, then it is built flat
     fail_jobs: int = 3  # a kind with at least this many jobs on its record (RawObs.skill_record) ...
     fail_success: float = 0.5  # ... and a success share below this is tried again at most once per
     fail_cooldown: float = 900.0  # seconds
     remove_reach: float = 0.5  # REMOVE a drill when every slot of its resource is taken, ore is left and the drills reach less than this many slots' worth
+    bill_skip: float = 300.0  # under bill: a candidate whose bill stayed incomplete for bill_patience is left alone this long, so that other work goes on
     wait_long_busy: float = 90.0  # a long wait (60 s) only while the builder will be busy at least this long (else look again after 10 s)
 
 
@@ -255,6 +256,7 @@ class _Memory:
     attack_rate: float = 0.0  # enemies killed + machines lost per minute, recently
     bill_t0: dict = field(default_factory=dict)  # jobs: kind -> time since which its BUILD waits for the bill
     next_try: dict = field(default_factory=dict)  # jobs: kind -> time before which a kind with a failing record is not tried again
+    bill_skip: dict = field(default_factory=dict)  # bill: kind -> time before which a candidate whose bill stayed incomplete is left alone
 
 
 class _View:
@@ -1133,16 +1135,22 @@ class ScriptedStrategist:
             ``"wait"`` (a craft is on its way, or the action is one), ``"flat"`` (real game: something cannot be hand-made yet, or the patience is
             used up: the backend then builds the machine flat, as it does without a bill)."""
             waiting = False
-            if not s.bill:  # the real backend never refuses a BUILD for a bill: it waits a while, then builds flat
-                if any(avail[it] < n - 1e-9 for it, n in bill):
-                    if float(v.t) - mem.bill_t0.setdefault(kind, float(v.t)) > cfg.bill_patience:
+            claimed: list[tuple[int, float]] = []
+            if any(avail[it] < n - 1e-9 for it, n in bill):
+                if float(v.t) - mem.bill_t0.setdefault(kind, float(v.t)) > cfg.bill_patience:
+                    if not s.bill:  # the real backend never refuses a BUILD for a bill: it waits a while, then builds flat
                         return "flat", None
-                else:
+                    # under bill the mask would refuse the BUILD for ever (an item that hand crafting cannot make): leave the candidate, other work goes on
                     mem.bill_t0.pop(kind, None)
+                    mem.bill_skip[kind] = float(v.t) + cfg.bill_skip
+                    return "skip", None
+            else:
+                mem.bill_t0.pop(kind, None)
             for it, n in bill:
                 have = float(avail[it])
                 if have >= n - 1e-9:
                     avail[it] -= n
+                    claimed.append((it, n))
                     continue
                 if not s.bill:  # the real backend never refuses a BUILD for a bill: only what hand crafting can deliver is waited for
                     h = int(s.item_hand[it])
@@ -1193,6 +1201,9 @@ class ScriptedStrategist:
                 state, a = claim_bill(kind, bill)
                 if a is not None:
                     return a, False
+                if state == "skip":
+                    avail[item] += 1  # the machine item goes back to the later candidates
+                    return None, False
                 if state == "wait":
                     return None, False
             if as_job:
@@ -1208,6 +1219,8 @@ class ScriptedStrategist:
         for c in cands:
             k = c.kind
             if not v.site_ok[k] or not ts.kind_ok[k]:
+                continue
+            if s.bill and mem.bill_skip.get(k, -math.inf) > float(v.t):  # its bill has been out of reach for a while: other work first
                 continue
             urgent = c.fulfil < 0  # a drill for a patch whose standing drills are about to run dry
             if tb.draw_w[k] > 0 and avail[s.kind_item[k]] >= 1:  # electricity first

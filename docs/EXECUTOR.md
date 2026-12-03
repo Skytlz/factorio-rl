@@ -1014,21 +1014,37 @@ kept, the design is to be corrected.
 
 ### 14.4 What an inserters game is today
 
-**Since slice O (`docs/SCRIPTED_EXECUTOR.md` section 8, O) the scripted strategist crafts the cell's bill and waits for the builder, so furnace builds run as jobs.**  Seed 100, enemies on,
-`--defence --logistics inserters`, `scripts/play.py`, real game, executor step R1, one game each (point results, a loaded PC, the real game is not deterministic):
+**Job play is opt-in until a 20 h real job-play game launches.**  Since slice O the scripted strategist can craft the cell's bill and wait for the builder, so that furnace builds run as jobs
+(`docs/SCRIPTED_EXECUTOR.md` section 8, O); it does so only with `--job-materials` (`scripts/play.py`, `scripts/eval_real.py`; real backend and `--logistics inserters` only; `ScriptedConfig.job_materials`).
+Without the flag an inserters game is the default game's decisions action for action (stored sequences, `tests/test_scripted_jobs.py`), with the variant's vocabulary and fields declared.  The reason:
+no 20 h game with job play has launched the rocket yet (below), and the first hour is slower.
 
-| game | stone-furnace BUILDs | started as jobs | flat fall-backs | refused (builder busy) | jobs connected / partial | technologies | invalid | audit |
+Real game, seed 100, enemies on, `--defence --logistics inserters`, `scripts/play.py`, executor step R1.  Every row is one game on a loaded PC (a point result, the real game is not deterministic):
+
+| game | stone-furnace BUILDs | started as jobs | flat fall-backs | refused (builder busy) | jobs connected / partial | technologies | losses | launched |
 |---|---|---|---|---|---|---|---|---|
-| 1 h (two games) | 28 / 29 | 7 / 8 | 21 / 21 | 0 / 0 | 3 / 4 and 4 / 4 | 12 / 12 | 0 | not run |
-| 3 h | 57 | 33 | 22 | 2 | 21 / 12 | 44 of 62 | 0 | clean (`audit_trace.py`; `logi_eval.py --dry`: scripted executor, step R1, virtual_scope 27/27) |
-| 20 h | 44 | 23 | 21 | 0 | 19 / 4 | 56 of 62, 29 of 100 rocket parts, not launched | 0 | clean (same) |
+| 1 h, job play (two games) | 28 / 29 | 7 / 8 | 21 / 21 | 0 / 0 | 3 / 4 and 4 / 4 | 12 / 12 | | |
+| 3 h, job play | 57 | 33 | 22 | 2 | 21 / 12 | 44 of 62 | | |
+| 20 h, job play, earlier round | 44 | 23 | 21 | 0 | 19 / 4 | 56 of 62, 29 of 100 parts | 895 machines | no |
+| 20 h, job play, final code | 27 iron, 16 copper, 5 steel, 1 brick | 26 | 23 | 0 (3 other refusals) | 19 / 7 | 56 of 62, 0 of 100 parts | 557 machines, evolution 0.46 | no |
+| 20 h, no flag (default decisions), final code | 108 flat builds of stone furnaces | 0 | 108 | 0 | 0 | 56 of 62, 38 of 100 parts | 232 machines, evolution 0.47 | no |
 
-Before slice O: 0 jobs of 77 builds (table below).  The flat fall-backs are the early game (no steam engine yet: 11 of the 22 in the 3 h game; the job needs power), the
-minutes in which the iron for the inserters is taken by magazines and science packs (the bill is then not complete after the 90 s patience), and, late, a stockpile with no wooden chest
-when the wood near the base is gone.  The 2 refusals of the 3 h game are a job that was reported as finished 0.4 s before the BUILD (`builder_busy` is the mod's estimate and reads 0 a little early).  Steel and
-electric furnaces (65 builds in the 3 h game, 120 in the 20 h one) are not job kinds.  The 20 h game did not launch (29 of 100 parts at 20 h, 895 machines lost, evolution 0.54), where the older game of
-the table below launched at 15.82 h with 495 lost: two single games under different attack histories, the cause is not known.  The 1 h game is slower than before (12 technologies and 17 to 18 iron furnaces against 14 and 44 on origin):
-the one builder does one job at a time and the inserters and chests come out of the same iron.  At 3 h the game is where origin was (44 technologies against 40).
+All three 20 h job-play audits are clean (`audit_trace.py`, `logi_eval.py --dry`: scripted executor, step R1, virtual_scope 27/27); the games had 0 invalid steps.
+
+* **3 h comparison, as ranges** (seed 100, one to a few games per side): job play reached 41 to 44 technologies, origin 40 to 47.  The first hour is where they differ: job play 12 technologies and 17 iron
+  furnaces, origin 14 to 16 and 44 (the one builder does one job at a time, and the inserters and chests come out of the same iron).  Jobs started were 28 to 43 of about 50 to 65 furnace builds.  Job play is
+  therefore not worse at 3 h in technologies, and clearly slower in the first hour.
+* **The 20 h result is 0 launches of 2 with job play against 2 of 2 without**, each a single game on a loaded PC (mine and the reviewer's).  The pair I ran for the final code gave no launch on either side
+  (job play 0 of 100 rocket parts, the plain game 38 of 100), so a launch of the plain game is not a given either; the evidence is two to four single games per side and says nothing about a rate.
+* **The reviewer's observation of the job-play game that did not launch** (a mechanism seen, not a conclusion): a raid between 3.75 h and 4.5 h destroyed every coal drill, coal went to 0, the boilers burned the
+  wood, no poles could be made, and from 5.5 h to 11 h the strategist mostly hand-mined stone and wood.  Origin shares the recovery code path, so job play is not shown to have caused it; a slower first
+  hour plausibly leaves the base weaker when the raids come.
+* **A recovery rule was tried and left out** (rebuild the coal supply and the poles when the coal drills are gone, coal is out and power is down).  It fires in the stored defence game of the default
+  decisions, so it cannot keep them identical to origin; it would apply to job play and the plain game alike and stays open (`docs/SCRIPTED_EXECUTOR.md` section 8, O).
+
+The flat fall-backs are the early game (no steam engine yet: the job needs power), the minutes in which the iron for the inserters is taken by magazines and science packs (the bill is then not complete after the 90 s patience), and, late,
+a stockpile with no wooden chest when the wood near the base is gone.  The 2 refusals of the 3 h game are a job that was reported as finished 0.4 s before the BUILD (`builder_busy` is the mod's estimate and
+reads 0 a little early; the real backend does not report `pending_job`: open, see `docs/MACRO_SPEC.md` 10.9).  Steel and electric furnaces are not job kinds.
 
 Before slice O, measured with the scripted strategist (`scripts/play.py --policy scripted --logistics inserters --defence`, seed 100, 20 h cap, the
 rocket ends the game), after the fall-back build, the job interface and the true job record:
@@ -1057,7 +1073,7 @@ found the scripted strategist then built no furnace at all (0 of 62 technologies
 policy's and not the executor's is withdrawn: it was the executor's, and the fall-back above removes it.  Comparison at 3 h, seed 100,
 enemies on, origin 97c110e (the default game) against this branch: origin 40 of 62 technologies and 50 iron furnaces, this branch 40 of 62
 and 51 (the reviewer's 42 of 62 with 46 furnaces did not reproduce).  The regression test (`tests/test_skill_job.py`, a 1 h game through
-`play.py`) asserts at least 10 technologies and 30 iron furnaces, a `refused` field on every BUILD step, the meta flags and no job started.  At 1 h on the
+`play.py` with `--job-materials`) asserts at least 9 technologies and 12 iron furnaces, a `refused` field on every BUILD step, the meta flags, at least 4 jobs started and at most 3 busy refusals.  At 1 h on the
 code of this branch, measured on seed 100 with enemies and defence: default game 14 technologies and 44 iron furnaces, variant 12 and 44; a second run of
 the variant gave 17 and 36 (the real game is not deterministic under load), hence the loose thresholds, which only separate this from the refusing version
 (0 of 62).
