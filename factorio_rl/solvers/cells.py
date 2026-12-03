@@ -479,15 +479,17 @@ def _wired(base: list, new: list) -> bool:
     return not pending
 
 
-def _fuel_ok(kit: CellKit, inserter: str, items: Iterable) -> bool:
-    """A burner inserter keeps running only if its prototype allows it to leech fuel (``allow_burner_leech``) and it carries an item that burns in its
-    fuel categories; an electric inserter needs no fuel."""
+def _fuel_ok(kit: CellKit, inserter: str, items: Iterable, pickup_burner: bool = False) -> bool:
+    """Does a burner inserter keep itself fuelled?  Yes if it carries an item that burns in its own fuel categories (it refuels from what it moves:
+    engine behaviour, no flag), or if its prototype has ``allow_burner_leech`` (the data's flag: it may take fuel from the fuel inventory of the entity it
+    picks up from) and ``pickup_burner`` says that entity is a burner machine.  An electric inserter needs no fuel.  [unverified]: whether a burner inserter
+    also refuels from a chest or belt it picks from when empty (the wiki says so; no flag, no probe yet), which this rule does NOT assume."""
     if not kit.protos.inserters[inserter]["burner"]:
         return True
-    if not kit.protos.leech.get(inserter, False):
-        return False
     cats = kit.gd.burner_protos.get(inserter, {}).get("fuel_categories", ())
-    return any(i in kit.protos.fuel_items.get(c, {}) for c in cats for i in items)
+    if any(i in kit.protos.fuel_items.get(c, {}) for c in cats for i in items):
+        return True
+    return bool(pickup_burner and kit.protos.leech.get(inserter, False))
 
 
 # ------------------------------------------------------------------------------------------------------------ loads: how many inserters, carrying what
@@ -727,10 +729,6 @@ def plan_cell(kind, site: Tile, ports: CellPorts | None = None, grid: WorldGrid 
     for t in types:
         if t not in kit.protos.inserters:
             raise NoCell("unsupported", f"no inserter {t!r} in the data")
-    no_fuel = [t for t in types if kit.protos.inserters[t]["burner"] and not kit.protos.leech.get(t, False)]
-    types = [t for t in types if t not in no_fuel]
-    if not types:
-        raise NoCell("unsupported", f"{no_fuel}: a burner inserter has no fuel source (the data gives it no allow_burner_leech, so it stops once its fuel is used)")
     if chest not in kit.protos.containers:
         raise NoCell("unsupported", f"no container {chest!r} in the data")
     R = kit.rates.rate(types[0])
@@ -856,7 +854,8 @@ def _eval(spec, kit, ground, grid, anchor, md, mtiles, mprice, types, R, u0, fue
     nofuel = False
     for feed, chosen in sels:
         ents, slots, extra_tiles = _entities(spec, kit, chosen, loads, chest, mode, anchor, md, drop, out_ports, ground, fuel)
-        if any(e.role in ("input", "output", "fuel") and not _fuel_ok(kit, e.entity, e.items) for e in ents):
+        if any(e.role in ("input", "output", "fuel") and not _fuel_ok(kit, e.entity, e.items, e.role == "output" and spec.machine in kit.gd.burner_protos)
+               for e in ents):
             nofuel = True   # a burner inserter that carries nothing it can burn has no fuel source
             continue
         sig = tuple(sorted((e.entity, e.x, e.y, e.direction) for e in ents))
@@ -1062,11 +1061,12 @@ def validate_cell(grid: WorldGrid, plan: CellPlan, kit: CellKit, *, ports: CellP
             rate = kit.rates.rate(e.entity)
             if e.flow > rate + 1e-6:
                 errs.append(f"inserter at {(e.x, e.y)} must carry {e.flow:.3f}/s, its measured rate is {rate}")
-            if pv["burner"]:   # a burner inserter must be able to refuel itself: leech allowed by its prototype and an item it can burn on board
+            if pv["burner"]:   # a burner inserter must be able to refuel itself: carry an item it burns, or leech from a burner machine it picks from
                 cats = set(gd.burner_protos.get(e.entity, {}).get("fuel_categories", ()))
-                burns = {i for i, f in gd.fuel_items.items() if cats & set(f["categories"])}
-                if not (pr.leech.get(e.entity, False) and burns & set(e.items)):
-                    errs.append(f"burner inserter at {(e.x, e.y)} has no fuel source (leech {pr.leech.get(e.entity, False)}, carries {e.items})")
+                burns = {it for it, f in gd.fuel_items.items() if cats & set(f["categories"])}
+                leeches = bool(pr.leech.get(e.entity, False)) and e.role == "output" and mach.entity in gd.burner_protos
+                if not (burns & set(e.items) or leeches):
+                    errs.append(f"burner inserter at {(e.x, e.y)} has no fuel source (carries {e.items}, leech flag {pr.leech.get(e.entity, False)}, picks from {near if e.role == 'output' else far})")
     # flows: the capacity of the inserters (their measured rates, not the plan's own ``flow``) must cover the machine's need at ``plan.utilisation``;
     # an inserter's rate is shared by all the items it carries
     if spec is not None:

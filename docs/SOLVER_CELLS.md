@@ -132,7 +132,7 @@ Counts equal `ceil(rate / measured rate)` computed by hand in the test from the 
 prototype vectors; the validator is attacked with 10 broken plans (rotated inserter, chest off the pickup tile, shared tile, off the grid, wrong size, bill, rectangle, too slow, too few inserters,
 a pole removed, a far-away inserter), each must be rejected, as must a machine on water, a stock shortage and no powered pole.  Adversarial sites: water under the north ports, a cliff, a foreign
 structure, a tree on a tile the plan uses (the clearing is listed and the validator rejects the plan without it), an own belt beside the cell, a belt tile as the port, a far pole (a line is routed and wired), no pole at all,
-a burner machine with burner inserters (refused: no fuel source), 3 x 3, 2 x 2 and 9 x 9 machines, the silo, a fluid recipe's pipe connections, a stock shortage with the whole bill in `needs`, long-handed inserters over a
+a burner machine with burner inserters (refused unless each carries an item it burns or leeches from the burner machine it picks from; section 6), 3 x 3, 2 x 2 and 9 x 9 machines, the silo, a fluid recipe's pipe connections, a stock shortage with the whole bill in `needs`, long-handed inserters over a
 ring of water, belt mode.  Layout: 20 mixed cells, no overlapping rectangles, no shared tile, each valid on the final grid, deterministic on a random map, rows alternate their open side.
 Real-dump tests (skipped without the cache): every solid kind of three specs (122 planned, exactly the 10 fluid-only ones refused), every miner kind, the arena oracles.
 
@@ -147,14 +147,24 @@ Real-dump tests (skipped without the cache): every solid kind of three specs (12
 * Moving a machine on ore costs `ore_penalty` in the router's model; a machine on ore blocks future drills.  Ore amounts are not on the grid, only the class.
 * Several cells sharing one chest (a bus) or one inserter feeding two machines are not planned.
 
+**Known limits (listed by the second review's reviewers, not fixed in slice J2).**  Fluid ports are read for the machine's north orientation only (no rotation of the port tiles with a machine's direction);
+the pole supply and wire rules carry about 0.7 tile of slack against the game's exact test; a big pole or substation standing at the edge of the grid is read from the tiles inside the grid only; the router's pole line
+measures wires and coverage from the tile of an existing pole, not from its footprint centre (`find_pole_line` in `router.py` is another slice's), so a site next to a big pole can be refused as `no_power` (never planned wrongly,
+because the wires are checked again between centres).
+
 ## 6. Validator independence and the reviewer's game probes
 
 **Review 2, bug 7 (what the validator now does on its own).**  *Flows:* an inserter's measured rate is shared by all the items it carries; the validator checks Hall's condition per input side (input and fuel inserters, needs = ingredients + the
 machine's fuel) and per output side: for every set of items, the inserters that carry any of them must move at least their summed need.  `CellEntity.flow` is not used for capacity (a plan that lies about its flow is still refused).
 *Fluid ports:* recomputed from `GameData.fluid_boxes` and the machine's footprint, checked for the grid, the terrain, own entities, uncleared trees and `rect`.  *Poles:* supply and wire from the data's footprints, not
-the planner's `_supply`.  *Burner inserters:* each must be able to refuel itself: its prototype carries `allow_burner_leech` (the data's flag, read by `CellProtos.leech`; the dump's burner inserter has none) and it carries an item
-that burns in its fuel categories.  The planner drops burner types without the flag (`NoCell('unsupported')`, "no fuel source" when nothing is left) and, with the flag, refuses a plan whose burner inserter carries only things it cannot burn.
-A burner cell that someone fuels by hand is not modelled (open question: a `hand_fuel` option that books the refuel jobs).
+the planner's `_supply`.  *Burner inserters:* each must be able to refuel itself.  Rule (the game prototype API 2.1.25, `InserterPrototype.allow_burner_leech`: "whether this burner inserter can fuel itself from the fuel
+inventory of the entity it is picking up items from", default false): a burner inserter is fuelled if (1) it carries an item that burns in its own fuel categories (it refuels from what it moves: engine behaviour, no flag),
+or (2) its prototype has `allow_burner_leech` (read from the data by `CellProtos.leech`; the dump's burner inserter has none) and it picks up from a burner machine (an output inserter of a furnace or other burner crafter,
+which has a fuel inventory).  Anything else is refused: an ore or plate inserter that picks from a chest, an output inserter without the flag, an output inserter of an electric machine.  The planner (`_fuel_ok`) and
+the validator (own code, from the data's fuel items and burner prototypes) apply it to the plan's inserters: with the data as it stands a furnace cell of burner inserters only is `NoCell('unsupported')` ("no fuel source"),
+because the plate inserter carries plates and the flag is absent; with the flag and `fuel="mixed"` (ore and coal on one inserter) it plans and needs no pole.  **[unverified]:** the wiki's claim that a burner inserter
+pulls fuel from a chest or belt it picks from when its own is empty; there is no flag for it and no probe, so the rule does not assume it (a game probe should check it).  A burner cell that someone fuels by hand is not
+modelled (open question: a `hand_fuel` option that books the refuel jobs).
 
 `validate_cell` reads the fuel need from the machine (burner energy source and fuel categories of the dump), never from `plan.rates`: a burner plan made with `fuel="free"` is refused
 unless the caller passes `fuel="free"` too (arenas that give fuel for free).  It turns inserter and drill vectors with its own routine (`_vtile_check`, a complex-number turn) and not the planner's

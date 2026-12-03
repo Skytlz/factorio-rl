@@ -239,10 +239,17 @@ def test_electric_machine_has_no_fuel_inserter_and_burner_inserters_need_no_powe
     with pytest.raises(NoCell) as e:
         plan_cell("stone-furnace:iron-plate", (10, 10), None, bare, None, kit=kit)
     assert e.value.code == "no_power"
-    # burner inserters need no power, but they need fuel: see test_a_burner_inserter_needs_a_fuel_source
+    # burner inserters need no power but they need fuel: the ore inserter carries nothing it burns and the plate inserter has no leech flag (the data's
+    # burner inserter has none), so a furnace cell of burner inserters only is refused; see test_a_burner_inserter_needs_a_fuel_source
     with pytest.raises(NoCell) as e2:
         plan_cell("stone-furnace:iron-plate", (10, 10), None, bare, None, kit=kit, inserters=("burner-inserter",))
-    assert e2.value.code == "unsupported"
+    assert e2.value.code == "unsupported" and "fuel source" in str(e2.value)
+    raw = synth_raw()
+    raw["inserter"]["burner-inserter"]["allow_burner_leech"] = True
+    lk = CellKit.from_raw(raw)
+    q = plan_cell("stone-furnace:iron-plate", (10, 10), None, bare, None, kit=lk, inserters=("burner-inserter",), fuel="mixed")
+    assert q.poles == [] and all(e.entity in ("stone-furnace", "burner-inserter", "wooden-chest") for e in q.entities)   # fuelled burner parts need no power
+    assert validate_cell(bare, q, lk, fuel="separate") == [] and validate_cell(bare, q, lk) == []
 
 
 # ------------------------------------------------------------------------------------------------ counts equal ceil(rate / measured rate)
@@ -873,27 +880,36 @@ def test_a_big_pole_supplies_from_its_real_centre_and_size(kit):
 
 
 def test_a_burner_inserter_needs_a_fuel_source(kit):
+    """A burner inserter refuels itself from an item it carries that burns in its fuel categories (no flag); ``allow_burner_leech`` (the data's flag) lets it
+    take fuel from the fuel inventory of a burner machine it picks up from.  Nothing else is assumed (a chest or belt it picks from is [unverified])."""
     bare = mkgrid()
     for kw in ({"inserters": ("burner-inserter",)}, {"inserters": ("burner-inserter",), "fuel": "mixed"}):
-        with pytest.raises(NoCell) as e:                     # the data's burner inserter has no allow_burner_leech: it would stop after a few swings
+        with pytest.raises(NoCell) as e:                     # no leech flag in the data: the plate inserter picks from the furnace and carries plates
             plan_cell("stone-furnace:iron-plate", (10, 10), None, bare, None, kit=kit, **kw)
         assert e.value.code == "unsupported" and "fuel source" in str(e.value)
     p = plan_cell("stone-furnace:iron-plate", (10, 10), None, mkgrid(poles=[(2, 2)]), None, kit=kit, power="free")
-    assert validate_cell(bare, p, kit, power="free") == []
+    m = plan_cell("stone-furnace:iron-plate", (10, 10), None, mkgrid(poles=[(2, 2)]), None, kit=kit, power="free", fuel="mixed")
+    assert validate_cell(bare, p, kit, power="free") == [] and validate_cell(bare, m, kit, power="free", fuel="separate") == []
 
     def burner(plan, roles):
         ents = tuple(replace(e, entity="burner-inserter") if e.role in roles else e for e in plan.entities)
         return replace(plan, entities=ents, bill=dict(Counter(e.entity for e in ents)))
-    errs = validate_cell(bare, burner(p, ("input", "output", "fuel")), kit, power="free")
-    assert sum("fuel source" in m for m in errs) == 3        # the plan the planner used to make: nothing refuels any of them
+
+    def bad(plan, kit_, roles):
+        return sum("fuel source" in x for x in validate_cell(bare, burner(plan, roles), kit_, power="free"))
+    assert bad(p, kit, ("input",)) == 1 and bad(p, kit, ("output",)) == 1       # ore only, plates only
+    assert bad(p, kit, ("fuel",)) == 0                                           # the fuel inserter carries coal: it refuels itself, no flag needed
+    assert bad(m, kit, ("input",)) == 0                                          # one inserter for ore and coal: self-refuel from the coal it carries
+    assert bad(m, kit, ("output",)) == 1                                         # without the leech flag it cannot take fuel from the furnace
     raw = synth_raw()
     raw["inserter"]["burner-inserter"]["allow_burner_leech"] = True
     lk = CellKit.from_raw(raw)
-    m = plan_cell("stone-furnace:iron-plate", (10, 10), None, mkgrid(), None, kit=lk, power="free", fuel="mixed")
-    assert validate_cell(bare, m, lk, power="free") == []
-    assert not any("fuel source" in x for x in validate_cell(bare, burner(m, ("input",)), lk, power="free"))   # carries ore and coal: leeches the coal
-    assert any("fuel source" in x for x in validate_cell(bare, burner(m, ("output",)), lk, power="free"))      # carries plates: cannot refuel
-    assert any("fuel source" in x for x in validate_cell(bare, burner(m, ("input",)), kit, power="free"))      # same plan, a prototype that cannot leech
-    with pytest.raises(NoCell) as e:                         # even with leech, the output inserter of a furnace carries plates
-        plan_cell("stone-furnace:iron-plate", (10, 10), None, bare, None, kit=lk, inserters=("burner-inserter",), fuel="mixed")
+    assert bad(m, lk, ("output",)) == 0 and bad(m, lk, ("input", "output")) == 0  # leech: it picks from a coal-fuelled furnace and may take its fuel
+    assert bad(p, lk, ("input",)) == 1                                           # leech does not help an inserter that picks from a chest
+    g = plan_cell("assembling-machine-1:iron-gear-wheel", (10, 10), None, mkgrid(poles=[(2, 2)]), None, kit=lk, power="free")
+    assert bad(g, lk, ("output",)) >= 1                                          # the assembler has no fuel inventory to leech from
+    with pytest.raises(NoCell) as e:
+        plan_cell("assembling-machine-1:iron-gear-wheel", (10, 10), None, bare, None, kit=lk, inserters=("burner-inserter",), power="free")
     assert e.value.code == "unsupported"
+    q = plan_cell("stone-furnace:iron-plate", (10, 10), None, bare, None, kit=lk, inserters=("burner-inserter",), fuel="mixed")   # now it plans
+    assert q.poles == [] and validate_cell(bare, q, lk) == []
