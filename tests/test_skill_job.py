@@ -438,12 +438,15 @@ def test_the_checkpoint_loader_runs_a_randomly_initialised_network(tmp_path):
 
 @pytest.mark.factorio
 def test_the_scripted_strategist_under_the_variant_keeps_what_it_reaches_without_it():
-    """B1 regression: the first version of the job (7720bd8) stalled the scripted strategist at 0 of 62 technologies because a furnace
-    BUILD that could not become a cell was refused.  A furnace BUILD without the bill (the scripted strategist crafts none) is now the flat
-    build.  After one game hour on seed 100 with enemies and defence, the strategist has what it has on origin 97c110e at the same point
-    (14 technologies and 44 iron furnaces on the default game, 12 and 44 here, in one measurement; the real game is not deterministic
-    under load, another run of the variant gave 17 and 36, so the thresholds are 10 and 30: far above the 0 of the refusing version), every BUILD step carries `refused`, and the
-    furnace BUILDs were all flat fallbacks."""
+    """B1 regression and slice O: the first version of the job (7720bd8) stalled the scripted strategist at 0 of 62 technologies because a furnace
+    BUILD that could not become a cell was refused; a furnace BUILD without its bill is the flat build.  Since slice O the strategist crafts the bill
+    of a cell (the spec's, a superset of the real job's) before a furnace BUILD and waits while the builder is busy, so furnace BUILDs run as jobs.
+    After one game hour on seed 100 with enemies and defence: 12 technologies and 17 to 18 iron furnaces, 7 to 8 jobs started (of 28 to 29 furnace builds,
+    the rest flat fall-backs: before a steam engine stands, and while the iron for the inserters is short), no BUILD refused for a busy builder, in two
+    measurements on this loaded PC (3 h games of the same code gave 12, 18 and 8 at the 1 h mark twice; the real game is not deterministic under load).  Origin
+    97c110e had 14 and 44 at 1 h with 0 jobs: the cost is a slower first hour (the builder works one job at a time, inserters and chests come out of the
+    iron).  The thresholds are far under what was measured and far over the failures they must catch: 9 technologies (the refusing version gave 0), 12 iron
+    furnaces, at least 4 jobs started (0 before slice O), and every BUILD step carries `refused`."""
     import subprocess
     import sys
 
@@ -458,11 +461,12 @@ def test_the_scripted_strategist_under_the_variant_keeps_what_it_reaches_without
         lines = [json.loads(x) for x in out.read_text(encoding="utf-8").splitlines() if x.strip()]
         meta, steps = lines[0]["meta"], lines[1:]
         last = steps[-1]["after"]
-        assert len(last["techs"]) >= 10 and last["machines"]["stone-furnace:iron-plate"] >= 30
+        assert len(last["techs"]) >= 9 and last["machines"]["stone-furnace:iron-plate"] >= 12
         builds = [s for s in steps if s["action"].startswith("build(")]
         assert builds and all("refused" in s for s in builds)  # on every BUILD step, null when accepted
         assert meta["enemies"] is True and meta["defence"] is True and meta["logistics"] == "inserters"
-        assert meta["job_stats"]["started"] == 0 and meta["job_stats"]["flat"] >= 30
+        assert meta["job_stats"]["started"] >= 4  # furnace builds run as jobs now: 0 of 77 before slice O
+        assert sum(1 for s in builds if s.get("refused") and "builder_busy" in str(s["refused"])) <= 3  # the strategist waits for the builder
     finally:
         for p in (root / "runs" / "play").glob(f"{name}*"):
             p.unlink()

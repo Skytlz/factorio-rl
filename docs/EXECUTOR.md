@@ -1014,7 +1014,23 @@ kept, the design is to be corrected.
 
 ### 14.4 What an inserters game is today
 
-Measured with the scripted strategist (`scripts/play.py --policy scripted --logistics inserters --defence`, seed 100, 20 h cap, the
+**Since slice O (`docs/SCRIPTED_EXECUTOR.md` section 8, O) the scripted strategist crafts the cell's bill and waits for the builder, so furnace builds run as jobs.**  Seed 100, enemies on,
+`--defence --logistics inserters`, `scripts/play.py`, real game, executor step R1, one game each (point results, a loaded PC, the real game is not deterministic):
+
+| game | stone-furnace BUILDs | started as jobs | flat fall-backs | refused (builder busy) | jobs connected / partial | technologies | invalid | audit |
+|---|---|---|---|---|---|---|---|---|
+| 1 h (two games) | 28 / 29 | 7 / 8 | 21 / 21 | 0 / 0 | 3 / 4 and 4 / 4 | 12 / 12 | 0 | not run |
+| 3 h | 57 | 33 | 22 | 2 | 21 / 12 | 44 of 62 | 0 | clean (`audit_trace.py`; `logi_eval.py --dry`: scripted executor, step R1, virtual_scope 27/27) |
+| 20 h | 44 | 23 | 21 | 0 | 19 / 4 | 56 of 62, 29 of 100 rocket parts, not launched | 0 | clean (same) |
+
+Before slice O: 0 jobs of 77 builds (table below).  The flat fall-backs are the early game (no steam engine yet: 11 of the 22 in the 3 h game; the job needs power), the
+minutes in which the iron for the inserters is taken by magazines and science packs (the bill is then not complete after the 90 s patience), and, late, a stockpile with no wooden chest
+when the wood near the base is gone.  The 2 refusals of the 3 h game are a job that was reported as finished 0.4 s before the BUILD (`builder_busy` is the mod's estimate and reads 0 a little early).  Steel and
+electric furnaces (65 builds in the 3 h game, 120 in the 20 h one) are not job kinds.  The 20 h game did not launch (29 of 100 parts at 20 h, 895 machines lost, evolution 0.54), where the older game of
+the table below launched at 15.82 h with 495 lost: two single games under different attack histories, the cause is not known.  The 1 h game is slower than before (12 technologies and 17 to 18 iron furnaces against 14 and 44 on origin):
+the one builder does one job at a time and the inserters and chests come out of the same iron.  At 3 h the game is where origin was (44 technologies against 40).
+
+Before slice O, measured with the scripted strategist (`scripts/play.py --policy scripted --logistics inserters --defence`, seed 100, 20 h cap, the
 rocket ends the game), after the fall-back build, the job interface and the true job record:
 
 | game | result | stone furnaces built | as jobs | as flat builds (fall-back) | machines lost |
@@ -1027,7 +1043,7 @@ Both games pass `audit_trace.py` (counters cover the game, every class the varia
 neither inserters nor wooden chests, so a cell's bill (2 inserters, 1 stone furnace, 1 wooden chest; level 4 of `micro_levels.py`) is never
 in stock and every furnace BUILD is the flat build of the default game, with the flat site and its `pole_need`.  Steel furnaces are not a job
 kind (the bill names a stone furnace) and always build flat.  An inserters game is therefore, today, the default game with the variant's
-vocabulary, observation fields and scopes declared: no cell is ever built by a game the scripted strategist plays.
+vocabulary, observation fields and scopes declared: no cell was ever built by a game the scripted strategist played **before slice O** (see the top of this section for what it plays now).
 
 **What the strategist would have to craft** for its 77 stone-furnace builds to be jobs: 154 inserters and 77 wooden chests, in addition to
 the 77 stone furnaces it already crafts (one bill per furnace; the bill is taken from the stockpile at the start of a job and what the job
