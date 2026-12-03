@@ -105,7 +105,7 @@ power the wire chain, the supply of every electric entity and the bill.  The ins
 fields into `GameData` the switch is that one method.
 ## 7. Results (every number names what it was measured on)
 
-Tests: `tests/test_solvers_connect.py`, 23 pure tests (they need the local game data cache and skip without it; the cells are planned on the real dump, the grids are synthetic).  Each fails without the
+Tests: `tests/test_solvers_connect.py`, 27 pure tests (23, plus 4 of slice H3: two pocketed producers do not shut a consumer, a source shut in on all sides leaves by an underground, a sink with no free neighbour is `no_path`, the review's grid) (they need the local game data cache and skip without it; the cells are planned on the real dump, the grids are synthetic).  Each fails without the
 behaviour it tests; mutations of the code were run (chests not removed, `end_heading` not passed, a fully fed consumer still joined) and each fails a test; the validator's own checks were then mutated one at a time (the
 loading-drop check, the unloading-pickup check, the last-belt-faces-the-unloading-inserter check with the heading taken from the plan instead of derived) and each fails the validator attack test, which
 uses long-handed inserters (a drop or pickup two tiles away that still touches the machine) and a last belt turned away with the plan's `end_heading` changed to match.  The validator derives the end heading

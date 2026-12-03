@@ -1437,3 +1437,13 @@ def test_validate_route_rejects_capsules_on_tiles_that_are_not_cliffs(gd, belt):
     assert any("not a cliff tile" in e for e in validate_route(g, moved, belt, costs=cm))
     off = Route_(r.kind, r.pieces, r.cost, r.needs, r.clearings, r.capsules + ((9, 9),), r.builder_seconds)
     assert any("not a cliff tile" in e for e in validate_route(g, off, belt, costs=cm))
+
+
+def test_a_source_shut_in_on_all_four_sides_leaves_by_an_underground(gd, belt):
+    """Second review, bug 4, ``_open_side``: the review's grid.  The belt from (2,1) to (6,3) starts with an underground entry that hops over a neighbour."""
+    g = grid("..O....", ".O.O...", "..O....", ".......")
+    cm = CostModel.unit(gd)
+    r = find_route(g, belt, (2, 1), (6, 3), costs=cm, end_heading=1)
+    check(g, r, belt, end_heading=1)
+    assert r.pieces[0].role == "input" and r.pieces[0].tile == (2, 1) and r.hops >= 1
+    assert _brute_cost(g, belt, cm, (2, 1), (6, 3), 1) == pytest.approx(r.cost)
