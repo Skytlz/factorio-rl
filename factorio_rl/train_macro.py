@@ -165,7 +165,7 @@ def build_env(settings: dict, num_envs: int, device: torch.device, seed: int, *,
                      logistics=None if logistics in (None, "none") else logistics,
                      force_research=bool(settings.get("force_research", False)), craft_cap=bool(settings.get("craft_cap", False)),
                      force_launch=bool(settings.get("force_launch", False)),
-                     **({"craft_ticks": int(settings["craft_ticks"])} if settings.get("craft_ticks") else {}))  # 0 is the default (30), as in play.py and eval_real.py
+                     **({"craft_ticks": int(settings["craft_ticks"])} if settings.get("craft_ticks") is not None else {}))
     reward_kw = dict(settings.get("reward_cfg") or {})
     if evaluation:
         reward_kw.pop("decision", None)  # evaluation returns stay comparable between runs: the documented reward

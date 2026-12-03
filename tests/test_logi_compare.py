@@ -39,7 +39,7 @@ def _game(name, map_, rng, *, p_ok=0.85, ticks=2400.0, spent=4, walk=300, hk=3, 
         jobs += [{**jobs[0], "job": 100 + i, "job_type": ("haul", "refuel", "rebuild")[i % 3], "ticks": 500.0, "walk_ticks": 200, "status": "connected", "job_eta": 0.9}
                  for i in range(hk)]
     return {"name": name, "map": map_, "enemies": enemies, "policy": policy, "pieces": dict(pieces or SCRIPTED), "jobs": jobs, "game_ticks": 3.6e5,
-            "factory_eta": {"w600": eta[0], "w3600": eta[1]}, "idle": {"no_ingredients": idle, "output_full": 0.02}, "virtual_share": vshare, "audit": audit,
+            "factory_eta": {"w600": eta[0], "w3600": eta[1]}, "idle": {"no_ingredients": idle, "output_full": 0.02}, "virtual_share": vshare, "audit": audit, "rules_version": 2,
             "fingerprint": fingerprint, "executor_step": step, "caps_off": False, "no_repairs": False, "entities_per_pack": entities, "survival_h": survival,
             "milestones": dict(milestones or MILESTONES), "builds_refused": {"builds": 100, "refused": refused}}
 
@@ -129,6 +129,10 @@ def test_the_piece_table_must_differ_in_exactly_the_piece_under_test():
         other = [{**g, field: val} for g in l]
         res = lc.compare_sets(s, other, "trips", RULE)
         assert res["verdict"] == "no verdict" and any(f"do not share {field}" in x for x in res["reasons"]), field
+    # the audit rule sets: a set with a version 1 game (no consumption statistic), or two sets of different versions, gives no verdict
+    for vs, vl in ((1, 1), (1, 2), (2, 1)):
+        res = lc.compare_sets([{**g, "rules_version": vs} for g in s], [{**g, "rules_version": vl} for g in l], "trips", RULE)
+        assert res["verdict"] == "no verdict" and any("audit rule sets" in x for x in res["reasons"]), (vs, vl)
 
 
 def test_each_guard_can_stop_a_win_that_the_primary_measures_would_give():

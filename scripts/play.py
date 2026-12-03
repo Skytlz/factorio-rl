@@ -110,6 +110,8 @@ def main() -> int:
                          "BUILDs run as jobs (docs/SCRIPTED_EXECUTOR.md 8, O).  Off by default: not yet shown to launch in 20 h games (docs/EXECUTOR.md 14.4)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
+    if a.name is not None and (not a.name or a.name in (".", "..") or any(c in a.name for c in "/\\:") or ".." in a.name):  # the name builds the trace path and the sidecar names that are deleted before the run
+        ap.error(f"--name {a.name!r} must be a plain file name: no path separator, no '..'")
     if a.job_materials and not (a.backend == "real" and a.logistics == "inserters" and a.policy == "scripted"):
         ap.error("--job-materials needs --backend real --logistics inserters --policy scripted (the simulator's jobs are the spec's builder_jobs)")
     if a.research_switch and a.policy == "scripted":

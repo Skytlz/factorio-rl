@@ -46,7 +46,7 @@ sys.path.insert(0, str(ROOT))
 from factorio_rl.flow import free_supply, hand_flows, ideal_rates, lab_bonus_of, rocket_part_rate, research_rate  # noqa: E402
 from factorio_rl.spec import LOGISTICS_SELECTABLE, MINE_TARGETS, MacroSpec  # noqa: E402
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
-from factorio_rl.trace import (ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
+from factorio_rl.trace import (rules_version, ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
                                UnknownFingerprint, audit_counters, check_pieces, check_step, counters_state, describe_variant, executor_info,
                                SIDECAR_SUFFIXES, load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, resolve_forced,
                                scope_groups, sidecar_path, spec_for_trace)
@@ -466,6 +466,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
                                if any(a.get("logistics") for a in full) else
                                "the trace has no logistics block: its features were not measured (the executor fills them when RealConfig.measure_logistics is on)"),
         "point_result": "one game; not a rate",
+        "rules_version": rules_version(tr),
         "audit": audit_status(spec, tr, counters, counters_file, ex["executor_step"], jobs=jobs, final_forced=final_forced, marker=marker,
                               caps_off=ex["caps_off"], no_repairs=ex["no_repairs"], skill_checkpoint=ex["skill_checkpoint"]),
         "final_report_missing": marker_text(marker) if marker else None, "jobs_incomplete": marker_hides_jobs(marker),
@@ -695,7 +696,7 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
     for r in results:
         h = r["header"]
         groups.setdefault((h["variant"], h["fingerprint"], str(h["enemies"]), h["backend"], tuple(h["virtual_scope"]),
-                           h["caps"]["hours"], h["caps"]["decisions"], h["audit"]["status"], h["executor_step"],
+                           h["caps"]["hours"], h["caps"]["decisions"], h["audit"]["status"], h["rules_version"], h["executor_step"],
                            json.dumps(h["pieces"], sort_keys=True), h["executor_label"], h["step_note"]), []).append(r)
     for key, rows in groups.items():
         h0 = rows[0]["header"]
@@ -704,7 +705,7 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
                      f"policy {h0['policy']}, skill checkpoint {h0['skill_checkpoint']}, "
                      + (f"EXECUTOR {h0['executor_label']}; {piece_line(h0['pieces'])}, " if h0["executor_label"] else "")
                      + (f"{h0['step_note']}, " if h0["step_note"] else "")
-                     + f"AUDIT {h0['audit']['status'].upper()}"
+                     + f"AUDIT {h0['audit']['status'].upper()} (rules v{h0['rules_version']}{', the recipe floor: fuel and fluids unbounded' if h0['rules_version'] < 2 else ''})"
                      + (f" ({'; '.join(h0['audit']['problems'])})" if h0["audit"]["problems"] else ""))
         lines.append(f"{'seed':>5} {'launch':>6} {'h end':>6} {'ended by':<26} {'@14h tech/mach/parts':>21} {'end tech/mach':>14} {'surv h':>7} "
                      f"{'lost':>5} {'sci/h pk':>8} {'evol':>5} {'f_eta 10min':>12} {'f_eta 1h':>12} {'virt share':>12} {'builds refused':>14} {'return':>8}")
@@ -740,7 +741,7 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
         h = r["header"]
         lines.append(f"\n[{Path(r['trace']).name}] seed {h['seed']} {h['variant']} (spec {h['fingerprint']}) enemies={h['enemies']} ({h['enemies_source']}) "
                      f"backend={h['backend']} policy={h['policy']}  caps {_caps_text(h)}  decisions {h['decisions']}  game {h['game_hours']} h  ended by: {h['ended_by']}")
-        lines.append(f"  abstraction: virtual_scope {len(h['virtual_scope'])}/{len(VIRTUAL_SCOPE_ALL)} classes [{h['virtual_scope_source']}]; audit {h['audit']['status']}; "
+        lines.append(f"  abstraction: virtual_scope {len(h['virtual_scope'])}/{len(VIRTUAL_SCOPE_ALL)} classes [{h['virtual_scope_source']}]; audit {h['audit']['status']} (rules v{h['rules_version']}); "
                      + (f"a launch here is a result of the {h['executor_label']}, with the classes below still virtual"
                         if h["executor_label"] else "a launch here is NOT an unassisted win")
                      + ("" if h["logistics"] is None else f"; variant logistics={h['logistics']}, {h['logistics_features']}"))
@@ -929,39 +930,55 @@ def _kill_posix(proc: subprocess.Popen, grace_s: float) -> str:
     return "SIGTERM to play.py's session, then SIGKILL (killpg) of what was left: play.py's session and the groups of its descendants (the server's own session)"
 
 
-def server_pids(instance_id: int, table: str | None = None) -> list[int]:
-    """The pids of the Factorio server of instance ``instance_id`` that are running now, found by the command line ``FactorioInstance.start`` gives it
-    (``--start-server ... --port <game port> ... --rcon-bind 127.0.0.1:<rcon port>``, ports from the instance id): the ports are the instance's own, so no other
-    agent's server (another id) can match.  ``table``: lines ``<pid> <command line>`` (for the tests); else ``ps -e -o pid=,args=`` (POSIX) or the CIM
-    process table (Windows)."""
-    import inspect
-    from factorio_rl.instance import FactorioInstance
+def _process_table() -> str:
+    """``<pid> <start, epoch seconds> <command line>`` per running process (Windows: the CIM process table; POSIX: ``ps``)."""
+    if os.name == "nt":
+        return subprocess.run(["powershell", "-NoProfile", "-Command",
+                               "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CreationDate } | ForEach-Object { \"$($_.ProcessId) $(([DateTimeOffset]$_.CreationDate).ToUnixTimeSeconds()) $($_.CommandLine)\" }"],
+                              capture_output=True, text=True, timeout=90).stdout
+    now = time.time()
+    out = subprocess.run(["ps", "-e", "-o", "pid=,etimes=,args="], capture_output=True, text=True, timeout=20).stdout
+    lines = []
+    for line in out.splitlines():
+        f = line.strip().split(None, 2)
+        if len(f) == 3 and f[0].isdigit() and f[1].isdigit():
+            lines.append(f"{f[0]} {now - int(f[1]):.0f} {f[2]}")
+    return "\n".join(lines)
 
-    params = inspect.signature(FactorioInstance.__init__).parameters
-    game_port = int(params["base_game_port"].default) + int(instance_id)
-    rcon_port = int(params["base_rcon_port"].default) + int(instance_id)
+
+def server_pids(instance_id: int, since: float, table: str | None = None, write_dir: Path | str | None = None) -> list[int]:
+    """The pids of the Factorio server that THIS checkout started for instance ``instance_id`` at or after ``since`` (epoch seconds: the start of the game).
+    ``FactorioInstance.start`` gives the server ``-c <write_dir>/config.ini --mod-directory <write_dir>/mods --start-server ...`` with ``write_dir =
+    <INSTANCES_DIR>/instNN``: a process matches only when its command line has ``--start-server`` AND this checkout's absolute ``write_dir`` path (so another
+    worktree or another agent on the same instance id does not match) AND it was created at or after ``since`` (a server of an earlier run is not this
+    game's).  The ports alone never match.  ``table``: lines ``<pid> <start epoch> <command line>`` (the tests)."""
+    from factorio_rl import paths as _paths
+
+    wd = Path(write_dir) if write_dir is not None else Path(_paths.INSTANCES_DIR) / f"inst{int(instance_id):02d}"
+    norm = lambda s: os.path.normcase(str(s)).replace("/", os.sep)
+    mine = norm(os.path.abspath(wd)) + os.sep  # the trailing separator: inst09 is not inst094
     if table is None:
-        if os.name == "nt":
-            table = subprocess.run(["powershell", "-NoProfile", "-Command",
-                                    "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"],
-                                   capture_output=True, text=True, timeout=90).stdout
-        else:
-            table = subprocess.run(["ps", "-e", "-o", "pid=,args="], capture_output=True, text=True, timeout=20).stdout
+        table = _process_table()
     out = []
     for line in table.splitlines():
-        f = line.strip().split(None, 1)
-        if len(f) == 2 and f[0].isdigit() and "--start-server" in f[1] and f"--port {game_port}" in f[1] and f"--rcon-bind 127.0.0.1:{rcon_port}" in f[1]:
+        f = line.strip().split(None, 2)
+        if len(f) != 3 or not f[0].isdigit():
+            continue
+        try:
+            start = float(f[1])
+        except ValueError:
+            continue
+        if "--start-server" in f[2] and mine in norm(f[2]) and start >= since:
             out.append(int(f[0]))
     return out
 
 
-def kill_leftover_servers(instance_id: int) -> list[int]:
-    """Stop the server(s) of ``instance_id`` that outlived ``play.py`` (it died, or was killed, before the wall limit: the parent is gone, so
-    ``taskkill /T`` from its pid has nothing to walk).  Only a process whose command line carries THIS instance's two ports and ``--start-server`` is
-    touched; the caller holds the game lock and started the game on this id.  Returns the pids it signalled."""
+def kill_leftover_servers(instance_id: int, since: float, table: str | None = None) -> list[int]:
+    """Stop the server of ``instance_id`` that this game started (``server_pids``) and that outlived ``play.py`` (it died before the wall limit: its parent is gone,
+    so ``taskkill /T`` has nothing to walk).  Returns the pids it signalled."""
     import signal
 
-    pids = server_pids(instance_id)
+    pids = server_pids(instance_id, since, table)
     for pid in pids:
         if os.name == "nt":
             subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=60)
@@ -972,8 +989,7 @@ def kill_leftover_servers(instance_id: int) -> list[int]:
                 pass
     return pids
 
-
-def kill_tree(proc: subprocess.Popen, grace_s: float = KILL_GRACE_S, instance_id: int | None = None) -> str:
+def kill_tree(proc: subprocess.Popen, grace_s: float = KILL_GRACE_S, instance_id: int | None = None, since: float | None = None) -> str:
     """Stop the process ``proc`` (the Popen handle of ``play.py``) and everything below it, so that no ``factorio.exe`` it started
     outlives the game lock.  Returns the method used ("already exited" when there was nothing to do).
 
@@ -988,6 +1004,7 @@ def kill_tree(proc: subprocess.Popen, grace_s: float = KILL_GRACE_S, instance_id
     the server running.  So the descendants are listed through the parent links first, ``play.py`` gets SIGTERM and ``grace_s`` seconds
     (unused today: play.py has no SIGTERM handler, so the server is SIGKILLed), and what is still alive is then killed, each
     descendant's own process group included."""
+    clean = proc.poll() == 0  # a clean exit closed its own server: any match would be someone else's
     if proc.poll() is not None:
         method = "already exited"
     else:
@@ -1000,8 +1017,8 @@ def kill_tree(proc: subprocess.Popen, grace_s: float = KILL_GRACE_S, instance_id
             proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
             proc.kill()
-    if instance_id is not None:  # play.py may have died before the wall limit and left its server behind (its parent is gone: nothing to walk): look by the instance's ports
-        left = kill_leftover_servers(instance_id)
+    if instance_id is not None and since is not None and not clean:  # play.py did not exit cleanly (wall limit, error, nonzero exit) and may have left its server behind (its parent is gone: nothing to walk)
+        left = kill_leftover_servers(instance_id, since)
         if left:
             method += f"; stopped {len(left)} leftover server(s) of instance {instance_id} (pid {', '.join(map(str, left))}) that play.py left running"
     return method
@@ -1079,7 +1096,7 @@ def run_set(a: argparse.Namespace, missing: list[str] | None = None) -> list[Pat
                     code = "wall limit"
                 finally:
                     # whatever ended the wait (the wall limit, Ctrl-C, an error): the whole tree of play.py goes before the lock is released
-                    killed = kill_tree(proc, instance_id=a.instance)
+                    killed = kill_tree(proc, instance_id=a.instance, since=t0)
             wall = time.time() - t0
         finally:
             if keeper:

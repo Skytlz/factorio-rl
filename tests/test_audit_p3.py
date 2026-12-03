@@ -16,7 +16,7 @@ import pytest
 
 from factorio_rl.envs.real_backend import RealBackend
 from factorio_rl.spec import MacroSpec
-from factorio_rl.trace import (SIDECAR_SUFFIXES, SNAPSHOT_VERSION, Trace, UnknownFingerprint, _craft_ticks_only, _RealCapacity, audit_coverage, audit_counters,
+from factorio_rl.trace import (SIDECAR_SUFFIXES, SNAPSHOT_VERSION, Trace, UnknownFingerprint, _craft_ticks_only, _RealCapacity, audit_coverage, audit_counters, terminal_is_stale,
                                audit_real_moves, final_report_is_forced, resolve_forced, sidecar_path, snapshot, spec_for_fingerprint)
 
 from forger_p3 import forge, hidden_share
@@ -102,13 +102,16 @@ def test_a_trace_of_version_1_loads_and_audits_under_its_old_rules(dflt, tmp_pat
 
 
 # ------------------------------------------------------------------------------------------------ hole 3: fuel and fluids, and the floor on consumption
-def test_a_forger_that_sets_every_count_to_the_old_minimum_is_refused_by_the_consumption_floor(dflt):
+def test_a_forger_that_sets_every_count_to_the_old_minimum_is_refused_by_the_consumption_floor(dflt, monkeypatch):
     """The review's forger on a default 0.6 h game: the old audit accepts it (the trace without ``consumed`` is audited under the old rules), the new one does not."""
     spec, tr = dflt
     old = _v1(tr)
     honest = _honest(old, spec)
     forged = forge(spec, old, honest, None, rules="old")
+    import factorio_rl.trace as _T
+    monkeypatch.setattr(_T, "REMOVED_MARGIN", 0.90)  # the master forger sets the removals at the margin master allowed
     assert audit_counters(spec, old, forged) == []  # the old audit: nothing contradicts it
+    monkeypatch.undo()
     honest2 = _honest(tr, spec)
     forged2 = forge(spec, tr, honest2, None, rules="old")
     probs = audit_counters(spec, tr, forged2)
@@ -176,11 +179,12 @@ def test_fluids_are_bound_from_snapshot_version_2_on(dflt):
     for r in zero:
         r["path"]["water"]["consumed"] = 0.0
     assert any("water: path.consumed" in p and "consumption statistics" in p for p in audit_counters(spec, tr, zero))
-    # the width of the rule: 45 % counted is fine, 40 % is not (the genuine games show at least 49 %, docs/LOGI_EVAL.md 5.1)
+    # the width of the rule: the shares and the balance go together (here 60 % of the consumption counted and the rest passed on directly is fine, 30 % is not; the genuine games show at least 49 %, docs/LOGI_EVAL.md 5.1)
     part = copy.deepcopy(honest)
     for r in part:
         d = r["path"]["water"]
-        d["daemon_inserted"] = 0.47 * d["consumed"]
+        d["daemon_inserted"] = 0.60 * d["consumed"]
+        d["daemon_removed"] = d["produced"] - (d["consumed"] - d["daemon_inserted"])  # the balance rule: what was made and not taken out is what was consumed without the daemon
     assert audit_counters(spec, tr, part) == []
     for r in part:
         r["path"]["water"]["daemon_inserted"] = 0.30 * r["path"]["water"]["consumed"]
@@ -215,8 +219,10 @@ def test_real_moves_of_an_item_no_cell_handles_are_refused_and_were_not_before(l
     assert any(r.get("real_moves", {}).get("iron-gear-wheel", 0.0) > 0 for r in forged)
     probs = audit_counters(spec, old, forged, jobs=cells)
     assert any("could have moved" in p for p in probs), probs
+    import factorio_rl.trace as _T
+    monkeypatch.setattr(_T, "REMOVED_MARGIN", 0.90)
     monkeypatch.setattr(_RealCapacity, "at_items", old_at)
-    assert audit_counters(spec, old, forged, jobs=cells) == []  # with the old allowance the same file passes
+    assert audit_counters(spec, old, forged, jobs=cells) == []  # with the old allowance (and the old removal margin) the same file passes
     monkeypatch.undo()
 
 
@@ -293,6 +299,30 @@ def test_a_blind_last_report_is_held_to_the_conservation_and_the_floors(dflt, tm
     assert any("consumption statistics" in p for p in audit_coverage(spec, stale, low))
     # no false alarm: the hand crafts of the last decision are an allowance (its action is known)
     assert audit_coverage(spec, stale, honest) == []
+
+
+def test_a_genuine_blind_last_report_with_hand_crafts_in_its_last_decision_passes(dflt):
+    """The honest counters of a game whose LAST decision hand-crafted items, audited against a trace whose final snapshot was not recorded (the last
+    snapshot repeats the step before): the report is blind, the crafts are in the statistics but in no snapshot, and the audit must allow them."""
+    from factorio_rl.flow import hand_flows
+
+    spec, tr = dflt
+    ks = [i for i in range(3, len(tr.steps) - 1) if sum(hand_flows(spec, [tr.steps[i]])[1].values()) > 0 and sum(hand_flows(spec, [tr.steps[i]])[0].values()) > 0]
+    assert ks, "the fixture trace has no hand-crafting decision"
+    k = ks[len(ks) // 2]
+    true = copy.deepcopy(tr)
+    true.steps = true.steps[: k + 1]
+    true.steps[-1]["final"] = True
+    true.episode = true.episode or {"steps": len(true.steps)}
+    honest = _honest(true, spec)  # what an honest executor reports for the game that really ended at step k
+    stale = copy.deepcopy(true)
+    stale.steps[-1].pop("final")
+    t_end = stale.steps[-1]["after"]["t"]
+    stale.steps[-1]["after"] = {**copy.deepcopy(stale.steps[-2]["after"]), "t": t_end}
+    assert terminal_is_stale(stale) and honest[-1]["t"] > stale.steps[-2]["after"]["t"]
+    hp, hc = hand_flows(spec, [stale.steps[-1]])
+    assert sum(hp.values()) > 0 and sum(hc.values()) > 0
+    assert audit_coverage(spec, stale, honest) == [], audit_coverage(spec, stale, honest)
 
 
 # ------------------------------------------------------------------------------------------------ issue 13: the outcomes of the final report
@@ -422,25 +452,42 @@ def test_play_py_deletes_the_sidecars_of_an_earlier_game_of_the_same_name_and_st
     assert "pieces" not in tr.meta and "executor_step" not in tr.meta and tr.meta["snapshot_version"] == 2 and "final_report_forced" not in tr.meta
 
 
-def test_kill_tree_looks_for_a_leftover_server_when_play_py_is_already_gone(monkeypatch):
-    table = "\n".join([
-        "  101 /usr/bin/factorio --start-server /x/inst94/saves/s.zip --server-settings s.json --bind 127.0.0.1 --port 34394 --rcon-bind 127.0.0.1:27394 --rcon-password p",
-        "  102 /usr/bin/factorio --start-server /x/inst95/saves/s.zip --bind 127.0.0.1 --port 34395 --rcon-bind 127.0.0.1:27395 --rcon-password p",
-        "  103 python scripts/play.py --instance 94 --backend real",
-        "  104 /usr/bin/factorio --map-gen-settings x --port 34394",
-        "  junk",
-    ])
-    assert le.server_pids(94, table) == [101] and le.server_pids(95, table) == [102] and le.server_pids(96, table) == []
-    calls = []
-    monkeypatch.setattr(le, "kill_leftover_servers", lambda i: calls.append(i) or [101])
-    done = subprocess.Popen([sys.executable, "-c", "pass"])
-    done.wait()
-    method = le.kill_tree(done, instance_id=94)  # play.py died before the wall limit
-    assert calls == [94] and method.startswith("already exited") and "leftover server" in method and "101" in method
-    assert le.kill_tree(done) == "already exited" and calls == [94]  # no instance given: as before
-    monkeypatch.setattr(le, "kill_leftover_servers", lambda i: [])
-    assert le.kill_tree(done, instance_id=94) == "already exited"
+def test_kill_tree_looks_only_for_this_games_own_server(monkeypatch, tmp_path):
+    from factorio_rl import paths as _paths
 
+    mine, other = tmp_path / "main" / ".instances", tmp_path / "other" / ".instances"
+    monkeypatch.setattr(_paths, "INSTANCES_DIR", mine)
+
+    def cmd(base, i):
+        wd = base / f"inst{i:02d}"
+        return f"factorio -c {wd}/config.ini --mod-directory {wd}/mods --start-server {wd}/saves/s.zip --server-settings {wd}/server-settings.json --bind 127.0.0.1 --port {34300 + i} --rcon-bind 127.0.0.1:{27300 + i}"
+
+    t0 = 1000.0
+    table = "\n".join([
+        f"101 {t0 + 5} {cmd(mine, 94)}",    # this checkout, this id, started after the game began: ours
+        f"102 {t0 + 5} {cmd(other, 94)}",   # another worktree on the same id (same ports): not ours
+        f"103 {t0 - 50} {cmd(mine, 94)}",   # a server of an earlier run on this id: not this game's
+        f"104 {t0 + 5} {cmd(mine, 95)}",    # another id
+        f"105 {t0 + 5} {cmd(mine, 94)}".replace("--start-server", "--start-xx"),  # not a server start
+        f"106 {t0 + 5} python play.py --port 34394 --rcon-bind 127.0.0.1:27394",    # ports alone never match
+        "junk",
+    ])
+    assert le.server_pids(94, t0, table) == [101]
+    assert le.server_pids(94, t0 + 10, table) == []
+    assert le.server_pids(95, t0, table) == [104] and le.server_pids(96, t0, table) == []
+    assert le.server_pids(9, t0, table) == [] and le.server_pids(94, t0, table.replace("inst94", "inst940")) == []  # the path is matched with its separator: inst9 and inst94 are not inst940
+    calls = []
+    monkeypatch.setattr(le, "kill_leftover_servers", lambda i, since: calls.append((i, since)) or [101])
+    bad = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(3)"])
+    bad.wait()
+    method = le.kill_tree(bad, instance_id=94, since=t0)  # play.py died before the wall limit
+    assert calls == [(94, t0)] and "leftover server" in method and "101" in method
+    assert le.kill_tree(bad) == "already exited" and len(calls) == 1  # no instance given: as before
+    clean = subprocess.Popen([sys.executable, "-c", "pass"])
+    clean.wait()
+    assert le.kill_tree(clean, instance_id=94, since=t0) == "already exited" and len(calls) == 1  # a clean exit closed its own server: no search at all
+    monkeypatch.setattr(le, "kill_leftover_servers", lambda i, since: [])
+    assert le.kill_tree(bad, instance_id=94, since=t0) == "already exited"
 
 # ------------------------------------------------------------------------------------------------ issue 15: the smaller items of the traces and scripts
 def test_a_header_without_spec_flags_of_a_craft_ticks_outside_the_table_is_audited(tmp_path, capsys):
@@ -479,14 +526,47 @@ def test_an_infinite_craft_ticks_in_a_header_is_refused_not_a_traceback(tmp_path
         assert "REFUSED" in capsys.readouterr().err
 
 
-def test_craft_ticks_zero_means_the_default_in_train_macro_as_in_play_and_eval_real(tmp_path):
-    from factorio_rl import train_macro
-    from factorio_rl.agent.model import Policy
+def test_the_audit_says_which_rule_set_it_applied_and_the_eval_header_carries_it(dflt, tmp_path, capsys):
+    spec, tr = dflt
+    from factorio_rl.trace import rules_version
 
-    common = ["--runs-dir", str(tmp_path), "--device", "cpu", "--no-tensorboard"]
-    tiny = ["--backend", "sim", "--num-envs", "8", "--rollout-len", "8", "--hidden-size", "32", "--num-layers", "1", "--minibatch-size", "32", "--max-steps", "50", "--seed", "1"]
-    res = train_macro.main([*tiny, "--craft-ticks", "0", "--total-steps", "64", "--run-name", "ct0", *common])
-    assert res["global_step"] == 64
-    assert Policy.load(tmp_path / "ct0" / "ckpt_latest.pt", "cpu", spec=MacroSpec()).spec_fingerprint == MacroSpec().fingerprint
-    res = train_macro.main([*tiny, "--craft-ticks", "120", "--total-steps", "64", "--run-name", "ct120", *common])
-    assert Policy.load(tmp_path / "ct120" / "ckpt_latest.pt", "cpu", spec=MacroSpec(craft_ticks=120)).spec_fingerprint == MacroSpec(craft_ticks=120).fingerprint
+    good = _honest(tr, spec)
+    tr2, path = _game(tmp_path, tr, good)
+    assert _audit_main(path) == 0 and "audit rule set: snapshot version 2" in capsys.readouterr().out
+    h = le.load_game(path)["header"]
+    assert h["rules_version"] == 2
+    old = _v1(tr)
+    tr1, path1 = _game(tmp_path, old, _honest(old, spec), name="v1.jsonl")
+    assert rules_version(tr1) == 1 and _audit_main(path1) == 0 and "audit rule set: snapshot version 1" in capsys.readouterr().out
+    h1 = le.load_game(path1)["header"]
+    assert h1["rules_version"] == 1
+    assert "rules v1, the recipe floor" in le.format_results([le.load_game(path1)]) and "rules v2" in le.format_results([le.load_game(path)])
+
+
+def test_the_fluid_balance_rule_refuses_made_but_not_removed_and_consumed_but_not_inserted_that_do_not_match(dflt):
+    """(made - removed) and (consumed - put in) are the same fluid, the part machines pass on directly: they agree within the fluid boxes' volume (+100)."""
+    spec, tr = dflt
+    tr = _with_water_use(tr)
+    honest = _honest(tr, spec)
+    assert audit_counters(spec, tr, honest) == []
+    ok = copy.deepcopy(honest)
+    for r in ok:  # 40 % passed on directly: well inside the shares, and balanced
+        d = r["path"]["water"]
+        d["daemon_inserted"] = d["consumed"] - 0.4 * d["produced"]
+        d["daemon_removed"] = 0.6 * d["produced"]
+    assert audit_counters(spec, tr, ok) == []
+    bad = copy.deepcopy(ok)
+    for r in bad:  # the same shares, but the removals say 60 % was taken out while the inserts say 50 % was passed on directly
+        d = r["path"]["water"]
+        d["daemon_inserted"] = d["consumed"] - 0.5 * d["produced"]
+    probs = audit_counters(spec, tr, bad)
+    assert any("water" in p and "fluid boxes hold" in p for p in probs), probs
+    assert audit_counters(spec, _v1(tr), bad) == []  # version 1: fluids unbounded
+
+
+def test_play_py_refuses_a_name_with_a_path_separator_or_dots(tmp_path):
+    env = {**__import__("os").environ, "PYTHONPATH": str(ROOT)}
+    for bad in ("../x", "a/b", "a\\b", "..", "x..y", "c:x"):
+        r = subprocess.run([sys.executable, str(ROOT / "scripts" / "play.py"), "--backend", "sim", "--name", bad, "--quiet"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+        assert r.returncode == 2 and "plain file name" in r.stderr, (bad, r.returncode, r.stderr[-300:])
+    assert not (tmp_path / "runs").exists()  # nothing was created or deleted

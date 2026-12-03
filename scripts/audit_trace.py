@@ -62,7 +62,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.spec import START_ITEMS  # noqa: E402
-from factorio_rl.trace import (Trace, UnknownFingerprint, audit_counters, counters_state, describe_variant, final_report_is_forced,  # noqa: E402
+from factorio_rl.trace import (Trace, UnknownFingerprint, audit_counters, rules_version, counters_state, describe_variant, final_report_is_forced,  # noqa: E402
                                load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, run_settings, sidecar_path,
                                spec_for_trace, spec_variants, terminal_is_stale)
 
@@ -182,6 +182,8 @@ def main() -> int:
                 print("  note: step not recorded, audited under the R1 rule (it becomes a failure once the executor writes the step into the counters line)")
             if ex["no_repairs"]:
                 print("  note: no repairs (an operator label until the executor writes it: the game is labelled so, the audit relaxes `repairs` at R5 on it)")
+            rv = rules_version(tr)
+            print(f"  audit rule set: snapshot version {rv} (" + ("the game's own consumption statistic bounds consumption, fuel and fluids included" if rv >= 2 else "the recipe floor; fuel and fluids unbounded: a game recorded before `consumed`, weaker evidence") + ")")
             print(f"  daemon scopes: {len(counters)} reports, virtual_scope {len(counters[-1]['virtual_scope'])} classes"
                   + ("   " + "; ".join(scope_problems) if scope_problems else "   no item moved in a real scope, every class the variant must declare virtual is declared, and the counters cover the game"))
         elif spec.logistics or state == "empty" or forced:  # an empty file says "there were counters" and holds none: unaudited in every variant, and a game of a backend that always writes them

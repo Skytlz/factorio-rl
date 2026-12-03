@@ -40,6 +40,7 @@ def forge(spec, tr, honest, jobs=None, *, rules: str = "new", rocks_claim: float
             for item, n in c["yields"].items():
                 rock_max[item] = max(rock_max.get(item, 0.0), float(n))
     have_machines = bool(snaps) and all("machines" in s for s in snaps)
+    fluid_vol_of = {k: sum(float(b.volume or 0.0) for b in spec.gd.fluid_boxes.get(spec.kinds[k].machine, ())) for k in range(len(kind_names))}
     use_stat = new and all(isinstance(s.get("consumed"), dict) for s in snaps)
     flows: dict[int, tuple] = {}
 
@@ -132,12 +133,19 @@ def forge(spec, tr, honest, jobs=None, *, rules: str = "new", rocks_claim: float
                 if it in made:
                     if have_machines:
                         held = sum(mach_max.get(kind_names[k], 0.0) for k in makers[ii]) * float(spec.gd.items[it].stack_size)
-                        dr = REMOVED_MARGIN * (left - held) - COUNT_ABS
+                        dr = (REMOVED_MARGIN if new else 0.90) * (left - held) - COUNT_ABS  # master: 0.90
                     else:
                         dr = REMOVED_LOWER * left - COUNT_ABS
                     dr = max(0.0, dr) + EPS
             di = max(di, prev.get(it, {}).get("daemon_inserted", 0.0))
             dr = max(dr, prev.get(it, {}).get("daemon_removed", 0.0))
+            if fluid and use_stat and hide_fluids and have_machines:  # the fluid balance rule: (made - removed) and (consumed - put in) agree within what the fluid boxes hold
+                vol = sum(mach_max.get(kind_names[k], 0.0) * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names))) + COUNT_ABS - EPS
+                gap = (ppi - dr) - (pci - di)
+                if gap > vol:
+                    dr += gap - vol + EPS
+                elif -gap > vol:
+                    di += -gap - vol + EPS
             path[it] = {"consumed": pci, "daemon_inserted": di, "produced": ppi, "daemon_removed": dr}
             if rmv > 0:
                 real[it] = rmv

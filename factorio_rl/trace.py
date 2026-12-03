@@ -956,6 +956,14 @@ def audit_skill_stub(counters: list[dict], jobs: list[dict] | None) -> list[str]
     return []
 
 
+def rules_version(tr: "Trace") -> int:
+    """The rule set the counters audit applies to this trace: 2 when every snapshot records the game's consumption statistic (``consumed``), else 1 (the recipe
+    floor; fuel and fluids unbounded).  Printed by ``audit_trace.py`` and carried in ``logi_eval``'s header so that a result says which rules it passed."""
+    good = [tr.start] + [x["after"] for x in tr.steps]
+    snaps = [s for s in good if "produced" in s]
+    return 2 if snaps and all(isinstance(s.get("consumed"), dict) for s in snaps) else 1
+
+
 def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str | None = None, *, jobs: list[dict] | None = None,
                    final_forced: bool = False, final_marked: bool = False, **kw) -> list[str]:
     """Every audit of a counters file, in one place (``scripts/audit_trace.py`` and LOGI-EVAL's audit status use it): moves in a scope
@@ -980,7 +988,7 @@ COVER_GAP_S = 600.0       # reports at most this far apart (and the last one thi
 PRODUCED_UPPER = 0.10     # path.produced may exceed the trace's production statistics by at most this share ...
 PRODUCED_LOWER = 0.98     # ... and at least this share of what the statistics leave to the machines (statistic minus hand crafts and MINE yields; items no machine makes are exempt)
 COUNT_ABS = 100.0         # absolute slack in items (statistics are sampled at step boundaries, the report at its own time)
-REMOVED_MARGIN = 0.90     # path.daemon_removed of a machine-made item is at least this share of what the machines made that neither the character nor a real cell took out, minus what they can hold in their output slots
+REMOVED_MARGIN = 0.95     # path.daemon_removed of a machine-made item is at least this share of what the machines made that neither the character nor a real cell took out, minus what they can hold in their output slots
 REMOVED_LOWER = 0.75      # the same share when the slots cannot be sized (a trace without machine counts): then of everything made that neither of them took out
 CONSUMED_LOWER = 0.9      # path.consumed of an ingredient is at least this share of what the machine production of the items made from it needs (recipes: the spec's kind_in / kind_out), allowing for productivity
 FINAL_REPORT_GAP_S = 1.0  # a game whose backend forces the last report (``final_report_is_forced``): that report lies at most this far before the end of the game
@@ -1088,6 +1096,7 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
     kind_names = [k.name for k in spec.kinds]
     makers = {ii: [k for k in range(len(kind_names)) if float(spec.kind_out[k, ii]) > 0] for ii in range(spec.n_items)}  # the machine kinds that make an item
     needs = _ingredient_needs(spec)
+    fluid_vol_of = {k: sum(float(b.volume or 0.0) for b in spec.gd.fluid_boxes.get(spec.kinds[k].machine, ())) for k in range(len(kind_names))}  # the volume of a machine kind's fluid boxes (game data)
     rock_max: dict[str, float] = {}  # the most one cleared rock can have given of an item (the game data's rocks; the counters do not say which rock)
     for c in spec.gd.clearables.values():
         if c["kind"] == "rock":
@@ -1163,6 +1172,11 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
                     if pc > di / FLUID_COUNTED_MIN + hc_use.get(it, 0.0) + COUNT_ABS:
                         cons_bad.append(f"{it}: path.consumed {pc:g} but the daemon put in only {di:g} (a fluid: at least {FLUID_COUNTED_MIN:.0%} of its consumption must be counted): "
                                         f"machines consumed a fluid that no counted mover delivered (the daemon's moves are hidden)")
+                    if have_machines:  # what machines made and the daemon did not take out is what machines consumed without the daemon (adjacent machines whose fluid connections join pass a fluid on directly), up to what the fluid boxes hold
+                        vol = sum(mach_max.get(kind_names[k], 0.0) * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names)))
+                        if abs((pp - dr) - (pc - di)) > vol + COUNT_ABS:
+                            cons_bad.append(f"{it}: path.produced - daemon_removed = {pp - dr:g} but path.consumed - daemon_inserted = {pc - di:g}: the two should agree (the fluid that machines pass on directly) within the "
+                                            f"{vol:g} that their fluid boxes hold")
                     if it in made_by_machines and dr < FLUID_REMOVED_MIN * (pp - hm_use.get(it, 0.0)) - COUNT_ABS:
                         cons_bad.append(f"{it}: path.produced {pp:g} but the daemon removed only {dr:g} (a fluid: at least {FLUID_REMOVED_MIN:.0%} of what machines made must be counted)")
             else:
