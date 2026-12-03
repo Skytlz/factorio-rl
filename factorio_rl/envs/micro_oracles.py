@@ -124,11 +124,19 @@ class Oracle:
         """-> ``[(entity, x, y, direction, variant)]`` in the order to place them, or raise ``NoPlan``."""
         raise NotImplementedError
 
-    def _solve(self, pl: np.ndarray, m: np.ndarray):
+    def _agent_built(self, pl: np.ndarray, m: np.ndarray) -> bool:
+        """Does something the agent itself placed already stand?  Agent-built is `occ` AND NOT `fixed` (the mod writes `fixed` for every non-agent entity,
+        scenery of a vocabulary type included, and never for an agent one).  The mask's remove channel says the same where the level has one; levels
+        without it (3u) are caught by the planes alone."""
         spec = self.spec
         if spec.remove_channel is not None and m[spec.remove_channel * spec.cells:(spec.remove_channel + 1) * spec.cells].any():
-            # the mask allows removing exactly what the agent itself placed (agent-built is also `occ AND NOT fixed`: the occ planes show scenery of a
-            # vocabulary type too, but the mod writes `fixed` for every non-agent entity); the remove channel is the direct answer
+            return True
+        fixed = pl[spec.plane("fixed")] > 0
+        return any(bool(((pl[spec.plane(f"occ:{n}")] > 0) & ~fixed).any()) for n in spec.types)
+
+    def _solve(self, pl: np.ndarray, m: np.ndarray):
+        spec = self.spec
+        if self._agent_built(pl, m):
             return None, "prefix-assisted arena: entities of the agent already stand, and the oracle plans only from an empty arena"
         self._note = ""
         try:
@@ -311,6 +319,7 @@ class Level6Oracle(Oracle):
                 if (b[0], b[1]) != (f[0], f[1]):
                     return [(I, f[0], f[1], f[2], None), (I, b[0], b[1], b[2], None)]
         self._note = "the boiler cannot be fed by a second inserter from the chest: only the furnace is fed"
+        self.optimal = False  # one inserter feeds only the furnace: the arena is not solved under measure='share', so no optimality claim
         f = to_f[0]
         return [(I, f[0], f[1], f[2], None)]
 

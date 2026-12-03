@@ -337,7 +337,7 @@ skill checkpoint or `"oracle"`.  `window`: side of the job's window in tiles; `l
 `connected`.  `flow`, `ideal`: raw measured and ideal flow in items per game second; `job_eta` = `flow / ideal`, 0 to 2, `null`
 when no full window was measured.
 
-**`logi-job/3`** (proposed by slice P, **to be agreed with the builder of E3**; nothing emits it yet; `load_jobs` reads it and still reads `/2`): the `/2` record plus the
+**`logi-job/3`** (proposed by slice P; emitted for the cell jobs by `factorio_rl/skills/jobs.py` since executor step R1, docs/LEDGER.md 2026-12-02; `load_jobs` reads it and still reads `/2`): the `/2` record plus the
 required `job_type`, one of `build`, `connect`, `remove`, `haul`, `refuel`, `rebuild`.  A `/2` record may carry `job_type` too.  The replacement test (section 9)
 needs it to separate the housekeeping (`haul`, `refuel`, `rebuild`; `factorio_rl.trace.HOUSEKEEPING_TYPES`; restocking a depot is a `haul`) from the jobs whose reliability and cost it compares.
 The builder's busy share is defined from the log (**[designed]**, PM ruling): the sum of ALL job `ticks` / the game's ticks.  Without `job_type` the housekeeping ticks are "not measured"

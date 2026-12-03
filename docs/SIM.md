@@ -1054,7 +1054,7 @@ that `connect_feasible` calls; see 14.12 for why it is not public yet).
 The default path adds `if self._jobs` tests (a Python bool) and nothing else; throughput below.  With a table a step adds, per env, one
 `torch.rand(B, 6)`, about a dozen gathers over `[B, K]` or `[B, I]` and the skill-record update on `[B, K, 5]`.  No loop over envs, no
 `.item()`, `nonzero` or host copy in any of the job functions (`test_no_job_code_loops_over_environments_or_syncs_with_the_host` parses
-them).  Measured with `python tests/test_sim_durations.py --envs N --device D` (env-steps per second of `step` + `raw`, random valid
+them), with one exception: `_housekeeping_draw` copies the `[B]` arrival rates to the host and the counts and uniforms back, because `torch.poisson` and the draws use the CPU job generator (14.1; the test names this exception).  Measured with `python tests/test_sim_durations.py --envs N --device D` (env-steps per second of `step` + `raw`, random valid
 actions from the rich start, 60 steps after 15 warm-up; the machine was shared with other jobs, so these are noisy):
 
 | env-steps per second of `step` + `raw` | default spec | variant, flat BUILD | variant, prior table |
