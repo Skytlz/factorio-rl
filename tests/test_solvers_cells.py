@@ -239,9 +239,10 @@ def test_electric_machine_has_no_fuel_inserter_and_burner_inserters_need_no_powe
     with pytest.raises(NoCell) as e:
         plan_cell("stone-furnace:iron-plate", (10, 10), None, bare, None, kit=kit)
     assert e.value.code == "no_power"
-    q = plan_cell("stone-furnace:iron-plate", (10, 10), None, bare, None, kit=kit, inserters=("burner-inserter",))
-    assert q.poles == [] and all(e.entity in ("stone-furnace", "burner-inserter", "wooden-chest") for e in q.entities)
-    assert validate_cell(bare, q, kit) == []
+    # burner inserters need no power, but they need fuel: see test_a_burner_inserter_needs_a_fuel_source
+    with pytest.raises(NoCell) as e2:
+        plan_cell("stone-furnace:iron-plate", (10, 10), None, bare, None, kit=kit, inserters=("burner-inserter",))
+    assert e2.value.code == "unsupported"
 
 
 # ------------------------------------------------------------------------------------------------ counts equal ceil(rate / measured rate)
@@ -769,3 +770,130 @@ def test_a_reversed_rotation_in_the_planner_is_caught_by_the_validator(kit, monk
     q = plan_cell("stone-furnace:iron-plate", (10, 10), None, g, None, kit=kit)       # planned with the wrong turn direction
     monkeypatch.setattr(cm, "_rot", real)
     assert validate_cell(g, q, kit), "the validator must not share the planner's rotation"
+
+
+# ------------------------------------------------------------------------------------------------ review 2, bug 7: five layouts the game would not run
+def test_fluid_port_tiles_must_be_buildable_ground_inside_the_grid_and_the_rectangle(real_kit):
+    from factorio_rl.solvers.cells import _fluid_port_tiles
+    g = mkgrid(40, 40, poles=[(2, 2)])
+    p = plan_cell("chemical-plant:plastic-bar", (15, 15), None, g, None, kit=real_kit)
+    assert validate_cell(g, p, real_kit) == []
+    ports = _fluid_port_tiles(p.entities[0], real_kit)
+    assert len(ports) >= 2 and all(p.rect[0] <= x <= p.rect[2] and p.rect[1] <= y <= p.rect[3] for x, y in ports)   # the rectangle reserves them
+    wet = g.copy()
+    for x, y in ports:                                       # water on every port tile: nothing can be piped
+        wet.terrain[y, x] = int(Terrain.WATER)
+    assert validate_cell(wet, p, real_kit)                   # the validator rejects the old plan on its own ...
+    with pytest.raises(NoCell) as e:                         # ... and the planner no longer makes it
+        plan_cell("chemical-plant:plastic-bar", (15, 15), None, wet, None, kit=real_kit)
+    assert e.value.code == "no_site"
+    one = g.copy()
+    x, y = sorted(ports)[0]
+    one.terrain[y, x] = int(Terrain.CLIFF)                   # a single blocked port is enough
+    assert validate_cell(one, p, real_kit)
+    with pytest.raises(NoCell):
+        plan_cell("chemical-plant:plastic-bar", (15, 15), None, one, None, kit=real_kit)
+    tree = g.copy()                                          # a tree on a port tile is cleared and listed, not refused
+    tree.terrain[y, x], tree.proto[y, x], tree.entity_id[y, x] = int(Terrain.TREE), 0, 999
+    q = plan_cell("chemical-plant:plastic-bar", (15, 15), None, tree, None, kit=real_kit)
+    assert any(c.entity_id == 999 for c in q.clearings) and validate_cell(tree, q, real_kit) == []
+    assert any("uncleared" in m for m in validate_cell(tree, replace(q, clearings=()), real_kit))
+
+
+def test_a_cell_whose_fluid_ports_would_lie_outside_the_grid_is_refused_and_the_layout_keeps_them_inside(real_kit):
+    from factorio_rl.solvers.cells import _fluid_port_tiles
+    g = mkgrid(48, 40, poles=[(2, 2)])
+    with pytest.raises(NoCell):                              # sulfur at (11, 0): its water inputs would be at y = -1
+        plan_cell("chemical-plant:sulfur", (11, 0), None, g, None, kit=real_kit, radius=0)
+    with pytest.raises(NoCell):
+        CellLayout(g, real_kit, origin=(11, 0), margin=0).plan_next("chemical-plant:sulfur")
+    lay = CellLayout(g, real_kit, origin=(11, 0), margin=1)
+    p = lay.plan_next("chemical-plant:sulfur")
+    ports = _fluid_port_tiles(p.entities[0], real_kit)
+    assert ports and all(0 <= x < g.W and 0 <= y < g.H and p.rect[0] <= x <= p.rect[2] and p.rect[1] <= y <= p.rect[3] for x, y in ports)
+    assert validate_cell(g, p, real_kit) == []
+    q = lay.plan_next("chemical-plant:sulfur")               # the next cell keeps off the first one's ports too
+    assert not (ports & {t for e in q.entities for t in e.tiles})
+
+
+def test_a_mixed_inserter_shares_its_rate_between_its_items_and_the_plan_flow_is_not_trusted(kit):
+    g = mkgrid(30, 30, poles=[(2, 2)])
+    p = plan_cell("assembling-machine-2:electronic-circuit", (12, 12), None, g, None, kit=kit)
+    assert validate_cell(g, p, kit) == []
+    ins = [e for e in p.entities if e.role == "input"]
+    assert len(ins) == 8                                     # 1.5 plates/s and 4.5 cables/s over 0.857/s inserters
+    both = tuple(sorted({i for e in ins for i in e.items}))
+    assert len(both) == 2
+
+    def remake(keep):
+        drop = {e.slot for e in ins} - {e.slot for e in keep}
+        ents = tuple(replace(e, items=both) if e.role in ("input", "chest-in") else e for e in p.entities
+                     if not (e.role in ("input", "chest-in") and e.slot in drop))
+        return replace(p, entities=ents, bill=dict(Counter(e.entity for e in ents)))
+    assert validate_cell(g, remake(ins), kit) == []          # eight mixed inserters (6.86/s) do carry the 6.0/s needed
+    cut = remake(ins[:6])                                    # six (5.14/s) do not, whatever their ``flow`` says: each item was credited the whole 5.14
+    errs = validate_cell(g, cut, kit)
+    assert errs and any("input" in m for m in errs)
+    liar = replace(cut, entities=tuple(replace(e, flow=0.1) if e.role == "input" else e for e in cut.entities))
+    assert validate_cell(g, liar, kit)
+
+
+def test_a_big_pole_supplies_from_its_real_centre_and_size(kit):
+    raw = synth_raw()
+    raw["electric-pole"]["big-electric-pole"] = {"maximum_wire_distance": 30, "supply_area_distance": 2, "collision_box": [[-0.7, -0.7], [0.7, 0.7]]}
+    bk = CellKit.from_raw(raw)
+    assert bk.gd.footprints["big-electric-pole"] == (2, 2)
+    p = plan_cell("gun-turret", (10, 10), None, mkgrid(), None, kit=bk, utilisation=0.5, power="free")
+    ins = next(e for e in p.entities if e.role == "input")
+    occupied = tile_set(p)
+
+    def big_grid(px, py):
+        g = WorldGrid(np.zeros((24, 24), np.uint8), names=("tree-01", "big-rock", POLE, "big-electric-pole"))
+        for dx in (0, 1):
+            for dy in (0, 1):
+                g.own[py + dy, px + dx], g.proto[py + dy, px + dx] = int(Own.POLE), 3
+        return g
+
+    def real(px, py):    # the 2x2 pole's centre is (px + 1, py + 1); half side 2
+        return ins.x + 1 > px + 1 - 2 and ins.x < px + 1 + 2 and ins.y + 1 > py + 1 - 2 and ins.y < py + 1 + 2
+
+    def as_1x1(px, py):  # the old rule: each of the four tiles a 1x1 pole of half side 2 around its own tile centre
+        return any(ins.x + 1 > qx + .5 - 2 and ins.x < qx + .5 + 2 and ins.y + 1 > qy + .5 - 2 and ins.y < qy + .5 + 2 for qx in (px, px + 1) for qy in (py, py + 1))
+    cands = [(px, py) for px in range(0, 22) for py in range(0, 22) if not ({(px + i, py + j) for i in (0, 1) for j in (0, 1)} & occupied)]
+    wrong = [c for c in cands if as_1x1(*c) and not real(*c)]
+    right = [c for c in cands if real(*c)]
+    assert wrong and right
+    for c in wrong[:4]:                                      # powered only if the pole were 1x1 tiles: the validator must say no
+        assert any("supply area" in m for m in validate_cell(big_grid(*c), p, bk)), c
+    for c in right[:4]:
+        assert validate_cell(big_grid(*c), p, bk) == [], c
+    g = big_grid(*wrong[0])                                  # the planner measures the same way: it powers the inserter with a pole of its own
+    q = plan_cell("gun-turret", (10, 10), None, g, None, kit=bk, utilisation=0.5)
+    assert validate_cell(g, q, bk) == []
+
+
+def test_a_burner_inserter_needs_a_fuel_source(kit):
+    bare = mkgrid()
+    for kw in ({"inserters": ("burner-inserter",)}, {"inserters": ("burner-inserter",), "fuel": "mixed"}):
+        with pytest.raises(NoCell) as e:                     # the data's burner inserter has no allow_burner_leech: it would stop after a few swings
+            plan_cell("stone-furnace:iron-plate", (10, 10), None, bare, None, kit=kit, **kw)
+        assert e.value.code == "unsupported" and "fuel source" in str(e.value)
+    p = plan_cell("stone-furnace:iron-plate", (10, 10), None, mkgrid(poles=[(2, 2)]), None, kit=kit, power="free")
+    assert validate_cell(bare, p, kit, power="free") == []
+
+    def burner(plan, roles):
+        ents = tuple(replace(e, entity="burner-inserter") if e.role in roles else e for e in plan.entities)
+        return replace(plan, entities=ents, bill=dict(Counter(e.entity for e in ents)))
+    errs = validate_cell(bare, burner(p, ("input", "output", "fuel")), kit, power="free")
+    assert sum("fuel source" in m for m in errs) == 3        # the plan the planner used to make: nothing refuels any of them
+    raw = synth_raw()
+    raw["inserter"]["burner-inserter"]["allow_burner_leech"] = True
+    lk = CellKit.from_raw(raw)
+    m = plan_cell("stone-furnace:iron-plate", (10, 10), None, mkgrid(), None, kit=lk, power="free", fuel="mixed")
+    assert validate_cell(bare, m, lk, power="free") == []
+    assert not any("fuel source" in x for x in validate_cell(bare, burner(m, ("input",)), lk, power="free"))   # carries ore and coal: leeches the coal
+    assert any("fuel source" in x for x in validate_cell(bare, burner(m, ("output",)), lk, power="free"))      # carries plates: cannot refuel
+    assert any("fuel source" in x for x in validate_cell(bare, burner(m, ("input",)), kit, power="free"))      # same plan, a prototype that cannot leech
+    with pytest.raises(NoCell) as e:                         # even with leech, the output inserter of a furnace carries plates
+        plan_cell("stone-furnace:iron-plate", (10, 10), None, bare, None, kit=lk, inserters=("burner-inserter",), fuel="mixed")
+    assert e.value.code == "unsupported"

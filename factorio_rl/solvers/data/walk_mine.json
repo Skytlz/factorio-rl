@@ -1,6 +1,6 @@
 {
   "format": "factorio-walk-mine/1",
-  "about": "Walking, mining, reach and hand-craft facts that the trip planner (factorio_rl/solvers/steps.py, trips.py, clearing.py) charges as step times. The code reads this file; no number below is typed in code. Groups: 'measured' (a run of the game, with source and conditions), 'dump' (read from the game's data dump through GameData, listed here only as the figure the measured numbers are checked against), 'designed' (a choice of slice K that nobody measured).",
+  "about": "Walking, mining, reach and hand-craft facts that the trip planner (factorio_rl/solvers/steps.py, trips.py, clearing.py) charges as step times. The code reads this file; no number below is typed in code. Groups: 'measured' (a run of the game, with source and conditions), 'dump' (the game's data dump figures the measured numbers were checked against: never read by the code, only by the tests that compare them with GameData), 'designed' (a choice of slice K that nobody measured).",
   "measured": {
     "source": "docs/LEDGER.md row 'Slice E0 merged' (2026-12-02, Opus review: pass) and the E0 review report; tests/test_probes_real.py, commits 45015f2 and 9be08a4",
     "conditions": "Factorio 2.1.25 headless, player-less character, paused stepping (game.ticks_to_run), map seed 1234, seed 4321 for forest and water; one run each, point results",
@@ -16,13 +16,15 @@
     "handcraft_extra_ticks_per_queue": 2,
     "handcraft_continues_while_walking": true,
     "mining_ticks": {"tree": 66, "big-rock": 241, "ore_per_unit": 121},
+    "ore_probe_resource": "iron-ore",
+    "ore_probe_resource_note": "the ore the E0 probe mined (a condition of the measurement); the code derives the ticks per unit for it from GameData and takes the difference to the measured 121 as ore_extra_ticks",
     "mining_ticks_note": "ore_per_unit is 121 against 120 derived from the dump (1 s ore, speed 0.5); the planner adds that one tick per unit where it models ore mining. mining_state with a selected entity, within reach, character mining speed 0.5; mine_entity itself is instant (ignores reach), so these are times the executor charges",
     "reach_to_entity_centre_yes_no": {"chest": [10.25, 10.5], "ore": [2.797, 3.0], "tree": [3.0, 3.2], "big-rock": [3.5, 4.0], "huge-rock": [4.0, 5.0]},
     "reach_note": "E0 probes, verbatim: [farthest distance at which the character could reach, nearest at which it could not], to the entity centre, one entity per prototype; the reach lies between the two",
     "nothing_respawns_by_itself": true
   },
   "dump": {
-    "source": "factorio_rl/gamedata/cache/data-raw-dump.json, Factorio 2.1.25, through GameData (read at run time; these are the check values of tests/test_solvers_trips.py)",
+    "source": "factorio_rl/gamedata/cache/data-raw-dump.json, Factorio 2.1.25, through GameData (never read by the code; these are the check values of tests/test_solvers_trips.py)",
     "running_speed": 0.15,
     "mining_speed": 0.5,
     "inventory_size": 80,
