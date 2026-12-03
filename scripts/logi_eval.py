@@ -48,7 +48,8 @@ from factorio_rl.spec import LOGISTICS_SELECTABLE, MINE_TARGETS, MacroSpec  # no
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
 from factorio_rl.trace import (ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
                                UnknownFingerprint, audit_counters, check_pieces, check_step, counters_state, describe_variant, executor_info,
-                               load_counters, load_jobs, scope_groups, sidecar_path, spec_for_trace)
+                               forced_flag, load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, scope_groups, sidecar_path,
+                               spec_for_trace)
 
 STANDARD_SEEDS = tuple(range(100, 900, 100))  # the eight maps of DESIGN.md section 7.2
 CAP_HOURS = 20.0  # owner decision of 2026-12-01
@@ -64,7 +65,7 @@ LOCK_NAME = ".factorio_game.lock"
 LOCK_STALE_MIN = 45
 WALL_LIMIT_MIN = 40.0  # below the lock's staleness limit
 KILL_GRACE_S = 10.0  # POSIX: how long play.py gets to close its instance after SIGTERM before everything left is SIGKILLed
-SIDECARS = (".logi.json", ".audit.txt", ".counters.jsonl", ".jobs.jsonl", ".counts.json")  # next to a trace X.jsonl; deleted before a game
+SIDECARS = (".logi.json", ".audit.txt", ".counters.jsonl", ".jobs.jsonl", ".counts.json", ".final_report_missing.json")  # next to a trace X.jsonl; deleted before a game
 
 
 # ------------------------------------------------------------------------------------------------ one trace
@@ -288,6 +289,10 @@ def virtual_share(spec: MacroSpec, counters: list[dict], t_max: float | None = N
     * ``unattributed``: the rest (buffer timing, clearing wood, anything the counters do not explain).  It is an UPPER BOUND on real
       movement and is never called real.
 
+    These shares are only as good as the counters.  ``evaluate_trace`` drops ``real`` (and says so in ``real_evidence``) when the audit of the
+    counters did not pass (``audit_status`` is not ``audited``): the audit now checks that ``real_moves`` is backed by cells and that the daemon's
+    moves are not hidden (docs/LOGI_EVAL.md section 5.1), and a ``real`` figure read from counters that failed that is not shown.
+
     ``real`` needs positive evidence: only the optional ``real_moves`` of the counters (items a real entity moved: an inserter, a belt, a
     pipe) can give it; without that key it is None ("not measured").  With it, ``unattributed`` is what is left after taking the real
     moves out too.  Shares are value weighted (raw-material value times through-flow) over the spec's items; names the spec has no item
@@ -337,32 +342,47 @@ def virtual_share(spec: MacroSpec, counters: list[dict], t_max: float | None = N
                      "real movement); 'real' only from the counters' real_moves, else not measured"}
 
 
-def skill_reliability(jobs: list[dict]) -> dict:
+JOBS_INCOMPLETE_NOTE = ("INCOMPLETE: the game's job abort at the end failed (docs/EXECUTOR.md 14.1), so the record of the job that was running when the game "
+                        "ended may be missing from the job log; these figures are not those of all the jobs of the game")
+
+
+def skill_reliability(jobs: list[dict], incomplete: bool = False) -> dict:
     """Section 7.1: share of jobs that end connected with ``job_eta`` above ``ETA_OK``; mean placements; invalid and removed
-    entities; game time per job.  Jobs without a measured job_eta count as not reliable and are counted apart."""
+    entities; game time per job.  Jobs without a measured job_eta count as not reliable and are counted apart.  ``incomplete``: the game's
+    final-report marker says the running job's record may be missing (``marker_hides_jobs``): the figures carry ``incomplete`` and the note, and are
+    never presented as the statistics of every job."""
     n = len(jobs)
     if n == 0:
-        return {"value": None, "reason": "no job log"}
+        return {"value": None, "reason": "no job log" + (" (and the job abort at the end of the game failed: the log may be missing its last job)" if incomplete else "")}
     ok = sum(1 for j in jobs if j["status"] == "connected" and j["job_eta"] is not None and j["job_eta"] > ETA_OK)
-    return {"jobs": n, "reliable_share": ok / n, "no_job_eta": sum(1 for j in jobs if j["job_eta"] is None),
+    return {**({"incomplete": True, "note": JOBS_INCOMPLETE_NOTE} if incomplete else {}), "jobs": n, "reliable_share": ok / n, "no_job_eta": sum(1 for j in jobs if j["job_eta"] is None),
             "mean_placements": sum(j["placements"] for j in jobs) / n,
             "mean_invalid": sum(j["invalid"] for j in jobs) / n, "mean_removed": sum(j["removed"] for j in jobs) / n,
             "mean_game_s_per_job": sum(j["ticks"] for j in jobs) / n / 60.0,
             "by_status": {s: sum(1 for j in jobs if j["status"] == s) for s in sorted({j["status"] for j in jobs})}}
 
 
-def audit_status(spec: MacroSpec, tr: Trace, counters: list[dict] | None, counters_file: str = "missing", step: str | None = None, **kw) -> dict:
+def audit_status(spec: MacroSpec, tr: Trace, counters: list[dict] | None, counters_file: str = "missing", step: str | None = None, *,
+                 jobs: list[dict] | None = None, final_forced: bool = False, marker: dict | None = None, **kw) -> dict:
     """The audit of the counters the way ``scripts/audit_trace.py`` does it: ``audited`` (counters present, no problem),
     ``failed`` (problems listed), ``unaudited`` (a logistics variant without counters, or any variant with an EMPTY counters file
     (``counters_file``: "missing", "empty" or "present"): nothing was checked, so no claim of realism can be quoted as audited;
     the same verdict as ``audit_trace.py``) or ``not applicable`` (the default variant, which has no counters to check).  ``refused``
     (unreadable records) is a ValueError at load time and puts the trace in the REFUSED list instead.  ``step`` (the executor step the game ran at,
-    None: the old minimum keyed on the spec) and ``no_repairs`` and ``skill_checkpoint`` go to ``audit_counters`` (``caps_off`` too, which it refuses)."""
+    None: the old minimum keyed on the spec) and ``no_repairs`` and ``skill_checkpoint`` go to ``audit_counters`` (``caps_off`` too, which it refuses).
+    ``jobs`` and ``final_forced`` go to it as well (the cells that back ``real_moves`` and the conservation checks; the 1 s rule for the last report).
+    ``marker`` (``trace.load_final_report_marker``): the game's final counters report or job abort failed, so the counters do not cover the game: the
+    status is never ``audited`` (``unaudited`` when nothing else is wrong, ``failed`` when a finding is also there) and the marker's fields are in
+    ``problems``, the same verdict as ``audit_trace.py`` (exit 3)."""
+    note = [marker_text(marker)] if marker else []
     if counters:
-        problems = audit_counters(spec, tr, counters, step, **kw)
-        return {"status": "failed" if problems else "audited", "problems": problems}
-    if spec.logistics or counters_file == "empty":
-        return {"status": "unaudited", "problems": [f"the counters file is {'empty' if counters_file == 'empty' else 'missing'}"]}
+        problems = audit_counters(spec, tr, counters, step, jobs=jobs, final_forced=final_forced, **kw)
+        if problems:
+            return {"status": "failed", "problems": problems + note}
+        return {"status": "unaudited", "problems": note} if marker else {"status": "audited", "problems": []}
+    if spec.logistics or counters_file == "empty" or marker or final_forced:  # a backend that forces a final report always writes counters: a game of it without any is unaudited too
+        return {"status": "unaudited", "problems": [f"the counters file is {'empty' if counters_file == 'empty' else 'missing'}"
+                                                    + (" (this game's backend always writes counters)" if final_forced and not spec.logistics else "")] + note}
     return {"status": "not applicable", "problems": []}
 
 
@@ -398,9 +418,12 @@ def groups_text(h: dict) -> list[str]:
 
 
 def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict | None = None, counters: list[dict] | None = None,
-                   jobs: list[dict] | None = None, counts: dict | None = None, with_eta: bool = True, counters_file: str = "missing") -> dict:
+                   jobs: list[dict] | None = None, counts: dict | None = None, with_eta: bool = True, counters_file: str = "missing",
+                   marker: dict | None = None, final_forced: bool | None = None) -> dict:
     """All metrics of section 7.1 that the data allows, for one game.  Values that cannot be computed are the string
-    "not measured" (or None inside a structure that says why), never zero."""
+    "not measured" (or None inside a structure that says why), never zero.  ``marker``: the game's final-report marker (``load_final_report_marker``;
+    ``load_game`` reads it): the audit is then never ``audited`` and the job statistics are flagged incomplete when the marker says the job abort
+    failed.  ``final_forced`` (None: read from ``settings`` over the trace's meta, ``final_report_forced``): the last report must be within 1 s of the end."""
     spec = spec or spec_for_trace(tr)
     settings = dict(settings or {})
     steps = tr.steps
@@ -423,6 +446,8 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
     else:
         enemies, enemies_src = "unknown", "not recorded: neither X.logi.json nor the trace says"
     ex = executor_info({**tr.meta, **settings})
+    if final_forced is None:
+        final_forced = forced_flag({**tr.meta, **settings})  # a non-boolean is a ValueError (REFUSED), as in audit_trace.py
     caps_off = bool(getattr(spec, "caps_off", False))  # the setting is the SPEC's (slice N); no operator flag can say it
     step_note = (STEP_NOT_RECORDED if counters and spec.logistics and ex["executor_step"] is None else None)
     if counters:
@@ -441,8 +466,9 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
                                if any(a.get("logistics") for a in full) else
                                "the trace has no logistics block: its features were not measured (the executor fills them when RealConfig.measure_logistics is on)"),
         "point_result": "one game; not a rate",
-        "audit": audit_status(spec, tr, counters, counters_file, ex["executor_step"], caps_off=ex["caps_off"], no_repairs=ex["no_repairs"],
-                              skill_checkpoint=ex["skill_checkpoint"]),
+        "audit": audit_status(spec, tr, counters, counters_file, ex["executor_step"], jobs=jobs, final_forced=final_forced, marker=marker,
+                              caps_off=ex["caps_off"], no_repairs=ex["no_repairs"], skill_checkpoint=ex["skill_checkpoint"]),
+        "final_report_missing": marker_text(marker) if marker else None, "jobs_incomplete": marker_hides_jobs(marker),
         "executor_step": ex["executor_step"], "pieces": ex["pieces"], "executor_label": executor_label(ex, caps_off), "scope_groups": scope_groups(scope),
         "show_groups": bool(counters) or executor_label(ex, caps_off) is not None, "caps_off": caps_off, "no_repairs": ex["no_repairs"],
         "step_note": step_note,
@@ -524,6 +550,19 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
     warnings: list[str] = []
     if step_note:
         warnings.append("note: " + step_note)
+    if marker:
+        warnings.append("FINAL REPORT MISSING: " + marker_text(marker) + ("; the job statistics are INCOMPLETE" if marker_hides_jobs(marker) else ""))
+    # the skill identity the jobs themselves record (``skill_hash``) against what the run's piece table and the declared scope say
+    if jobs:
+        learned = sorted({j["skill_hash"] for j in jobs} - {"oracle"})
+        cells_piece = (ex["pieces"] or {}).get("cells")
+        if learned and cells_piece == "scripted":
+            warnings.append(f"the piece table says `cells` is scripted but the jobs ran skill hash(es) {learned}: the table is wrong, read the jobs' hashes")
+        if not learned and cells_piece is not None and cells_piece != "scripted":
+            warnings.append(f"the piece table says `cells` is {cells_piece} but every job ran the oracle stub")
+        if learned and counters and "oracle_skill_stub" in counters[-1]["virtual_scope"]:
+            warnings.append(f"oracle_skill_stub is declared but jobs ran skill hash(es) {learned}: the mod's derive_virtual declares the stub whenever a kind has a job skill "
+                            f"(docs/EXECUTOR.md 14.2), a learned one included; over-declaring claims less realism, not more")
     n_key = sum(1 for s in builds if "refused" in s)
     if 0 < n_key < len(builds):
         # the key is written on every BUILD step or on none: a trace with it on some steps would count the rest as accepted
@@ -580,6 +619,11 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         factory = mix = NOT_MEASURED
     share = virtual_share(spec, counters, None, tr) if counters else NOT_MEASURED
     share_marks = {k: virtual_share(spec, counters, h * 3600.0, tr) for k, h in (("14h", MARK_HOURS), ("20h", CAP_HOURS))} if counters else NOT_MEASURED
+    if counters and header["audit"]["status"] != "audited":  # real_moves of counters that did not pass the audit is not evidence of anything
+        for s in [share] + (list(share_marks.values()) if not isinstance(share_marks, str) else []):
+            if isinstance(s, dict) and "items" in s:
+                s["real"] = None
+                s["real_evidence"] = f"not used: the audit of the counters is {header['audit']['status']}"
     evo_at = {name: _hours(t) for name, t in ms.items()}
     evolution = {"end": last.get("evolution", 0.0)}
     for name, t in ms.items():
@@ -598,7 +642,8 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         "science_per_hour": {"per_pack": per_hour, "total": total_per_hour, "research_units": units_per_hour},
         "evolution": evolution, "entities_and_power": entities, "idle_machines": idle, "footprint": footprint,
         "builds_refused": refused_builds, "warnings": warnings, "factory_eta": factory, "mix_eta": mix, "virtual_share": share, "virtual_share_at_marks": share_marks,
-        "skill_reliability": skill_reliability(jobs) if jobs else {"value": NOT_MEASURED, "reason": "no job log (slice E)"},
+        "skill_reliability": (skill_reliability(jobs, marker_hides_jobs(marker)) if jobs else
+                              {"value": NOT_MEASURED, "reason": "no job log (slice E)" + ("; the job abort at the end of the game failed: the log may be missing its last job" if marker_hides_jobs(marker) else "")}),
         "return": {"value": tr.total_reward(), "note": "comparable only inside one variant: MACRO_SPEC section 10"},
         "wall_s": settings.get("wall_s"),
     }
@@ -614,7 +659,8 @@ def load_game(path: Path) -> dict:
     cpath, jpath, kpath = (sidecar_path(path, s) for s in (".counters.jsonl", ".jobs.jsonl", ".counts.json"))
     state = counters_state(cpath)  # an EMPTY file is not unreadable: it is unaudited, as in audit_trace.py (load_counters would raise)
     res = evaluate_trace(tr, spec, settings=settings, counters=load_counters(cpath, spec.gd.items) if state == "present" else None, counters_file=state,
-                         jobs=load_jobs(jpath, spec.items, spec.kind_index) if jpath.exists() else None, counts=json.loads(kpath.read_text()) if kpath.exists() else None)
+                         jobs=load_jobs(jpath, spec.items, spec.kind_index) if jpath.exists() else None, counts=json.loads(kpath.read_text()) if kpath.exists() else None,
+                         marker=load_final_report_marker(path, tr))  # a malformed marker is a ValueError: the trace is REFUSED, as in audit_trace.py
     res["trace"] = str(path)
     if not lpath.exists():
         res["warnings"].append(f"no {lpath.name}: how the game was run (enemies, caps, exit status) is not recorded, so a game that did not finish cannot be told from one that did")
@@ -747,7 +793,10 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
         sk = r["skill_reliability"]
         lines.append("  skill reliability: " + (f"{sk.get('reason', NOT_MEASURED)}" if "value" in sk else
                                               f"{sk['jobs']} jobs, {sk['reliable_share']:.2f} connected with job_eta > {ETA_OK}, mean placements {sk['mean_placements']:.1f}, "
-                                              f"invalid {sk['mean_invalid']:.2f}, removed {sk['mean_removed']:.2f}, {sk['mean_game_s_per_job']:.1f} game s/job"))
+                                              f"invalid {sk['mean_invalid']:.2f}, removed {sk['mean_removed']:.2f}, {sk['mean_game_s_per_job']:.1f} game s/job"
+                                              + (f"   [{sk['note']}]" if sk.get("incomplete") else "")))
+        if h.get("final_report_missing"):
+            lines.append(f"  FINAL REPORT MISSING: {h['final_report_missing']}")
     return "\n".join(lines)
 
 

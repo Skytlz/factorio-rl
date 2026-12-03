@@ -224,15 +224,28 @@ def test_the_wall_limit_kills_the_whole_process_tree_and_nothing_else(tmp_path):
     # a killpg of play.py's session cannot reach it (review of 2026-12-02, bug 1); the stand-in must do the same or the test proves nothing
     code = ("import os, subprocess, sys, time\n"
             "child = ('import sys, time, pathlib\\n'\n"
+            "         'import os\\n'\n"
             "         'p = pathlib.Path(sys.argv[1])\\n'\n"
-            "         'while True:\\n    p.write_text(str(time.time()))\\n    time.sleep(0.1)')\n"
+            "         'q = p.with_name(p.name + \".tmp\")\\n'\n"
+            "         'while True:\\n    try:\\n        q.write_text(str(time.time()))\\n        os.replace(q, p)\\n    except OSError:\\n        pass\\n    time.sleep(0.1)')\n"
             "kw = {} if os.name == 'nt' else {'start_new_session': True}\n"
             "subprocess.Popen([sys.executable, '-c', child, sys.argv[1]], **kw)\n"
             "time.sleep(600)\n")
     mine, grandchild, other = tmp_path / "mine.txt", tmp_path / "grand.txt", tmp_path / "other.txt"
-    unrelated_code = ("import sys, time, pathlib\n"
+    # the stand-ins rewrite their file ATOMICALLY (a temp file, then os.replace): write_text empties the file first, and a read inside that gap
+    # ('' != '') made this test fail under load
+    unrelated_code = ("import os, sys, time, pathlib\n"
                       "p = pathlib.Path(sys.argv[1])\n"
-                      "while True:\n    p.write_text(str(time.time()))\n    time.sleep(0.1)\n")
+                      "q = p.with_name(p.name + '.tmp')\n"
+                      "while True:\n    try:\n        q.write_text(str(time.time()))\n        os.replace(q, p)\n    except OSError:\n        pass\n    time.sleep(0.1)\n")
+
+    def read(p):  # the stand-in may be replacing the file at this very moment (Windows refuses a replace over an open file, a reader a moment later)
+        for _ in range(20):
+            try:
+                return p.read_text()
+            except OSError:
+                time.sleep(0.05)
+        return p.read_text()
     new_session = {"start_new_session": True} if os.name != "nt" else {}
     unrelated = subprocess.Popen([sys.executable, "-c", unrelated_code, str(other)])
     parent = subprocess.Popen([sys.executable, "-c", code, str(grandchild)], **new_session)
@@ -247,10 +260,10 @@ def test_the_wall_limit_kills_the_whole_process_tree_and_nothing_else(tmp_path):
         if os.name != "nt":
             assert "SIGTERM" in method  # play.py gets the chance to close its instance first
         time.sleep(0.6)
-        g1, o1 = grandchild.read_text(), other.read_text()
+        g1, o1 = read(grandchild), read(other)
         time.sleep(0.6)
-        assert grandchild.read_text() == g1  # the grandchild (the "factorio.exe") stopped with its parent
-        assert other.read_text() != o1  # a process we did not start went on
+        assert read(grandchild) == g1  # the grandchild (the "factorio.exe") stopped with its parent
+        assert read(other) != o1  # a process we did not start went on
         assert le.kill_tree(parent) == "already exited"
     finally:
         unrelated.kill()

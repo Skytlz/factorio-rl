@@ -856,10 +856,12 @@ fails there is never swallowed (review 2, bug 5): it is logged at WARNING and wr
 (`scripts/play.py` copies `job_stats` into the trace's meta) and by `write_sidecars` in `X.final_report_missing.json`.  It is recorded and
 not re-raised: the call runs in the middle of a reset or a close, where a dead server is a normal cause and an exception would skip the
 archiving and the other envs' resets; the two steps (report, job abort) are tried independently, so a failed report does not cost the
-running job its record.  **Audit gap (open, `trace.py` / `scripts/audit_trace.py` are not this slice's files):** the audit does not read
-the marker yet, so a counters file that ends early still passes `audit_coverage` while the marker says the last stretch is missing; the
-audit should refuse (or flag) a game whose `X.final_report_missing.json` exists.  `scripts/play.py` writes `X.counters.jsonl` (and
-`X.jobs.jsonl` when jobs ran, a later stage) beside the trace.  Emitting counters changes nothing in the game: the counters are additions in Lua tables,
+running job its record.  **The audit reads the marker (slice P2, `trace.load_final_report_marker`):** a game with `X.final_report_missing.json`, or with
+`final_report_missing` in its meta's `job_stats`, is UNAUDITED (`audit_trace.py` exit 3, never `audited`), the marker's fields are printed, a malformed marker
+is refused (exit 2), and a marker that names the job abort (or comes from the meta alone) flags the job statistics INCOMPLETE.  `scripts/play.py` stamps
+`final_report_forced` in the real game's trace meta: for such a trace the last counters report must lie within 1 s of the end of the game, which catches a
+final report that went missing without a marker (docs/LOGI_EVAL.md section 5.1).  `scripts/play.py` writes `X.counters.jsonl` (and
+`X.jobs.jsonl` when jobs ran, a later stage) beside the trace, **before** it reads the job records for the piece table and the job statistics (the write ends a job still running with its record, so that job's `skill_hash` is in them).  A consequence: the sidecars are written before the trace is saved, so if the forced final report raises while a game is still running, no trace is saved at all (safer for the audit, which then never sees a trace without its counters; a long game is lost).  **Follow-up for `RealBackend.write_sidecars`** (`real_backend.py`, not changed by slice P2): when its own forced report (`episode_counters`) or its job abort raises, it should write the marker `X.final_report_missing.json` (`{what, error, last_report_t, game_t}`, as `_close_game_records` does) instead of letting the exception end `play.py`, so the trace is saved with the marker and audits as UNAUDITED.  Emitting counters changes nothing in the game: the counters are additions in Lua tables,
 the reports are read-only calls between steps.
 
 
@@ -1046,8 +1048,9 @@ ends with status `timeout` and the reason "the game ended while the job was runn
 job has still to act, so it overstates for a job that ends early (the level-4 cell is 4 charged actions: about 120 ticks of the estimate are
 never spent); it drops to 0 when the job ends.
 
-**Executor step and pieces.**  `scripts/play.py` writes `executor_step` "R1" and a piece table (all nine pieces `scripted`; the cell skill is
-the scripted oracle, `oracle_skill_stub`) into the trace meta under `--logistics inserters`, where `trace.run_settings` reads them, and nothing
+**Executor step and pieces.**  `scripts/play.py` writes `executor_step` "R1" (the real backend only: the simulator has no executor) and a piece table (all nine pieces `scripted`; the cell skill is
+the scripted oracle, `oracle_skill_stub`, unless a job of the game recorded another `skill_hash`: `trace.scripted_pieces` then writes `cells` as
+`learned:<hash>`; `logi_eval` warns when the table and the jobs' hashes disagree) into the trace meta under `--logistics inserters`, where `trace.run_settings` reads them, and nothing
 for the default game.  A difference with the design: docs/SCRIPTED_EXECUTOR.md 7.2 names one cell kind (`stone-furnace:iron-plate`) for R1;
 the code makes every kind whose machine is the bill's stone furnace a job kind (iron, copper, steel plate and stone brick: four).  The code is
 kept, the design is to be corrected.
