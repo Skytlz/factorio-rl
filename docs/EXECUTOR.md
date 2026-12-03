@@ -85,6 +85,12 @@ threads, each to the end of its own action.
 The server stays tick-paused between decisions, so a step is exact and deterministic:
 the same map and the same actions give bit-identical observations
 (`test_same_map_and_actions_give_identical_observations`).
+The pause starts with the map: the mod's `on_init` sets `game.tick_paused`, the pause is saved
+by `--create`, and a server started on the save stands at tick 0 until the first step
+(`test_a_new_map_stands_paused_at_tick_zero_at_every_start`).  Before that the launcher's first
+RCON command paused the game, 2 to 4 ticks into the map on one Linux machine and a number that
+depends on the wall clock: the episode's first tick and the phase of the logistics daemon (every
+30 ticks, at absolute multiples) then differed from start to start.
 
 **Observation string**: thirteen `|`-separated sections of comma-separated numbers in the order
 of the spec's vocabularies - scalars (ticks since the start, research index and fraction,
@@ -813,8 +819,8 @@ Moves that belong to no scope are kept apart in `other_moves` (required, five ke
 (below), `cheat` (the test-only `macro_cheat` op).  Counts of what was placed and cleared (`placed`, `cleared`) are required too.  **Steam is
 a name of `moved` and `path` like any item**: the names are those of the game data (`spec.gd.items`, which has steam; the spec's own item list
 does not, and `spec.py` is unchanged), so the steam the daemon hands from boilers to engines is in the `steam` scope and in `path["steam"]`;
-`moved_unlisted` is gone.  `real_moves` (optional) is omitted by this stage: no real entity is counted (a job's inserters are counted in
-the job stage, section 14.3 of the job branch).
+`moved_unlisted` is gone.  `real_moves` (optional) is omitted by this stage: no real entity exists yet (the job stage, 14.3, emits it
+once a cell stands).
 
 Per item, `path` takes `consumed` and `produced` from the game's own production statistics at the time of the report (the same numbers as the
 observation's `consumed` and `produced`) and `daemon_inserted` and `daemon_removed` as the sums over the scopes, so the format's own check
@@ -844,8 +850,18 @@ entities' inventories and fluid boxes, the stockpile, the turrets' ammunition sl
 
 `RealBackend` asks the mod for a report (`macro_counters`) at the start of every game, whenever `RealConfig.counters_every` (300) game
 seconds have passed since the last one (the format asks for at most 600), and when a game ends (`_close_game_records`, before the server is
-stopped) or when `scripts/play.py` asks for the end of a game it has not reset; `scripts/play.py` writes `X.counters.jsonl` (and
-`X.jobs.jsonl` when jobs ran, a later stage) beside the trace.  Emitting counters changes nothing in the game: the counters are additions in Lua tables,
+stopped) or when `scripts/play.py` asks for the end of a game it has not reset.  A final report (or the abort of a running job) that
+fails there is never swallowed (review 2, bug 5): it is logged at WARNING and written down as a marker (`what`, `error`, `last_report_t`,
+`game_t`) in `RealBackend.final_report_archive` (aligned with `counter_archive`), in the game's `job_stats` as `final_report_missing`
+(`scripts/play.py` copies `job_stats` into the trace's meta) and by `write_sidecars` in `X.final_report_missing.json`.  It is recorded and
+not re-raised: the call runs in the middle of a reset or a close, where a dead server is a normal cause and an exception would skip the
+archiving and the other envs' resets; the two steps (report, job abort) are tried independently, so a failed report does not cost the
+running job its record.  **The audit reads the marker (slice P2, `trace.load_final_report_marker`):** a game with `X.final_report_missing.json`, or with
+`final_report_missing` in its meta's `job_stats`, is UNAUDITED (`audit_trace.py` exit 3, never `audited`), the marker's fields are printed, a malformed marker
+is refused (exit 2), and a marker that names the job abort (or comes from the meta alone) flags the job statistics INCOMPLETE.  `scripts/play.py` stamps
+`final_report_forced` in the real game's trace meta: for such a trace the last counters report must lie within 1 s of the end of the game, which catches a
+final report that went missing without a marker (docs/LOGI_EVAL.md section 5.1).  `scripts/play.py` writes `X.counters.jsonl` (and
+`X.jobs.jsonl` when jobs ran, a later stage) beside the trace, **before** it reads the job records for the piece table and the job statistics (the write ends a job still running with its record, so that job's `skill_hash` is in them).  A consequence: the sidecars are written before the trace is saved, so if the forced final report raises while a game is still running, no trace is saved at all (safer for the audit, which then never sees a trace without its counters; a long game is lost).  **Follow-up for `RealBackend.write_sidecars`** (`real_backend.py`, not changed by slice P2): when its own forced report (`episode_counters`) or its job abort raises, it should write the marker `X.final_report_missing.json` (`{what, error, last_report_t, game_t}`, as `_close_game_records` does) instead of letting the exception end `play.py`, so the trace is saved with the marker and audits as UNAUDITED.  Emitting counters changes nothing in the game: the counters are additions in Lua tables,
 the reports are read-only calls between steps.
 
 
@@ -875,7 +891,7 @@ not "derived from nothing": the DECLARED entries are constants and say so.
 | `hand_mining_bookkeeping` | DERIVED | the spec has mine targets | `#S.mine_targets` |
 | `stock_caps` | DERIVED | the spec has stock caps | `S.cap_base` |
 | `battery_planner` | DERIVED | the spec has a turret kind | roles |
-| `port_selection` | DERIVED | the spec is a logistics variant | `S.depot_service` |
+| `port_selection` | DERIVED | the spec is a logistics variant; it also names the executor's grant of a free depot chest of the arena level's scenery type at every job (14.3), counted in `job_stats.depots` | `S.depot_service` |
 | `oracle_skill_stub` | DERIVED | a kind has a job skill (the oracle stub) | `S.job_kinds` |
 | `free_clearing` | DECLARED | clearing trees and rocks costs nothing (and gives nothing) | `P.clear_cost`, a field that is always false |
 | `free_drill_moves` | DECLARED | the daemon relocates an exhausted drill at no cost, and moves its ore (`other_moves.ore_moved`) | `logistics.relocate` is always set |
@@ -897,3 +913,231 @@ finds `depot_hauling` absent from the default game.  The audit's minimum (`trace
 passes `audit_virtual_scope` as it stands (the test asserts `audit_virtual_scope(spec, first) == []`).  What the format cannot show: an abstraction without a counter can only be declared, so a
 declaration that is wrong in the other direction (declared real, but virtual) is not caught by the audit; for the DECLARED entries the
 only defence is this table.
+
+### 14.3 The job protocol and the action interface (wave 1, slice E, stage 2)
+
+Code: `macro_skill.lua` (the job and the two ops of the interface), `macro.lua` (`use_cell`, `do_build`, the cell plan in `refresh_plans`),
+`macro_plan.lua` (`cell_class`, `node_plan`), `macro_logistics.lua` (`serve_cell`), `factorio_rl/skills/` (`task.py`, `view.py`, `oracle.py`,
+`checkpoint.py`, `driver.py`, `jobs.py`), `real_backend.py` (`_drive_jobs`, `_poll_jobs`, `_builder_fields`).  Tests: `tests/test_skill_job.py`.
+
+**When a BUILD is a job.**  Under `MacroSpec(logistics="inserters")` a BUILD of a furnace kind is a job only when the cell can be built:
+(1) a cell site exists, (2) the bill of materials is in stock, (3) the factory has power (an engine stands).  Otherwise it is the flat build of
+the default game (a fallback `flat_build_time` already declares), with the flat site and its `pole_need`; the observation's `site_ok` and
+`pole_need` follow whichever of the two the next BUILD of the kind would be.  The first version refused the furnace BUILD when the cell could
+not be built; the scripted strategist crafts neither inserters nor chests, so it built no furnace at all and reached 0 of 62 technologies
+(reviewer's finding, replacing the earlier remark that the stall was the policy's and not the executor's: it was the executor's).  The bill
+is the inventory of the arena level the skill is trained on (`factorio_rl/envs/micro_levels.py`, level 4): 2 inserters, 1 stone furnace,
+1 wooden chest.  Nothing of the bill is granted: it is taken from the stockpile at the start and what the job does not use goes back.  The DEPOT chest (the
+cell's source, the arena's ore chest) is a **grant**: the executor creates, free, at a fixed tile of the block, a chest of the level's SCENERY type
+(`TaskSpec.layout_entities[0]`, the arena's iron chest: not a vocabulary type, so the agent's own wooden chests stay distinguishable, exactly as in
+the arena).  It is not in the bill and costs nothing; it is scaffolding named under `port_selection` and counted in `job_stats.depots` (one per job).  One builder (the character) runs one job at a time: a second BUILD of a job kind while a job runs is refused as
+`builder_busy` and nothing happens (its own `refused` reason and counter, not an enemy block).
+
+**Lifecycle.**  `begin`: the planner chooses the cell's block (`planner_site_choice`), the trees and rocks on it are cleared
+(`free_clearing`; the job's own count, fixed at the end of `begin` from the planner's counter as it stood before the site was
+prepared), the bill is taken, the poles of the cell are placed as for any build
+(`pole_lattice_wiring`), the depot is placed.  `walk`: `ceil(straight-line tiles / running speed)` ticks are charged, then the character is
+placed at the block: a **teleport after a charged straight-line walk that ignores obstacles**, named under `character_only_courier`
+(no class of its own; the ruling is the coordinator's).  `act`: the skill acts through the interface below; every action costs `place_ticks`
+(30, a declared guess like the flat build time) of game time.  `measure`: after `done` (or the step budget) the factory runs `measure_ticks`
+(1200, or three crafts of the machine when its cycle is longer: a steel plate takes 16 s) and the furnace's `products_finished` over that window gives the cell's flow.  End: `connected` (the furnace made products and every
+inserter has power), `partial` (it did not; **the cell stays**: the strategist decides), `failed` (the skill ended without the machine, or
+every placement was refused; the parts are taken back), `entity_destroyed`, `character_died`, `timeout`.
+
+**The record is true.**  `removed` is counted after the undo (every part taken back counts one, a `remove` action counts one);
+`items_spent` is what was really consumed (taken minus returned: a failed job spends only its poles, which stay in the world);
+`clearing` is what the planner removed for THIS job's block and poles, between the start of the BUILD and the end of `begin` (not the
+difference of the global counter at the job's end, which also held the trees and rocks of the flat BUILDs the strategist makes while the
+job runs: review 2, bug 8); undo returns the CONTENTS of the parts to the stockpile (counted as removals in
+`depot_hauling`, `ingredients`, `products` and `fuel` by where they were) and then the parts themselves; `trips` is 0 and `store_dist` 0
+(the depot is beside the cell: there is no carrying); `actions` counts the actions used.  A failed job leaves the site free for the
+next one (`plan.free_site`) and the registry as it was (checked by the tests on the unit table).
+
+**The job's window and its parts (review 2, `tests/test_skill_job_e7.py`).**  `macro_job_obs` writes every entity of the window that the
+job did not place as FIXED.  The set of the job's parts is keyed by `unit_number`, not by the LuaEntity (find_entities_filtered returns
+other objects than the ones `J.owner` holds, so every part read as FIXED: the game test fails on that before the change).  The API doc
+(`LuaEntity.unit_number`): set only for entities inheriting from `EntityWithOwnerPrototype` (and item-request proxies and ghosts), which
+is every type the job places; for one that has none the code falls back to the tile of the entity's position and its name (it does not use
+`script.register_on_object_destroyed`, whose registration number is stable for any object but is a permanent global side effect).  The
+depot is registered only once the machine stands, so a depot destroyed before that told nobody: `macro_job_obs` and `macro_job_step` now
+end the job `entity_destroyed` (`the depot chest is gone`) instead of reading an invalid entity.  **Lost and rebuilt cells.**  A cell lost in the game counts its
+parts besides the machine as lost, by the prototype's TYPE (`inserter` -> `inserters`, `electric-pole` -> `poles`, `transport-belt`,
+`underground-belt`, `splitter` -> `belts`, everything else, the chests, -> `other`; the poles go to `poles_lost` / `poles_healed`, which
+`macro_counters` reports as `entities.*.poles`); the depot is scaffolding and is not counted.  The lost parts are queued PER KIND, oldest
+first (`S.lost_cells[kind]`), beside the machine's own pool `S.lost_pending[kind]` that the flat BUILD uses.  **Rebuilt is counted when a
+job ENDS with its cell standing** (`connected`, `partial`, or a kept cell), not when a part is placed: the machine is rebuilt when the kind
+has a lost machine pending (it takes one from `lost_pending`), and the parts are credited, class by class and no more than were lost,
+against the oldest queued lost cell of the same kind and for the parts standing at the end.  A job that fails takes its parts back and
+counts nothing, and leaves the pending machine for the next one; a part removed and placed again counts once.  A lost cell that a FLAT
+BUILD replaces (no bill in stock) is not rebuilt as a cell: the flat build counts the machine, and the cell's queue entry is dropped the
+next time a job of that kind ends or a cell of it is lost (entries beyond `lost_pending` are dropped), so its parts stay counted lost,
+are never credited to another kind's job and never wait forever.  Limit: pairing is by kind and age, so when machines of a kind are
+lost both as cells and as flat machines, the oldest queued cell is paired with whichever rebuild comes first.  `do_build` refreshes the planner's plans before it reads
+`S.cell_ok` for a job kind (a stale 1 refused the BUILD with "no site").  All of it is inside the job protocol: with the variant off no
+job kind exists and none of these code paths runs.
+
+**The action interface (what a policy trained in the arena sees).**  Two bridge ops, with the arena's own encoding
+(`factorio_rl/envs/micro_env.py` `ArenaSpec`, level 4 of `micro_levels.py`: vocabulary inserter, stone furnace, wooden chest, electric
+mining drill, small electric pole; window 12 x 12; 8 placement steps; the goal plane marks the ore chest):
+
+* `macro_job_obs(classes)` returns the raw facts of the window of the running job, centred on the cell's block: plane writes made by
+  `planes.lua` (the encoder of the arena's mod), one row of free anchors per mask class (`can_place_entity` with the manual check and
+  `not can_fast_replace`, as the arena's rows), the tiles of what the job placed, the bill, the goal tile, the tiles that are blocked and the
+  ore.  `factorio_rl/skills/view.py` (`JobView`) assembles the observation `[1, obs_dim]` and the mask `[1, n_actions]` with the arena's own
+  `ArenaVecEnv._apply_sense`, `_apply_rows`, `_build_mask` and `_observe`, called on a one-arena stand-in: the tensors are the arena's by
+  construction, not a second implementation.
+* `macro_job_step(kind, t, x, y, d)` takes ONE action in the arena's encoding (`place` of vocabulary type `t` at window tile `(x, y)` with
+  direction index `d`; `remove` of the job's part at a tile; `done`).  It refuses what the mask would forbid and says why (`s = 2`, no time
+  charged); every other action advances the job clock by `place_ticks`.
+
+`factorio_rl/skills/driver.py` (`SkillDriver`) is the loop `job_obs -> policy -> job_step`.  A policy is any object with
+`act(obs, mask) -> action`, `reset()` and `skill_hash`: `OracleSkillStub` (`oracle.py`: the scripted solver acting THROUGH the interface from the observation only.  It asks slice C's
+`micro_oracles.Level4Oracle` (`_solve(planes, mask)`, the oracle of the arena level, planes and mask only) for the plan: ore chest, inserter,
+furnace, inserter, chest.  Where that oracle returns no plan the stub plans itself with the ArenaSpec's geometry, and it also plans the rest
+of the chain again (at most three times) when the next planned action has stopped being legal.  Where the shared oracle does not fit a real cell (by its code; the windows of the tests, flat land beside the spawn, showed none of these, and the tests assert that no fall-back note was written): (1) it plans once, from an empty window with the time plane full, so a job that has to plan again (the character was moved by a flat build and some anchors became unreachable) is replanned by the stub from what stands; (2) it refuses a window in which something of the agent already stands (its prefix rule), which is exactly the replanning case; (3) it has no notion of reach: the mod's mask drops anchors beyond `build_distance` of the character, and a plan with an action the mask forbids is not used (the oracle reports it as a bug, the stub plans itself); (4) scenery, cliffs, water and ore edges reach it only as `blocked` tiles and the ore plane of the observation, so its plan is exactly as good as the mask, and a window with no chain around the depot chest ends the job as `failed`.  `job_stats.why` records every fall-back to the stub's own plan; **declared** `oracle_skill_stub`, `skill_hash` "oracle": plumbing, not a learned result)
+and `CheckpointSkill` (`checkpoint.py`: `Policy.load` of a `PPO.save` checkpoint, the spec fingerprint checked against the level's
+`ArenaSpec`; `skill_hash` "ckpt:" and a digest of the file).  No arena-trained checkpoint exists yet (training is paused): the loader is
+tested with a randomly initialised network of the right shape (`random_checkpoint`), which is not a skill.  `RealConfig.skill` takes a
+factory `job_task -> skill`; the executor's `cfg.job_task` is sent from the level's `TaskSpec` (`task.py`), so the mod holds no list of
+entities of its own.
+
+**How the loop is driven, and what it costs.**  The job lives in the game and has a clock; the strategist's steps advance the game.
+After every strategist step that ends while a job runs, `RealBackend._read_obs` calls `_drive_jobs`: it reads `macro_jobs` and, while the
+job is in `act` and the game has reached the job clock, issues actions.  The clock of an action is the previous action's clock plus
+`place_ticks`, so a long strategist step pays for several actions at once (never earlier than the game time that paid for them): a 600-tick
+`wait` buys 20 actions, a 120-tick BUILD one or two.  The observation the strategist sees afterwards is read AFTER the skill acted.  The
+cost per job of the level-4 cell (4 placements and `done`): 2 bridge calls per action (10), plus one extra `macro_jobs` and one extra
+`macro_obs` per strategist step while a job runs; nothing at all when no job runs (the `macro_jobs` poll per step is the variant's anyway).
+Measured in a 3 h game with the bill crafted by a wrapper (14.4): 9 jobs, 45 actions, 90 driver calls (exactly 2 per action), 0 rejected, 0 masked
+(`job_stats` in the trace meta carries `actions`, `driver_calls`, `rejected`, `masked`); a game without a running job pays no driver call at all (the
+20 h games of 14.4 ran no job).
+
+**Arena against job: what is equal and what must differ** (`test_the_job_window_equals_the_arena_built_from_the_same_layout`).  The test
+rebuilds the SAME layout in an `ArenaVecEnv` arena of the job's task: the entities of the job window (the depot, the poles), a lone power source
+beside a pole, every other entity of the window (the steam engine beside the site) and every blocked tile of the window as a scenery chest (the
+arena's own way of blocking a tile); then the whole observation and the whole mask are compared.  Equal: the shapes and dtypes, every plane except
+the two below (the inventory planes of the same bill, the time plane, the goal plane, the depot's occupancy and fill, the powered plane), and the
+encoding of every action.  The differences, exactly: (1) the planes `fixed` and `st:working` on the frame tiles (the tiles of the window outside
+the cell's block): the arena's blocked tiles are scenery entities, the job's are the planner's block boundary with nothing standing on them;
+(2) in the mask, the anchors beyond the builder's reach (`build_distance` from where the character stands), which the arena has not (the test
+computes them: the job mask equals the arena mask less exactly those anchors).  Not in the test, because the arena has no real counterpart:
+(3) the run and time planes are emulated from the actions used (there is no arena evaluation run: the measure window follows `done`);
+(4) entities of the factory that lie partly outside the window show only their tiles inside it; (5) ore appears only where the real map has it
+under the block (usually none: the depot is the source, the ore plane stays 0); (6) a window with water or cliffs in it blocks those tiles for
+the job (the mod writes them to `blocked`), where the arena has its ponds as scenery.  A policy trained only on arenas has seen none of
+(1) in this form, (2) and (6): that is what its first real job will test.
+
+**Counters.**  A cell's depot chest and output chest are served by the daemon (`serve_cell`): ore into the depot, products out of the
+output chest, fuel into the furnace; those moves are counted in `depot_hauling` (declared real by the variant) and the cell's own
+inserters carry the ore into the furnace and the plates out of it.  **`real_moves`** (logi-counters/3, docs/LOGI_EVAL.md 5.1) is emitted
+once a cell has stood and omitted in a game with none.  It is exact per cell from the furnace, with the API's own fields (`products_finished`,
+`is_crafting()`, the input and output inventories) and the recipe prototype's amounts: the ingredients delivered into the furnace are
+`(finished crafts + the craft in progress) x the ingredient amount + what still sits in the input slot`; the products taken out are
+`finished crafts x the product amount - what still sits in the output slot`.  A cell that is gone keeps its last values (a snapshot per
+report), so the counts never fall.  The test compares them with an independent count by the chests (the plates in the output chest plus the
+ones the daemon emptied from it; the ore the daemon put into the depot less what lies there), within three items.  Only the inserters move
+items into or out of the furnace's slots, so these are the endpoint moves of real entities; the evaluation decides how much of it counts as
+real, and it clips the share to what the daemon left: a depot-served item reads daemon 1, real 0 (14.4).
+
+**The record's format.**  `logi-job/3` (`factorio_rl.trace.JOBS_FORMAT_3`): the `/2` record plus `job_type` ("build"), with `window` and
+`level` taken from the job task (side of its window, level number), and beyond the format `window_s` (the measure window in game seconds)
+and `actions` (the charged actions).  A job still running when the game ends (`write_sidecars`, or the backend closing or resetting the game)
+ends with status `timeout` and the reason "the game ended while the job was running": the format has no status for it; its parts stay.
+
+**`builder_busy`** is seconds until the builder is free, estimated with the full step budget of the task (8 actions) for what the running
+job has still to act, so it overstates for a job that ends early (the level-4 cell is 4 charged actions: about 120 ticks of the estimate are
+never spent); it drops to 0 when the job ends.
+
+**Executor step and pieces.**  `scripts/play.py` writes `executor_step` "R1" (the real backend only: the simulator has no executor) and a piece table (all nine pieces `scripted`; the cell skill is
+the scripted oracle, `oracle_skill_stub`, unless a job of the game recorded another `skill_hash`: `trace.scripted_pieces` then writes `cells` as
+`learned:<hash>`; `logi_eval` warns when the table and the jobs' hashes disagree) into the trace meta under `--logistics inserters`, where `trace.run_settings` reads them, and nothing
+for the default game.  A difference with the design: docs/SCRIPTED_EXECUTOR.md 7.2 names one cell kind (`stone-furnace:iron-plate`) for R1;
+the code makes every kind whose machine is the bill's stone furnace a job kind (iron, copper, steel plate and stone brick: four).  The code is
+kept, the design is to be corrected.
+
+### 14.4 What an inserters game is today
+
+**Job play is opt-in until a 20 h real job-play game launches.**  Since slice O the scripted strategist can craft the cell's bill and wait for the builder, so that furnace builds run as jobs
+(`docs/SCRIPTED_EXECUTOR.md` section 8, O); it does so only with `--job-materials` (`scripts/play.py`, `scripts/eval_real.py`; real backend and `--logistics inserters` only; `ScriptedConfig.job_materials`).
+Without the flag an inserters game is the default game's decisions action for action (stored sequences, `tests/test_scripted_jobs.py`), with the variant's vocabulary and fields declared.  The reason:
+no 20 h game with job play has launched the rocket yet (below), and the first hour is slower.
+
+Real game, seed 100, enemies on, `--defence --logistics inserters`, `scripts/play.py`, executor step R1.  Every row is one game on a loaded PC (a point result, the real game is not deterministic):
+
+| game | stone-furnace BUILDs | started as jobs | flat fall-backs | refused (builder busy) | jobs connected / partial | technologies | losses | launched |
+|---|---|---|---|---|---|---|---|---|
+| 1 h, job play (two games) | 28 / 29 | 7 / 8 | 21 / 21 | 0 / 0 | 3 / 4 and 4 / 4 | 12 / 12 | | |
+| 3 h, job play | 57 | 33 | 22 | 2 | 21 / 12 | 44 of 62 | | |
+| 20 h, job play, earlier round | 44 | 23 | 21 | 0 | 19 / 4 | 56 of 62, 29 of 100 parts | 895 machines | no |
+| 20 h, job play, final code | 27 iron, 16 copper, 5 steel, 1 brick | 26 | 23 | 0 (3 other refusals) | 19 / 7 | 56 of 62, 0 of 100 parts | 557 machines, evolution 0.46 | no |
+| 20 h, no flag (default decisions), final code | 108 flat builds of stone furnaces | 0 | 108 | 0 | 0 | 56 of 62, 38 of 100 parts | 232 machines, evolution 0.47 | no |
+
+All three 20 h job-play audits are clean (`audit_trace.py`, `logi_eval.py --dry`: scripted executor, step R1, virtual_scope 27/27); the games had 0 invalid steps.
+
+* **3 h comparison, as ranges** (seed 100, one to a few games per side): job play reached 41 to 44 technologies, origin 40 to 47.  The first hour is where they differ: job play 12 technologies and 17 iron
+  furnaces, origin 14 to 16 and 44 (the one builder does one job at a time, and the inserters and chests come out of the same iron).  Jobs started were 28 to 43 of about 50 to 65 furnace builds.  Job play is
+  therefore not worse at 3 h in technologies, and clearly slower in the first hour.
+* **The 20 h result is 0 launches of 2 with job play against 2 of 2 without**, each a single game on a loaded PC (mine and the reviewer's).  The pair I ran for the final code gave no launch on either side
+  (job play 0 of 100 rocket parts, the plain game 38 of 100), so a launch of the plain game is not a given either; the evidence is two to four single games per side and says nothing about a rate.
+* **The reviewer's observation of the job-play game that did not launch** (a mechanism seen, not a conclusion): a raid between 3.75 h and 4.5 h destroyed every coal drill, coal went to 0, the boilers burned the
+  wood, no poles could be made, and from 5.5 h to 11 h the strategist mostly hand-mined stone and wood.  Origin shares the recovery code path, so job play is not shown to have caused it; a slower first
+  hour plausibly leaves the base weaker when the raids come.
+* **A recovery rule was tried and left out** (rebuild the coal supply and the poles when the coal drills are gone, coal is out and power is down).  It fires in the stored defence game of the default
+  decisions, so it cannot keep them identical to origin; it would apply to job play and the plain game alike and stays open (`docs/SCRIPTED_EXECUTOR.md` section 8, O).
+
+The flat fall-backs are the early game (no steam engine yet: the job needs power), the minutes in which the iron for the inserters is taken by magazines and science packs (the bill is then not complete after the 90 s patience), and, late,
+a stockpile with no wooden chest when the wood near the base is gone.  The 2 refusals of the 3 h game are a job that was reported as finished 0.4 s before the BUILD (`builder_busy` is the mod's estimate and
+reads 0 a little early; the real backend does not report `pending_job`: open, see `docs/MACRO_SPEC.md` 10.9).  Steel and electric furnaces are not job kinds.
+
+Before slice O, measured with the scripted strategist (`scripts/play.py --policy scripted --logistics inserters --defence`, seed 100, 20 h cap, the
+rocket ends the game), after the fall-back build, the job interface and the true job record:
+
+| game | result | stone furnaces built | as jobs | as flat builds (fall-back) | machines lost |
+|---|---|---|---|---|---|
+| enemies off | launched at 11.19 h, 56 of 62 technologies, 2919 decisions, 0 invalid | 77 | 0 | 77 | 0 |
+| enemies on | launched at 15.82 h, 56 of 62 technologies, 4769 decisions, 0 invalid | 77 | 0 | 77 | 495 |
+
+Both games pass `audit_trace.py` (counters cover the game, every class the variant must declare virtual is declared) and `logi_eval.py --dry`
+(its skill reliability section has no job log to read: there was no job).  The fall-back is the whole game: the scripted strategist crafts
+neither inserters nor wooden chests, so a cell's bill (2 inserters, 1 stone furnace, 1 wooden chest; level 4 of `micro_levels.py`) is never
+in stock and every furnace BUILD is the flat build of the default game, with the flat site and its `pole_need`.  Steel furnaces are not a job
+kind (the bill names a stone furnace) and always build flat.  An inserters game is therefore, today, the default game with the variant's
+vocabulary, observation fields and scopes declared: no cell was ever built by a game the scripted strategist played **before slice O** (see the top of this section for what it plays now).
+
+**What the strategist would have to craft** for its 77 stone-furnace builds to be jobs: 154 inserters and 77 wooden chests, in addition to
+the 77 stone furnaces it already crafts (one bill per furnace; the bill is taken from the stockpile at the start of a job and what the job
+does not use returns).  Crafting those is a change of the strategist (slice F's `scripted.py`), not of the executor; the executor refuses
+nothing for lack of it, it builds flat.  Where jobs are exercised: `tests/test_skill_job.py` (a cell built through the interface, a failed
+job with its true record, the undo, a partial cell kept, an entity destroyed, a flat build that moves the character) and the 1 h regression
+game below.
+
+**The fall-back is not a stall.**  The first version of the variant refused a furnace BUILD whose cell could not be built.  The reviewer
+found the scripted strategist then built no furnace at all (0 of 62 technologies in a full game); the earlier remark that this stall was the
+policy's and not the executor's is withdrawn: it was the executor's, and the fall-back above removes it.  Comparison at 3 h, seed 100,
+enemies on, origin 97c110e (the default game) against this branch: origin 40 of 62 technologies and 50 iron furnaces, this branch 40 of 62
+and 51 (the reviewer's 42 of 62 with 46 furnaces did not reproduce).  The regression test (`tests/test_skill_job.py`, a 1 h game through
+`play.py` with `--job-materials`) asserts at least 9 technologies and 12 iron furnaces, a `refused` field on every BUILD step, the meta flags, at least 4 jobs started and at most 3 busy refusals.  At 1 h on the
+code of this branch, measured on seed 100 with enemies and defence: default game 14 technologies and 44 iron furnaces, variant 12 and 44; a second run of
+the variant gave 17 and 36 (the real game is not deterministic under load), hence the loose thresholds, which only separate this from the refusing version
+(0 of 62).
+
+**The job's real duration** is in every job record (`logi-job/3`): `ticks` (start to end: the walk, the actions and the measure window),
+`walk_ticks`, `walk_tiles`, `window_s` and `actions`; `job_stats` in the trace meta adds the driver's counts (`actions`, `driver_calls`,
+`rejected`, `masked`, `started`, `blocked`, `flat`, `depots`, `why`).  In the 3 h game with the bill crafted by a wrapper (the scratch script
+wraps the scripted strategist: from 0.5 h it crafts 2 inserters and 1 wooden chest whenever the stock is short; seed 100, enemies on):
+9 jobs, 8 connected and 1 partial, durations 1425 to 1635 ticks (24 to 27 game seconds) for copper, brick and iron cells and 3135 to 3675
+ticks (52 to 61 s) for steel cells, whose window is three crafts (48 s); `logi_eval` reports 35.1 game seconds per job on average.  The
+builder was busy for 72 of the game's furnace BUILD refusals (`builder_busy`), which is what a strategist that builds a furnace per decision
+meets: it has no notion of the builder (a task for the strategist, not for the executor).  The audit passes (`depot_hauling` and
+`oracle_skill_stub` declared, executor step R1).  `real_moves` of the game: copper ore 6370, copper plate 6359, iron ore 1562, iron plate 5238
+(steel cells take iron plates in), steel 733, stone 2213, stone brick 1106.  The shares of `logi_eval --dry`: moved by the daemon 0.96, hand
+crafted or mined 0.04, real 0.00 (clipped to what the daemon left: every item of a depot-served cell reads daemon share 1).
+
+**If `RealConfig.measure_logistics` is switched on by default** (it is off so that the variant's measured features read zero, as the spec of
+the wave-1 variant says), `tests/test_real_macro.py::test_the_logistics_variant_plays_in_the_real_game_with_unmeasured_features` asserts that
+`site_dist`, `ore_dist`, `water_dist` and `base_extent` read zero at reset: those four assertions would fail (they are nonzero once measured).
+`builder_busy` and `skill_record` read zero at reset either way, and are filled whenever the variant is on.
+
+**Files of other slices touched.**  `scripts/play.py` (slice F): the `refused` field on every BUILD step (null for the simulator), the meta
+fields `enemies`, `defence`, `logistics` and `job_stats`.  Slice G's files: none (the counters are `logi-counters/3`; the audit's minimum for
+the default variant is already without `depot_hauling`).

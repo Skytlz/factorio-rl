@@ -408,7 +408,7 @@ the lattice does not cover it, a fuel inserter for burner machines, and the area
 and steel furnace, assembling machines by recipe from `GameData`, lab, mining drill with chest, gun turret feed, silo inputs.  *Done
 means.*  Pure tests: every solid-recipe kind of the default and `inserters` specs gets a valid plan on an empty 24 x 24 grid and on 100
 random grids with trees, water and ore (no shared tile, every pickup and drop tile from the prototypes lands on the machine or the port, every
-electric entity is covered); the inserter count equals ceil(needed rate / measured rate) from the data file `solvers/data/rates.json`, which holds the measured rates with their source (`docs/MICRO.md` section 13.1); the reserved rectangle contains every placement.  Game test: for `stone-furnace:iron-plate` the plan is valid and has no more entities and no more inserters than `Level4Oracle`'s, on 256 stored level 4 observations.  *Out of scope.*  Belts and pipes between cells; fluid machines (Q); executing.
+electric entity is covered); the inserter count equals ceil(needed rate / measured rate) from the data file `solvers/data/rates.json`, which holds the measured rates with their source (`docs/MICRO.md` section 13.1); the reserved rectangle contains every placement.  Game test: for `stone-furnace:iron-plate` the plan is valid and has no more entities and no more inserters than `Level4Oracle`'s, on 256 stored level 4 observations.  *Out of scope.*  Belts and pipes between cells; fluid machines (Q); executing. *Status (wave 2):* built on branch `wave2-slice-J`; interface, rules, measurements, the real bill table for `bill: v2` and the gaps are in `docs/SOLVER_CELLS.md`. On synthetic arenas of the arena engine's generator (seed 3) the planner is valid and equal to the optimal Level4Oracle on 256 of 256 and to Level12aOracle on 128 of 128; 122 solid kinds of the real dump get plans, 10 fluid-only kinds are refused for slice Q; nothing here has run in the game.
 
 **K, trips, inventory, clearing.**  *Goal.*  From a bill of materials, an inventory (80 slots, stack sizes from `GameData`), stores and a
 site: ordered `walk`, `take`, `mine`, `give` and placement steps, each with a duration from the prototypes (`duration(step)`, the function
@@ -416,7 +416,7 @@ the prior table of section 6 also uses); clearing steps for the trees and rocks 
 character stays within reach 10; a housekeeping batch nearest first within 80 slots.  *Done means.*  Property tests: no trip carries more than
 80 slots; everything taken is placed or given back; clearing of one tree is 1.1 s, a `big-rock` 4 s, a `huge-rock` 6 s with the dump's yields
 (hand-worked in the test); durations are monotone in distance and in the bill; deterministic; the gap of nearest-first to the best order is
-measured on 200 random cases of at most 7 stops and reported, not asserted.  *Out of scope.*  The game's pathfinder (E3); optimising the route.
+measured on 200 random cases of at most 7 stops and reported, not asserted.  *Out of scope.*  The game's pathfinder (E3); optimising the route.  *Status (wave 2):* built on branch `wave2-slice-K`; the step model, its numbers and their sources, the examples and the measured gap are in `docs/SOLVER_TRIPS.md`; the walking and mining facts of the E0 probes are in `factorio_rl/solvers/data/walk_mine.json`; `duration(job)` is `factorio_rl/solvers/trips.py`; no game test is written.
 
 **M, durations in the simulator.**  As section 6.  *Done means.*  With `duration_table=None` the default simulator is bit for bit as before:
 `PEACEFUL_FINGERPRINT` of `tests/test_sim.py` is equal and a stored batch of `RawObs` is identical; with a hand-made table the sampled
@@ -454,6 +454,46 @@ of the technology and the capsule; mismatched backends are refused; a test that 
 `CONNECT`, and decides whether to make explosives when a cliff crossing is worth it.  *Done means.*  Default behaviour byte-identical (the existing
 tests); under the variant in the simulator with a prior table it reaches the first running lab on 4 seeds, counts named; the real run is E4's.
 
+*Status (slice O, built; `factorio_rl/baselines/scripted.py`, `tests/test_scripted_jobs.py`).*  What the strategist now does, and what it does not:
+
+* **Simulator, `remove` + `bill` + `builder_jobs`** (`FactorySim` with `DurationTable.load()`): before a BUILD it crafts what the cell's bill lacks with CRAFT
+  actions (the bill is `spec.kind_bill`; the planner would craft it inside the job, which lengthens the job and blocks the builder); it issues BUILD and
+  REMOVE only when `builder_busy` is 0 and `pending_job` is idle, otherwise it crafts ahead, researches, launches or waits (a 10 s WAIT while the job
+  has under 90 s left, not a 60 s one), and never re-issues a pending job; a kind whose `skill_record` has at least 3 jobs and a success share under 0.5 is tried
+  once per 900 s; REMOVE is used for one case only (every slot of a resource taken, ore left in the ground, the standing drills reaching under half a
+  slot's ore: the weakest removable drill goes, so that a drill that reaches the whole slot can stand there).  It never issues CONNECT (no belts logic yet).
+* **Caps** are the codec's: `ScriptedStrategist._cap` reads `MacroCodec.caps(machines)`, so `caps_off` is honoured; the hardcoded 120 s of `_Tables` is gone.  The
+  other two numbers that looked like caps are planner horizons, not codec knowledge: `ammo_seconds` (120 s in which missing magazines are to be produced) and `missing / 120.0`
+  (trigger-technology items produced within 120 s) are rates the plan asks for, unrelated to when machines stop outputting.
+* **Real game, `--logistics inserters` (step R1), opt-in with `scripts/play.py --job-materials` (`ScriptedConfig.job_materials`, off by default until a 20 h job-play game launches, `docs/EXECUTOR.md` 14.4)**: for the kinds the real backend runs as jobs (the furnace kinds of the entry tier, derived from `GameData` and `spec.item_value`:
+  the stone furnace; steel and electric furnaces are flat builds) it crafts the **spec's bill** before the BUILD and does not start such a BUILD while `builder_busy > 0`
+  (nor while `pending_job` names a job).  If an item of the bill cannot be hand-crafted yet (no `electronics`), or is not complete after `bill_patience` = 90 s, it builds flat
+  as before.  **The two bills disagree** (read from the code): the spec's bill of a stone furnace (v2; v1 had a third, fuel inserter) is 1 furnace + 2 inserters + 2 wooden chests, the real job takes the level-4
+  task's inventory, 1 stone furnace + 2 inserters + 1 wooden chest (the depot chest is the arena's scenery chest, granted).  The bridge is the superset: the strategist crafts the spec's
+  bill, the job finds its 2 + 1 in stock and 1 chest stays in the stockpile (a standing reserve of one chest, not a cost per furnace: the next bill needs 1 more
+  chest, which is what the job takes; since bill v2 the inserters match exactly).  `--job-materials` in the real game therefore now crafts 2 inserters per stone-furnace job instead of 3: `kind_bill` changed for burner crafters in every spec (not fingerprinted, because it is read only by this opt-in path and by `bill`).  What this costs is a chest more at every moment: the wood.  When the trees near the base are gone (the 3 h game of
+  seed 100: from 2 h) chests cannot be made, the bill stays incomplete and the furnace is built flat after the patience, although the job would have found its single chest.
+  The two numbers should come from one place (the level's `TaskSpec` through `RealConfig.job_level`, or a `bill` setting that the real backend reads); that is a change of the real backend, not made here.
+* **Plain `--logistics inserters` (simulator or real game without the flag) is origin's game, action for action** (a stored-sequence test, default config).  Switching the job materials on in the simulator's
+  plain inserters game crafts inserters and chests it never uses (measured on 4 seeds, simulator, virtual logistics, no table: launch at 4.41 / 5.21 / 4.16 / 5.13 h without, 4.37 / 5.28 / 4.20 / 5.20 h with them).
+* **Under `bill`, patience.**  A candidate whose bill stays incomplete for `bill_patience` (90 s; typically an item hand crafting cannot make yet) is left alone for `bill_skip` (300 s) so that other work goes on.
+  The start deadlock was open here; `bill: v2` removes it (MACRO_SPEC 10.9, 6, `tests/test_bill_v2.py`).
+* **Recovery rule: tried and left out.**  A rule that rebuilds the coal supply and poles when the coal drills are gone, coal is out and power is down (a raid) was written and tested, and it fires in the stored defence game
+  (first changed decision at step 6661 of environment 0, 35 collapse steps), so it cannot keep the default decisions identical to origin.  Left out; it stays an owner question whether the plain game should
+  get it as its own change with its own sequences.  It would apply to job play and the plain game alike.
+* **The default game is unchanged**: with none of the settings and no logistics variant, the decisions are those of origin e6eb835, action for action, over the stored games of `tests/data/scripted_sequences.json.gz`
+  (default, defence and research switch, 2 seeded envs each; `tests/seq_baseline.py` regenerates them from a given commit).
+* **Found by this slice, fixed by `bill: v2`** (docs/MACRO_SPEC.md 10.9, 6): under `bill` the first furnace could not be built from the start inventory (3 inserters need `electronics`, which needs 10 copper plates, which need a furnace): 4 seeds, 20 game hours, 1 machine, 0 technologies.
+  The simulator numbers below start from 6 inserters and 4 wooden chests in the start stock (the first two furnaces' bill); that seed lived in the measurement script only, and was needed only under v1.
+  Done (second review, bug 1): in `MacroCodec.bill_need` a part (inserter, chest) whose hand recipe is not unlocked yet does not count beyond the stock (early furnaces fed by hand, as a player does), and a burner crafter's fuel shares the ingredient inserter and chest: a furnace cell is the furnace, 2 inserters, 2 chests.  Still open, not built: a burner-inserter bill as the more faithful later option;
+  the real job should read this bill from the spec (it takes 2 inserters + 1 chest plus a granted scenery depot today); the real backend
+  should publish its job kinds and report `pending_job` while a job runs (`busy_seconds` reads 0 a moment before the job ends: the cause of the 2 refusals); `_Tables.job_kind` re-derives which kinds the mod runs as jobs and can disagree with the mod.  All owner questions.
+
+*Numbers (point results, each on its abstraction; one game per seed).*  **Simulator, virtual logistics, stub duration table `DurationTable.load()`, scripted strategist, `SimConfig()` randomised maps, seeds 0 to 3, 20 game hours**: `remove` + `bill` + `builder_jobs` with the seeded start:
+zero invalid actions, every build a job (589 / 519 / 602 / 586 jobs finished), first lab running at 0.16 h on all four, all 48 technologies and the launch at 6.75 / 7.12 / 6.17 / 6.14 h, the builder busy 0.40 to 0.55 of the time, no REMOVE issued (the case it is for did not arise);
+the same seeds with the settings off (plain `inserters`, origin's decisions): first lab 0.09 h, launch at 4.41 / 5.21 / 4.16 / 5.13 h, 742 / 647 / 771 / 559 machines against 528 / 473 / 562 / 517; the strict start (no seeded stock): all four stay at one machine for 20 h.
+**Real game, `--logistics inserters --defence --enemies`, seed 100, one game each, loaded PC**: see `docs/EXECUTOR.md` 14.4.
+
 **E4, every solid-item kind (R3).**  *Goal.*  Every solid-item kind is built as a scripted cell from J and K's plans; the planner stops
 packing four machines to a block and reserves the cell's area; the courier hauls, refuels and restocks as housekeeping (section 5); `REMOVE`;
 `real_moves` emitted from inserter counts; `derive_virtual` for R3.  *Done means.*  A known-layout game test of the counters (the ledger's
@@ -464,13 +504,13 @@ on, with `AUDITED`, no daemon move in a scope declared real, the courier busy sh
 **Q, fluid solvers.**  *Goal.*  Offshore pump, pipe run, boilers and engines sized from the demand; pumpjack to refinery and chemical plant
 clusters with the recipes' ports from `GameData`; the adjacency rule; uses H's pipe mover.  *Done means.*  Pure tests: valid plans on synthetic
 grids, no foreign fluid beside a pipe, every product port connected, pipe-to-ground reach from the prototype.  *Out of scope.*  Executing; oil
-balancing.
+balancing.  *Status (wave 2):* built on branch `wave2-slice-Q`; interface, results, the game rules that are verified from the dump and the ones that are [unverified], and the gaps (`GameData` has no fluid boxes: `FluidProtos` reads the raw dump as a temporary measure) are in `docs/SOLVER_FLUIDS.md`; the game tests are not written yet.
 
 **R, `CONNECT` solver.**  *Goal.*  From a source port (a belt end with measured flow, a chest, a machine output) and a target region of starved
 machines: the belt, pipe or pole run with splitters for branching, trunk size from the item's rate over the measured 15.0 items/s, a
 corridor-aware route, and port selection by route length among ports with positive flow.  *Done means.*  Pure tests on synthetic grids with
 obstacles: every run connects source to target; a trunk has ceil(rate / 15.0) belts; a merge or split by splitter never puts two items on one
-input lane; a pole run equals H's pole mover; the nearest-by-route port wins.
+input lane; a pole run equals H's pole mover; the nearest-by-route port wins. *Status (wave 2):* built on branch `wave2-slice-R`; interface, rules, the port conversion, the masks, measurements and the unverified list are in `docs/SOLVER_CONNECT.md`; one item per belt, no splitters or lane logic (a merge is a side-load onto a belt of the same item), fluids refused until slice Q lands (the call is defined); on a 50-cell synthetic world 100 random CONNECT decisions gave 30 valid plans; nothing here has run in the game.
 
 **E5, belts, pipes, routed poles (R4).**  *Goal.*  The real game executes R's and Q's plans over large grids; the daemon loses its water and steam
 rules; poles are routed; a lost entity is rebuilt by a job; the throw primitive and the cliff crossing when the map has cliffs.  *Done means.*

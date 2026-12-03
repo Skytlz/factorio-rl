@@ -95,11 +95,13 @@ depends on (at level 6 the furnace's coal inserter comes last, so a `k = 1` pref
 
 **Success and gates.**  Values are whole items (plates stored or smelted, items counted in a window), so a perfect layout reads 18 of 18.75
 at level 4, 19 at level 5, 31 at level 6, 30 at level 7 and 47 or 48 of 47.4 on the belt levels (51 or 52 of 51.42 before the rig ruling) (one run of 24 to 768 arenas shows exactly
-these).  `level.success(value)` is true at or above **`floor(ideal) - 1`**: 13 (3u), 17 (4), 17 (5), 30 (6), 29 (7), 46 (8a, 8b, 9; 50 before the rig ruling); one item of slack for the
-quantisation of the window, so a layout that works always passes and one that loses a third of the window does not.  The wave 1 gates (90 % for 3u, 4, 5;
+these).  `level.success(value)` is true at or above **`floor(ideal) - floor_slack`**: 13 (3u), 17 (4), 17 (5), 30 (6), 29 (7), 46 (8a, 8b, 9; 50 before the rig ruling); one COUNTED item of
+slack for the quantisation of the window (`floor_slack`: 1 on the levels that count items per window, and on the `flow` levels 7, 8a, 8b, 9 `max(1, ceil(3600 / final_ticks))`, because a `flow`
+value is `count * 3600 / final_ticks` items per minute: 1 at the default 3600 ticks, **3 at `final_ticks=1200`**, where a perfect level-8a layout counts 15 or 16 plates and reads 45 or 48 against
+a floor of 44 (it was 46, and about a fifth of perfect episodes failed: review 2)), so a layout that works always passes and one that loses a third of the window does not.  The wave 1 gates (90 % for 3u, 4, 5;
 80 % for 8 band A) are success **rates** over episodes: `level.success_rate(values)` with `k=None`.  `level.gate_ready` is `False` at level
 6 with the default measure, whose `success_rate` raises (section 3.4); with `measure='share'` it is `True` and the success floor is **0.95** of the window.  docs/LEARNED_LOGISTICS.md is not changed here; its sentence on the gate measure (the per-episode "reward >= 0.9 x
-ideal" style test, if it states one) should say "success rate with `level.success`, at or above floor(ideal) - 1, `k=None`".
+ideal" style test, if it states one) should say "success rate with `level.success`, at or above floor(ideal) - `floor_slack`, `k=None`".
 
 **Generation cost** (this PC, one core, mean of 128 arenas, measured): level 3u 0.00 ms per arena, level 4 0.16, level 5 0.28, level 6 0.23, level 7 0.99, level 8a 0.46, level 8b 0.22, level 9 0.37.  At the engine's 450 - 1500 episodes/s the generators cost well under one core.
 ## 3. Levels in the order of the ladder
@@ -330,7 +332,7 @@ Each is the most conservative reading; change them here and in the constructor a
 10. **The cost term is off** (`cost_weight=0`; when switched on it charges only entities the policy placed, never the reverse-curriculum prefix): no raw-material weights are defined here; the ladder's "minus a cost term" can be switched on by
     passing `RewardSpec` weights from `GameData` in a later change.
 11. **The reverse curriculum** puts the solution entities in production order (source side first); `k` counts entities, poles included.
-12. **Success is `floor(ideal) - 1`** (section 2): quantised values make "reward >= 0.9 x ideal" per episode fragile (level 4's perfect layout reads 0.960, so 0.9 passes, but
+12. **Success is `floor(ideal) - floor_slack`** (section 2; `floor_slack` is 1 except on the flow levels with a window under 3600 ticks): quantised values make "reward >= 0.9 x ideal" per episode fragile (level 4's perfect layout reads 0.960, so 0.9 passes, but
     a threshold at 0.97 would fail every perfect episode); the floor is the same rule on every level and is stated per level.
 13. **Hint in the scenery.**  The Opus review found that scenery (power rigs, level 9 walls, obstacles) was never placed on the generator's route, so
     the route could be partly read from where scenery is not.  Levels 8 and 9 were fixed: the scenery is placed first, without looking at the sampled route, and when it

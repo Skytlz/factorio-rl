@@ -93,9 +93,11 @@ def _audit_main(*paths):
 
 def _short_trace(tmp_path, spec, hours=0.5, name="t.jsonl"):
     from factorio_rl.baselines.scripted import ScriptedStrategist
+    from factorio_rl.sim.durations import DurationTable
 
     codec = MacroCodec(spec)
-    env = MacroVecEnv(FactorySim(spec, 1, "cpu", None, seed=0), codec, EnvConfig(max_game_seconds=hours * 3600.0, max_steps=10**6))
+    table = DurationTable.load() if spec.builder_jobs else None  # the job path needs its table (slice M2)
+    env = MacroVecEnv(FactorySim(spec, 1, "cpu", None, seed=0, duration_table=table), codec, EnvConfig(max_game_seconds=hours * 3600.0, max_steps=10**6))
     strat = ScriptedStrategist(spec)
     tr = record_episode(env, lambda raw, mask, obs: strat.act(raw, mask), backend_name="sim", meta={"policy": "scripted", "seed": 0, "max_hours": hours})
     path = tmp_path / name
@@ -105,8 +107,8 @@ def _short_trace(tmp_path, spec, hours=0.5, name="t.jsonl"):
 
 def test_every_variant_has_its_fingerprint_and_is_found_by_it():
     variants = spec_variants()
-    # 8 (logistics x defence x research_switch) times the 8 combinations of the three mask-only flags of docs/MACRO_SPEC.md section 11
-    assert len(variants) == 64 and set(KNOWN.values()) <= set(variants)
+    # 12 (logistics: default, inserters, belts; x defence x research_switch) times the 8 combinations of the three mask-only flags of docs/MACRO_SPEC.md section 11 times the 2 craft_ticks values (30, 120) = 192
+    assert len(variants) == 192 and set(KNOWN.values()) <= set(variants)
     # the owner's branch computes these (default MDP, no defence, no research switch) for force_research / force_launch / craft_cap;
     # compared on a git archive of his commit when the branches were merged
     for (fr, fl, cc), fp in MASK_ONLY_KNOWN.items():
@@ -196,9 +198,12 @@ def _honest(tr, spec, virtual_scope=VIRTUAL_SCOPE_ALL, moved=None, step=300.0):
     every ``step`` s up to the end of the game, ``path.produced`` = the game's counter MINUS what the character made (the trace's own
     hand-crafted products and MINE yields up to then: no cell made them), ``path.consumed`` = the packs the finished research needed (labs consume them), and the
     daemon moves ``moved`` = {scope: (inserted, removed)} of iron-plate (cumulative: the same in every report)."""
+    from factorio_rl.spec import START_ITEMS
+    from factorio_rl.trace import _ingredient_needs
     snaps = [tr.start] + [s["after"] for s in tr.steps]
     end = max(s["t"] for s in snaps)
     recs, t = [], step
+    made = {spec.items[i] for i in range(spec.n_items) if (spec.kind_out[:, i] > 0).any()}  # items some machine kind makes
     seen: dict[str, float] = {}  # counters are cumulative: hand_and_mined counts the intermediates as if no stock held any (an upper bound), so the
     #                              difference can dip where the real game crafted fewer; an honest executor's counters never fall
     while True:
@@ -215,8 +220,39 @@ def _honest(tr, spec, virtual_scope=VIRTUAL_SCOPE_ALL, moved=None, step=300.0):
                 for it, v in s["produced"].items()}
         for it, d in path.items():
             d["produced"] = seen[it] = max(d["produced"], seen.get(it, 0.0))
+        # the labs' packs were put in by the daemon (what an honest executor reports: lab_packs, or any flow scope the game declares virtual)
+        feed = next((sc for sc in ("lab_packs", "ingredients", "fuel", "depot_hauling") if sc in virtual_scope), None)
+        for it, d in path.items():
+            if d["consumed"] > 0 and it in spec.science_packs and feed:
+                d["daemon_inserted"] = d["consumed"]
+                r["moved"].setdefault(feed, {"inserted": {}, "removed": {}})["inserted"][it] = d["consumed"]
+        # and took out what the machines made (an honest executor's daemon_removed; the iron plates follow ``moved`` when it is given)
+        sink = next((sc for sc in ("products", "drill_output", "ingredients", "fuel") if sc in virtual_scope), None)
+        for it, d in path.items():
+            if sink and d["produced"] > 0 and it in made and not spec.is_fluid[spec.item_index[it]]:
+                have = float(rem) if (moved and it == "iron-plate") else 0.0  # what ``moved`` already took out of the plates
+                extra = max(0.0, d["produced"] - have)  # the rest of what the machines made, taken out in the sink scope
+                d["daemon_removed"] = have + extra
+                tab = r["moved"].setdefault(sink, {"inserted": {}, "removed": {}})["removed"]
+                tab[it] = tab.get(it, 0.0) + extra
         ip = path.setdefault("iron-plate", {"consumed": 0.0, "daemon_inserted": 0.0, "produced": 0.0, "daemon_removed": 0.0})
-        ip["daemon_inserted"], ip["daemon_removed"] = float(ins), float(rem)
+        if moved:
+            ip["daemon_inserted"], ip["daemon_removed"] = float(ins), max(float(rem), ip["daemon_removed"])
+        # production implies consumption (slice P2): the machines' products need their ingredients through the recipes, and the daemon put them in
+        feed2 = next((sc for sc in ("ingredients", "fuel", "lab_packs", "depot_hauling") if sc in virtual_scope), None)
+        if feed2:
+            for y, xs in _ingredient_needs(spec).items():
+                want = sum(rr * path.get(spec.items[x], {}).get("produced", 0.0) for x, rr in xs)
+                want = min(want, START_ITEMS.get(spec.items[y], 0) + float(s["produced"].get(spec.items[y], 0.0)))  # an artificial statistic may not allow it all
+                if want <= 0:
+                    continue
+                d = path.setdefault(spec.items[y], {"consumed": 0.0, "daemon_inserted": 0.0, "produced": 0.0, "daemon_removed": 0.0})
+                d["consumed"] = max(d["consumed"], want)
+                extra = d["consumed"] - d["daemon_inserted"]
+                if extra > 0:
+                    d["daemon_inserted"] += extra
+                    tab = r["moved"].setdefault(feed2, {"inserted": {}, "removed": {}})["inserted"]
+                    tab[spec.items[y]] = tab.get(spec.items[y], 0.0) + extra
         r["path"] = path
         recs.append(r)
         if tt >= end:
@@ -356,10 +392,12 @@ def test_counters_must_cover_the_game_and_agree_with_its_production_statistics(t
         assert any(re.search(why, p) for p in audit_coverage(spec, tr, recs)), name
     for s in (tr.steps[-1]["after"], tr.steps[-2]["after"]):
         s["techs"] = list(spec.techs[:8])  # research finished by the end: the labs must have consumed its packs
-    consumed0 = [{**r, "path": {it: {**d, "consumed": 0.0} for it, d in r["path"].items()}} for r in good]
-    assert any("finished research needed" in p for p in audit_coverage(spec, tr, consumed0))  # consumed = 0 everywhere
+    consumed0 = [{**r, "path": {it: {**d, "consumed": 0.0} if it in spec.science_packs else d for it, d in r["path"].items()}} for r in good]
+    assert any("finished research needed" in p for p in audit_coverage(spec, tr, consumed0))  # the packs consumed = 0 everywhere
+    consumed_none = [{**r, "path": {it: {**d, "consumed": 0.0} for it, d in r["path"].items()}} for r in good]
+    assert audit_coverage(spec, tr, consumed_none)  # nothing consumed at all: refused (first by the recipes' lower bound: production that consumed nothing)
     empty = [{**r, "path": {}} for r in good]
-    assert any("below half of what the game's production" in p for p in audit_coverage(spec, tr, empty))  # empty moved and path
+    assert any("below 98% of what the game's production" in p for p in audit_coverage(spec, tr, empty))  # empty moved and path
     inflated = [{**r, "path": {it: {**d, "produced": d["produced"] * 3 + 500.0} for it, d in r["path"].items()}} for r in good]
     assert any("exceeds the game's production" in p for p in audit_coverage(spec, tr, inflated))
     over = [{**r, "path": {**r["path"], "iron-plate": {**r["path"]["iron-plate"], "consumed": 1e9}}} for r in good]
@@ -614,12 +652,14 @@ def test_the_variant_axes_are_one_table_that_drives_the_variants_and_their_names
 
     flags = {a.flag for a in T.VARIANT_AXES}
     ctor = set(inspect.signature(MacroSpec.__init__).parameters) - {"self", "gd", "goal_tech", "optional_techs", "_unlanded"}
+    ctor -= set(T.JOB_SETTING_FLAGS)  # recorded in the header, not enumerated (slice N)
+    assert not flags & set(T.JOB_SETTING_FLAGS)
     # a flag added to MacroSpec (a mask-only one included) without a row of the table would make every trace of it unreadable
     assert flags == ctor, f"MacroSpec flags {sorted(ctor - flags)} are missing from trace.VARIANT_AXES (or the table has extra rows {sorted(flags - ctor)})"
     assert describe_variant(spec_variants()["41ddec34a675"]) == "logistics-inserters+defence+research-switch"
     monkeypatch.setattr(T, "VARIANT_AXES", tuple(a for a in T.VARIANT_AXES if a.flag != "research_switch"))
     fewer = T.spec_variants(copy.copy(spec_variants()["55897a13be6c"].gd))
-    assert len(fewer) == 32 and not any(sp.research_switch for sp in fewer.values())  # the table, and nothing else, decides
+    assert len(fewer) == 96 and not any(sp.research_switch for sp in fewer.values())  # the table, and nothing else, decides
 
 
 # ---------------------------------------------------------------------------------------------- slice P of wave 2 (docs/SCRIPTED_EXECUTOR.md section 8)
@@ -671,8 +711,8 @@ def test_counters_are_not_compared_with_a_stale_terminal_snapshot_but_earlier_di
     spec = MacroSpec(MacroSpec().gd, logistics="inserters")
     tr, path = _short_trace(tmp_path, spec, hours=0.6)
     assert tr.steps[-1]["final"] is True
-    before = tr.steps[-2]["after"]["produced"].get("iron-plate", 0.0)
-    tr.steps[-1]["after"]["produced"]["iron-plate"] = before + 10 * (before + 100.0)  # the last decision made far more than 10 %: a pumpjack's wait
+    before = tr.steps[-2]["after"]["produced"].get("coal", 0.0)  # (an item with no recipe: the plates of a recipe would imply the ore they cost)
+    tr.steps[-1]["after"]["produced"]["coal"] = before + 10 * (before + 100.0)  # the last decision made far more than 10 %: a pumpjack's wait
     good = _honest(tr, spec)  # honest counters of the REAL game, final report included
     assert audit_coverage(spec, tr, good) == []
     # the trace as the old recorder wrote it: the terminal snapshot repeats the step before it
@@ -714,7 +754,7 @@ STEP_MIN = {  # docs/SCRIPTED_EXECUTOR.md section 7.2 as implemented: without de
 def test_the_minimum_virtual_scope_follows_the_executor_step():
     v = spec_variants()
     ins = [s for s in v.values() if s.logistics == "inserters"]
-    assert len(ins) == 32
+    assert len(ins) == 64
     for sp in ins:
         for step, (base, extra) in STEP_MIN.items():
             got = min_virtual_scope(sp, step)
@@ -827,3 +867,97 @@ def test_job_records_of_format_3_carry_the_job_type(tmp_path):
         _write(p, [rec])
         with pytest.raises(ValueError, match=why):
             load_jobs(p, ITEMS, names)
+
+
+# ---------------------------------------------------------------------------------------------- the job settings of slice N in a trace header
+def test_a_trace_of_a_job_setting_is_rebuilt_from_its_header_and_checked(tmp_path):
+    from factorio_rl.trace import JOB_SETTING_FLAGS, spec_flags, spec_for_trace
+
+    assert set(JOB_SETTING_FLAGS) == {"remove", "bill", "builder_jobs", "cliffs", "caps_off"}
+    belts = MacroSpec(logistics="belts", defence=True)
+    assert spec_for_fingerprint(belts.fingerprint).logistics == "belts" and belts.fingerprint in spec_variants()  # belts joined the logistics axis
+    sp = MacroSpec(logistics="belts", remove=True, builder_jobs=True, force_research=True)
+    assert sp.fingerprint not in spec_variants() and spec_flags(sp) == {"logistics": "belts", "force_research": True, "remove": True, "builder_jobs": True}
+    assert spec_flags(MacroSpec()) == {} and spec_flags(belts) == {"logistics": "belts", "defence": True}
+    with pytest.raises(UnknownFingerprint):  # not in the product table and no flags: refused
+        spec_for_fingerprint(sp.fingerprint)
+    again = spec_for_fingerprint(sp.fingerprint, flags=spec_flags(sp))
+    assert again.fingerprint == sp.fingerprint and again.remove and again.builder_jobs and not again.bill
+    assert "remove" in describe_variant(again) and "builder-jobs" in describe_variant(again)
+    with pytest.raises(UnknownFingerprint, match="refused"):  # flags that do not give the fingerprint
+        spec_for_fingerprint(sp.fingerprint, flags={**spec_flags(sp), "bill": True})
+    with pytest.raises(UnknownFingerprint, match="does not know"):
+        spec_for_fingerprint(sp.fingerprint, flags={"warp_drive": True})
+    tr, path = _short_trace(tmp_path, sp, hours=0.1)  # recorded: the header carries the flags
+    assert tr.meta["spec_flags"] == spec_flags(sp)
+    assert spec_for_trace(Trace.load(path)).fingerprint == sp.fingerprint
+    plain, _ = _short_trace(tmp_path, MacroSpec(), hours=0.1, name="p.jsonl")
+    assert "spec_flags" not in plain.meta  # a trace of every other spec is what it was
+
+# ---------------------------------------------------------------------------------------------- the scripts read a job-setting trace through spec_for_trace
+def _script(name):
+    sp = importlib.util.spec_from_file_location(name + "_t", Path(__file__).resolve().parent.parent / "scripts" / f"{name}.py")
+    mod = importlib.util.module_from_spec(sp)
+    sys.modules[name + "_t"] = mod
+    sp.loader.exec_module(mod)
+    return mod
+
+
+def _eval_dry(tmp_path, *paths):
+    le = _script("logi_eval")
+    old = sys.argv
+    sys.argv = ["logi_eval.py", "--dry", *map(str, paths), "--out", str(tmp_path / "o.json")]
+    try:
+        return le.main()
+    finally:
+        sys.argv = old
+
+
+@pytest.mark.parametrize("kw", [dict(remove=True, builder_jobs=True), dict(logistics="inserters", builder_jobs=True, bill=True),
+                                dict(craft_ticks=90)])  # 90 is outside the table (30, 120): found only by its header flags
+def test_the_audit_tools_recognise_a_trace_of_a_job_setting_and_refuse_wrong_flags(tmp_path, capsys, kw):
+    sp = MacroSpec(**kw)
+    tr, path = _short_trace(tmp_path, sp, hours=0.1)
+    assert tr.meta["spec_flags"] and tr.spec_fingerprint == sp.fingerprint
+    assert _audit_main(path) in (0, 3)  # 3: UNAUDITED, a logistics trace without counters (the existing rule)
+    assert "REFUSED" not in capsys.readouterr().err
+    assert _eval_dry(tmp_path, path) == 0
+    out = capsys.readouterr()
+    assert "REFUSED" not in out.out + out.err and describe_variant(sp) in out.out
+    lc = _script("logi_compare")
+    assert lc.load_for_compare(path)["spec_flags"] == tr.meta["spec_flags"]
+    # flags that do not reproduce the fingerprint (also the flags of a spec that IS in the table): REFUSED, exit status 2
+    for bad in ({**tr.meta["spec_flags"], "cliffs": True}, {}, {"defence": True}):
+        tr.meta["spec_flags"] = bad
+        tr.save(path)
+        if bad:
+            assert _audit_main(path) == 2 and "REFUSED" in capsys.readouterr().err
+            assert _eval_dry(tmp_path, path) == 2
+            with pytest.raises(UnknownFingerprint):
+                lc.load_for_compare(path)
+        else:  # no flags recorded: the fingerprint is not in the table of variants
+            assert _audit_main(path) == 2
+
+
+def test_logi_compare_requires_the_two_sets_to_share_spec_flags():
+    lc = _script("logi_compare")
+    import inspect
+
+    assert '"spec_flags"' in inspect.getsource(lc)  # the floor compares it with the fingerprint, step and settings
+
+
+def test_craft_ticks_is_a_row_of_the_table_and_round_trips_through_the_header():
+    """master's MacroSpec(craft_ticks=N): 30 (the default) and 120 are rows of VARIANT_AXES, so its traces are found by fingerprint,
+    named, and rebuilt from the header flags."""
+    from factorio_rl.spec import DUR_BUILD, DUR_CRAFT, MacroSpec
+    from factorio_rl.trace import spec_flags, spec_for_fingerprint
+    v = spec_variants()
+    base = MacroSpec()
+    slow = MacroSpec(base.gd, craft_ticks=DUR_BUILD)
+    assert DUR_BUILD == 120 and slow.fingerprint in v and v[slow.fingerprint].craft_ticks == 120 and v[base.fingerprint].craft_ticks == DUR_CRAFT
+    assert spec_flags(base) == {} and spec_flags(slow) == {"craft_ticks": 120}
+    assert describe_variant(slow) == "craft-ticks-120" and describe_variant(base) == "default"
+    assert spec_for_fingerprint(slow.fingerprint, base.gd, spec_flags(slow)).fingerprint == slow.fingerprint
+    both = MacroSpec(base.gd, force_research=True, force_launch=True, craft_ticks=DUR_BUILD, builder_jobs=True)
+    assert spec_for_fingerprint(both.fingerprint, base.gd, spec_flags(both) | {"builder_jobs": True}).fingerprint == both.fingerprint
+

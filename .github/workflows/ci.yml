@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+# a newer push to the same pull request or branch replaces the run in progress
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The game version the pinned fingerprints in tests/ belong to (docs/MACRO_SPEC.md).  After a game update, change
+  # both lines in the pull request that updates the fingerprints; the checksum is on
+  # https://factorio.com/download/sha256sums/ (factorio-headless_linux_<version>.tar.xz).
+  FACTORIO_VERSION: "2.1.25"
+  FACTORIO_SHA256: "78da2f5aa99e9e0af7586d6bf82c04aae91165d53036720dabb26e855688f3ae"
+
+jobs:
+  tests:
+    name: Tests without the game
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          factorio-version: ${{ env.FACTORIO_VERSION }}
+          factorio-sha256: ${{ env.FACTORIO_SHA256 }}
+      - name: pytest -m "not factorio"
+        run: python -m pytest -m "not factorio" --durations=10
+
+  game-tests:
+    name: Tests against headless Factorio
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          factorio-version: ${{ env.FACTORIO_VERSION }}
+          factorio-sha256: ${{ env.FACTORIO_SHA256 }}
+      - name: pytest -m factorio
+        run: python -m pytest -m factorio --durations=10
+      - name: Keep the game logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: factorio-logs
+          path: .instances/*/factorio-current.log
+          if-no-files-found: ignore
+          retention-days: 7

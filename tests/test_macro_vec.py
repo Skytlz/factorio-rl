@@ -134,6 +134,24 @@ def test_action_cost_is_paid_by_active_decisions_only():
     assert "action" in COST_TERMS
 
 
+def test_action_cost_schedule_moves_linearly_with_training_progress():
+    """RewardConfig.action_cost_final: MacroCodec.set_progress moves the cost from action_cost to action_cost_final
+    between the two progress fractions, and the env pays the current value; without a final value it stays put."""
+    spec = MacroSpec()
+    c = MacroCodec(spec, reward=RewardConfig(action_cost=0.002, action_cost_final=0.01,
+                                             action_cost_ramp_start=0.25, action_cost_ramp_end=0.5))
+    assert c.cur_action_cost == pytest.approx(0.002)
+    for frac, want in ((0.0, 0.002), (0.25, 0.002), (0.375, 0.006), (0.5, 0.01), (1.0, 0.01)):
+        assert c.set_progress(frac) == pytest.approx(want)
+    env = MacroVecEnv(FakeBackend(c, 2), c, EnvConfig(max_game_seconds=1e9, max_steps=10**9))
+    env.reset()
+    c.set_progress(0.375)
+    _, _, _, _, info = env.step(torch.tensor([spec.mine_slice.start, spec.A_WAIT]))
+    assert info["terms"]["action"].tolist() == pytest.approx([-0.006, 0.0])
+    fixed = MacroCodec(spec, reward=RewardConfig(action_cost=0.002))
+    assert fixed.set_progress(0.9) == pytest.approx(0.002)
+
+
 def test_stall_truncation(codec):
     """Episodes without any positive reward term for `stall_seconds` are truncated."""
     spec = codec.spec
@@ -215,3 +233,69 @@ def test_a_backend_of_another_logistics_stage_is_refused(codec):
         MacroVecEnv(be, lcodec)
     be.spec = MacroSpec(spec.gd, logistics="inserters")  # the same MDP, built a second time
     assert MacroVecEnv(_with_spec(FakeBackend(lcodec, 2), be.spec), lcodec).spec is lcodec.spec
+
+
+def test_step_limit_as_a_real_end_with_the_budget_in_the_observation(codec):
+    """EnvConfig.step_limit_terminal: the decision limit terminates (no bootstrap), and the share of the budget used
+    is the last feature of the observation - of the final observation too; the default layout is its prefix."""
+    spec = codec.spec
+    plain = MacroVecEnv(FakeBackend(codec, 2), codec, EnvConfig(max_game_seconds=1e9, max_steps=4))
+    env = MacroVecEnv(FakeBackend(codec, 2), codec, EnvConfig(max_game_seconds=1e9, max_steps=4, step_limit_terminal=True))
+    assert env.obs_dim == plain.obs_dim + 1
+    o0, _ = plain.reset()
+    obs, _ = env.reset()
+    assert torch.equal(obs[:, :-1], o0) and obs[:, -1].tolist() == [0.0, 0.0]
+    a = torch.full((2,), spec.A_WAIT)
+    for used in (0.25, 0.5, 0.75):
+        obs, _, _, done, info = env.step(a)
+        assert not done.any() and obs[:, -1].tolist() == pytest.approx([used, used])
+    obs, _, _, done, info = env.step(a)
+    assert done.all() and info["terminated"].all() and not info["truncated"].any()
+    assert info["final_obs"][:, -1].tolist() == [1.0, 1.0] and obs[:, -1].tolist() == [0.0, 0.0]
+    for _ in range(4):  # the plain env truncates at the same step
+        _, _, _, done, info = plain.step(a)
+    assert done.all() and info["truncated"].all() and not info["terminated"].any()
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_truncate_next_is_a_truncation_whatever_the_limits_are(codec, terminal):
+    """MacroVecEnv.truncate_next cuts the marked episodes in the next step as truncations and leaves the step counter
+    true (the staggered first episodes must not look like the end of the decision budget)."""
+    spec = codec.spec
+    env = MacroVecEnv(FakeBackend(codec, 3), codec, EnvConfig(max_game_seconds=1e9, max_steps=100, step_limit_terminal=terminal))
+    env.reset()
+    a = torch.full((3,), spec.A_WAIT)
+    env.step(a)
+    env.truncate_next(torch.tensor([False, True, False]))
+    _, _, _, done, info = env.step(a)
+    assert done.tolist() == [False, True, False] and info["truncated"].tolist() == [False, True, False]
+    assert not info["terminated"].any() and info["episodes"][0]["length"] == 2
+    if terminal:
+        assert info["final_obs"][1, -1].item() == pytest.approx(0.02)
+    _, _, _, done, _ = env.step(a)  # the mark is used up
+    assert not done.any() and env.ep_len.tolist() == [3, 1, 3]
+
+
+def test_stagger_cuts_first_episodes_as_truncations_where_the_step_limit_is_terminal(codec):
+    """EpisodeStagger on a MacroVecEnv with step_limit_terminal: its forced cuts stay truncations (bootstrapped),
+    the limit itself terminates."""
+    from factorio_rl.agent.ppo import EpisodeStagger
+
+    spec = codec.spec
+    env = MacroVecEnv(FakeBackend(codec, 64), codec, EnvConfig(max_game_seconds=1e9, max_steps=20, step_limit_terminal=True))
+    env.reset()
+    st = EpisodeStagger.create(env, torch.Generator().manual_seed(0))
+    budget = st.step_budget.long()
+    a = torch.full((64,), spec.A_WAIT)
+    secs = env.action_seconds(a)
+    first = torch.ones(64, dtype=torch.bool)
+    for t in range(1, 41):
+        st.before_step(secs)
+        _, _, _, done, info = env.step(a)
+        st.after_step(done)
+        cut = torch.tensor(st.take_forced())
+        early = first & (budget == t) & (budget < 20)  # a budget of the whole limit ends at the limit: a real end
+        assert torch.equal(info["truncated"], early) and torch.equal(cut & done, first & (budget == t))
+        assert torch.equal(info["terminated"], done & ~early)  # the limit itself: a real end
+        first &= ~done
+    assert not st.active

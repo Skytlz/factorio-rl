@@ -16,23 +16,35 @@ Reads the trace written by scripts/play.py (and the entity counts next to its pi
 * (traces recorded with the current play.py) the ore that left the ground, summed over the game's
   own resource entities before and after the episode, is at least the ore the agent reports mining.
 
-The spec is chosen by the fingerprint the trace carries, among every variant (default, defence, research switching and
-``--logistics inserters``, alone and combined: ``factorio_rl.trace.spec_variants``).  A fingerprint none of them has is
-refused with exit status 2: decoding it under another vocabulary would read the wrong items.
+The spec is chosen by the fingerprint the trace carries, among every variant of the table ``factorio_rl.trace.VARIANT_AXES`` (the logistics
+stages, defence, research switching, the mask-only flags and the craft timing, alone and combined: ``factorio_rl.trace.spec_variants`` builds the
+product, whose size is not repeated here).  A fingerprint none of them has is
+refused with exit status 2: decoding it under another vocabulary would read the wrong items.  A trace of a job setting of docs/MACRO_SPEC.md
+section 10 carries the spec's flags in its header (``meta["spec_flags"]``): the spec is rebuilt from them, and refused (exit 2) when they do not give the fingerprint.
 
 * (with counters) the minimum ``virtual_scope`` is that of the game's EXECUTOR STEP (R0 to R6, docs/SCRIPTED_EXECUTOR.md section 7.2) when
   its settings (``X.logi.json`` or the trace's ``meta``: ``executor_step``, ``no_repairs`` (an operator label) for R5, ``skill_checkpoint``) say it; a
   ``caps_off`` in the settings is refused (the caps-off setting belongs to the spec); a trace
   without one is audited as before (keyed on the spec alone); a step that does not fit the spec is refused (exit 2);
 * (with counters) the daemon's other keys against the declared abstractions (``other_moves``, ``cleared``; ``cheat`` always fails), and
-  the counters cover the game (reports inside it, at most 600 s apart, the last within 600 s of its end) and agree
-  with the trace's production statistics (``factorio_rl.trace.audit_coverage``).
+  the counters cover the game (reports inside it, at most 600 s apart, the last within 600 s of its end; within 1 s for a trace stamped
+  ``final_report_forced``, which a real game of this version always is) and agree with the trace's production statistics
+  (``factorio_rl.trace.audit_coverage``);
+* (with counters) the daemon's moves cannot be hidden: what machines consumed is at most what the daemon put in plus what the real cells of
+  ``X.jobs.jsonl`` could physically have delivered plus the character's hand crafts; a machine-made item's ``daemon_removed`` is at least a
+  quarter of what the machines made that the character and the cells did not take out; ``real_moves`` needs cells (or connections) in the job
+  log and is bounded by what those cells could have moved (``audit_coverage``, ``audit_real_moves``; docs/LOGI_EVAL.md section 5.1);
+* ``X.final_report_missing.json`` (or ``job_stats.final_report_missing`` in the trace's meta), which ``RealBackend`` writes when a game's last
+  counters report or the abort of its running job failed: the counters do not cover the game, so the status is UNAUDITED (exit 3, not a pass), the
+  marker's fields are printed, and a marker that names the job abort (or cannot say) also flags the job statistics as INCOMPLETE.  A malformed
+  marker (or a malformed jobs file) is refused with exit 2.
 
 Exit status (the worst over the traces wins: 2 over 1 over 3 over 0): 1 if an item exceeds what was produced (or the daemon moved
-items in a real scope, the game's virtual_scope lacks a class its variant must declare, or the counters do not cover the game);
-2 if a trace could not be audited (unknown fingerprint, unreadable counters); 3 if a logistics-variant trace has no counters, or
-ANY trace has an empty counters file: it is UNAUDITED, which is not a pass and must not be quoted as one (scripts/logi_eval.py gives
-the same verdict for the same file).
+items in a real scope, the game's virtual_scope lacks a class its variant must declare, the counters do not cover the game, or they hide the
+daemon's moves);
+2 if a trace could not be audited (unknown fingerprint, unreadable counters, a malformed final-report marker or jobs file); 3 if a logistics-variant
+trace has no counters, or ANY trace has an empty counters file, or the game's final-report marker exists: it is UNAUDITED (the evidence is incomplete,
+nothing is claimed wrong), which is not a pass and must not be quoted as one (scripts/logi_eval.py gives the same verdict for the same files).
 """
 from __future__ import annotations
 
@@ -43,8 +55,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.spec import START_ITEMS  # noqa: E402
-from factorio_rl.trace import (Trace, UnknownFingerprint, audit_counters, counters_state, describe_variant, load_counters,  # noqa: E402
-                               run_settings, sidecar_path, spec_for_fingerprint, terminal_is_stale)
+from factorio_rl.trace import (Trace, UnknownFingerprint, audit_counters, counters_state, describe_variant, final_report_is_forced,  # noqa: E402
+                               load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, run_settings, sidecar_path,
+                               spec_for_trace, terminal_is_stale)
 
 NON_MACHINE_ENTITIES = ("wooden-chest", "iron-chest", "small-electric-pole", "medium-electric-pole")
 
@@ -60,7 +73,7 @@ def main() -> int:
         path = Path(arg)
         tr = Trace.load(path)
         try:
-            spec = spec_for_fingerprint(tr.spec_fingerprint)  # the variant the trace was recorded with
+            spec = spec_for_trace(tr)  # the variant the trace was recorded with
         except UnknownFingerprint as e:
             print(f"{path.name}: REFUSED: {e}", file=sys.stderr)
             worst = bump(worst, 2)
@@ -71,6 +84,15 @@ def main() -> int:
             print(f"{path.name}: REFUSED: {e}", file=sys.stderr)
             worst = bump(worst, 2)
             continue
+        try:  # the marker of a failed final report (sidecar or trace meta) and whether this game's backend always forces one: a malformed one is refused
+            marker = load_final_report_marker(path, tr)
+            forced = final_report_is_forced(path, tr)
+        except ValueError as e:
+            print(f"{path.name}: REFUSED: {e}", file=sys.stderr)
+            worst = bump(worst, 2)
+            continue
+        if marker:
+            worst = bump(worst, 3)  # incomplete evidence: never a pass; a finding below (1) still outranks it
         # the last snapshot of a finished episode taken before the reset (``"final": True``) is complete; an older trace (and an env without the
         # on_episode_end hook) has a reconstructed one that repeats the step before it, so the one before that is the last complete snapshot
         end = tr.steps[-1]["after"] if tr.steps[-1].get("final") or len(tr.steps) < 2 else tr.steps[-2]["after"]
@@ -133,10 +155,12 @@ def main() -> int:
                 print(f"  daemon scopes: REFUSED: {e}")
                 worst = bump(worst, 2)  # unreadable records are not a pass and not a finding: the trace could not be audited
                 continue
+            jpath = sidecar_path(path, ".jobs.jsonl")
             try:
-                scope_problems = audit_counters(spec, tr, counters, ex["executor_step"], caps_off=ex["caps_off"], no_repairs=ex["no_repairs"],
-                                                skill_checkpoint=ex["skill_checkpoint"])
-            except ValueError as e:  # a step that does not fit the spec (R1 or later with the default MDP, R0 with a logistics variant)
+                jobs = load_jobs(jpath, spec.items, spec.kind_index) if jpath.exists() else None  # the cells the real_moves and the conservation checks rest on
+                scope_problems = audit_counters(spec, tr, counters, ex["executor_step"], jobs=jobs, final_forced=forced, caps_off=ex["caps_off"],
+                                                no_repairs=ex["no_repairs"], skill_checkpoint=ex["skill_checkpoint"])
+            except (ValueError, UnicodeDecodeError) as e:  # a step that does not fit the spec (R1 or later with the default MDP, R0 with a logistics variant)
                 print(f"  daemon scopes: REFUSED: {e}")
                 worst = bump(worst, 2)
                 continue
@@ -150,9 +174,16 @@ def main() -> int:
                 print("  note: no repairs (an operator label until the executor writes it: the game is labelled so, the audit relaxes `repairs` at R5 on it)")
             print(f"  daemon scopes: {len(counters)} reports, virtual_scope {len(counters[-1]['virtual_scope'])} classes"
                   + ("   " + "; ".join(scope_problems) if scope_problems else "   no item moved in a real scope, every class the variant must declare virtual is declared, and the counters cover the game"))
-        elif spec.logistics or state == "empty":  # an empty file says "there were counters" and holds none: unaudited in every variant
-            print(f"  daemon scopes: UNAUDITED (variant {describe_variant(spec)}: the counters file is {state})")
+        elif spec.logistics or state == "empty" or forced:  # an empty file says "there were counters" and holds none: unaudited in every variant, and a game of a backend that always writes them
+            print(f"  daemon scopes: UNAUDITED (variant {describe_variant(spec)}: the counters file is {state}" + (", and this game's backend always writes counters" if forced and not spec.logistics else "") + ")")
             worst = bump(worst, 3)
+        if marker:
+            print(f"  FINAL REPORT MISSING: {marker_text(marker)}")
+            print("  daemon scopes: UNAUDITED (the evidence is incomplete: a game whose final report is missing is not audited, whatever the rest says)")
+            if marker_hides_jobs(marker):
+                print("  job statistics: INCOMPLETE (the running job's record may be missing from the job log: "
+                      + ("the marker names the job abort" if marker["what"] is not None else "the marker comes from the trace's meta and does not say which step failed")
+                      + "); do not quote them as complete")
         worst = bump(worst, 1 if (excess or short or bad_ground or scope_problems) else 0)
     return worst
 

@@ -37,13 +37,18 @@ def main() -> None:
     ap.add_argument("--checkpoint", default=None, help="default: <run>/ckpt_latest.pt")
     ap.add_argument("--envs", type=int, default=256, help="games (one per env)")
     ap.add_argument("--seed", type=int, default=55555, help="seed of the maps")
-    ap.add_argument("--max-steps", type=int, default=30000, help="decision limit of the games (default: out of reach)")
+    ap.add_argument("--max-steps", type=int, default=None,
+                    help="decision limit of the games (default: 30000, out of reach; the run's own limit if that is a "
+                         "real end, env_cfg step_limit_terminal)")
     a = ap.parse_args()
 
     run = Path(a.run)
     saved = json.loads((run / "run.json").read_text())
     # the run's MDP and reward (including a cost per decision: the critic was trained with it), no stall rule
-    settings = {"backend": "sim", "num_envs": 4096, **saved.get("settings", {}), "max_steps": a.max_steps, "stall_minutes": 0}
+    base = saved.get("settings", {})
+    if a.max_steps is None:  # a limit that is a real end belongs to the MDP: the policy sees its budget and V ends there
+        a.max_steps = int(base.get("max_steps", 30000)) if (base.get("env_cfg") or {}).get("step_limit_terminal") else 30000
+    settings = {"backend": "sim", "num_envs": 4096, **base, "max_steps": a.max_steps, "stall_minutes": 0}
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if dev.type == "cuda":
         torch.set_float32_matmul_precision("high")

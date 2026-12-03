@@ -35,6 +35,9 @@ def test_the_counters_record_follows_logi_counters_3_and_survives_a_round_trip(t
     assert rec["other_moves"]["drill_moved"] == {"burner-mining-drill": 1.0} and rec["other_moves"]["cheat"] == {}
     assert rec["other_moves"]["ore_moved"] == {"iron-ore": 7.0}
     assert rec["entities"]["rebuilt"]["poles"] == 2.0 and rec["entities"]["lost"]["machines"] == 0.0
+    with_cells = be._counters_record({**res, "real": {"iron-ore": 9, "iron-plate": 8.0}}, None)  # sent only once a cell has stood
+    assert with_cells["real_moves"] == {"iron-ore": 9.0, "iron-plate": 8.0}
+    assert "real_moves" not in be._counters_record({**res, "real": []}, None)
     later = be._counters_record({**res, "t": 1200.0, "virtual_scope": ["products", "ingredients"]}, rec["virtual_scope"])
     p = tmp_path / "x.counters.jsonl"
     p.write_text(json.dumps(rec) + "\n" + json.dumps(later) + "\n", encoding="utf-8")

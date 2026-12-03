@@ -45,8 +45,54 @@ docs/MACRO_SPEC.md section 9); the scripted strategist does not support it. `--f
 force_launch=True)`, docs/MACRO_SPEC.md section 11). The first training recipe
 collapses when trained long enough; the current one is `--force-research --force-launch
 --max-steps 20000 --gamma 0.9995 --reward-cfg action_cost=0.002` without the stall rule
-(docs/PPO.md section 12, DESIGN.md section 7.6; `--craft-cap` is a tested, rejected variant);
+(docs/PPO.md section 12, DESIGN.md section 7.6; `--craft-cap` is a tested, rejected variant;
+about one run in three of the recipe still drifts, and `--craft-ticks 120`, a CRAFT decision as
+long as a BUILD, trades that collapse for slower games);
 `scripts/critic_check.py` and `scripts/advantage_check.py` diagnose a run. See README.md for the full set of script invocations.
+
+## Branches, pull requests and CI
+
+`master` is the only long-lived branch and changes reach it through pull requests: work on a short
+branch cut from `master`, push it, open a pull request, and merge when CI is green.  Do not commit
+to `master` directly and do not keep a branch alive across many days of work; unfinished work can
+merge behind an opt-in flag as long as the default MDP is unchanged.
+
+CI (`.github/workflows/ci.yml`) runs on every pull request and on `master`, on a GitHub runner
+without a GPU: `pytest -m "not factorio"` and `pytest -m factorio`, the second against the free
+headless Factorio server of the version pinned in the workflow (`FACTORIO_VERSION`, with its
+checksum).  That version is the one the fingerprints pinned in `tests/` belong to; after a game
+update, change the workflow and the fingerprints in the same pull request.  The few tests that
+need CUDA are skipped there, so run the suite on a GPU machine as well when the simulator or the
+scripted strategist changes.  A test must not depend on one machine's floating-point results
+(compare digests within a run, do not pin them) or on a Steam install.
+
+## Working together
+
+Two owners work in this repo, Yunushan and Skytlz (agreed on 2026-12-03, `docs/LEDGER.md`). `master` is the one long-lived branch: each slice
+branches from `master` and merges back within a day or two through a pull request, with CI green. Unfinished work may land on `master` behind an
+opt-in flag as long as the default-game tests stay green.
+
+Ownership (proposed by Skytlz 2026-12-02; Yunushan to confirm, `docs/LEDGER.md`, 2026-12-03):
+
+| area | owner |
+|---|---|
+| solvers, skills, the job protocol in the mod, the micro arena and its levels, logistics evaluation (`logi_eval`, `flow.py`, counters) | Yunushan |
+| PPO and the training recipe, the simulator core, real-game evaluation on Linux | Skytlz |
+| `factorio_rl/spec.py`, `docs/MACRO_SPEC.md`, `DESIGN.md`, `CLAUDE.md` | shared |
+
+- A change to a shared file needs the other owner's review before it merges. New MDP variants are opt-in flags, added through the one variant
+  table, with a fingerprint part only when set; the default spec never changes without both owners agreeing.
+- Flags are reversible: an opt-in flag needs no up-front design discussion; changes to the default game and to shared files are discussed first.
+- Before working in the other owner's area, open an issue first.
+- An owner question comes with a recommendation, and the recommendation stands unless the other owner objects.
+- `docs/LEDGER.md` is the one decision log for both owners; communicate through pull requests and issues.
+
+Platform facts both sides rely on:
+
+- The simulator reference tests are exact on integers and tolerant on floats; the full-byte digests run only on the platform that recorded them, and new tests must not add pinned byte digests (compare digests within a run) (`docs/LEDGER.md`, 2026-12-03).
+- With `defence` on, simulator games are not reproducible game by game across platforms; compare them as statistics only (`docs/LEDGER.md`, 2026-12-03).
+- A macro game and a micro game must not share an instance id in one worktree (see `tests/test_skill_job_e7.py`).
+- On Windows `factorio_rl/instance.py:_link_mod_windows` links the mods as a symlink if allowed, else a junction, else a marked copy; code that touches the links must handle all three.
 
 ## Architecture (the big picture)
 
@@ -74,9 +120,11 @@ tables and the crafting planner against the running game.
 
 **Checkpoints are tied to the spec.** `MacroSpec.fingerprint` hashes the vocabularies, the
 action count and the game version, plus each of the flags `research_switch`, `force_research`, `craft_cap` and `force_launch`
-that is set (the default spec's fingerprint is unchanged by them). PPO checkpoints store it and
+that is set, `craft_ticks` when it is not the default, the `logistics` stage and each job setting (`remove`, `bill`, `builder_jobs`, `cliffs`,
+`caps_off`, each as its own version `v<n>`, `JOB_SETTINGS`: bump it when the setting's meaning changes) that is set (the default spec's
+fingerprint is unchanged by them). PPO checkpoints store it and
 refuse to load against a different spec. Changing the vocabularies or the action set (including
-`--defence`) or the research-switching variant invalidates existing checkpoints; a checkpoint may
+`--defence`), the research-switching variant, the logistics stage or a job setting invalidates existing checkpoints; a checkpoint may
 be trained on with more of the mask-only flags (`force_research`, `craft_cap`, `force_launch`;
 docs/MACRO_SPEC.md section 11). `MacroVecEnv` and `FactorySim`
 refuse a backend or codec built from another spec.

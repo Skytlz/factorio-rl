@@ -1,15 +1,15 @@
-"""Measured job durations in the simulator (slice M of wave 2, docs/SIM.md section 14, docs/SCRIPTED_EXECUTOR.md sections 6 and 8).
+"""Measured job durations in the simulator (slices M and M2 of wave 2, docs/SIM.md section 14, docs/SCRIPTED_EXECUTOR.md sections 6 and 8).
 
 No game needed.  What this file pins:
 
-* the default simulator is bit for bit what it was before slice M (digests of seeded games recorded from the origin code, 6026e5f);
+* the default simulator is bit for bit what it was before slice M: seeded games recorded from the origin code (6026e5f, and 12e48ca for
+  the settings of slice N) in tests/data/sim_durations_reference.json, compared exactly for the integer state and to 1e-5 for the
+  floats, so that they hold on any platform (docs/SIM.md 14.6); the games of every job setting are pinned the same way;
 * a duration table is data (file, hash, prior vs measured) and ``fit_durations`` recovers the distribution that generated a log;
-* under ``MacroSpec(logistics=...)`` with a table a BUILD is a job: drawn duration, builder busy, the machine at the due time,
-  the bill back on a failed draw, housekeeping occupying the builder, REMOVE and CONNECT with their effects.
-
-Tests that need slice N (the REMOVE action and the builder-busy mask clause in ``spec.py``) are marked ``needs slice N`` and skip
-until N lands; REMOVE and CONNECT are exercised meanwhile through ``JobSpec``, a stand-in that gives the spec the layout the seam
-``job_action_layout`` assumes (docs/SIM.md section 14.7).
+* under ``MacroSpec(builder_jobs=True)`` with a table a BUILD is a job: drawn duration, builder busy, the machine at the due boundary of
+  a sub-step (inside the step, so it works for the rest of it), the bill back on a failed draw, housekeeping occupying the builder;
+* under ``bill`` the codec's plan is the bill, REMOVE pays its share of it, CONNECT is played through the mask with a run of pieces
+  drawn from data, ``pending_job`` names the job on the builder, ``caps_off`` is the codec's.
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import importlib.util
 import inspect
 import json
 import math
+import sys
 import time
 import warnings
 from pathlib import Path
@@ -30,8 +31,7 @@ from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv
 from factorio_rl.sim import FactorySim, SimConfig, durations as D
 from factorio_rl.sim.durations import (JOB_CLASSES, NQ, DurationError, DurationTable, Row, build_prior, content_hash, fit_table,
                                        quantile_at)
-from factorio_rl.sim.factory_sim import job_action_layout
-from factorio_rl.spec import TICKS_PER_SECOND, MacroCodec, MacroSpec
+from factorio_rl.spec import CAPS_OFF, PENDING_HOUSEKEEPING, PENDING_NONE, TICKS_PER_SECOND, MacroCodec, MacroSpec
 from factorio_rl.trace import JOBS_FORMAT, load_jobs
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,18 +44,59 @@ def spec():
 
 
 @pytest.fixture(scope="module")
-def lspec(spec):
+def fspec(spec):
+    """The wave 1 variant: its BUILD is the flat 120 ticks (no job model, no table)."""
     return MacroSpec(spec.gd, logistics="inserters")
 
 
 @pytest.fixture(scope="module")
-def lcodec(lspec):
-    return MacroCodec(lspec)
+def lspec(spec):
+    """The job model alone: BUILD returns after the 30 ticks of issue and the job runs beside the strategist (builder_jobs)."""
+    return MacroSpec(spec.gd, logistics="inserters", builder_jobs=True)
+
+
+@pytest.fixture(scope="module")
+def rspec(spec):
+    """REMOVE and the job model, without the bill (a remove returns the machine's item)."""
+    return MacroSpec(spec.gd, logistics="inserters", remove=True, builder_jobs=True)
+
+
+@pytest.fixture(scope="module")
+def fullspec(spec):
+    """Every setting that touches the job path, on the inserters variant."""
+    return MacroSpec(spec.gd, logistics="inserters", remove=True, bill=True, builder_jobs=True)
+
+
+@pytest.fixture(scope="module")
+def bspec(spec):
+    """The same with belts: CONNECT(target) actions."""
+    return MacroSpec(spec.gd, logistics="belts", remove=True, bill=True, builder_jobs=True)
 
 
 # ============================================================================= the default simulator is unchanged
-def digest(sp, seed=31, steps=90, n=16, **sim_kw):
-    """sha256 over every observation, mask, reward, done flag and RawObs field of a seeded game (cpu, float32)."""
+# What these tests protect: the default simulator (and the variants that existed before the job settings) plays a seeded game exactly
+# as the code before slice M did, whatever the opt-in settings add.  The reference is a game recorded from the ORIGIN checkouts
+# (6026e5f for the default, the defence and the inserters variants, 12e48ca for the settings of slice N) and kept in
+# tests/data/sim_durations_reference.json.  Two layers:
+#
+# 1. Platform-independent (always runs).
+#    * the actions are chosen from the mask by numpy's PCG64 (``torch.multinomial`` is not the same stream on every platform or version);
+#    * everything that is an integer or a flag (the mask of every step, the done flags, the actions, the integer fields of RawObs) is
+#      hashed byte for byte: these agree exactly across Windows / Linux and torch 2.11 / 2.15 (the game is played by float32 adds and
+#      compares, and an action is picked from the mask, so one different flag would send the game elsewhere);
+#    * every float (observations, rewards, the float fields of RawObs) is kept as the sum over the batch AT EVERY STEP and compared
+#      to rtol 3e-7 (and 3e-8 of the series' scale): the platforms differ by at most 1.7e-7 of a value and 1e-8 of the scale
+#      (matmul and sum order), a rate that is off by 1e-4 or a clamp by 1.4e-6 moves the sums by more.
+# 2. Byte for byte (runs only on the platform that recorded it): the digest of every float byte of the game of the previous version of
+#    this file (actions from ``torch.multinomial``), recorded on Windows with torch 2.11; skipped, with the reason, elsewhere.
+ORIGIN_RAW_SKIPPED = ("pending_job", "connect_ok", "connect_need")
+REF_FILE = Path(__file__).with_name("data") / "sim_durations_reference.json"
+SUM_RTOL, SUM_ATOL = 3e-7, 3e-8  # atol is a share of the scale (1 + the largest |sum|) of the series
+
+
+def trace(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, **sim_kw):
+    """A seeded game of ``n`` envs (cpu, float32) played through MacroVecEnv with random masked actions: {"exact": hash of the integer
+    state, "sums": {field: [sum over the batch at every step]}}.  ``all_fields`` also covers the three RawObs fields slice N added."""
     sim = FactorySim(sp, n, "cpu", SimConfig(), seed=seed, **sim_kw)
     g = np.random.default_rng(seed)
     for e in range(n):
@@ -63,7 +104,146 @@ def digest(sp, seed=31, steps=90, n=16, **sim_kw):
         sim.set_state(e, stock={k: float(g.integers(0, 80)) for k in sp.items}, techs=techs,
                       machines={k.name: int(g.integers(0, 3)) for k in sp.kinds if k.role != "silo"})
     sim.set_state(stock={"coal": 300.0})
-    codec = MacroCodec(sp)
+    codec = MacroCodec(sp, reward=rw)
+    env = MacroVecEnv(sim, codec, EnvConfig(max_steps=40, max_game_seconds=1e12))
+    env._raw = sim.raw()
+    env._state = codec.init_state(env._raw)
+    obs, mask = env._observe()
+    h = hashlib.sha256()
+    pick = np.random.default_rng(seed + 1)
+    sums = {}
+
+    def put(name, x):
+        x = x.detach().cpu().contiguous().numpy()
+        if x.dtype.kind in "biu":
+            h.update(name.encode()), h.update(str(x.shape).encode()), h.update(x.astype(np.int64).tobytes())
+        else:
+            sums.setdefault(name, []).append(float(x.astype(np.float64).sum()))
+
+    put("mask", mask)
+    put("obs", obs)
+    for _ in range(steps):
+        m = mask.cpu().numpy()
+        a = np.array([pick.choice(np.flatnonzero(r)) for r in m])
+        h.update(a.astype(np.int64).tobytes())
+        obs, mask, reward, done, info = env.step(torch.as_tensor(a))
+        put("mask", mask), put("obs", obs), put("reward", reward), put("done", done)
+        for f in sorted(vars(env.raw)):
+            if all_fields or f not in ORIGIN_RAW_SKIPPED:
+                v = getattr(env.raw, f)
+                if torch.is_tensor(v):
+                    put("raw." + f, v)
+    return {"exact": h.hexdigest()[:16], "sums": sums}
+
+
+def assert_trace_matches(got, ref, what):
+    """``got`` (a full ``trace``) against a recorded reference: the integer state exactly, the float sums at every step to SUM_RTOL."""
+    assert got["exact"] == ref["exact"], f"{what}: the masks, flags and actions of the game differ from the recorded one"
+    assert set(got["sums"]) == set(ref["sums"]), f"{what}: another set of fields"
+    for name, r in sorted(ref["sums"].items()):
+        s = np.asarray(got["sums"][name], np.float64)
+        assert s.shape == np.shape(r), f"{what}: {name} has another number of steps"
+        np.testing.assert_allclose(s, r, rtol=SUM_RTOL, atol=SUM_ATOL * (1.0 + float(np.abs(s).max())), err_msg=f"{what}: {name}")
+
+
+def assert_same_run(a, b, what):
+    """Two games of one process: byte for byte (they are the same code on the same machine, no tolerance)."""
+    assert a["exact"] == b["exact"] and a["sums"] == b["sums"], what
+
+
+@pytest.fixture(scope="module")
+def reference_file():
+    return json.loads(REF_FILE.read_text(encoding="utf-8"))
+
+
+@pytest.fixture(scope="module")
+def reference(reference_file):
+    return reference_file["cases"]
+
+
+def origin_case(spec, name):
+    """name -> (MacroSpec, RewardConfig or None): the cases of the reference that the origin checkouts could play."""
+    from factorio_rl.spec import RewardConfig
+    gd = spec.gd
+    return {"default": (spec, None), "defence": (MacroSpec(gd, defence=True), None),
+            "inserters": (MacroSpec(gd, logistics="inserters"), None),
+            "research_switch": (MacroSpec(gd, research_switch=True), None),
+            "defence+research_switch": (MacroSpec(gd, defence=True, research_switch=True), None),
+            "force": (MacroSpec(gd, force_research=True, force_launch=True), RewardConfig(action_cost=0.002)),
+            "belts": (MacroSpec(gd, logistics="belts"), None)}[name]
+
+
+FINGERPRINTS = {"default": "55897a13be6c", "defence": "b6eec2a0d3cf", "inserters": "cf2b31eaa26b"}  # of the origin (spec.py)
+
+
+@pytest.mark.parametrize("name", ["default", "defence", "inserters"])
+def test_without_a_table_the_simulator_is_bit_identical_to_origin(spec, reference, name):
+    """The same seed, the same actions: the same masks, flags and integer state, and the same observations, rewards and floats (to the
+    rounding of another machine), as the code before slice M (the reference of 6026e5f).  A table-less simulator of this checkout is
+    also exactly the one built with ``duration_table=None``: the job path is not reachable from it (same process, same bits)."""
+    sp, rw = origin_case(spec, name)
+    assert sp.fingerprint == FINGERPRINTS[name]  # and the spec fingerprints are those of the origin
+    got = trace(sp, rw=rw)
+    assert_trace_matches(got, reference[name], name)
+    assert_same_run(got, trace(sp, rw=rw, duration_table=None), f"{name}: duration_table=None is not the default path")
+    sim = FactorySim(sp, 2, "cpu", SimConfig(), seed=1)
+    assert not sim._jobs and not any(hasattr(sim, f) for f in ("pend_due", "pend_active", "skill_rec", "occ_ticks"))
+    assert sim.dur is None and not sim.raw().builder_busy.any() and not sim.raw().skill_record.any()
+
+
+@pytest.mark.parametrize("name", ["research_switch", "defence+research_switch", "force", "belts"])
+def test_the_settings_of_slice_n_off_are_bit_identical_to_the_origin_of_this_slice(spec, reference, name):
+    """Slice M2 changed the job path and the code around it (the step's constants are filled by a helper, the sub-step reads its
+    constants through a Python-bool branch, the layout comes from the spec).  With every setting off and no table, the games of the
+    research-switch variant, of both variants together, of the owner's recipe flags (force_research + force_launch with action_cost
+    0.002) and of the belts variant without a table are what they were: the reference of 12e48ca (the commit this slice started from)."""
+    sp, rw = origin_case(spec, name)
+    assert_trace_matches(trace(sp, rw=rw), reference[name], name)
+
+
+def test_a_setting_that_is_off_is_not_a_variant_the_same_process_plays_the_same_game(spec):
+    """A same-run reference with no recorded number at all: the default spec written out with every opt-in of the job family set to
+    False is the default spec (one fingerprint, one object of behaviour), and its simulator plays the very same bits."""
+    off = MacroSpec(spec.gd, builder_jobs=False, remove=False, bill=False, caps_off=False)
+    assert off.fingerprint == spec.fingerprint
+    assert_same_run(trace(off), trace(spec), "an opt-in set to False changed the default game")
+
+
+def test_the_eight_spec_fingerprints_are_those_of_the_origin(spec):
+    """spec.py is not touched by slice M and a table is no part of a fingerprint (docs/SIM.md section 14.5)."""
+    got = {(lg, d, r): MacroSpec(spec.gd, defence=d, research_switch=r, logistics=lg).fingerprint
+           for lg in (None, "inserters") for d, r in ((False, False), (True, False), (False, True), (True, True))}
+    assert list(got.values()) == ["55897a13be6c", "b6eec2a0d3cf", "bd71220efd8c", "e87ffc8938e4",
+                                  "cf2b31eaa26b", "5603e85e514b", "9b1b2196068d", "41ddec34a675"]
+
+
+def test_the_trace_sees_a_change(spec, reference):
+    """The guard above is not blind: another seed gives another game, and a perturbed float breaks the sums but not the flags."""
+    assert trace(spec, seed=32)["exact"] != reference["default"]["exact"]
+    got = trace(spec)
+    assert_trace_matches(got, reference["default"], "unperturbed")
+    for eps in (1e-3, 1e-5, 2e-6):  # a model that is off by a thousandth, a hundred-thousandth, two millionths
+        bad = {"exact": got["exact"], "sums": {**got["sums"], "obs": [x * (1.0 + eps) for x in got["sums"]["obs"]]}}
+        with pytest.raises(AssertionError, match="obs"):
+            assert_trace_matches(bad, reference["default"], "perturbed")
+    one = list(got["sums"]["raw.working"])
+    one[10] *= 1.0 + 2e-6  # ... and one step of one field (the sums are compared at every step, not every 15th; at step 10 some labs and furnaces work)
+    assert one[10] > 100
+    with pytest.raises(AssertionError, match="working"):
+        assert_trace_matches({"exact": got["exact"], "sums": {**got["sums"], "raw.working": one}}, reference["default"], "one step")
+
+
+def byte_digest(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, **sim_kw):
+    """The digest of the previous version of this file: sha256 over every byte of every observation, mask, reward, done flag and RawObs
+    field of a seeded game, the actions drawn by ``torch.multinomial``.  Exact only on the platform and torch version that recorded it."""
+    sim = FactorySim(sp, n, "cpu", SimConfig(), seed=seed, **sim_kw)
+    g = np.random.default_rng(seed)
+    for e in range(n):
+        techs = [t for t in sp.techs if g.random() < 0.9]
+        sim.set_state(e, stock={k: float(g.integers(0, 80)) for k in sp.items}, techs=techs,
+                      machines={k.name: int(g.integers(0, 3)) for k in sp.kinds if k.role != "silo"})
+    sim.set_state(stock={"coal": 300.0})
+    codec = MacroCodec(sp, reward=rw)
     env = MacroVecEnv(sim, codec, EnvConfig(max_steps=40, max_game_seconds=1e12))
     env._raw = sim.raw()
     env._state = codec.init_state(env._raw)
@@ -81,40 +261,32 @@ def digest(sp, seed=31, steps=90, n=16, **sim_kw):
         obs, mask, reward, done, info = env.step(a)
         put(obs), put(mask), put(reward), put(done)
         for f in sorted(vars(env.raw)):
-            put(getattr(env.raw, f))
+            if all_fields or f not in ORIGIN_RAW_SKIPPED:
+                put(getattr(env.raw, f))
     return h.hexdigest()[:16]
 
 
-# Recorded by running ``digest`` on the ORIGIN checkout (6026e5f, before slice M) on the machine that ran the slice: a cpu / float32
-# digest, exact on that class of machine (the portable check of the same game is PEACEFUL_FINGERPRINT in tests/test_sim.py).
-ORIGIN_DIGESTS = {"default": ("55897a13be6c", "b79682e9de793083"), "defence": ("b6eec2a0d3cf", "2d09260075d72868"),
-                  "inserters": ("cf2b31eaa26b", "244051d961915117")}
+BYTE_CASES = ("default", "defence", "inserters", "research_switch", "defence+research_switch", "force", "belts",
+              "inserters+remove+bill+jobs", "belts+remove+bill+jobs")
 
 
-@pytest.mark.parametrize("name", ["default", "defence", "inserters"])
-def test_without_a_table_the_simulator_is_bit_identical_to_origin(spec, name):
-    """The same seed, the same actions: the same observations, rewards, masks and RawObs, byte for byte, as the code before slice M."""
-    sp = {"default": spec, "defence": MacroSpec(spec.gd, defence=True), "inserters": MacroSpec(spec.gd, logistics="inserters")}[name]
-    fp, want = ORIGIN_DIGESTS[name]
-    assert sp.fingerprint == fp  # and the spec fingerprints are those of the origin
-    assert digest(sp) == want
-    assert digest(sp, duration_table=None) == want
-    sim = FactorySim(sp, 2, "cpu", SimConfig(), seed=1)
-    assert not sim._jobs and not any(hasattr(sim, f) for f in ("pend_due", "pend_active", "skill_rec", "occ_ticks"))
-    assert sim.dur is None and not sim.raw().builder_busy.any() and not sim.raw().skill_record.any()
-
-
-def test_the_eight_spec_fingerprints_are_those_of_the_origin(spec):
-    """spec.py is not touched by slice M and a table is no part of a fingerprint (docs/SIM.md section 14.5)."""
-    got = {(lg, d, r): MacroSpec(spec.gd, defence=d, research_switch=r, logistics=lg).fingerprint
-           for lg in (None, "inserters") for d, r in ((False, False), (True, False), (False, True), (True, True))}
-    assert list(got.values()) == ["55897a13be6c", "b6eec2a0d3cf", "bd71220efd8c", "e87ffc8938e4",
-                                  "cf2b31eaa26b", "5603e85e514b", "9b1b2196068d", "41ddec34a675"]
-
-
-def test_the_digest_sees_a_change(spec):
-    """The guard above is not blind: another seed or a perturbed state gives another digest."""
-    assert digest(spec, seed=32) != ORIGIN_DIGESTS["default"][1]
+@pytest.mark.parametrize("name", BYTE_CASES)
+def test_the_full_byte_digest_of_the_game_holds_on_the_platform_that_recorded_it(spec, reference_file, name):
+    """The strictest check, the one the file had before it was made portable: every float byte of the game.  It can only hold where the
+    float sums come out bit for bit as they did when it was recorded (the platform and torch version in the reference file), so on
+    any other it is skipped with the reason, and the portable layer above carries the guard."""
+    rec = reference_file["bytes"]
+    here = {"platform": sys.platform, "torch": torch.__version__}
+    if {"platform": rec["platform"], "torch": rec["torch"]} != here:
+        pytest.skip(f"the byte digests were recorded on {rec['platform']} with torch {rec['torch']}, this is {here['platform']} with torch {here['torch']}"
+                    " (the portable layer of this file checks the same games)")
+    if name in ("inserters+remove+bill+jobs", "belts+remove+bill+jobs"):
+        sp = MacroSpec(spec.gd, logistics=name.split("+")[0], remove=True, bill=True, builder_jobs=True)
+        got = byte_digest(sp, duration_table=DurationTable.load(), all_fields=True)
+    else:
+        sp, rw = origin_case(spec, name)
+        got = byte_digest(sp, rw=rw)
+    assert got == rec["digests"][name]
 
 
 # ============================================================================= the table is data
@@ -225,15 +397,30 @@ def stream(seed, n, steps, reset_draw=False):
     return [torch.rand(n, 6, generator=g) for _ in range(steps)]
 
 
-def test_a_table_needs_a_logistics_spec_and_a_variant_without_one_is_flat(spec, lspec):
-    with pytest.raises(ValueError, match="logistics"):
+def test_the_job_path_is_the_setting_and_the_table_one_the_others_condition(spec, fspec, lspec, rspec, fullspec):
+    with pytest.raises(ValueError, match="builder_jobs"):  # a table without the setting: the mask would not know the builder is busy
+        lsim(fspec, hand_table())
+    with pytest.raises(ValueError, match="builder_jobs"):
         lsim(spec, hand_table())
-    sim = FactorySim(lspec, 2, "cpu", SimConfig.deterministic())
-    assert sim.job_meta() == {"duration_table": None, "flat_build_time": True, "ranges": None}  # says flat_build_time
+    with pytest.raises(ValueError, match="duration table"):  # the setting without a table
+        FactorySim(lspec, 1, "cpu", SimConfig.deterministic())
+    for sp in (fullspec, rspec):
+        with pytest.raises(ValueError, match="builder_jobs"):  # the setting needs its table
+            FactorySim(sp, 1, "cpu", SimConfig.deterministic())
+    for kw in (dict(bill=True), dict(logistics="inserters", remove=True)):
+        with pytest.raises(ValueError, match="builder_jobs"):  # REMOVE and the bill are jobs of the builder, never without: the spec itself refuses them
+            MacroSpec(spec.gd, **kw)
+    sim = FactorySim(fspec, 2, "cpu", SimConfig.deterministic())  # the wave 1 variant plays the flat guess and says so
+    assert sim.job_meta() == {"duration_table": None, "flat_build_time": True, "ranges": None}
     assert FactorySim(spec, 1, "cpu", SimConfig.deterministic()).job_meta()["flat_build_time"] is False
     sim.set_state(stock={"stone-furnace": 1})
     step(sim, "build", FURNACE)
-    assert float(sim.machines[0, lspec.kind_index[FURNACE]]) == 1.0 and float(sim.raw().t[0]) == 2.0  # the machine at once, 120 ticks
+    assert float(sim.machines[0, fspec.kind_index[FURNACE]]) == 1.0 and float(sim.raw().t[0]) == 2.0  # the machine at once, 120 ticks
+    # the default spec with the setting plays jobs too (a logistics variant is not required)
+    plain = lsim(MacroSpec(spec.gd, builder_jobs=True), hand_table())
+    assert plain._jobs and plain.job_meta()["flat_build_time"] is False
+    # without a spec that has the actions the layout is empty; with it the slices are read from the spec
+    assert not FactorySim(spec, 1, "cpu", SimConfig.deterministic())._rc and rspec.remove_slice.stop > rspec.remove_slice.start
 
 
 @pytest.mark.parametrize("seed", [0, 5])
@@ -258,22 +445,22 @@ def test_the_machine_appears_when_the_job_is_due_and_the_builder_is_busy_until_t
     sim = lsim(lspec, hand_table(ticks=(3000.0, 3000.0)))
     k = lspec.kind_index[FURNACE]
     sim.set_state(stock={"stone-furnace": 2})
-    step(sim, "build", FURNACE)  # issue time 120 ticks (the static BUILD time of the spec; slice N shortens it)
+    step(sim, "build", FURNACE)  # issue time 30 ticks (DUR_ISSUE of builder_jobs)
     raw = sim.raw()
     assert float(raw.machines[0, k]) == 0.0 and float(sim.stock[0, lspec.item_index["stone-furnace"]]) == 1.0  # bill taken, no machine yet
-    assert float(raw.builder_busy[0]) == (3000 - 120) / TICKS_PER_SECOND and int(sim.pend_due[0]) == 3000
-    step(sim, "build", FURNACE, check=False)  # one builder: refused (slice N's mask clause hides it from a policy)
+    assert float(raw.builder_busy[0]) == (3000 - 30) / TICKS_PER_SECOND and int(sim.pend_due[0]) == 3000
+    step(sim, "build", FURNACE, check=False)  # one builder: refused (the codec's mask clause hides it from a policy)
     assert not bool(sim.last_valid[0]) and int(sim.invalid_count[0]) == 1 and float(sim.stock[0, lspec.item_index["stone-furnace"]]) == 1.0
     seen = []
     while float(sim.raw().builder_busy[0]) > 0:
         step(sim, "wait")
         seen.append((int(sim.tick[0]), float(sim.machines[0, k]), float(sim.raw().builder_busy[0])))
     ticks = [t for t, _, _ in seen]
-    assert ticks == [840, 1440, 2040, 2640, 3240]  # 240 + 600 per WAIT
+    assert ticks == [660, 1260, 1860, 2460, 3060]  # 60 (the build and the refused one) + 600 per WAIT
     assert [m for _, m, _ in seen] == [0, 0, 0, 0, 1]  # present at the first step end at or after the due tick 3000, not at the start
     assert [b for *_, b in seen] == [(3000 - t) / TICKS_PER_SECOND for t in ticks[:4]] + [0.0]
     step(sim, "build", FURNACE)  # idle again
-    assert int(sim.pend_due[0]) == 3240 + 3000
+    assert int(sim.pend_due[0]) == 3060 + 3000
 
 
 def test_a_failed_draw_returns_the_whole_bill_and_a_success_adds_the_drill_with_its_ore(lspec):
@@ -333,39 +520,57 @@ def test_simconfig_ranges_scale_durations_and_success(lspec):
         with pytest.raises(ValueError):
             lsim(lspec, hand_table(), cfg=SimConfig(**bad))
 
-# ============================================================================= REMOVE and CONNECT
-class JobSpec:
-    """A stand-in for slice N's spec: the real spec with the action layout that ``job_action_layout`` assumes (REMOVE(kind) for every
-    kind, one CONNECT) appended after the real actions, 30 ticks of issue time each.  Same fingerprint, so the real codec serves."""
-
-    def __init__(self, base, remove_kinds=None):
-        self._base = base
-        self.remove_kinds = list(range(base.n_kinds)) if remove_kinds is None else list(remove_kinds)
-        n0 = base.n_actions
-        self.remove_slice = slice(n0, n0 + len(self.remove_kinds))
-        self.connect_slice = slice(self.remove_slice.stop, self.remove_slice.stop + 1)
-        self.n_actions = self.connect_slice.stop
-        self.action_durations = np.concatenate([base.action_durations, np.full(self.n_actions - n0, 30, np.int64)])
-
-    def __getattr__(self, name):
-        return getattr(self._base, name)
-
-
-def test_the_seam_reads_the_layout_from_the_spec_and_the_default_has_none(spec, lspec):
-    assert job_action_layout(spec) == job_action_layout(lspec) == {"remove": None, "connect": None, "remove_kinds": None}
-    sp = JobSpec(lspec, remove_kinds=[3, 5])
-    lay = job_action_layout(sp)
-    assert lay["remove"] == sp.remove_slice and lay["connect"] == sp.connect_slice and lay["remove_kinds"] == [3, 5]
-    sim = FactorySim(sp, 1, "cpu", SimConfig.deterministic(), codec=MacroCodec(lspec), duration_table=hand_table())
-    assert sim.act_type[sp.remove_slice].tolist() == [6, 6] and sim.act_type[sp.connect_slice].tolist() == [7]
-    assert sim.act_kind[sp.remove_slice].tolist() == [3, 5] and bool((sim.act_type[:lspec.n_actions] < 6).all())
+# ============================================================================= REMOVE, the bill, CONNECT, pending_job
+def play(sim, steps, seed=5, keep=None, per_step=None):
+    """Random valid actions of the codec's mask (optionally ANDed with ``keep``, a [A] bool) through MacroVecEnv.  Every action the mask
+    allows must be accepted by the simulator; returns the count of actions per type (index = FactorySim.act_type) and the env."""
+    sp, codec = sim.spec, sim.codec
+    env = MacroVecEnv(sim, codec, EnvConfig(max_steps=10**9, max_game_seconds=1e12))
+    env._raw = sim.raw()
+    env._state = codec.init_state(env._raw)
+    obs, mask = env._observe()
+    g = torch.Generator().manual_seed(seed)
+    types = torch.zeros(8, dtype=torch.long)
+    for i in range(steps):
+        if keep is not None:
+            mask = mask & keep
+        a = torch.multinomial(mask.float(), 1, generator=g)[:, 0]
+        types += torch.bincount(sim.act_type[a], minlength=8)
+        obs, mask, reward, done, info = env.step(a)
+        assert bool(sim.last_valid.all()), [sp.describe_action(int(x)) for x in a[~sim.last_valid]]  # the mask is the simulator's precondition
+        assert bool(torch.isfinite(obs).all()) and bool(torch.isfinite(sim.S).all()) and float(sim.S.min()) >= 0.0 and float(sim.machines.min()) >= 0
+        assert bool((env.raw.stock == torch.where(sim.is_fluid, env.raw.stock, env.raw.stock.floor())).all())
+        if per_step is not None:
+            per_step(i, a, env)
+    return types, env
 
 
-def test_remove_takes_the_machine_out_when_done_and_pays_its_share_of_the_item(lspec, lcodec):
-    sp = JobSpec(lspec)
-    k, item = lspec.kind_index[FURNACE], lspec.item_index["stone-furnace"]
+def rich(sim, seed=2):
+    """Every action type reachable: most technologies, a stock of everything, a few machines (the helper of test_sim.py)."""
+    from test_sim import rich_state
+    rich_state(sim, sim.spec, seed=seed)
+
+
+def test_remove_and_connect_actions_are_read_from_the_spec(spec, lspec, rspec, bspec):
+    for sp in (spec, lspec):  # the default and the job model alone have none: empty slices
+        assert sp.remove_slice.stop == sp.remove_slice.start and sp.connect_slice.stop == sp.connect_slice.start
+    sim = lsim(bspec, hand_table())
+    K, C = bspec.n_kinds, len(bspec.connect_items)
+    assert sim.act_type[bspec.remove_slice].tolist() == [6] * K and sim.act_type[bspec.connect_slice].tolist() == [7] * C
+    assert sim.act_kind[bspec.remove_slice].tolist() == list(range(K)) and sim.act_cn[bspec.connect_slice].tolist() == list(range(C))
+    assert bool((sim.act_type[:bspec.A_LAUNCH + 1] < 6).all()) and bspec.n_actions == C + K + bspec.A_LAUNCH + 1
+    a = bspec.encode_action("connect", "iron-plate")
+    assert bspec.decode_action(a) == ("connect", "iron-plate") and int(sim.act_cn[a]) == bspec.connect_items.index("iron-plate")
+    a = bspec.encode_action("remove", FURNACE)
+    assert int(sim.act_kind[a]) == bspec.kind_index[FURNACE]
+    assert FactorySim(rspec, 1, "cpu", SimConfig.deterministic(), duration_table=hand_table()).spec.connect is False
+
+
+def test_remove_takes_the_machine_out_when_done_and_pays_its_share_of_the_item(rspec):
+    sp = rspec
+    k, item = sp.kind_index[FURNACE], sp.item_index["stone-furnace"]
     rm = sp.remove_slice.start + k
-    sim = lsim(sp, hand_table(ticks=(1000.0, 1000.0), ret=1.0), n=2, codec=lcodec)
+    sim = lsim(sp, hand_table(ticks=(1000.0, 1000.0), ret=1.0), n=2)
     sim.set_state(stock={"stone-furnace": 0.0})
     sim.set_state(0, machines={FURNACE: 3})  # env 1 has none
     step(sim, rm, check=False)
@@ -377,48 +582,378 @@ def test_remove_takes_the_machine_out_when_done_and_pays_its_share_of_the_item(l
     step(sim, "wait", n=2)
     assert float(sim.machines[0, k]) == 2.0 and float(sim.stock[0, item]) == 1.0 and not bool(sim.pend_active.any())  # the item back
     # a share below one gives back whole items only (floor): half an item is none, and the machine is gone all the same
-    sim = lsim(sp, hand_table(ticks=(500.0, 500.0), ret=0.5), n=1, codec=lcodec)
+    sim = lsim(sp, hand_table(ticks=(500.0, 500.0), ret=0.5), n=1)
     sim.set_state(machines={FURNACE: 2}, stock={"stone-furnace": 0.0})
     step(sim, rm)
     step(sim, "wait", n=2)
     assert float(sim.machines[0, k]) == 1.0 and float(sim.stock[0, item]) == 0.0
     # a machine destroyed while the job runs (the enemy model does that): no refund, no machine out of nothing
-    sim = lsim(sp, hand_table(ticks=(500.0, 500.0), ret=1.0), n=1, codec=lcodec)
+    sim = lsim(sp, hand_table(ticks=(500.0, 500.0), ret=1.0), n=1)
     sim.set_state(machines={FURNACE: 1}, stock={"stone-furnace": 0.0})
     step(sim, rm)
     sim.machines[0, k] = 0.0
     step(sim, "wait", n=2)
     assert float(sim.machines[0, k]) == 0.0 and float(sim.stock[0, item]) == 0.0 and not bool(sim.pend_active.any())
     # a failed remove changes nothing; a drill's ore leaves its reach with it
-    sim = lsim(sp, hand_table(ticks=(500.0, 500.0), p=0.0, ret=1.0), n=1, codec=lcodec)
+    sim = lsim(sp, hand_table(ticks=(500.0, 500.0), p=0.0, ret=1.0), n=1)
     sim.set_state(machines={FURNACE: 2}, stock={"stone-furnace": 0.0})
     step(sim, sp.remove_slice.start + k)
     step(sim, "wait", n=2)
     assert float(sim.machines[0, k]) == 2.0 and float(sim.stock[0, item]) == 0.0
-    kd = lspec.kind_index[DRILL]
-    sim = lsim(sp, hand_table(ticks=(500.0, 500.0), ret=1.0), n=1, codec=lcodec)
+    kd = sp.kind_index[DRILL]
+    sim = lsim(sp, hand_table(ticks=(500.0, 500.0), ret=1.0), n=1)
     sim.set_state(machines={DRILL: 2}, stock={"electric-mining-drill": 0.0})
     slot = float(sim.slot_ore[0, 0])
     assert float(sim.reach()[0, kd]) == 2 * slot
     step(sim, sp.remove_slice.start + kd)
     step(sim, "wait", n=2)
-    assert float(sim.machines[0, kd]) == 1.0 and float(sim.reach()[0, kd]) == slot and float(sim.stock[0, lspec.item_index["electric-mining-drill"]]) == 1.0
+    assert float(sim.machines[0, kd]) == 1.0 and float(sim.reach()[0, kd]) == slot and float(sim.stock[0, sp.item_index["electric-mining-drill"]]) == 1.0
 
 
-def test_connect_spends_the_tables_bill_and_returns_it_when_the_draw_fails(lspec, lcodec):
-    sp = JobSpec(lspec)
-    cn, plate = sp.connect_slice.start, lspec.item_index["iron-plate"]
+def test_under_bill_remove_pays_its_share_of_the_bill_whole_and_the_silo_is_never_removed(fullspec, rspec):
+    sp = fullspec
+    k, ix = sp.kind_index[FURNACE], sp.item_index
+    bill = sp.kind_bill[k]
+    assert bill[ix["stone-furnace"]] == 1 and bill[ix["inserter"]] == 2 and bill[ix["wooden-chest"]] == 2  # hand-worked in docs/MACRO_SPEC.md 10.3 (bill v2)
+    for unlocked in (True, False):  # bill v2: before the inserter's recipe is unlocked a BUILD charged no inserter, so a REMOVE returns none
+        for ret in (1.0, 0.5, 0.7):
+            sim = lsim(sp, hand_table(ticks=(500.0, 500.0), ret=ret), n=1)
+            sim.set_state(machines={FURNACE: 2}, stock={n: 0.0 for n in sp.items}, **({"techs": list(sp.techs)} if unlocked else {}))
+            step(sim, "remove", FURNACE)
+            step(sim, "wait", n=2)
+            want = np.floor(ret * bill + 1e-4)  # whole items: floor of each item's share
+            if not unlocked:
+                want[ix["inserter"]] = 0.0
+            assert sim.stock[0].tolist() == want.tolist() and float(sim.machines[0, k]) == 1.0, (unlocked, ret)
+    # without ``bill`` the machine's item alone comes back (a BUILD without it takes nothing else of the cell): nothing is minted
+    sim = lsim(rspec, hand_table(ticks=(500.0, 500.0), ret=1.0), n=1)
+    sim.set_state(machines={FURNACE: 2}, stock={n: 0.0 for n in rspec.items})
+    step(sim, "remove", FURNACE)
+    step(sim, "wait", n=2)
+    assert float(sim.stock.sum()) == 1.0 and float(sim.stock[0, rspec.item_index["stone-furnace"]]) == 1.0
+    # the silo: the mask never offers it and the simulator refuses it
+    silo = sp.kinds[int(sp.silo_kinds[0])].name
+    sim = lsim(sp, hand_table(ticks=(500.0, 500.0)), n=1)
+    sim.set_state(machines={silo: 1})
+    assert not bool(sim.codec.action_mask(sim.raw())[0, sp.encode_action("remove", silo)])
+    step(sim, "remove", silo, check=False)
+    assert not bool(sim.last_valid[0]) and not bool(sim.pend_active[0]) and float(sim.machines[0, sp.kind_index[silo]]) == 1.0
+
+
+def test_under_bill_a_build_takes_what_the_codec_plans_and_the_hand_crafts_lengthen_the_job(fullspec):
+    sp = fullspec
+    codec = MacroCodec(sp)
+    k, ix = sp.kind_index[FURNACE], sp.item_index
+    stock = {"stone-furnace": 1, "iron-plate": 60, "copper-plate": 30, "wood": 40}  # no inserter, no chest: both are crafted on the way
     for p in (1.0, 0.0):
-        sim = lsim(sp, hand_table(ticks=(500.0, 500.0), p=p, items={"iron-plate": 4.0}), n=3, codec=lcodec)
-        sim.set_state(0, stock={"iron-plate": 10.0})
-        sim.set_state(1, stock={"iron-plate": 3.0})  # short of the bill of 4: refused
-        sim.set_state(2, stock={"iron-plate": 4.0})
-        step(sim, cn, check=False)
-        assert sim.last_valid.tolist() == [True, False, True] and sim.pend_cls.tolist()[0::2] == [1, 1]
-        assert sim.stock[:, plate].tolist() == [6.0, 3.0, 0.0] and float(sim.raw().builder_busy[0]) == pytest.approx((500 - 30) / TICKS_PER_SECOND)
-        step(sim, "wait", n=2)
-        assert sim.connected.tolist() == ([1, 0, 1] if p else [0, 0, 0])
-        assert sim.stock[:, plate].tolist() == ([6.0, 3.0, 0.0] if p else [10.0, 3.0, 4.0])
+        sim = lsim(sp, hand_table(ticks=(2000.0, 2000.0), p=p), codec=codec)
+        sim.set_state(stock=stock, techs=list(sp.techs))
+        assert bool(codec.action_mask(sim.raw())[0, sp.encode_action("build", FURNACE)])
+        ok, consume, gain, seconds = codec.build_execute(sim.whole_stock(), sim.tech_done, torch.tensor([k]), sim._pole_need())
+        assert bool(ok[0]) and float(seconds[0]) > 0 and float(consume[0, ix["iron-plate"]]) > 0 and float(consume[0, ix["wood"]]) > 0
+        before = sim.stock.clone()
+        step(sim, "build", FURNACE)
+        assert torch.equal(before - sim.stock, consume)  # exactly the plan, nothing else (not the old machine + chest + poles)
+        assert int(sim.pend_due[0]) == 2000 + round(float(seconds[0]) * TICKS_PER_SECOND)  # the crafts are part of the job
+        assert torch.equal(sim.pend_items, consume) and torch.equal(sim.pend_gain, gain)
+        step(sim, "wait", n=6)
+        assert not bool(sim.pend_active[0])
+        if p == 0.0:
+            assert torch.equal(sim.stock, before) and float(sim.machines.sum()) == 0  # a failed job returns exactly what it took
+        else:
+            assert torch.equal(sim.stock, before - consume + gain) and float(sim.machines[0, k]) == 1.0  # the surplus of the crafts is the gain
+    # the mask and the simulator agree on a bill that is not complete: nothing to craft the inserters from
+    sim = lsim(sp, hand_table(), codec=codec)
+    sim.set_state(stock={"stone-furnace": 1, "iron-plate": 1, "wood": 40}, techs=list(sp.techs))
+    assert not bool(codec.action_mask(sim.raw())[0, sp.encode_action("build", FURNACE)])
+    before = sim.stock.clone()
+    step(sim, "build", FURNACE, check=False)
+    assert not bool(sim.last_valid[0]) and torch.equal(sim.stock, before) and not bool(sim.pend_active[0])
+    # the old clauses (machine + chest + poles) are gone under bill: a furnace and a chest in stock are not a bill
+    sim.set_state(stock={"stone-furnace": 1, "wooden-chest": 2, "iron-plate": 0, "wood": 0})
+    step(sim, "build", FURNACE, check=False)
+    assert not bool(sim.last_valid[0])
+
+
+def test_randomized_games_conserve_items_exactly(fullspec):
+    """No machine can run (no ore, no fuel, no power), so the stockpile changes only through jobs; every env keeps a shadow ledger that
+    is computed from the codec's own plan (independently of the simulator) and from the success draws it reads: -consume at the start
+    of a BUILD, +consume on a failure, +gain on a success, +floor(share x bill) on a REMOVE.  The simulator's stock must equal it,
+    exactly, in every step of 24 random games of 200 steps (random success draws, durations, WAIT_LONG)."""
+    sp = fullspec
+    codec = MacroCodec(sp)
+    ret = 0.6
+    sim = lsim(sp, hand_table(ticks=(200.0, 3500.0), p=0.5, ret=ret), n=24, seed=9, codec=codec, cfg=SimConfig())
+    rich(sim)
+    sim.set_state(stock={n: 0.0 for n in ("iron-ore", "copper-ore", "coal", "stone", "wood", "crude-oil", "solid-fuel")}, techs=list(sp.techs))
+    sim.machines.zero_()
+    sim.machines[:, sp.kind_index["lab"]] = 1  # a lab without research or power does nothing
+    sim.S[:, sim.POOL0:sim.PAD] = 0.0
+    env = MacroVecEnv(sim, codec, EnvConfig(max_steps=10**9, max_game_seconds=1e12))
+    env._raw = sim.raw()
+    env._state = codec.init_state(env._raw)
+    obs, mask = env._observe()
+    keep = torch.zeros(sp.n_actions, dtype=torch.bool)
+    for sl in (slice(sp.A_WAIT, sp.A_WAIT_LONG + 1), sp.build_slice, sp.remove_slice):
+        keep[sl] = True
+    keep[sp.build_slice.start + sp.kind_index["offshore-pump"]] = False  # the one machine that runs without fuel or power: it makes water
+    shadow = sim.stock.clone()
+    kind_bill = torch.as_tensor(sp.kind_bill)
+    g = torch.Generator().manual_seed(3)
+    kinds_started = set()
+    for _ in range(200):
+        mask = mask & keep
+        a = torch.multinomial(mask.float(), 1, generator=g)[:, 0]
+        before = dict(active=sim.pend_active.clone(), start=sim.pend_start.clone(), items=sim.pend_items.clone(), ok=sim.pend_ok.clone(),
+                      cls=sim.pend_cls.clone(), k=sim.pend_k.clone(), gain=sim.pend_gain.clone(), machines=sim.machines.clone())
+        kind = sim.act_kind[a]
+        ok, consume, gain, _ = codec.build_execute(sim.whole_stock(), sim.tech_done, kind, sim._pole_need())  # the plan, before the step
+        is_build = sim.act_type[a] == 3
+        obs, mask, reward, done, info = env.step(a)
+        assert bool(sim.last_valid.all())
+        shadow -= consume * is_build.float().unsqueeze(1)  # the bill leaves now
+        kinds_started |= set(kind[is_build].tolist())
+        fin = before["active"] & (~sim.pend_active | (sim.pend_start != before["start"]))  # the job of before finished in this step
+        succ = fin & before["ok"]
+        back = fin & ~before["ok"] & (before["cls"] == 0)
+        stands = before["machines"].gather(1, before["k"].unsqueeze(1))[:, 0] >= 1
+        refund = torch.floor(ret * kind_bill[before["k"]] + 1e-4)
+        shadow += (before["items"] * back.float().unsqueeze(1) + before["gain"] * (succ & (before["cls"] == 0)).float().unsqueeze(1)
+                   + refund * (succ & (before["cls"] == 2) & stands).float().unsqueeze(1))
+        assert torch.equal(sim.stock, shadow)
+    assert len(kinds_started) >= 5 and float(sim.machines.sum()) > 24 and int(sim.invalid_count.sum()) == 0
+
+
+def test_connect_is_played_through_the_mask_and_pending_job_names_every_job(bspec):
+    sp = bspec
+    iron = sp.connect_items.index("iron-plate")
+    codec = MacroCodec(sp)
+    sim = lsim(sp, hand_table(ticks=(900.0, 900.0), p=1.0), codec=codec, n=2)
+    sim.set_state(machines={FURNACE: 1}, techs=list(sp.techs))
+    gear = next(k.name for k in sp.kinds if k.role == "crafter" and sp.kind_in[k.index, sp.item_index["iron-plate"]] > 0 and k.name != FURNACE)
+    sim.set_state(0, machines={gear: 1})  # env 0: a maker and a user of iron plates stand; env 1: only the maker
+    cn = sp.encode_action("connect", "iron-plate")
+    raw = sim.raw()
+    assert raw.connect_ok.shape == (2, len(sp.connect_items)) and raw.connect_ok.dtype == torch.bool and raw.connect_need.dtype == torch.float32
+    assert raw.connect_ok[:, iron].tolist() == [True, False]  # a route needs a source and a starved target
+    assert float(raw.connect_need.min()) >= 1.0 and bool((raw.connect_need == raw.connect_need.round()).all())
+    assert raw.pending_job.tolist() == [PENDING_NONE] * 2
+    need = int(raw.connect_need[0, iron])
+    belt = sp.item_index["transport-belt"]
+    assert need == math.ceil(math.exp((math.log(8.0) + math.log(89.0)) / 2)) == 27  # the prior has no figure: the tiles of the run, at the midpoint
+    sim.set_state(stock={n: 0.0 for n in sp.items})
+    sim.set_state(stock={"transport-belt": float(need + 3)})
+    assert codec.action_mask(sim.raw())[:, cn].tolist() == [True, False]
+    before = sim.stock.clone()
+    step(sim, cn, check=False)
+    assert sim.last_valid.tolist() == [True, False] and sim.pend_cls.tolist()[0] == 1
+    assert float((before - sim.stock)[0, belt]) == need and float((before - sim.stock)[0].sum()) == need  # the pieces of the run, no more
+    assert torch.equal(sim.stock[1], before[1])
+    assert sim.raw().pending_job.tolist() == [cn, PENDING_NONE]  # the action id, CONNECT target included
+    assert sim.raw().connect_need[0, iron] == need  # the same number the next step: the run is part of the env's state
+    step(sim, "wait", n=2)
+    assert sim.connected.tolist() == [1, 0] and sim.raw().pending_job.tolist() == [PENDING_NONE] * 2  # only the counter changes (docs/SIM.md 14.12)
+    # a run is charged in pieces of the mover: short of one piece, the mask refuses and the simulator agrees
+    sim.set_state(0, stock={"transport-belt": float(need - 1), "iron-plate": 0.0, "iron-gear-wheel": 0.0})
+    assert not bool(codec.action_mask(sim.raw())[0, cn])
+    step(sim, cn, check=False)
+    assert not bool(sim.last_valid[0])
+    # a failed job returns the pieces
+    sim = lsim(sp, hand_table(ticks=(900.0, 900.0), p=0.0), codec=codec, n=1)
+    sim.set_state(stock={n: 0.0 for n in sp.items})
+    sim.set_state(machines={FURNACE: 1, gear: 1}, stock={"transport-belt": float(need)}, techs=list(sp.techs))
+    step(sim, cn)
+    assert float(sim.stock[0, belt]) == 0.0
+    step(sim, "wait", n=2)
+    assert float(sim.stock[0, belt]) == need and int(sim.connected[0]) == 0
+    # the other jobs: BUILD and REMOVE with the bill, housekeeping, and the builder idle again
+    sim = lsim(sp, hand_table(ticks=(900.0, 900.0)), codec=codec, n=1)
+    sim.set_state(machines={FURNACE: 20}, stock={"stone-furnace": 1, "inserter": 5, "wooden-chest": 5}, techs=list(sp.techs))
+    step(sim, "build", FURNACE)
+    assert int(sim.raw().pending_job[0]) == sp.encode_action("build", FURNACE)
+    step(sim, "wait", n=2)
+    step(sim, "remove", FURNACE)
+    assert int(sim.raw().pending_job[0]) == sp.encode_action("remove", FURNACE)
+    sim = lsim(sp, hand_table(ticks=(900.0, 900.0), rates={"haul": 1.0}), codec=codec, n=1)  # housekeeping: 0.33 arrivals a minute
+    sim.set_state(machines={FURNACE: 20})
+    seen = set()
+    for _ in range(40):
+        step(sim, "wait_long")
+        seen.add(int(sim.raw().pending_job[0]))
+    assert PENDING_HOUSEKEEPING in seen and PENDING_NONE in seen  # the executor's own work, and a free builder
+
+
+def test_the_run_of_connect_comes_from_the_table_or_a_seeded_draw_and_the_mask_and_the_charge_agree(bspec):
+    sp = bspec
+    iron, power, water = (sp.connect_items.index(x) for x in ("iron-plate", "power", "water"))
+    # no figure in the table: tiles of a route in the SimConfig range per env and target, poles for power; fixed by the env's seed
+    sim = lsim(bspec, hand_table(), n=64, seed=4, cfg=SimConfig())
+    need0 = sim.raw().connect_need.clone()
+    assert float(need0[:, iron].min()) >= 8 and float(need0[:, iron].max()) <= 89 and float(need0[:, iron].std()) > 5  # tiles, one draw per env
+    assert float(need0[:, power].min()) >= 3 and float(need0[:, power].max()) <= 13  # SimConfig.pole_line["default"], the survey's poles
+    assert float((need0[:, iron] - need0[:, water]).abs().max()) > 0  # another target, another run
+    step(sim, "wait_long", n=3)
+    assert torch.equal(sim.raw().connect_need, need0)  # the mask of every step reads what the charge will take
+    again = lsim(bspec, hand_table(), n=64, seed=4, cfg=SimConfig())
+    assert torch.equal(again.raw().connect_need, need0) and not torch.equal(lsim(bspec, hand_table(), n=64, seed=5, cfg=SimConfig()).raw().connect_need, need0)
+    sim.reset(torch.tensor([0, 1]))
+    assert not torch.equal(sim.raw().connect_need[:2], need0[:2]) and torch.equal(sim.raw().connect_need[2:], need0[2:])  # a new episode, a new run
+    # a table with a figure: its mean of the mover in the machine count's bucket, times the spread; midpoint 1.0 with randomize off
+    t = hand_table(edges=(10.0,), items={"transport-belt": 20.0, "pipe": 7.0})
+    t.rows["connect"].items_mean["transport-belt"] = np.array([20.0, 40.0])
+    t.hash = t.to_dict()["hash"]
+    sim = lsim(bspec, t, n=2)
+    sim.set_state(1, machines={FURNACE: 20})
+    need = sim.raw().connect_need
+    assert need[:, iron].tolist() == [20.0, 40.0] and float(need[0, water]) == 7.0  # (the pipe: fluid targets take pipes)
+    sim = lsim(bspec, t, n=1, cfg=SimConfig(connect_spread=(2.0, 2.0)))
+    assert float(sim.raw().connect_need[0, iron]) == 40.0
+    for bad in ({"connect_tiles": (5.0, 2.0)}, {"connect_spread": 0.0}):
+        with pytest.raises(ValueError):
+            lsim(bspec, hand_table(), cfg=SimConfig(**bad))
+    assert lsim(bspec, hand_table()).job_meta()["ranges"]["connect_tiles"] == [8.0, 89.0]  # the run model is part of what a header records
+
+
+def test_every_job_is_played_and_completes_under_all_the_settings_on_both_variants(fullspec, bspec):
+    for sp, table_seed in ((fullspec, 11), (bspec, 12)):
+        sim = FactorySim(sp, 48, "cpu", SimConfig(), seed=table_seed, duration_table=DurationTable.load())
+        rich(sim)
+        sim.set_state(stock={"transport-belt": 120.0, "pipe": 40.0})
+        types, env = play(sim, 300, seed=7)
+        assert bool((types[[1, 2, 3, 4, 6]] > 0).all()) and (types[7] > 0 if sp.connect else types[7] == 0), types  # mine, craft, build, research, remove
+        assert int(sim.invalid_count.sum()) == 0 and int(sim.hk_ticks.sum()) > 0
+        assert float(sim.machines.sum()) > 0 and float(env.raw.skill_record[:, :, 4].sum()) > 10
+        if sp.connect:
+            assert int(sim.connected.sum()) > 0  # CONNECT started and completed
+        assert bool((sim.pend_due[sim.pend_active] > sim.tick[sim.pend_active]).all())
+
+
+# ============================================================================= a job completes inside the step
+def furnace_game(lspec, scale, n=None, **cfg):
+    """A burner furnace on iron ore, fuelled; the job that places it lasts 300 x scale ticks (scale per env); returns the simulator after
+    the BUILD (30 ticks) and one WAIT_LONG (3600 ticks)."""
+    n = n or len(scale)
+    sim = lsim(lspec, hand_table(ticks=(300.0, 300.0)), n=n, **cfg)
+    sim.set_state(stock={"stone-furnace": 1, "iron-ore": 5000, "coal": 500})
+    sim.job_time_scale[:] = torch.tensor(scale, dtype=torch.float32)
+    step(sim, "build", FURNACE)
+    step(sim, "wait_long")
+    return sim
+
+
+def test_a_job_due_early_in_a_long_wait_gives_its_machine_the_output_of_the_rest_of_the_step(lspec):
+    """The job is due at tick 300 (270 into the 3600-tick WAIT_LONG, which starts at tick 30): the machine is placed at the next
+    sub-step boundary (a sub-step is 300 ticks) and works for 11 of the 12 sub-steps, 55 s; at 900 ticks (870 in) 9 sub-steps, 45 s; a job that
+    comes due after the step gives nothing.  Before slice M2 the machine appeared at the end of the step: 0, 0, 0."""
+    sim = furnace_game(lspec, [1.0, 3.0, 17.0])
+    k, plate = lspec.kind_index[FURNACE], lspec.item_index["iron-plate"]
+    rate = float(sim.A_out[k, plate])  # plates per machine-second, from the game data
+    assert rate == pytest.approx(1 / 3.2)
+    assert sim.produced[:, plate].tolist() == pytest.approx([55 * rate, 45 * rate, 0.0], rel=1e-4)
+    assert sim.machines[:, k].tolist() == [1.0, 1.0, 0.0] and sim.pend_active.tolist() == [False, False, True]  # (5100 ticks: in the next step)
+    assert float(sim.stock[0, lspec.item_index["iron-ore"]]) == pytest.approx(5000 - 55 * rate, rel=1e-5)
+    assert float(sim.stock[0, lspec.item_index["stone-furnace"]]) == 0.0
+    step(sim, "wait_long")  # the third job (due at 5100) comes due 1470 ticks into this step: boundary 5, so 7 sub-steps, 35 s
+    assert float(sim.machines[2, k]) == 1.0 and float(sim.produced[2, plate]) == pytest.approx(35 * rate, rel=1e-4)
+    assert float(sim.produced[0, plate]) == pytest.approx(115 * rate, rel=1e-4)
+
+
+def test_mid_step_completion_is_the_same_in_the_compact_and_the_masked_scheme_and_in_a_mixed_batch(lspec):
+    """Long actions among short ones are integrated alone (``compact_fraction``); a job that completes at sub-step 5 of a 12-sub-step
+    WAIT_LONG must give the same state whether the batch is gathered (1.0) or integrated whole (0.0)."""
+    outs = []
+    for frac in (0.0, 1.0):
+        sim = lsim(lspec, hand_table(ticks=(300.0, 300.0)), n=6, cfg=SimConfig.deterministic(compact_fraction=frac))
+        sim.set_state(stock={"stone-furnace": 1, "iron-ore": 5000, "coal": 500})
+        sim.job_time_scale[:] = torch.tensor([1.0, 5.0, 9.0, 1.0, 5.0, 40.0])
+        step(sim, "build", FURNACE)
+        a = torch.tensor([lspec.A_WAIT_LONG, lspec.A_WAIT_LONG, lspec.A_WAIT_LONG, lspec.A_WAIT, lspec.A_WAIT, lspec.A_WAIT_LONG])
+        sim.step(a)
+        sim.step(a)
+        outs.append(sim)
+    a, b = outs
+    for name in ("machines", "pend_active", "pend_due", "tick", "electrified"):
+        assert torch.equal(getattr(a, name), getattr(b, name)), name
+    for name in ("S", "produced", "consumed"):  # (a batched matmul of another size may sum in another order)
+        assert torch.allclose(getattr(a, name), getattr(b, name), rtol=1e-5, atol=1e-3), name
+    k, plate = lspec.kind_index[FURNACE], lspec.item_index["iron-plate"]
+    assert float(a.produced[1, plate]) > float(a.produced[2, plate]) > 0  # an earlier job, more output
+    assert float(a.machines[0, k]) == 1.0 and float(a.produced[3, plate]) > 0  # (WAIT: 600 ticks: the 300-tick job inside it too)
+
+
+def test_a_drill_placed_inside_the_step_mines_for_the_rest_of_it_and_a_removed_one_stops(lspec, rspec):
+    burner = "burner-mining-drill:iron-ore"
+    drill, ore = lspec.kind_index[burner], lspec.item_index["iron-ore"]
+    sim = lsim(lspec, hand_table(ticks=(300.0, 300.0)), n=1)
+    sim.set_state(stock={"burner-mining-drill": 1, "wooden-chest": 1, "coal": 100, "iron-ore": 0}, techs=list(lspec.techs))
+    step(sim, "build", burner)
+    assert float(sim.reach()[0, drill]) == 0.0
+    step(sim, "wait_long")
+    rate = float(sim.A_out[drill, ore])
+    # the slot's ore is in reach from the boundary (not a step later) and the drill mined from there: 55 s
+    assert float(sim.machines[0, drill]) == 1.0 and float(sim.produced[0, ore]) == pytest.approx(55 * rate, rel=1e-4) and rate > 0
+    assert float(sim.reach()[0, drill]) == pytest.approx(float(sim.slot_ore[0, 0]) * float(sim.burner_share[0]) - 55 * rate, rel=1e-4)
+    sim = lsim(rspec, hand_table(ticks=(300.0, 300.0)), n=1)
+    sim.set_state(machines={FURNACE: 1}, stock={"iron-ore": 5000, "coal": 500, "stone-furnace": 0})
+    plate, k = rspec.item_index["iron-plate"], rspec.kind_index[FURNACE]
+    rate = float(sim.A_out[k, plate])
+    step(sim, "remove", FURNACE)
+    step(sim, "wait_long")
+    assert float(sim.machines[0, k]) == 0.0 and float(sim.stock[0, rspec.item_index["stone-furnace"]]) == 1.0
+    assert float(sim.produced[0, plate]) == pytest.approx(5.5 * rate, rel=1e-4)  # it worked through the issue step (0.5 s) and the first sub-step of the WAIT (5 s)
+
+
+def test_caps_off_is_the_codecs_none_the_simulator_overflows_nothing_and_the_default_still_caps(spec):
+    from factorio_rl.sim import factory_sim
+    sp = MacroSpec(spec.gd, caps_off=True)
+    assert CAPS_OFF == factory_sim._BIG == 1e20 and bool((MacroCodec(sp).caps(torch.zeros(1, sp.n_kinds)) == CAPS_OFF).all())
+    k, plate = sp.kind_index[FURNACE], sp.item_index["iron-plate"]
+    res = {}
+    for name, s_ in (("off", sp), ("capped", spec)):
+        sim = FactorySim(s_, 2, "cpu", SimConfig.deterministic())
+        sim.set_state(machines={FURNACE: 40}, stock={"iron-ore": 1e6, "coal": 1e5})
+        cap = float(sim.codec.caps(sim.machines)[0, plate])
+        for _ in range(12):
+            sim.step(torch.full((2,), s_.A_WAIT_LONG))
+            assert bool(torch.isfinite(sim.S).all()) and bool(torch.isfinite(sim.C).all()) and bool(torch.isfinite(sim.raw().stock).all())
+        res[name] = (float(sim.stock[0, plate]), cap, float(sim.C[0, sim.cCAP][plate]))
+    assert res["capped"][0] <= res["capped"][1] + 1e-3 and res["capped"][2] == res["capped"][1]  # the default stops at the cap
+    assert res["off"][0] > 3 * res["capped"][1] and res["off"][2] == float(torch.tensor(CAPS_OFF))  # (1e20 in float32) caps_off: no cap, so the furnaces ran on
+    # and under the job settings, with the production of the factory in the loop, nothing becomes inf or NaN
+    full = MacroSpec(spec.gd, logistics="belts", remove=True, bill=True, builder_jobs=True, caps_off=True)
+    sim = FactorySim(full, 24, "cpu", SimConfig(), seed=3, duration_table=DurationTable.load())
+    rich(sim)
+    sim.set_state(machines={FURNACE: 30}, stock={"iron-ore": 1e6, "coal": 1e5})
+    play(sim, 120, seed=1)
+    assert bool(torch.isfinite(sim.S).all()) and bool(torch.isfinite(sim.C).all()) and float(sim.S.max()) < 1e19
+
+
+def test_the_game_of_every_job_setting_is_pinned(bspec, fullspec, reference):
+    """The games of the settings (all RawObs fields, pending_job, connect_ok and connect_need too): there is no origin to record them
+    from (the origin does not play these settings), so they pin THIS implementation: a later change to the job path (the bill, the run
+    of CONNECT, mid-step completion, the refund) must change them on purpose, and then the reference is recorded again (see
+    ``record_reference`` below).  Which part is platform-independent: the integer state (masks, flags, actions, the pending job, the
+    counters) is compared byte for byte, the floats by their sums at rtol 1e-5, as for the origin games; the same-process checks next
+    to it (``test_the_job_path_is_the_setting_and_the_table_one_the_others_condition`` and the compact / masked equality) need no pin."""
+    table = DurationTable.load()
+    assert table.hash == "812b17de7b3c"  # the stub prior the reference was recorded with
+    for name, sp in (("inserters+remove+bill+jobs", fullspec), ("belts+remove+bill+jobs", bspec)):
+        assert_trace_matches(trace(sp, duration_table=table, all_fields=True), reference[name], name)
+    assert trace(bspec, duration_table=table, all_fields=True, seed=32)["exact"] != reference["belts+remove+bill+jobs"]["exact"]
+
+
+def record_reference(path=REF_FILE):
+    """Regenerate the job-setting half of the reference of this file (``python tests/test_sim_durations.py --record-jobs``) on THIS
+    platform and say so in the file; the origin half was recorded from the origin checkouts with this very ``trace`` and is carried over."""
+    spec_ = MacroSpec()
+    ref = json.loads(Path(path).read_text(encoding="utf-8"))
+    table = DurationTable.load()
+    for name, sp in (("inserters+remove+bill+jobs", MacroSpec(spec_.gd, logistics="inserters", remove=True, bill=True, builder_jobs=True)),
+                     ("belts+remove+bill+jobs", MacroSpec(spec_.gd, logistics="belts", remove=True, bill=True, builder_jobs=True))):
+        got = trace(sp, duration_table=table, all_fields=True)
+        ref["cases"][name] = {"exact": got["exact"], "sums": {k: [float(f"{x:.10g}") for x in v] for k, v in got["sums"].items()}}
+    ref["meta"]["job_cases_recorded_on"] = {"platform": sys.platform, "torch": torch.__version__}
+    Path(path).write_text(json.dumps(ref, sort_keys=True), encoding="utf-8", newline="\n")
 
 
 # ============================================================================= housekeeping occupies the builder
@@ -456,25 +991,25 @@ def test_a_strategist_that_builds_back_to_back_leaves_the_backlog_standing_not_d
     """The design's rule: housekeeping runs when the builder is idle and the strategist started no job in its step.  A policy that
     builds every step therefore never gets it, but the work is not forgotten: it accumulates, and is done when the builder is let go."""
     n, steps = 2048, 10
-    rate, M = 100.0, 100  # 5.6 arrivals of 2000 ticks per 120-tick step
+    rate, M = 400.0, 100  # 5.6 arrivals of 2000 ticks per 30-tick step (the issue time of builder_jobs)
     t = hand_table(ticks=(30.0, 30.0), rates={"haul": rate})  # builds are over inside the step; a haul takes 2000 ticks
     t.rows["haul"].ticks_q[:] = 2000.0
     t.hash = t.to_dict()["hash"]
     busy = lsim(lspec, t, n, seed=4)
     busy.set_state(machines={FURNACE: M}, stock={"stone-furnace": 1000.0})
-    lam_step = rate * M * 120 / 216000
+    lam_step = rate * M * 30 / 216000
     step(busy, "build", FURNACE, n=steps)
     assert int(busy.hk_ticks.sum()) == 0 and int(busy.occ_ticks.sum()) == n * steps * 30  # not one tick of housekeeping ran
     assert float(busy.hk_backlog_ticks.float().mean()) == pytest.approx(
-        sum(rate * (M + k) * 120 / 216000 * 2000 for k in range(steps)), rel=0.03) and lam_step > 5  # (each build adds a machine, so a higher rate)
+        sum(rate * (M + k) * 30 / 216000 * 2000 for k in range(steps)), rel=0.03) and lam_step > 5  # (each build adds a machine, so a higher rate)
     t.rows["*"].ticks_q[:] = 3000.0  # a long job holds the builder: arrivals during it are kept, not dropped
     t.hash = t.to_dict()["hash"]
     slow = lsim(lspec, t, 1024, seed=5)
     slow.set_state(machines={FURNACE: M}, stock={"stone-furnace": 5.0})
     step(slow, "build", FURNACE)
-    step(slow, "wait", n=4)  # 2520 ticks in all, the job runs to 3000
+    step(slow, "wait", n=4)  # 2430 ticks in all, the job runs to 3000
     assert bool(slow.pend_active.all()) and int(slow.hk_ticks.sum()) == 0
-    assert float(slow.hk_backlog_ticks.float().mean()) == pytest.approx(rate * M * 2520 / 216000 * 2000, rel=0.02)
+    assert float(slow.hk_backlog_ticks.float().mean()) == pytest.approx(rate * M * 2430 / 216000 * 2000, rel=0.02)
     step(busy, "wait")  # the strategist stops: the whole backlog becomes one job of the builder
     assert bool((busy.pend_cls == 3).all()) and bool((busy.hk_backlog_ticks == 0).all())
     assert float(busy.raw().builder_busy.mean()) > 100.0
@@ -586,6 +1121,190 @@ def test_the_fit_leaves_timeouts_out_keeps_failed_jobs_apart_and_the_simulator_d
     assert 100 < int(sim.pend_ok.sum()) < 412
 
 
+# ============================================================================= the review of slice D2: the table and the jobs
+def thin_table(n_thin=21, rate=5.0, share=0.5):
+    """A measured table whose pooled row is well measured (100 jobs, min_jobs 30) and whose housekeeping and remove rows are thin."""
+    t = hand_table(edges=(), n_jobs=[100], min_jobs=30, rates={"haul": 0.1, "refuel": 0.1, "rebuild": rate}, ret=share)
+    for cls in JOB_CLASSES:
+        t.rows[cls].n_jobs = np.array([n_thin])
+    t.hash = t.to_dict()["hash"]
+    return t
+
+
+def test_a_thin_row_borrows_its_durations_from_the_pooled_row_but_keeps_its_own_rate_and_return_share(lspec):
+    """21 jobs under min_jobs 30: the quantiles come from the pooled row, but what the row measured about ITSELF stands: a class with
+    a measured rate of 5.0 an hour per machine is drawn (it was 0.0: never), a remove that gave back half its item pays half (it was 1.0)."""
+    t = thin_table()
+    t.rows["rebuild"].ticks_q = t.rows["rebuild"].ticks_q * 0 + 7.0  # (what the thin row says about durations is not used)
+    b = D.BoundDurations(t, lspec, "cpu")
+    K = lspec.n_kinds
+    assert {"rebuild", "remove", "haul"} <= set(b.report["row_fallbacks"])
+    assert float(b.rate[K + JOB_CLASSES.index("rebuild")]) == 5.0 and float(b.rate[K + JOB_CLASSES.index("haul")]) == pytest.approx(0.1)
+    assert float(b.ret[b.row_remove]) == 0.5 and not b.report["return_share_assumed"]
+    assert float(b.tq[K + JOB_CLASSES.index("rebuild"), 0, 0]) == 1000.0  # the pooled row's, not the thin row's 7
+    assert b.report["housekeeping_rate_missing"] == []
+    # a row that measured no rate still says so
+    t2 = thin_table()
+    t2.rows["rebuild"].rate_per_machine_hour = None
+    assert "rebuild" in D.BoundDurations(t2, lspec, "cpu").report["housekeeping_rate_missing"]
+
+
+def test_the_pieces_of_a_connect_run_are_never_those_of_the_pooled_build_row(bspec):
+    """Without a connect row (or with a thin one) the row of the CONNECT is the pooled one for its durations, but the bills of the
+    pooled builds are no run of belts: its items_mean is left out, and the run is the seeded draw of the route."""
+    t = hand_table(items={"transport-belt": 20.0, "pipe": 7.0, "small-electric-pole": 9.0})
+    del t.rows["connect"]
+    t.hash = t.to_dict()["hash"]
+    sim = lsim(bspec, t, n=1)
+    need = sim.raw().connect_need[0]
+    iron, power = (bspec.connect_items.index(x) for x in ("iron-plate", "power"))
+    assert float(need[iron]) != 20.0 and 8.0 <= float(need[iron]) <= 89.0 and float(need[power]) != 9.0  # tiles and poles of the draw
+    t3 = hand_table(edges=(), n_jobs=[100], min_jobs=30, items={"transport-belt": 20.0})
+    t3.rows["connect"].n_jobs = np.array([5])  # a thin connect row: the same
+    t3.hash = t3.to_dict()["hash"]
+    assert float(lsim(bspec, t3, n=1).raw().connect_need[0, iron]) != 20.0
+    assert float(lsim(bspec, hand_table(items={"transport-belt": 20.0}), n=1).raw().connect_need[0, iron]) == 20.0  # its own row: read
+
+
+def test_a_table_with_a_number_the_simulator_cannot_run_on_is_refused(lspec):
+    """A return share of 2.0 mints furnaces, a negative arrival rate crashes the first step, a NaN passes every comparison: refused
+    when the file is read and when a table built in memory is bound to a simulator."""
+    for field, bad in (("return_share", 2.0), ("return_share", -0.1), ("return_share", float("nan")), ("rate_per_machine_hour", -1.0),
+                       ("rate_per_machine_hour", float("inf"))):
+        t = hand_table(rates={"haul": 0.5}, ret=0.5)
+        row = t.rows["remove" if field == "return_share" else "haul"]
+        setattr(row, field, bad)
+        with pytest.raises(DurationError, match=field):
+            D.BoundDurations(t, lspec, "cpu")
+        with pytest.raises(DurationError, match=field):  # (the file: the hash is made over what is in it)
+            doc = t.to_dict()
+            doc["hash"] = content_hash(doc)
+            DurationTable.from_dict(json.loads(json.dumps(doc, allow_nan=True)))
+    t = hand_table()
+    t.rows["*"].p_success[0] = float("nan")
+    with pytest.raises(DurationError, match="NaN"):
+        D.BoundDurations(t, lspec, "cpu")
+    t = hand_table()
+    t.rows["*"].ticks_q_fail = np.full((1, NQ), float("nan"))
+    with pytest.raises(DurationError, match="NaN"):
+        D.BoundDurations(t, lspec, "cpu")
+    t = hand_table(n_jobs=[-3])
+    with pytest.raises(DurationError, match="n_jobs"):
+        DurationTable.from_dict(t.to_dict())
+    D.BoundDurations(hand_table(rates={"haul": 0.0}, ret=1.0), lspec, "cpu")  # the edges of the ranges are fine
+
+
+def test_the_fit_counts_a_timeout_against_p_success_and_min_jobs_protects_the_quantiles():
+    recs = synth_records(600, seed=4)
+    for r in recs:
+        r.update(machines_at_start=5, status="connected")
+    base = fit_table(recs, n_buckets=1, min_jobs=30)
+    assert float(base.rows["*"].p_success[0]) == 1.0 and int(base.rows["*"].n_ticks[0]) == 600
+    recs += [{**recs[0], "status": "timeout", "fail_reason": "cap", "ticks": 10 ** 6, "job": 9000 + i} for i in range(200)]
+    row = fit_table(recs, n_buckets=1, min_jobs=30).rows["*"]
+    assert float(row.p_success[0]) == pytest.approx(600 / 800) and int(row.n_jobs[0]) == 600 and int(row.n_timeout[0]) == 200
+    assert float(row.ticks_q.max()) < 1e5  # the cap is no duration
+    h = synth_records(100, seed=5, haul=40)  # housekeeping arrivals: the timed-out ones are arrivals too
+    h = [r for r in h if r.get("job_type") == "haul"] + [r for r in h if r.get("job_type") != "haul"][:30]
+    h += [{**h[0], "status": "timeout", "ticks": 10 ** 6, "job": 7000 + i} for i in range(10)]
+    assert fit_table(h, n_buckets=1, machine_hours=50.0).rows["haul"].rate_per_machine_hour == pytest.approx(50 / 50.0)
+    # 100 jobs of which 3 connected: n_jobs 100 would call the bucket populated, but its quantile function is 3 samples
+    few = synth_records(100, seed=6)
+    for i, r in enumerate(few):
+        r.update(machines_at_start=5 if i < 70 else 500, status="connected" if i in (1, 2, 3) or i >= 70 else "failed")
+    t = fit_table(few, n_buckets=10, min_jobs=30)
+    row = t.rows["*"]
+    assert row.n_jobs.tolist() == [70, 0, 30] and row.n_ticks.tolist() == [3, 0, 30]  # (a bucket between the two machine counts is empty)
+    assert DurationTable.from_dict(json.loads(json.dumps(t.to_dict()))).rows["*"].n_ticks.tolist() == [3, 0, 30]
+    assert D.BoundDurations._populated(row, 30).tolist() == [False, False, True]  # the first bucket borrows: 70 jobs, 3 quantile samples
+
+
+def test_the_connect_row_of_a_fit_is_the_mean_of_the_runs_that_use_the_item():
+    """180 belt runs and 20 pipe runs of 20 pipes: the pipes of a run are 20, not the mean over all 200 jobs (2.0)."""
+    recs = synth_records(40, seed=7)
+    runs = []
+    for i in range(200):
+        pipe = i >= 180
+        runs.append({**recs[0], "job": i, "job_type": "connect", "kind": "-", "machines_at_start": 5, "status": "connected", "ticks": 600,
+                     "items_spent": {"pipe": 20} if pipe else {"transport-belt": 30}})
+    row = fit_table(recs + runs, n_buckets=1, min_jobs=10).rows["connect"]
+    assert float(row.items_mean["pipe"][0]) == 20.0 and float(row.items_mean["transport-belt"][0]) == 30.0
+    build = fit_table(recs + runs, n_buckets=1, min_jobs=10).rows["*"]
+    assert float(build.items_mean["inserter"][0]) == pytest.approx(2.5, abs=0.2)  # a build's bill is still the mean over its jobs
+
+
+def test_mine_is_refused_while_the_builder_is_busy_as_the_codec_masks_it(lspec):
+    sim = lsim(lspec, hand_table(ticks=(3000.0, 3000.0)))
+    sim.set_state(stock={"stone-furnace": 1, "iron-ore": 0, "coal": 0})
+    step(sim, "build", FURNACE)
+    assert bool(sim.pend_active[0])
+    ore, mine = float(sim.stock[0, lspec.item_index["iron-ore"]]), lspec.encode_action("mine", "iron-ore")
+    before = int(sim.invalid_count[0])
+    step(sim, mine, check=False)
+    assert not bool(sim.last_valid[0]) and int(sim.invalid_count[0]) == before + 1  # refused, counted, time passes
+    assert float(sim.stock[0, lspec.item_index["iron-ore"]]) == ore
+    assert not bool(sim.codec.action_mask(sim.raw())[0, mine])  # (the codec says the same)
+    step(sim, "wait_long", n=2)
+    assert not bool(sim.pend_active[0])
+    step(sim, mine)  # idle again: mined
+    assert float(sim.stock[0, lspec.item_index["iron-ore"]]) > ore
+
+
+def test_removing_a_drill_takes_its_share_of_the_reach_that_is_left_not_a_slot(rspec):
+    kd = rspec.kind_index[DRILL]
+    rm = rspec.remove_slice.start + kd
+    for ticks, waits in ((500.0, 2), (300.0, 1)):  # a job that completes at the end of the step, and one inside a long step
+        sim = lsim(rspec, hand_table(ticks=(ticks, ticks), ret=1.0))
+        sim.set_state(machines={DRILL: 2}, stock={"electric-mining-drill": 0.0}, reach={DRILL: 100.0})  # the pair has mined its patch down
+        step(sim, rm)
+        step(sim, "wait_long" if ticks == 300.0 else "wait", n=waits)
+        assert float(sim.machines[0, kd]) == 1.0
+        assert float(sim.reach()[0, kd]) == pytest.approx(50.0, rel=1e-3), ticks  # half of 100, not 0 (a whole slot, capped by what is left)
+    sim = lsim(rspec, hand_table(ticks=(500.0, 500.0), ret=1.0))
+    sim.set_state(machines={DRILL: 3}, reach={DRILL: 90.0})
+    step(sim, rm)
+    step(sim, "wait", n=2)
+    assert float(sim.reach()[0, kd]) == pytest.approx(60.0, rel=1e-3)
+    sim = lsim(rspec, hand_table(ticks=(500.0, 500.0), ret=1.0))
+    sim.set_state(machines={DRILL: 1}, reach={DRILL: 40.0})  # the last drill takes all that is left
+    step(sim, rm)
+    step(sim, "wait", n=2)
+    assert float(sim.reach()[0, kd]) == 0.0 and float(sim.machines[0, kd]) == 0.0
+
+
+def test_working_counts_the_lab_that_completed_inside_the_step(lspec):
+    """The first lab of the base appears at a sub-step boundary of a long step and researches for the rest of it: ``working`` said 0
+    labs (it read the constants of the start of the step) while the technology progressed."""
+    sim = lsim(lspec, hand_table(ticks=(300.0, 300.0)), n=2)
+    tgt = "logistics" if "logistics" in lspec.techs else lspec.techs[3]
+    sim.set_state(stock={**{i: 50.0 for i in lspec.items}, "lab": 1, "automation-science-pack": 500, "coal": 500},
+                  machines={"offshore-pump": 1, "boiler": 2, "steam-engine": 4}, techs=[t for t in lspec.techs if t != tgt])
+    sim.set_state(research=tgt)
+    sim.job_time_scale[:] = torch.tensor([1.0, 40.0])  # env 1: the job is still running at the end of the step
+    step(sim, "build", "lab")
+    step(sim, "wait_long")
+    lab = lspec.kind_index["lab"]
+    assert sim.machines[:, lab].tolist() == [1.0, 0.0] and float(sim.S[0, sim.RES]) > 0  # env 0 researched
+    assert sim.working[:, lab].tolist() == [1.0, 0.0]
+
+
+def test_the_job_stream_repeats_for_a_seed_and_is_shared_by_the_batch(lspec):
+    """docs/SIM.md 14.1: the same seed and actions repeat exactly; a draw is NOT a function of (step, env) alone, because
+    ``torch.poisson`` takes as many values from the shared generator as the machine counts of the whole batch ask for."""
+    def run(other):
+        sim = lsim(lspec, DurationTable.load(), n=2, seed=3, cfg=SimConfig())
+        sim.set_state(0, machines={FURNACE: 5})
+        sim.set_state(1, machines={FURNACE: other})
+        us = []
+        for _ in range(4):
+            sim.step(torch.full((2,), lspec.A_WAIT_LONG))
+            us.append(sim._u[0].clone())
+        return us
+    a, b = run(5), run(400)
+    assert all(torch.equal(x, y) for x, y in zip(a, run(5)))
+    assert not all(torch.equal(x, y) for x, y in zip(a, b))
+
+
 def test_the_fit_script_writes_a_table_the_loader_and_the_checker_accept(tmp_path, lspec):
     spec_ = importlib.util.spec_from_file_location("fit_durations", ROOT / "scripts" / "fit_durations.py")
     mod = importlib.util.module_from_spec(spec_)
@@ -608,7 +1327,7 @@ def test_the_fit_script_writes_a_table_the_loader_and_the_checker_accept(tmp_pat
 
 
 # ============================================================================= what checkpoints and headers record
-def test_the_tables_hash_and_the_ranges_are_recorded_and_a_mismatch_warns(lspec):
+def test_the_tables_hash_and_the_ranges_are_recorded_and_a_mismatch_warns(lspec, fspec):
     a, b = lsim(lspec, hand_table(ticks=(1.0, 2.0))), lsim(lspec, hand_table(ticks=(1.0, 3.0)), job_time_scale=(1.0, 2.0))
     ma, mb = a.job_meta(), b.job_meta()
     assert ma["duration_table"] == {"hash": a.duration_table.hash, "label": "measured", "format": D.FORMAT, "min_jobs": 1, "n_buckets": 1}
@@ -618,18 +1337,19 @@ def test_the_tables_hash_and_the_ranges_are_recorded_and_a_mismatch_warns(lspec)
     assert len(msgs) == 2 and "duration table" in msgs[0] and "duration ranges" in msgs[1]
     with pytest.warns(UserWarning, match="checkpoint: duration table"):
         D.warn_on_mismatch(ma, mb)
-    flat = FactorySim(lspec, 1, "cpu", SimConfig.deterministic()).job_meta()
+    flat = FactorySim(fspec, 1, "cpu", SimConfig.deterministic()).job_meta()
     assert "no table (flat build time)" in D.mismatch_warnings(flat, ma)[0]
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         D.warn_on_mismatch(ma, ma)
-    assert a.spec.fingerprint == lspec.fingerprint == "cf2b31eaa26b"  # the table is not part of the spec fingerprint
+    assert a.spec.fingerprint == lspec.fingerprint != fspec.fingerprint == "cf2b31eaa26b"  # the table is not part of the spec fingerprint; the setting is
 
 # ============================================================================= robustness and cost
-def test_fuzz_with_the_prior_table_housekeeping_and_a_builder_busy_mask(lspec, lcodec):
+def test_fuzz_with_the_prior_table_housekeeping_and_a_builder_busy_mask(lspec):
     """Random valid actions, the builder-busy clause of slice N emulated on the mask (BUILD off while busy): every action is accepted,
     the pending slot stays consistent, stocks stay whole and non-negative, jobs and housekeeping do happen."""
     from test_sim import rich_state
+    lcodec = MacroCodec(lspec)
     sim = FactorySim(lspec, 48, "cpu", SimConfig(), seed=11, duration_table=DurationTable.load())
     rich_state(sim, lspec, seed=2)
     env = MacroVecEnv(sim, lcodec, EnvConfig(max_steps=10**9, max_game_seconds=1e12))
@@ -672,10 +1392,11 @@ def test_no_job_code_loops_over_environments_or_syncs_with_the_host():
             assert not isinstance(node, (ast.While, ast.comprehension)), name
 
     for fn in (FactorySim._start_jobs, FactorySim._complete_jobs, FactorySim._housekeeping_draw, FactorySim._housekeeping_take,
+               FactorySim._job_resolve, FactorySim._plan_completion, FactorySim._job_edge, FactorySim._pending_job, FactorySim._connect_view,
                D.BoundDurations.bucket, D.BoundDurations.ticks, quantile_at):
         clean(inspect.getsource(fn), fn.__name__, cpu_ok=fn is FactorySim._housekeeping_draw)
     seen = 0
-    for fn in (FactorySim.step, FactorySim._apply_actions, FactorySim._finish, FactorySim.raw, FactorySim.reset):
+    for fn in (FactorySim.step, FactorySim._apply_actions, FactorySim._prepare, FactorySim._substep, FactorySim._finish, FactorySim.raw, FactorySim.reset):
         src = textwrap.dedent(inspect.getsource(fn))
         for node in ast.walk(ast.parse(src)):
             if isinstance(node, (ast.If, ast.IfExp)) and ast.unparse(node.test) == "self._jobs":
@@ -683,7 +1404,7 @@ def test_no_job_code_loops_over_environments_or_syncs_with_the_host():
                 for p in parts:
                     clean(ast.unparse(p), fn.__name__ + ": the self._jobs branch")
                     seen += 1
-    assert seen >= 8  # step, _apply_actions (two), _finish (two), raw (two), reset: the branches were really found
+    assert seen >= 10  # step, _apply_actions (two), _prepare, _substep, _finish (two), raw (three), reset: the branches were really found
 
 
 def best_step_time(sim, a, reps=4, steps=12):
@@ -696,11 +1417,11 @@ def best_step_time(sim, a, reps=4, steps=12):
     return min(out)
 
 
-def test_a_step_with_the_table_costs_a_small_factor_of_a_step_without(lspec):
+def test_a_step_with_the_table_costs_a_small_factor_of_a_step_without(fspec, lspec):
     """Smoke bound on cpu at 512 envs (the 4096-env figures of docs/SIM.md section 14.8 come from scripts/sim_bench.py)."""
     from test_sim import rich_state
     n = 512
-    plain = FactorySim(lspec, n, "cpu", SimConfig(), seed=3)
+    plain = FactorySim(fspec, n, "cpu", SimConfig(), seed=3)
     tab = FactorySim(lspec, n, "cpu", SimConfig(), seed=3, duration_table=DurationTable.load())
     for s in (plain, tab):
         rich_state(s, lspec, seed=2)
@@ -711,49 +1432,29 @@ def test_a_step_with_the_table_costs_a_small_factor_of_a_step_without(lspec):
     assert ratio < 4.0, ratio
 
 
-# ============================================================================= waits for slice N (skipped until spec.py has landed)
-NEEDS_N = "needs slice N (MacroSpec(remove=True, builder_jobs=True), its remove_slice and builder-busy mask clause; docs/SIM.md section 14.7): complete after N merges"
-
-
-@pytest.fixture(scope="module")
-def nspec(spec):
-    """The variant spec of slice N (REMOVE and the builder-busy clause), or None while its keywords do not exist."""
-    try:
-        return MacroSpec(spec.gd, logistics="inserters", remove=True, builder_jobs=True)
-    except TypeError:
-        return None
-
-
-def test_the_codec_masks_build_and_remove_while_the_builder_is_busy_needs_slice_N(nspec):
-    if nspec is None or not getattr(nspec, "remove", False):
-        pytest.skip(NEEDS_N)
-    codec = MacroCodec(nspec)
-    sim = lsim(nspec, hand_table(ticks=(3000.0, 3000.0)), codec=codec)
+# ============================================================================= the codec's mask and the simulator (slice N's clauses)
+def test_the_codec_masks_build_and_remove_while_the_builder_is_busy(rspec):
+    codec = MacroCodec(rspec)
+    sim = lsim(rspec, hand_table(ticks=(3000.0, 3000.0)))
     sim.set_state(machines={FURNACE: 2}, stock={"stone-furnace": 3})
     free = codec.action_mask(sim.raw())[0]
-    build, remove = nspec.encode_action("build", FURNACE), nspec.encode_action("remove", FURNACE)
+    build, remove = rspec.encode_action("build", FURNACE), rspec.encode_action("remove", FURNACE)
     assert bool(free[build]) and bool(free[remove])
     step(sim, "build", FURNACE)
     busy = codec.action_mask(sim.raw())[0]
-    assert float(sim.raw().builder_busy[0]) > 0 and not bool(busy[nspec.build_slice].any()) and not bool(busy[nspec.remove_slice].any())
-    assert bool(busy[nspec.A_WAIT]) and float(sim.raw().t[0]) == nspec.action_durations[build] / TICKS_PER_SECOND  # (the issue time of N)
+    assert float(sim.raw().builder_busy[0]) > 0 and not bool(busy[rspec.build_slice].any()) and not bool(busy[rspec.remove_slice].any())
+    assert bool(busy[rspec.A_WAIT]) and float(sim.raw().t[0]) == rspec.action_durations[build] / TICKS_PER_SECOND  # (the issue time of N)
 
 
-def test_the_simulator_plays_the_real_remove_action_of_the_spec_needs_slice_N(nspec):
-    if nspec is None or not getattr(nspec, "remove", False):
-        pytest.skip(NEEDS_N)
-    codec = MacroCodec(nspec)
-    sim = lsim(nspec, hand_table(ticks=(500.0, 500.0)), codec=codec)
-    lay = job_action_layout(nspec)
-    assert lay["remove"] == nspec.remove_slice and lay["remove_kinds"] == list(range(nspec.remove_slice.stop - nspec.remove_slice.start))
-    k = nspec.kind_index[FURNACE]
+def test_the_simulator_plays_the_real_remove_action_of_the_spec(rspec):
+    sim = lsim(rspec, hand_table(ticks=(500.0, 500.0)))
+    assert rspec.remove_slice == slice(rspec.A_LAUNCH + 1, rspec.A_LAUNCH + 1 + rspec.n_kinds)
+    k = rspec.kind_index[FURNACE]
     sim.set_state(machines={FURNACE: 2})
     step(sim, "remove", FURNACE)
     step(sim, "wait", n=3)
     assert float(sim.machines[0, k]) == 1.0
-    assert nspec.decode_action(nspec.encode_action("remove", FURNACE)) == ("remove", FURNACE)
-
-
+    assert rspec.decode_action(rspec.encode_action("remove", FURNACE)) == ("remove", FURNACE)
 # ============================================================================= throughput (python tests/test_sim_durations.py --envs 4096 --device cuda)
 def bench(n: int, device: str, steps: int = 60, warmup: int = 15) -> dict:
     """Env-steps per second of ``FactorySim.step`` + ``raw`` alone (the mask and the sampling are not timed), uniformly random valid
@@ -762,7 +1463,8 @@ def bench(n: int, device: str, steps: int = 60, warmup: int = 15) -> dict:
     base = MacroSpec()
     out = {}
     for name, sp, tab in (("default", base, None), ("variant, flat", MacroSpec(base.gd, logistics="inserters"), None),
-                          ("variant, table", MacroSpec(base.gd, logistics="inserters"), DurationTable.load())):
+                          ("variant, table", MacroSpec(base.gd, logistics="inserters", builder_jobs=True), DurationTable.load()),
+                          ("belts, remove, bill, table", MacroSpec(base.gd, logistics="belts", remove=True, bill=True, builder_jobs=True), DurationTable.load())):
         codec = MacroCodec(sp, device)
         sim = FactorySim(sp, n, device, SimConfig(), seed=0, codec=codec, duration_table=tab)
         _rich_fast(sim, sp)
@@ -805,5 +1507,9 @@ if __name__ == "__main__":
     ap.add_argument("--envs", type=int, default=4096)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--steps", type=int, default=60)
+    ap.add_argument("--record-jobs", action="store_true", help="record the reference games of the job settings again, then stop")
     args = ap.parse_args()
+    if args.record_jobs:
+        record_reference()
+        raise SystemExit(0)
     print(json.dumps({"envs": args.envs, "device": args.device, **bench(args.envs, args.device, args.steps)}, indent=1))

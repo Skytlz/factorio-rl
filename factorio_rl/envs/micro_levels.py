@@ -274,11 +274,23 @@ class _Ladder:
 
     # ---- success and gates: only on the unassisted task
     @property
+    def floor_slack(self) -> int:
+        """One whole item of the window, in the unit of the reward.  'stored', 'smelted' and 'produced' count items per window: 1.  'flow'
+        and 'flow_min' are items per MINUTE (``count * TICKS_PER_MINUTE / final_ticks``), so one counted item is ``TICKS_PER_MINUTE /
+        final_ticks`` of them: 1 at the default 3600 ticks (unchanged), 3 at 1200 (a perfect level-8a layout counts 15 or 16 plates there:
+        a flow of 45 or 48 against 47.4).  From a window of 3600 ticks up one counted item is at most 1 per minute, so the slack stays 1
+        (``max(1, ...)``): the slack is never below the old one item per minute."""
+        if self.task.reward.source in ("flow", "flow_min"):
+            return max(1, math.ceil(TICKS_PER_MINUTE / self.task.final_ticks))
+        return 1
+
+    @property
     def success_floor(self) -> int:
-        """An episode succeeds at or above ``floor(ideal) - 1``: values are whole items (plates stored or smelted, items in the sink in a
-        window), a perfect layout reads 18 of 18.75 at level 4 and 47 or 48 of 47.4 on the belt levels, so a fractional-ideal fraction
-        is too fragile; one item of slack for the quantisation of the window."""
-        return int(math.floor(self.ideal)) - 1
+        """An episode succeeds at or above ``floor(ideal) - floor_slack``: values are whole items (plates stored or smelted, items in the sink
+        in a window), a perfect layout reads 18 of 18.75 at level 4 and 47 or 48 of 47.4 on the belt levels, so a fractional-ideal fraction
+        is too fragile; one item of slack for the quantisation of the window (``floor_slack``: one item of the WINDOW, which is more than 1
+        per minute when the window is shorter than a minute)."""
+        return int(math.floor(self.ideal)) - self.floor_slack
 
     def evaluating(self, batch=None, n_values: int | None = None) -> None:
         """Guard for every success measure and gate: refuses prefix-assisted episodes.
