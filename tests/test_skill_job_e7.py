@@ -1,7 +1,7 @@
 """Slice E7: the job window's owned parts and the per-job clearing, in the real game (review 2, bug 8), and the final counters report
 that cannot be lost silently (review 2, bug 5; pure).
 
-Game tests: instance id 40.  The module needs the helpers of ``test_skill_job.py`` (same directory).
+Game tests: instance id 97 (a macro game must not share an instance id with a micro game; the micro tests use 40).  The module needs the helpers of ``test_skill_job.py`` (same directory).
 """
 import json
 import logging
@@ -23,7 +23,7 @@ def e7spec():
 
 @pytest.fixture(scope="module")
 def e7backend(e7spec):
-    be = RealBackend(e7spec, 1, instance_ids=[40], seed=SEED, cfg=RealConfig(reseed=False, measure_logistics=True))
+    be = RealBackend(e7spec, 1, instance_ids=[97], seed=SEED, cfg=RealConfig(reseed=False, measure_logistics=True))
     yield be
     be.close()
 
