@@ -111,7 +111,8 @@ other game-data document in the repo; this table is it.  `FluidBox`, `FluidConn`
 | `fuel_items` | item -> `{category (default "chemical"), joules}`; items with a `fuel_value` of any item type | `CellProtos` |
 | `burner_protos` | any entity with a burner energy source -> `{fuel_categories, effectivity}` | `CellProtos` (machines only) |
 | `fluid_boxes` | entity -> tuple of `FluidBox(index, source, production_type, filter, volume, connections)`; `FluidConn(position, positions, direction 0..3, flow_direction, connection_type, max_underground_distance)`.  `index` counts the keys `fluid_boxes`, `fluid_box`, `output_fluid_box`, `input_fluid_box`, `fluid_boxes_off_when_no_fluid_recipe` in that order (`source` names the key) | `CellProtos` (`fluid_ports`); fluid slice (`boxes`, `reach`, `boiler_fluids`) |
-| `tile_sizes` | entity with fluid boxes, inserter or container -> `(w, h)`: `tile_width` / `tile_height` where both are given (the offshore pump), else the collision box rounded up | fluid slice (`size`) |
+| `tile_sizes` | every entity with a collision box or a tile size -> `(w, h)`: `tile_width` / `tile_height` where both are given (the offshore pump), else the collision box rounded up | fluid slice (`size`) |
+| `entity_types` | every entity with a collision box -> its `data.raw` type | fluid slice (`type_of`) |
 | `build_rules` | entity -> tuple of `BuildRule(area (x0, y0, x1, y1), required_layers, colliding_layers)` from `tile_buildability_rules` (the pump's placement rule) | fluid slice (`pump_rules`) |
 | `recipe_io` | recipe -> `{ingredients, products, optional_fluidbox_indexes}`; entry `{name, type ("item" / "fluid"), amount (expected), fluidbox_index (1-based or None), optional_fluidbox_indexes}` | fluid slice (`_recipe_slots`) |
 | `fluid_protos` | fluid -> `{heat_capacity (J per unit and degree), default_temperature, max_temperature}`, None where the prototype lacks it | fluid slice (`fluid_heat`, boiler rates) |
@@ -127,7 +128,7 @@ products are in `machines` / `resources`; engine and pump numbers are in `machin
 maximum amount of a resource's products, the turrets' range and min range beyond `threat["turrets"]`.
 
 **What the fluid slice's `FluidProtos` should read from `GameData`** (so that its builder can switch in a few lines; names are the ones of its branch `wave2-slice-Q`):
-`type_of` / `proto` for machines: `gd.machines[name].proto_type` (inserters: `name in gd.inserter_protos`, containers: `gd.container_protos`); `size`: `gd.tile_sizes[entity]`; `boxes`: `gd.fluid_boxes[entity]`, keeping only boxes
+`type_of`: `gd.entity_types[name]` (else `gd.machines[name].proto_type`); `size`: `gd.tile_sizes[entity]`; `boxes`: `gd.fluid_boxes[entity]`, keeping only boxes
 whose `source` is `fluid_boxes`, `fluid_box` or `output_fluid_box` (what `FluidProtos.boxes` reads, so its indices stay the same), skipping connections whose `connection_type` is `underground`, per connection `position` or
 `positions[d]`, `direction` (already 0..3: no `_dir4`), `flow_direction`; `reach`: `gd.undergrounds[entity]["reach"]`; `crafting_categories`: `gd.machines[entity].crafting_categories`; `_recipe_slots`: `gd.recipe_io[recipe]`
 (`ingredients` / `products` entries: `type == "fluid"`, `fluidbox_index`; refuse when `optional_fluidbox_indexes` is non-empty on the recipe or on any entry) and `gd.recipes[recipe].categories`; `boiler_fluids`: the `filter` of the

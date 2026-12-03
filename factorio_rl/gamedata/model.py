@@ -199,7 +199,8 @@ class GameData:
         self.fuel_items: dict[str, dict] = {}         # item -> {"category": str, "joules": float}
         self.burner_protos: dict[str, dict] = {}      # entity with a burner energy source -> {"fuel_categories": tuple, "effectivity": float}
         self.fluid_boxes: dict[str, tuple] = {}       # entity -> tuple of FluidBox
-        self.tile_sizes: dict[str, tuple] = {}        # entity with fluid boxes, inserter or container -> (w, h): tile_width / tile_height if given, else the collision box rounded up
+        self.tile_sizes: dict[str, tuple] = {}        # every entity with a collision box or a tile size -> (w, h): tile_width / tile_height if given, else the collision box rounded up
+        self.entity_types: dict[str, str] = {}        # every entity with a collision box -> its data.raw type ("pipe", "storage-tank", "boiler", ...)
         self.build_rules: dict[str, tuple] = {}       # entity -> tuple of BuildRule (tile_buildability_rules; the offshore pump's placement rule)
         self.recipe_io: dict[str, dict] = {}          # recipe -> {"ingredients": (entry, ...), "products": (entry, ...), "optional_fluidbox_indexes": tuple}; entry = {"name", "type", "amount", "fluidbox_index", "optional_fluidbox_indexes"}
         self.fluid_protos: dict[str, dict] = {}       # fluid -> {"heat_capacity": J per unit and degree, "default_temperature": float, "max_temperature": float}; None where absent
@@ -468,7 +469,9 @@ class GameData:
                                 connection_type=c.get("connection_type", "normal"),
                                 max_underground_distance=int(c["max_underground_distance"]) if "max_underground_distance" in c else None)
                                 for c in (b.get("pipe_connections") or []))) for i, (key, b) in enumerate(boxes))
-                if name not in self.tile_sizes and (name in self.fluid_boxes or typ in ("inserter", "container")):
+                if name not in self.entity_types and ("collision_box" in p or ("tile_width" in p and "tile_height" in p)):
+                    self.entity_types[name] = typ
+                if name not in self.tile_sizes and ("collision_box" in p or ("tile_width" in p and "tile_height" in p)):
                     if "tile_width" in p and "tile_height" in p:
                         self.tile_sizes[name] = (int(p["tile_width"]), int(p["tile_height"]))
                     elif "collision_box" in p:

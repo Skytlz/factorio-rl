@@ -107,6 +107,8 @@ def test_fluid_boxes_connections_and_sizes(gd):
     assert gd.fluid_boxes["steam-engine"][0].connections == () and "stone-furnace" not in gd.fluid_boxes and "inserter" not in gd.fluid_boxes
     assert gd.tile_sizes["oil-refinery"] == (5, 5) and gd.tile_sizes["boiler"] == (3, 2) and gd.tile_sizes["wooden-chest"] == (1, 1)
     assert gd.tile_sizes["offshore-pump"] == (1, 1) and gd.machines["offshore-pump"].tile_height == 2   # tile_width / tile_height win over the collision box
+    assert gd.tile_sizes["stone-furnace"] == (2, 2) and gd.tile_sizes["tree-01"] == (1, 1)   # every entity with a collision box, not only fluid ones
+    assert (gd.entity_types["pipe-to-ground"], gd.entity_types["boiler"], gd.entity_types["wooden-chest"]) == ("pipe-to-ground", "boiler", "container")
     r1, r2 = gd.build_rules["offshore-pump"]
     assert (r1.area, r1.required_layers, r1.colliding_layers) == ((-0.4, -0.4, 0.4, 0.4), {"ground_tile"}, {"water_tile"})
     assert (r2.area, r2.required_layers, r2.colliding_layers) == ((-1.0, -2.0, 1.0, -1.0), {"water_tile"}, frozenset())
