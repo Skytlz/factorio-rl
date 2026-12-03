@@ -913,3 +913,49 @@ def test_a_burner_inserter_needs_a_fuel_source(kit):
     assert e.value.code == "unsupported"
     q = plan_cell("stone-furnace:iron-plate", (10, 10), None, bare, None, kit=lk, inserters=("burner-inserter",), fuel="mixed")   # now it plans
     assert q.poles == [] and validate_cell(bare, q, lk) == []
+
+
+# ------------------------------------------------------------------------------------------------ issue 15 (solvers): direction, free fuel, the leech flag
+def test_validate_cell_turns_the_fluid_ports_with_the_machine_direction(real_kit):
+    """A plan of a chemical plant with its direction set to east used to validate: the validator looked for the ports of the north orientation, and
+    the four east-west ports were under the plan's own inserters.  The planner keeps planning north (it only ever uses direction 0)."""
+    from dataclasses import replace
+    from factorio_rl.solvers.cells import _fluid_port_tiles
+    g = mkgrid(40, 40, poles=[(2, 2)])
+    p = plan_cell("chemical-plant:plastic-bar", (15, 15), None, g, None, kit=real_kit)
+    assert p.entities[0].direction == 0 and validate_cell(g, p, real_kit) == []
+    mach = p.entities[0]
+    north = {(15, 14), (17, 14), (15, 18), (17, 18)}       # the plant stands at (15, 15), 3 x 3: connections on its north and south edges
+    east = {(14, 15), (14, 17), (18, 15), (18, 17)}        # turned a quarter: on its west and east edges
+    assert _fluid_port_tiles(mach, real_kit) == north
+    for d, want in ((1, east), (2, north), (3, east)):
+        assert _fluid_port_tiles(replace(mach, direction=d), real_kit) == want
+    own = {t for e in p.entities for t in e.tiles}
+    assert east & own                                      # the plan's own inserters stand on east-west ports
+    for d in (1, 3):
+        q = replace(p, entities=(replace(mach, direction=d),) + tuple(p.entities[1:]))
+        errs = validate_cell(g, q, real_kit)
+        assert any("fluid connection is built over" in e for e in errs), (d, errs)
+    q2 = replace(p, entities=(replace(mach, direction=2),) + tuple(p.entities[1:]))
+    assert validate_cell(g, q2, real_kit) == []            # south has the same ports as north
+
+
+def test_fuel_free_exempts_burner_inserters_from_the_refuel_rule(kit):
+    bare = mkgrid()
+    with pytest.raises(NoCell):                            # fuel on the plan's account: the plate inserter has nothing to burn
+        plan_cell("stone-furnace:iron-plate", (10, 10), None, bare, None, kit=kit, inserters=("burner-inserter",))
+    p = plan_cell("stone-furnace:iron-plate", (10, 10), None, bare, None, kit=kit, inserters=("burner-inserter",), fuel="free")
+    assert any(e.entity == "burner-inserter" for e in p.entities) and p.poles == []
+    assert validate_cell(bare, p, kit, fuel="free") == []
+    assert any("no fuel source" in e for e in validate_cell(bare, p, kit))       # the same plan without the arena's free fuel is refused
+
+
+def test_the_leech_flag_comes_from_gamedata_not_from_the_raw_dump(kit):
+    from factorio_rl.gamedata.model import GameData
+    from factorio_rl.solvers.cells import CellProtos
+    assert kit.protos.leech == {n: p["allow_burner_leech"] for n, p in kit.gd.inserter_protos.items()}
+    assert kit.protos.leech["burner-inserter"] is False
+    raw = synth_raw()
+    raw["inserter"]["burner-inserter"]["allow_burner_leech"] = True
+    assert CellProtos(GameData(raw)).leech["burner-inserter"] is True             # no raw dump handed to the view: the flag still arrives
+    assert CellProtos(GameData(raw)).leech["inserter"] is False

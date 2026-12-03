@@ -142,7 +142,7 @@ other game-data document in the repo; this table is it.  `FluidBox`, `FluidConn`
 
 | Field | Shape | Read by |
 |---|---|---|
-| `inserter_protos` | name -> `{pickup (x, y), drop (x, y), energy_source (type string, "void" if none), rotation_speed, extension_speed}`; only inserters that have both positions | `CellProtos`; fluid slice (`inserter_tiles`) |
+| `inserter_protos` | name -> `{pickup (x, y), drop (x, y), energy_source (type string, "void" if none), rotation_speed, extension_speed, allow_burner_leech (bool, default false)}`; only inserters that have both positions | `CellProtos`; fluid slice (`inserter_tiles`) |
 | `container_protos` | name -> `{size (w, h) from the collision box rounded up, inventory_size}` | `CellProtos` |
 | `fuel_items` | item -> `{categories (tuple: `fuel_categories`, else the singular `fuel_category`, else ("chemical",)), joules}`; items with a `fuel_value` of any item type.  `CellProtos.fuel_items` lists an item under each of its categories (uranium-fuel-cell: nuclear, 8 GJ) | `CellProtos` |
 | `burner_protos` | any entity with a burner energy source -> `{fuel_categories, effectivity}` | `CellProtos` (machines only) |

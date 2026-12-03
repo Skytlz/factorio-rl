@@ -522,3 +522,26 @@ def test_level_6_share_measure_is_gate_ready_the_oracle_passes_and_a_random_poli
         assert (v[~fuel[:, 1]] == 0).all()  # a boiler that is never fuelled scores nothing, whatever the furnace does
         assert (v[v >= 0.95]).size == 0 or fuel[v >= 0.95].all()  # every full score fed both
         assert rnd["success"] is not None
+
+
+def test_level_6_optimal_flag_follows_the_plans_of_the_last_call_and_is_not_stuck(no_game):
+    level = make_level("level-6")
+    spec, b, obs, mask, pl = synthetic(level, 8, 5)
+    m = mask.clone()
+    boiler = set(MO.View(spec, pl[0], mask[0].numpy()).goal(2))
+    kind = MO.make_oracle(spec).kind("inserter")
+    for d in range(4):                                     # arena 0 only: no inserter may drop into the boiler
+        c = spec.channel_index(kind, d)
+        for y in range(spec.H):
+            for x in range(spec.W):
+                if spec.drop_tile(kind, x, y, d) in boiler:
+                    m[0, c * spec.cells + y * spec.W + x] = False
+    oracle = MO.make_oracle(spec)
+    assert oracle.optimal
+    oracle.act(obs, m)
+    assert oracle.notes[0] and not oracle.optimal and oracle._arena_optimal[0] is False and all(oracle._arena_optimal[1:])   # one arena fell back
+    oracle.act(obs, mask)                                   # the next call plans every arena fully: the old code stayed False for the life of the object
+    assert oracle.optimal and not any(oracle.notes)
+    other = MO.make_oracle(spec)
+    other.act(obs, m)
+    assert not other.optimal and MO.make_oracle(spec).optimal
