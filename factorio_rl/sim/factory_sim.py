@@ -58,6 +58,9 @@ def _default_slot_ore() -> dict:
     return {"iron-ore": (6.0e3, 1.6e4), "copper-ore": (6.0e3, 1.6e4), "coal": (8.0e3, 1.8e4), "stone": (5.0e3, 1.0e4)}
 
 
+SURVEYED_OIL_FIELDS = (0.35, 0.46, 0.17, 0.02)  # 1 / 2 / 3 / 4 oil fields on 48 real maps (scripts/pole_survey.py)
+
+
 def _default_pole_line() -> dict:
     return {"default": (3, 13), "crude-oil": (26, 75)}
 
@@ -84,6 +87,16 @@ class SimConfig:
     oil_wells: tuple = (5, 18)  # number of crude-oil wells (= pumpjack positions)
     oil_yield: tuple = (1.3, 1.7)  # mean yield per well, 1.0 = 100 % = 10 crude oil per pumpjack cycle
     pole_line: dict = field(default_factory=_default_pole_line)  # poles to electrify each resource patch
+    # Oil fields.  On real maps the wells lie in one to four fields, and the first pumpjack of every field needs a pole line of its own
+    # (scripts/pole_survey.py, 48 maps, 30 electric drills per ore placed first: 1 / 2 / 3 / 4 fields on 35 / 46 / 17 / 2 % of the
+    # maps; the first field has 1 / 4 / 10 wells (p10 / median / p90), its line 6 / 27 / 70 poles, the line to a later field 27 / 47 /
+    # 105; a pumpjack inside a field 1.6 on average).  ``oil_fields`` are the probabilities of 1, 2, ... fields: the wells of an
+    # episode are split among its fields at random, the first field's line is ``pole_line["crude-oil"]`` and every further one is
+    # drawn from ``oil_field_line``.  The default (1.0,) is one field, every pumpjack after the first costing one pole: the model
+    # before the survey, in which a policy never meets a second pole line (docs/PPO.md section 13); the surveyed mix is
+    # ``SURVEYED_OIL_FIELDS``.
+    oil_fields: tuple = (1.0,)
+    oil_field_line: tuple = (25, 110)
     wood: tuple = (3.5e3, 9.0e3)  # wood that can be mined by hand (trees within reach x 4)
     # Long actions: when at most this share of the batch is still running, only those envs are
     # integrated (gathered, advanced, scattered back).  None = automatic (0.5 on cpu, where the
@@ -422,6 +435,12 @@ class FactorySim:
             raise ValueError("SimConfig.burner_share must lie in (0, 1]")
         self.dr_lo, self.dr_hi = t(lo), t(hi)
         self.dr_int = t(integer, torch.bool)
+        self.OIL = [r for r in range(self.NRES) if not self.res_solid[r]][0]  # the one fluid resource
+        self.oil_F = len(cfg.oil_fields)
+        if self.oil_F < 1 or min(cfg.oil_fields) < 0 or abs(sum(cfg.oil_fields) - 1.0) > 1e-6:
+            raise ValueError("SimConfig.oil_fields must be the probabilities of 1, 2, ... oil fields (they sum to 1)")
+        if not 1 <= cfg.oil_field_line[0] <= cfg.oil_field_line[1]:
+            raise ValueError("SimConfig.oil_field_line must be a range of pole counts")
         self.res_solid_t = t(self.res_solid, torch.bool)
         self.start_stock = t(s.start_stock)
 
@@ -468,6 +487,8 @@ class FactorySim:
         self.launched, self.launching = z(dtype=torch.bool), z(dtype=torch.bool)
         self.electrified = z(self.NRES, dtype=torch.bool)  # an electric machine already stands on the patch
         self.slots, self.slot_ore, self.pole_len = z(self.NRES), z(self.NRES), z(self.NRES)  # per RESOURCES (wells for crude oil)
+        # oil fields (SimConfig.oil_fields): wells up to and including each field | pole line of each field | fields whose line is paid
+        self.oil_cum, self.oil_line, self.oil_paid = z(self.oil_F), z(self.oil_F), z()
         self.oil_yield, self.burner_share = z(), z()
         self.ratemod = torch.ones(B, self.K, device=dev)  # per-env output multiplier (well yield)
         self.working = z(self.K)
@@ -619,6 +640,8 @@ class FactorySim:
         self.slots[ids] = slots
         self.slot_ore[ids] = slot_ore
         self.pole_len[ids] = poles
+        if self.oil_F > 1:
+            self._sample_oil_fields(ids, n, slots[:, self.OIL], poles[:, self.OIL])
         self.oil_yield[ids] = yld
         self.burner_share[ids] = share
         self.ratemod[ids] = 1.0 + self.yield_mask * (yld.unsqueeze(1) - 1.0)
@@ -667,9 +690,47 @@ class FactorySim:
 
     def _pole_need(self) -> torch.Tensor:
         """[B, K] poles the next placement of each kind consumes (MACRO_SPEC section 6)."""
-        line = torch.where(self.electrified, torch.ones_like(self.pole_len), self.pole_len)  # [B, NRES]
+        line = self._res_line()
         need = torch.where(self.kind_is_res, line.index_select(1, self.kind_res), torch.ones_like(self.machines))
         return need * self.kind_is_electric
+
+    def _res_line(self) -> torch.Tensor:
+        """[B, NRES] poles the next electric machine on each resource takes: the patch's pole line for the first, one pole after it.
+        With several oil fields (``SimConfig.oil_fields``) the first pumpjack of EVERY field takes that field's line."""
+        line = torch.where(self.electrified, torch.ones_like(self.pole_len), self.pole_len)
+        if self.oil_F > 1:
+            n = self.machines @ self.kind_res_onehot[:, self.OIL]  # pumpjacks standing; the fields are filled in order
+            # the field of the pumpjack placed last has its line (kept when the enemy destroys pumpjacks)
+            last = (self.oil_cum <= (n - 1.0).unsqueeze(1)).sum(1).to(_F32) + 1.0
+            self.oil_paid = torch.maximum(self.oil_paid, torch.where(n >= 1.0, last, torch.zeros_like(n)))
+            j = (self.oil_cum <= n.unsqueeze(1)).sum(1).clamp(max=self.oil_F - 1)  # field of the next pumpjack
+            own = self.oil_line.gather(1, j.unsqueeze(1))[:, 0]
+            line = line.clone()
+            line[:, self.OIL] = torch.where(j.to(_F32) < self.oil_paid, torch.ones_like(own), own)
+        return line
+
+    def _sample_oil_fields(self, ids, n: int, wells: torch.Tensor, first_line: torch.Tensor) -> None:
+        """Split the ``wells`` [n] of the envs ``ids`` among 1 .. F fields and draw the pole lines of the further fields."""
+        F, dev = self.oil_F, self.device
+        lo, hi = self.cfg.oil_field_line
+        probs = torch.as_tensor(self.cfg.oil_fields, device=dev, dtype=_F32)
+        if self.cfg.randomize:
+            r = torch.rand(n, 2 * F, generator=self._gen).to(dev)
+            nf = 1 + torch.searchsorted(probs.cumsum(0)[:-1].contiguous(), r[:, 0].contiguous(), right=True)
+            share, lines = r[:, 1:F + 1] + 0.25, torch.minimum(torch.floor(lo + r[:, F + 1:] * (hi - lo + 1.0)), torch.full_like(r[:, F + 1:], hi))
+        else:
+            nf = torch.full((n,), int(probs.argmax()) + 1, device=dev)
+            share, lines = torch.ones(n, F, device=dev), torch.full((n, F - 1), float(round((lo + hi) / 2)), device=dev)
+        nf = torch.minimum(nf.to(_F32), wells.clamp(min=1.0))  # a field has at least one well
+        j = torch.arange(F, device=dev, dtype=_F32).unsqueeze(0)
+        active = j < nf.unsqueeze(1)
+        share = share * active
+        cum = torch.round(wells.unsqueeze(1) * share.cumsum(1) / share.sum(1, keepdim=True))
+        cum = torch.minimum(torch.maximum(cum, j + 1.0), wells.unsqueeze(1) - (nf.unsqueeze(1) - 1.0 - j))  # one well each, in order
+        cum = torch.where(j >= nf.unsqueeze(1) - 1.0, wells.unsqueeze(1), cum)  # the last field ends with the last well
+        self.oil_cum[ids] = cum
+        self.oil_line[ids] = torch.cat([first_line.unsqueeze(1), lines], 1)
+        self.oil_paid[ids] = 0.0
 
     def _rocket_ready(self, parts: torch.Tensor) -> torch.Tensor:
         return (parts >= float(self.spec.rocket_parts_required) - 1e-3) & ~self.launched
@@ -759,7 +820,7 @@ class FactorySim:
         # poles: `pole_need` of the first type of POLE_PRIORITY with enough in stock
         res = self.act_res[a].unsqueeze(1)
         one = torch.ones_like(self.oil_yield)
-        line = torch.where(self.electrified.gather(1, res)[:, 0], one, self.pole_len.gather(1, res)[:, 0])
+        line = self._res_line().gather(1, res)[:, 0]
         isres = self.act_isres[a]
         npole = torch.where(isres, line, one) * self.act_elec[a]
         pole_have = X.index_select(1, self.pole_cols) >= npole.unsqueeze(1) - _WHOLE
