@@ -205,9 +205,9 @@ class CellProtos:
     _FLUID_KEY_ORDER = ("fluid_boxes", "fluid_boxes_off_when_no_fluid_recipe", "fluid_box", "input_fluid_box", "output_fluid_box")
 
     def __init__(self, gd: GameData, raw: Mapping | None = None):
-        # ``allow_burner_leech`` of each inserter prototype (the data's own flag; GameData does not carry it): True lets a burner inserter take fuel for itself
-        # from the fuel items it moves.  Without ``raw`` nothing is known to leech.
-        self.leech: dict = {name: bool(p.get("allow_burner_leech")) for name, p in ((raw or {}).get("inserter") or {}).items() if isinstance(p, dict)}
+        # ``allow_burner_leech`` of each inserter prototype (the data's own flag, ``GameData.inserter_protos``): True lets a burner inserter take fuel for
+        # itself from the fuel inventory of the entity it picks up from.  ``raw`` is no longer read (kept so that callers need not change).
+        self.leech: dict = {name: bool(p["allow_burner_leech"]) for name, p in gd.inserter_protos.items()}
         self.inserters: dict = {name: {"pickup": p["pickup"], "drop": p["drop"], "electric": p["energy_source"] == "electric",
                                        "burner": p["energy_source"] == "burner"} for name, p in gd.inserter_protos.items()}
         self.containers: dict = {name: p["size"] for name, p in gd.container_protos.items()}
@@ -854,8 +854,8 @@ def _eval(spec, kit, ground, grid, anchor, md, mtiles, mprice, types, R, u0, fue
     nofuel = False
     for feed, chosen in sels:
         ents, slots, extra_tiles = _entities(spec, kit, chosen, loads, chest, mode, anchor, md, drop, out_ports, ground, fuel)
-        if any(e.role in ("input", "output", "fuel") and not _fuel_ok(kit, e.entity, e.items, e.role == "output" and spec.machine in kit.gd.burner_protos)
-               for e in ents):
+        if fuel != "free" and any(e.role in ("input", "output", "fuel") and not _fuel_ok(kit, e.entity, e.items, e.role == "output" and spec.machine in kit.gd.burner_protos)
+                                  for e in ents):
             nofuel = True   # a burner inserter that carries nothing it can burn has no fuel source
             continue
         sig = tuple(sorted((e.entity, e.x, e.y, e.direction) for e in ents))
@@ -977,16 +977,20 @@ def _capacity_errors(label: str, need: dict, caps: list) -> list:
 
 
 def _fluid_port_tiles(mach: CellEntity, kit: CellKit) -> set:
-    """The tiles in front of the machine's pipe connections, from the data's fluid boxes and the machine's own footprint (the planner's helper is not used)."""
+    """The tiles in front of the machine's pipe connections, from the data's fluid boxes, the machine's own footprint and its DIRECTION (the data gives
+    the connections for north; they turn clockwise with the machine, by a complex-number turn, not the planner's ``_rot``).  The planner's helper is not used."""
     out: set = set()
     cx, cy = mach.x + mach.w / 2, mach.y + mach.h / 2
+    d = mach.direction % 4
     for b in kit.gd.fluid_boxes.get(mach.entity, ()):
         for c in b.connections:
             pos = c.position or (c.positions[0] if c.positions else None)
             if not pos:
                 continue
-            dvx, dvy = ((0, -1), (1, 0), (0, 1), (-1, 0))[c.direction]
-            for qx, qy in ((pos[0], pos[1]), (pos[0] + dvx, pos[1] + dvy)):
+            z = complex(pos[0], pos[1]) * (1j ** d)
+            px, py = round(z.real, 9), round(z.imag, 9)
+            dvx, dvy = ((0, -1), (1, 0), (0, 1), (-1, 0))[(c.direction + d) % 4]
+            for qx, qy in ((px, py), (px + dvx, py + dvy)):
                 tx, ty = math.floor(cx + qx), math.floor(cy + qy)
                 col, row = mach.x <= tx < mach.x + mach.w, mach.y <= ty < mach.y + mach.h
                 if (not (col and row)) and (col or row) and mach.x - 1 <= tx <= mach.x + mach.w and mach.y - 1 <= ty <= mach.y + mach.h:
@@ -1061,7 +1065,7 @@ def validate_cell(grid: WorldGrid, plan: CellPlan, kit: CellKit, *, ports: CellP
             rate = kit.rates.rate(e.entity)
             if e.flow > rate + 1e-6:
                 errs.append(f"inserter at {(e.x, e.y)} must carry {e.flow:.3f}/s, its measured rate is {rate}")
-            if pv["burner"]:   # a burner inserter must be able to refuel itself: carry an item it burns, or leech from a burner machine it picks from
+            if pv["burner"] and fuel != "free":   # a burner inserter must be able to refuel itself: carry an item it burns, or leech from a burner machine it picks from (fuel="free": arenas that give every fuel for free)
                 cats = set(gd.burner_protos.get(e.entity, {}).get("fuel_categories", ()))
                 burns = {it for it, f in gd.fuel_items.items() if cats & set(f["categories"])}
                 leeches = bool(pr.leech.get(e.entity, False)) and e.role == "output" and mach.entity in gd.burner_protos

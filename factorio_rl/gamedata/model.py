@@ -194,7 +194,7 @@ class GameData:
         self.cliff: dict | None = None            # {"explosive": item, "radius": tiles, "range": tiles, "cooldown_ticks": ticks}
         self.footprints: dict[str, tuple[int, int]] = {}  # belts, pipes, undergrounds, poles: (w, h) tiles
         # prototype fields read by the solvers (factorio_rl/solvers: cells, clearing, fluids); additive, nothing above reads them
-        self.inserter_protos: dict[str, dict] = {}    # name -> {"pickup": (x, y), "drop": (x, y), "energy_source": str, "rotation_speed": float, "extension_speed": float}
+        self.inserter_protos: dict[str, dict] = {}    # name -> {"pickup": (x, y), "drop": (x, y), "energy_source": str, "rotation_speed": float, "extension_speed": float, "allow_burner_leech": bool}
         self.container_protos: dict[str, dict] = {}   # name -> {"size": (w, h) tiles, "inventory_size": int}
         self.fuel_items: dict[str, dict] = {}         # item -> {"categories": tuple (fuel_categories; "chemical" where the item names none), "joules": float}
         self.burner_protos: dict[str, dict] = {}      # entity with a burner energy source -> {"fuel_categories": tuple, "effectivity": float}
@@ -438,7 +438,8 @@ class GameData:
                 self.inserter_protos[name] = {
                     "pickup": tuple(p["pickup_position"]), "drop": tuple(p["insert_position"]),
                     "energy_source": (p.get("energy_source") or {}).get("type", "void"),
-                    "rotation_speed": float(p.get("rotation_speed", 0.0)), "extension_speed": float(p.get("extension_speed", 0.0))}
+                    "rotation_speed": float(p.get("rotation_speed", 0.0)), "extension_speed": float(p.get("extension_speed", 0.0)),
+                    "allow_burner_leech": bool(p.get("allow_burner_leech", False))}
         for name, p in (raw.get("container") or {}).items():
             if "inventory_size" in p and "collision_box" in p:
                 self.container_protos[name] = {"size": _tile_size(p["collision_box"][:2]), "inventory_size": int(p["inventory_size"])}

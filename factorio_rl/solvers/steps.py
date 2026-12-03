@@ -88,6 +88,7 @@ class Params:
     rock_class: Mapping = field(default_factory=dict)     # rock prototype -> measured reach class
     ore_extra_ticks: int = 0                              # measured ore ticks per unit minus the derived ones (121 - 120)
     facts_hash: str = ""                                  # first 12 hex digits of the sha256 of the data file
+    reach_margin: float = 0.0                             # **[designed]** a walk stops this far inside the reach (data file; 0 only for a Params built by hand)
 
     def header(self) -> dict:
         """Every parameter and the data file's hash: what the simulator's duration table records in its header."""
@@ -109,7 +110,8 @@ class Params:
                 reach_entity=dict(d["reach_used"]), return_home=bool(d["return_home"]),
                 source=f"{Path(path or DATA_FILE).name}: {m['source']}", rock_class=dict(d["rock_reach_class"]),
                 ore_extra_ticks=int(m["mining_ticks"]["ore_per_unit"]) - _probe_ore_ticks(gd, m, float(ch["mining_speed"])),
-                facts_hash=hashlib.sha256(Path(path or DATA_FILE).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12])
+                facts_hash=hashlib.sha256(Path(path or DATA_FILE).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12],
+                reach_margin=float(d["reach_margin"]))
         return replace(p, **override) if override else p
 
     def reach_of(self, proto: str, kind: str) -> float:
@@ -143,6 +145,8 @@ class Step:
     queued: int = -1
     trip: int = 0
     note: str = ""
+    target: Optional[Tile] = None   # walk: the point the walk was to get within ``reach`` of
+    reach: float = 0.0              # the reach the step relies on (walk: to ``target``; place, pick, take, give, mine, throw: from ``at`` to ``to``); 0 = none
 
     @property
     def end(self) -> int:
@@ -209,6 +213,26 @@ class StraightMetric:
         return (a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1]))
 
 
+def _first_within(p: Tile, q: Tile, centre: Tile, r: float) -> Optional[float]:
+    """The first parameter t in [0, 1] at which the segment p to q is within ``r`` of ``centre`` (0 when ``p`` already is), or None."""
+    fx, fy = p[0] - centre[0], p[1] - centre[1]
+    c = fx * fx + fy * fy - r * r
+    if c <= 0.0:
+        return 0.0
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    a = dx * dx + dy * dy
+    if a <= 0.0:
+        return None
+    b = 2.0 * (fx * dx + fy * dy)
+    disc = b * b - 4.0 * a * c
+    if disc < 0.0:
+        return None
+    t = (-b - math.sqrt(disc)) / (2.0 * a)
+    return t if 0.0 <= t <= 1.0 else None
+
+
+_EDGE = 1e-6          # how far inside a tile a stopping point is kept (so that it floors to that tile)
+_GOAL_SLACK = 1e-5    # a goal tile must reach this far inside ``r``, so that its nearest point (``_EDGE`` inside it) is within ``r``
 _SQ2 = math.sqrt(2.0)
 _MOVES = ((1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, _SQ2), (1, -1, _SQ2), (-1, 1, _SQ2), (-1, -1, _SQ2))
 
@@ -234,6 +258,7 @@ class GridMetric:
         cost[(t == int(Terrain.TREE)) & ~blocked] = float(params.tree_tile_cost)
         self.cost = cost
         self._cache: dict = {}
+        self._acache: dict = {}
         self.searches = 0
 
     def _tile(self, p: Tile) -> tuple:
@@ -274,6 +299,75 @@ class GridMetric:
             acc += seg
         return (float(b[0]), float(b[1]))
 
+    def approach(self, a: Tile, target: Tile, r: float) -> tuple:
+        """The shortest walk from ``a`` (the real position) that ends within ``r`` of ``target``: ``(tiles walked, end point)``.  The walk goes from the
+        real start over tile CENTRES (never over a corner, so never into water) to the walkable goal tile, and stops at the first point of that polyline
+        within ``r``, which may be partway along a segment; the last segment ends at the point of the goal tile nearest the target.  The goal is any
+        walkable tile with a point within ``r`` of the target (the target itself may be a tree, a rock or a machine: blocked), found by one search with
+        the heuristic ``max(0, distance from the tile's box to the target - r)``, so the walk charged is the shortest one that gets within reach, not the
+        path to the target less ``r``.  Raises ``Unreachable``."""
+        ta = self._tile(a)
+        tx, ty, r = float(target[0]), float(target[1]), float(r)
+        key = (ta, (tx, ty), r)
+        path = self._acache.get(key, 0)
+        if path == 0:
+            path = self._approach_search(ta, tx, ty, r)
+            self._acache[key] = path
+        if path is None:
+            raise Unreachable(f"no walkable tile within {r} of {(tx, ty)} is reachable from {ta}")
+        gx, gy = path[-1]
+        end = (min(max(tx, gx + _EDGE), gx + 1.0 - _EDGE), min(max(ty, gy + _EDGE), gy + 1.0 - _EDGE))   # the point of the goal tile nearest the target
+        pts = [(float(a[0]), float(a[1]))]
+        pts += [(x + 0.5, y + 0.5) for x, y in path[1:-1]]
+        pts.append(end)
+        walked = 0.0
+        for p, q in zip(pts, pts[1:]):
+            seg = math.hypot(q[0] - p[0], q[1] - p[1])
+            t = _first_within(p, q, (tx, ty), r)
+            if t is not None:
+                return walked + t * seg, (p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]))
+            walked += seg
+        return walked, pts[-1]
+
+    def _approach_search(self, ta: tuple, tx: float, ty: float, r: float):
+        g = self.grid
+        margin = self.margin
+        lo_x, hi_x = min(ta[0], int(math.floor(tx - r))), max(ta[0], int(math.floor(tx + r)))
+        lo_y, hi_y = min(ta[1], int(math.floor(ty - r))), max(ta[1], int(math.floor(ty + r)))
+        while True:
+            x0, x1 = max(0, lo_x - margin), min(g.W - 1, hi_x + margin)
+            y0, y1 = max(0, lo_y - margin), min(g.H - 1, hi_y + margin)
+            full = x0 == 0 and y0 == 0 and x1 == g.W - 1 and y1 == g.H - 1
+            cost, _, path = self._astar(ta, ta, x0, y0, x1, y1, circle=(tx, ty, r))
+            if full:
+                return path
+            if path is not None and cost <= self._ring_bound_circle(ta, tx, ty, r, x0, y0, x1, y1) + 1e-9:
+                return path
+            margin *= 2
+
+    def _ring_bound_circle(self, a, tx, ty, r, x0, y0, x1, y1) -> float:
+        """The cheapest conceivable path to the goal circle that leaves the window: octile(a, p) + (centre of p to the target - r), over the ring tiles p."""
+        g = self.grid
+        xs = np.arange(max(x0 - 1, 0), min(x1 + 1, g.W - 1) + 1)
+        ys = np.arange(max(y0 - 1, 0), min(y1 + 1, g.H - 1) + 1)
+        pts = []
+        if y0 > 0:
+            pts.append((xs, np.full_like(xs, y0 - 1)))
+        if y1 < g.H - 1:
+            pts.append((xs, np.full_like(xs, y1 + 1)))
+        if x0 > 0:
+            pts.append((np.full_like(ys, x0 - 1), ys))
+        if x1 < g.W - 1:
+            pts.append((np.full_like(ys, x1 + 1), ys))
+        if not pts:
+            return math.inf
+        px = np.concatenate([p[0] for p in pts]).astype(float)
+        py = np.concatenate([p[1] for p in pts]).astype(float)
+        dx, dy = np.abs(px - a[0]), np.abs(py - a[1])
+        octile = np.maximum(dx, dy) + (_SQ2 - 1.0) * np.minimum(dx, dy)
+        rest = np.maximum(0.0, np.hypot(np.maximum(np.maximum(px - tx, 0.0), tx - px - 1.0), np.maximum(np.maximum(py - ty, 0.0), ty - py - 1.0)) - r)
+        return float((octile + rest).min())
+
     def _search(self, a: tuple, b: tuple) -> tuple:
         g = self.grid
         margin = self.margin
@@ -313,7 +407,7 @@ class GridMetric:
             return np.maximum(dx, dy) + (_SQ2 - 1.0) * np.minimum(dx, dy)
         return float((octile(a[0], a[1], 0, 0) + octile(b[0], b[1], 0, 0)).min())
 
-    def _astar(self, a, b, x0, y0, x1, y1) -> tuple:
+    def _astar(self, a, b, x0, y0, x1, y1, circle=None) -> tuple:
         self.searches += 1
         w, h = x1 - x0 + 1, y1 - y0 + 1
         sub = self.cost[y0:y1 + 1, x0:x1 + 1].tolist()
@@ -325,13 +419,25 @@ class GridMetric:
         si = start[1] * w + start[0]
         best[si] = 0.0
 
-        def hfun(x, y):
-            dx, dy = abs(x - goal[0]), abs(y - goal[1])
-            return (dx + dy) + (_SQ2 - 2.0) * min(dx, dy)
+        if circle is None:
+            def hfun(x, y):
+                dx, dy = abs(x - goal[0]), abs(y - goal[1])
+                return (dx + dy) + (_SQ2 - 2.0) * min(dx, dy)
+
+            def is_goal(x, y):
+                return (x, y) == goal
+        else:      # goal: any tile with a point within r of the target (the start tile too, whatever it is)
+            cx, cy, cr = circle[0] - x0, circle[1] - y0, circle[2]
+
+            def hfun(x, y):
+                return max(0.0, math.hypot(max(x - cx, 0.0, cx - x - 1.0), max(y - cy, 0.0, cy - y - 1.0)) - cr)
+
+            def is_goal(x, y):
+                return math.hypot(max(x - cx, 0.0, cx - x - 1.0), max(y - cy, 0.0, cy - y - 1.0)) <= cr - _GOAL_SLACK
         heap = [(hfun(*start), 0.0, start[0], start[1])]
         while heap:
             f, gc, x, y = heapq.heappop(heap)
-            if (x, y) == goal:
+            if is_goal(x, y):
                 path, i = [], y * w + x
                 while i >= 0:
                     path.append((x0 + i % w, y0 + i // w))
@@ -344,7 +450,7 @@ class GridMetric:
                 if nx < 0 or ny < 0 or nx >= w or ny >= h:
                     continue
                 c = sub[ny][nx]
-                if c == inf and (nx, ny) != goal:
+                if c == inf and (circle is not None or (nx, ny) != goal):
                     continue
                 if dx and dy and (sub[y][nx] == inf or sub[ny][x] == inf):
                     continue
@@ -380,23 +486,35 @@ class Timeline:
         return s
 
     def walk_to(self, target: Tile, reach: float = 0.0, note: str = "") -> int:
+        """Walk until the builder stands within ``reach`` of ``target`` (a point; the distance is to the entity's centre, **[measured]**), and no further.
+        A metric with ``approach`` (the grid) does the whole job: the shortest walk over tile centres that ends within ``reach`` less
+        ``Params.reach_margin``, from the real position, on walkable ground.  Any other metric: ``length - reach`` of its own length, along its
+        ``along`` (the straight line when it has none)."""
         tx, ty = float(target[0]), float(target[1])
         d = math.hypot(tx - self.pos[0], ty - self.pos[1])
         if d <= reach + 1e-9:
             return 0
-        length = self.metric.walk(self.pos, (tx, ty))
-        walk = max(0.0, length - reach)
-        if walk <= 1e-9:
-            return 0
-        along = getattr(self.metric, "along", None)
-        if along is not None:      # the point on the path that was measured (a path that detours must not be cut across water or rock)
-            new = along(self.pos, (tx, ty), walk)
+        approach = getattr(self.metric, "approach", None)
+        if approach is not None:
+            m = self.params.reach_margin
+            walk, new = approach(self.pos, (tx, ty), reach - m if reach > 2 * m else reach)
             new = (float(new[0]), float(new[1]))
-        else:                      # a metric that only measures: the straight line by the fraction walked
-            frac = min(1.0, walk / length) if length > 0 else 1.0
-            new = (self.pos[0] + frac * (tx - self.pos[0]), self.pos[1] + frac * (ty - self.pos[1]))
+            if walk <= 1e-9:
+                return 0
+        else:
+            length = self.metric.walk(self.pos, (tx, ty))
+            walk = max(0.0, length - reach)
+            if walk <= 1e-9:
+                return 0
+            along = getattr(self.metric, "along", None)
+            if along is not None:      # the point on the path that was measured (a path that detours must not be cut across water or rock)
+                new = along(self.pos, (tx, ty), walk)
+                new = (float(new[0]), float(new[1]))
+            else:                      # a metric that only measures: the straight line by the fraction walked
+                frac = min(1.0, walk / length) if length > 0 else 1.0
+                new = (self.pos[0] + frac * (tx - self.pos[0]), self.pos[1] + frac * (ty - self.pos[1]))
         ticks = walk_ticks(walk, self.params)
-        self.add("walk", ticks, to=new, tiles=walk, note=note)
+        self.add("walk", ticks, to=new, tiles=walk, note=note, target=(tx, ty), reach=float(reach))
         self.pos = new
         return ticks
 
