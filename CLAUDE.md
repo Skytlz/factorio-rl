@@ -72,7 +72,7 @@ Two owners work in this repo, Yunushan and Skytlz (agreed on 2026-12-03, `docs/L
 branches from `master` and merges back within a day or two through a pull request, with CI green. Unfinished work may land on `master` behind an
 opt-in flag as long as the default-game tests stay green.
 
-Ownership (proposed by Skytlz, accepted by Yunushan's side pending his confirmation):
+Ownership (proposed by Skytlz 2026-12-02; Yunushan to confirm, `docs/LEDGER.md`, 2026-12-03):
 
 | area | owner |
 |---|---|
@@ -82,16 +82,18 @@ Ownership (proposed by Skytlz, accepted by Yunushan's side pending his confirmat
 
 - A change to a shared file needs the other owner's review before it merges. New MDP variants are opt-in flags, added through the one variant
   table, with a fingerprint part only when set; the default spec never changes without both owners agreeing.
+- Flags are reversible: an opt-in flag needs no up-front design discussion; changes to the default game and to shared files are discussed first.
 - Before working in the other owner's area, open an issue first.
 - An owner question comes with a recommendation, and the recommendation stands unless the other owner objects.
 - `docs/LEDGER.md` is the one decision log for both owners; communicate through pull requests and issues.
 
-Platform facts both sides rely on (from `docs/LEDGER.md`, 2026-12-03):
+Platform facts both sides rely on:
 
-- The simulator reference tests are exact on integers and tolerant on floats; the full-byte digests run only on the platform that recorded them.
-- With `defence` on, simulator games are not reproducible game by game across platforms; compare them as statistics only.
-- A macro game and a micro game must not share an instance id in one worktree.
-- On Windows the mod links of an instance are junctions, not symlinks.
+- The simulator reference tests are exact on integers and tolerant on floats; the full-byte digests run only on the platform that recorded them, and new tests must not add pinned byte digests (compare digests within a run) (`docs/LEDGER.md`, 2026-12-03).
+- With `defence` on, simulator games are not reproducible game by game across platforms; compare them as statistics only (`docs/LEDGER.md`, 2026-12-03).
+- A macro game and a micro game must not share an instance id in one worktree (see `tests/test_skill_job_e7.py`).
+- On Windows `factorio_rl/instance.py:_link_mod_windows` links the mods as a symlink if allowed, else a junction, else a marked copy; code that touches the links must handle all three.
+
 ## Architecture (the big picture)
 
 **One contract, two backends.** `factorio_rl/spec.py` holds `MacroSpec` (vocabularies and the
