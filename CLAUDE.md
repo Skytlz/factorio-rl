@@ -50,6 +50,22 @@ about one run in three of the recipe still drifts, and `--craft-ticks 120`, a CR
 long as a BUILD, trades that collapse for slower games);
 `scripts/critic_check.py` and `scripts/advantage_check.py` diagnose a run. See README.md for the full set of script invocations.
 
+## Branches, pull requests and CI
+
+`master` is the only long-lived branch and changes reach it through pull requests: work on a short
+branch cut from `master`, push it, open a pull request, and merge when CI is green.  Do not commit
+to `master` directly and do not keep a branch alive across many days of work; unfinished work can
+merge behind an opt-in flag as long as the default MDP is unchanged.
+
+CI (`.github/workflows/ci.yml`) runs on every pull request and on `master`, on a GitHub runner
+without a GPU: `pytest -m "not factorio"` and `pytest -m factorio`, the second against the free
+headless Factorio server of the version pinned in the workflow (`FACTORIO_VERSION`, with its
+checksum).  That version is the one the fingerprints pinned in `tests/` belong to; after a game
+update, change the workflow and the fingerprints in the same pull request.  The few tests that
+need CUDA are skipped there, so run the suite on a GPU machine as well when the simulator or the
+scripted strategist changes.  A test must not depend on one machine's floating-point results
+(compare digests within a run, do not pin them) or on a Steam install.
+
 ## Architecture (the big picture)
 
 **One contract, two backends.** `factorio_rl/spec.py` holds `MacroSpec` (vocabularies and the
