@@ -67,6 +67,46 @@ local function dims(g, d)
   return g.w, g.h
 end
 
+--- The counters' entity class (trace.ENTITY_CLASSES) of a part of a cell, by the prototype's TYPE (not its name).
+local function part_class(name)
+  local t = prototypes.entity[name].type
+  if t == "inserter" then return "inserters" end
+  if t == "electric-pole" then return "poles" end
+  if t == "transport-belt" or t == "underground-belt" or t == "splitter" then return "belts" end
+  return "other"
+end
+skill.part_class = part_class
+
+--- Count one part in a side of the counters.  Poles go to the pole counters the report reads (`macro_counters` replaces the
+--- entity table's `poles` by `poles_lost` / `poles_healed`).
+local function count_part(S, side, cls)
+  if cls == "poles" then
+    if side == "lost" then S.poles_lost = S.poles_lost + 1 else S.poles_healed = S.poles_healed + 1 end
+  else
+    S.ent[side][cls] = (S.ent[side][cls] or 0) + 1
+  end
+end
+
+--- A cell was lost (macro.lua lose_machine, before its parts are destroyed): its parts besides the machine count as lost, and what was
+--- lost is queued PER KIND, oldest first, for the job that builds that kind again (count_rebuilt).  An entry belongs to a lost machine
+--- of the kind that is still waiting to be rebuilt: entries beyond `lost_pending` were replaced by a flat BUILD (which has no parts) and
+--- are dropped, so a lost cell's parts are never credited to anything else and never stay pending behind a replaced machine.
+function skill.lost_cell(S, K, m)
+  S.lost_cells = S.lost_cells or {}
+  local q = S.lost_cells[K.name]
+  if not q then q = {}; S.lost_cells[K.name] = q end
+  while #q > (S.lost_pending[K.name] or 0) do table.remove(q, 1) end
+  local entry = {}
+  for _, part in ipairs(m.cell.parts) do
+    if part ~= m.e and part.valid then
+      local cls = part_class(part.name)
+      entry[cls] = (entry[cls] or 0) + 1
+      count_part(S, "lost", cls)
+    end
+  end
+  q[#q + 1] = entry
+end
+
 local function okey(ax, ay) return (ay + 32768) * 65536 + (ax + 32768) end -- tile key of J.owner (coordinates may be negative)
 
 local function dist(a, b) return math.sqrt((a[1] - b[1]) ^ 2 + (a[2] - b[2]) ^ 2) end
@@ -224,6 +264,33 @@ local function net_spent(J)
   return out
 end
 
+--- Rebuilt is counted when the job ENDS with its cell standing (connected, partial, or kept), never when a part is placed: a job that fails
+--- takes its parts back and counts nothing, and a part that is removed and placed again counts once.  The machine is rebuilt when the kind
+--- has a lost machine pending (`lost_pending`, the pool the flat BUILD uses too); the parts are credited against the oldest queued lost
+--- cell of the SAME kind (`lost_cells`), class by class, no more than that cell lost.
+function skill.count_rebuilt(S, J)
+  local K, m = J.K, J.m
+  local pend = S.lost_pending[K.name] or 0
+  local q = S.lost_cells and S.lost_cells[K.name]
+  if q then
+    while #q > pend do table.remove(q, 1) end -- replaced by a flat BUILD meanwhile
+  end
+  if pend < 1 then return end
+  S.lost_pending[K.name] = pend - 1
+  S.ent.rebuilt.machines = (S.ent.rebuilt.machines or 0) + 1
+  local entry = q and table.remove(q, 1)
+  if not entry then return end
+  for _, part in ipairs(m.cell.parts) do
+    if part ~= m.e and part.valid then
+      local cls = part_class(part.name)
+      if (entry[cls] or 0) > 0 then
+        entry[cls] = entry[cls] - 1
+        count_part(S, "rebuilt", cls)
+      end
+    end
+  end
+end
+
 local function finish(S, J, status, reason)
   if status == "entity_destroyed" then
     J.m = nil -- the registry already dropped the machine (lose_machine); the other parts went with it, and what they held is lost
@@ -236,6 +303,7 @@ local function finish(S, J, status, reason)
   elseif status ~= "connected" and status ~= "partial" and not J.keep then
     undo(S, J)
   end
+  if J.m and status ~= "entity_destroyed" then skill.count_rebuilt(S, J) end -- the cell stands: it replaces a lost one, if there is one
   give_back(S, J)
   local t_end = game.tick
   local rec = {
@@ -447,18 +515,8 @@ local function restore(S, J)
   end
 end
 
---- The entity class of a cell's part in the counters (trace.ENTITY_CLASSES): its inserters, and its chests as "other".
-local function part_class(e)
-  return e.type == "inserter" and "inserters" or "other"
-end
-
 local function add_part(S, J, e)
   local m = J.m
-  local lp, cls = S.lost_parts, part_class(e)
-  if lp and (lp[cls] or 0) > 0 then -- a part of a cell that was lost: this one replaces it
-    lp[cls] = lp[cls] - 1
-    S.ent.rebuilt[cls] = (S.ent.rebuilt[cls] or 0) + 1
-  end
   m.cell.parts[#m.cell.parts + 1] = e
   S.units[e.unit_number] = m
   if e.type == "container" or e.type == "logistic-container" then
@@ -568,10 +626,6 @@ function skill.step(S, req)
   end
   if name == J.K.machine then
     local m = skill.hooks.register(S, J.K, J.k, e, nil)
-    if (S.lost_pending[J.K.name] or 0) > 0 then -- the cell replaces one that was lost (macro.lua lose_machine): the flat BUILD counts this too
-      S.lost_pending[J.K.name] = S.lost_pending[J.K.name] - 1
-      S.ent.rebuilt.machines = (S.ent.rebuilt.machines or 0) + 1
-    end
     m.site = J.site
     S.real_cells = S.real_cells + 1
     m.cell = { job = J, parts = { e }, outs = {}, depot = J.depot, in_inv = J.depot.get_inventory(defines.inventory.chest) }

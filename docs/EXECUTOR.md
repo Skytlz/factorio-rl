@@ -952,9 +952,19 @@ other objects than the ones `J.owner` holds, so every part read as FIXED: the ga
 is every type the job places; for one that has none the code falls back to the tile of the entity's position and its name (it does not use
 `script.register_on_object_destroyed`, whose registration number is stable for any object but is a permanent global side effect).  The
 depot is registered only once the machine stands, so a depot destroyed before that told nobody: `macro_job_obs` and `macro_job_step` now
-end the job `entity_destroyed` (`the depot chest is gone`) instead of reading an invalid entity.  A cell lost in the game counts its
-inserters (`inserters`) and chests (`other`) as lost beside the machine, and a job that builds the cell again counts the machine and
-its parts as rebuilt (it counted one lost machine and no rebuilt before).  `do_build` refreshes the planner's plans before it reads
+end the job `entity_destroyed` (`the depot chest is gone`) instead of reading an invalid entity.  **Lost and rebuilt cells.**  A cell lost in the game counts its
+parts besides the machine as lost, by the prototype's TYPE (`inserter` -> `inserters`, `electric-pole` -> `poles`, `transport-belt`,
+`underground-belt`, `splitter` -> `belts`, everything else, the chests, -> `other`; the poles go to `poles_lost` / `poles_healed`, which
+`macro_counters` reports as `entities.*.poles`); the depot is scaffolding and is not counted.  The lost parts are queued PER KIND, oldest
+first (`S.lost_cells[kind]`), beside the machine's own pool `S.lost_pending[kind]` that the flat BUILD uses.  **Rebuilt is counted when a
+job ENDS with its cell standing** (`connected`, `partial`, or a kept cell), not when a part is placed: the machine is rebuilt when the kind
+has a lost machine pending (it takes one from `lost_pending`), and the parts are credited, class by class and no more than were lost,
+against the oldest queued lost cell of the same kind and for the parts standing at the end.  A job that fails takes its parts back and
+counts nothing, and leaves the pending machine for the next one; a part removed and placed again counts once.  A lost cell that a FLAT
+BUILD replaces (no bill in stock) is not rebuilt as a cell: the flat build counts the machine, and the cell's queue entry is dropped the
+next time a job of that kind ends or a cell of it is lost (entries beyond `lost_pending` are dropped), so its parts stay counted lost,
+are never credited to another kind's job and never wait forever.  Limit: pairing is by kind and age, so when machines of a kind are
+lost both as cells and as flat machines, the oldest queued cell is paired with whichever rebuild comes first.  `do_build` refreshes the planner's plans before it reads
 `S.cell_ok` for a job kind (a stale 1 refused the BUILD with "no site").  All of it is inside the job protocol: with the variant off no
 job kind exists and none of these code paths runs.
 

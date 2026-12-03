@@ -899,13 +899,8 @@ local function lose_machine(S, m, gone, cause)
     if part and part.valid and part ~= gone then part.destroy() end
   end
   if m.cell then -- a cell is one machine with its inserters and chests
-    S.lost_parts = S.lost_parts or {} -- what a job that builds the cell again counts as rebuilt (macro_skill.lua add_part)
+    skill.lost_cell(S, K, m) -- the parts besides the machine count as lost, per kind, for the job that builds the cell again
     for _, part in ipairs(m.cell.parts) do
-      if part ~= m.e and part.valid then -- the machine itself is counted below
-        local cls = part.type == "inserter" and "inserters" or "other"
-        S.ent.lost[cls] = (S.ent.lost[cls] or 0) + 1
-        S.lost_parts[cls] = (S.lost_parts[cls] or 0) + 1
-      end
       if part.valid and part ~= gone then part.destroy() end
     end
     if m.cell.depot and m.cell.depot.valid and m.cell.depot ~= gone then m.cell.depot.destroy() end

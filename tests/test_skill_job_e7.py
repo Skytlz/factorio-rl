@@ -207,6 +207,74 @@ def test_a_depot_chest_destroyed_before_the_machine_stands_ends_the_job_without_
     assert rec["status"] == "entity_destroyed" and "depot" in rec["fail_reason"]
 
 
+def _entities(g):
+    ent = g.be.counters_report(0, force=True)["entities"]
+    return {side: (ent[side]["machines"], ent[side]["inserters"], ent[side]["other"]) for side in ("lost", "rebuilt")}
+
+
+def _lose_the_furnace(g):
+    g.lua("game.surfaces.nauvis.find_entities_filtered{name = 'stone-furnace', force = 'player'}[1].destroy{raise_destroy = true}")
+    g.do("wait")
+
+
+@pytest.mark.factorio
+def test_a_rebuild_job_that_fails_after_placing_the_machine_counts_nothing_and_the_next_one_counts_once(e7game):
+    """Rebuilt was counted when a part was placed: a job that placed the machine and then failed (its parts taken back) still counted them,
+    and the pending lost machine was used up, so the real rebuild counted nothing (review of slice E7).  It is counted when the job ends
+    with the cell standing."""
+    g, be = e7game, e7game.be
+    g.power()
+    be.cheat(0, items=CELL_ITEMS)
+    g.do("build", KIND)
+    assert g.until_job_ends()["status"] == "connected"
+    _lose_the_furnace(g)
+    assert _entities(g) == {"lost": (1, 2, 1), "rebuilt": (0, 0, 0)}
+    # a rebuild that places the machine and is then aborted: nothing is rebuilt
+    be.cheat(0, items={"stone-furnace": 1, "inserter": 2, "wooden-chest": 1})
+    budget = _limit_actions(g)
+    g.do("build", KIND)
+    _wait_for_act(g)
+    for _ in range(60):
+        info = be.info(0)["job"]
+        if info and info["machine"] and info["placements"] >= 2:
+            break
+        budget[0] = 1
+        g.do("wait")
+    assert info and info["machine"], "the job placed its machine"
+    budget[0] = 0  # the skill does nothing more: the job runs into its timeout (job_timeout, 14 400 ticks) and takes its parts back
+    failed = g.until_job_ends(limit=120, seen=len(be.job_records[0]))
+    assert failed["status"] == "timeout" and failed["job"] == 2 and failed["removed"] >= 1
+    assert g.lua("rcon.print(#game.surfaces.nauvis.find_entities_filtered{name = {'inserter', 'stone-furnace'}, force = 'player'})").strip() == "0"
+    assert _entities(g) == {"lost": (1, 2, 1), "rebuilt": (0, 0, 0)}
+    # the next rebuild succeeds: it counts once, machine and parts
+    g.use(g.oracle)
+    be._drivers[0].__dict__.pop("advance", None)
+    be.cheat(0, items={"stone-furnace": 1, "inserter": 2, "wooden-chest": 1})
+    g.do("build", KIND)
+    assert g.until_job_ends(seen=len(be.job_records[0]))["status"] == "connected"
+    assert _entities(g) == {"lost": (1, 2, 1), "rebuilt": (1, 2, 1)}
+
+
+@pytest.mark.factorio
+def test_a_lost_cell_replaced_by_a_flat_build_is_never_credited_with_its_parts(e7game):
+    """The flat BUILD has no parts: the lost cell's parts are dropped from the queue (documented in docs/EXECUTOR.md section 14), so a
+    later job that builds ANOTHER cell of the kind does not count them rebuilt."""
+    g, be = e7game, e7game.be
+    g.power()
+    be.cheat(0, items=CELL_ITEMS)
+    g.do("build", KIND)
+    assert g.until_job_ends()["status"] == "connected"
+    _lose_the_furnace(g)
+    be.cheat(0, items={"stone-furnace": 1})  # no bill: the flat BUILD
+    g.do("build", KIND)
+    assert not be.info(0)["job"] and not be.job_records[0][1:]
+    assert _entities(g) == {"lost": (1, 2, 1), "rebuilt": (1, 0, 0)}  # the machine, counted by the flat build
+    be.cheat(0, items=CELL_ITEMS)
+    g.do("build", KIND)
+    assert g.until_job_ends(seen=len(be.job_records[0]))["status"] == "connected"
+    assert _entities(g) == {"lost": (1, 2, 1), "rebuilt": (1, 0, 0)}  # a new cell, not a rebuilt one
+
+
 # ----------------------------------------------------------------------------- bug 5: the final counters report (pure)
 def _closing_backend(spec_logistics=True):
     """A RealBackend with only what ``_close_game_records`` touches: one env whose game has a counters line and a running job."""

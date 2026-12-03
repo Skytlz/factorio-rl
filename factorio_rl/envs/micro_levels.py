@@ -278,7 +278,8 @@ class _Ladder:
         """One whole item of the window, in the unit of the reward.  'stored', 'smelted' and 'produced' count items per window: 1.  'flow'
         and 'flow_min' are items per MINUTE (``count * TICKS_PER_MINUTE / final_ticks``), so one counted item is ``TICKS_PER_MINUTE /
         final_ticks`` of them: 1 at the default 3600 ticks (unchanged), 3 at 1200 (a perfect level-8a layout counts 15 or 16 plates there:
-        a flow of 45 or 48 against 47.4), and 1 again when the window is longer than a minute."""
+        a flow of 45 or 48 against 47.4).  From a window of 3600 ticks up one counted item is at most 1 per minute, so the slack stays 1
+        (``max(1, ...)``): the slack is never below the old one item per minute."""
         if self.task.reward.source in ("flow", "flow_min"):
             return max(1, math.ceil(TICKS_PER_MINUTE / self.task.final_ticks))
         return 1
