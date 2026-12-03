@@ -1148,7 +1148,8 @@ class MacroCodec:
 
     def bill_unobtainable(self, tech_done: torch.Tensor) -> torch.Tensor:
         """[B, I] bool: the parts of a bill that cannot be obtained yet (bill v2): the inserter and the chest (``MacroSpec.bill_waivable``) while no
-        unlocked hand recipe makes them.  Such a part is required only up to what the stock already holds (:meth:`bill_need`); a REMOVE returns none of it."""
+        unlocked hand recipe makes them.  Such a part is required only up to what the stock already holds (:meth:`bill_need`); a REMOVE returns what the
+        BUILD was charged (:meth:`bill_waived` is what it was not)."""
         makes = (self.hand_unlocked(tech_done).float() @ (self.hand_out > 0).float()) > 0  # [B, I]: an unlocked hand recipe makes the item
         return self.bill_waivable.unsqueeze(0) & ~makes
 
@@ -1158,8 +1159,17 @@ class MacroCodec:
         first furnace cell, whose inserters need technology that only copper can pay for, is a cell hand-fed until then (as a player builds it)."""
         need = self.kind_bill.unsqueeze(0).repeat(pole_need.shape[0], 1, 1)
         need[:, :, self.bill_pole] += pole_need.clamp(min=0)
-        held = torch.where(self.bill_unobtainable(tech_done), stock.floor().clamp(min=0), torch.full_like(stock, float("inf")))
-        return torch.minimum(need, held.unsqueeze(1))
+        return torch.minimum(need, self._bill_held(stock, tech_done).unsqueeze(1))
+
+    def _bill_held(self, stock: torch.Tensor, tech_done: torch.Tensor) -> torch.Tensor:
+        """[B, I]: how much of each item a bill may require at most: what the stock holds for a part that cannot be obtained yet, no limit otherwise."""
+        return torch.where(self.bill_unobtainable(tech_done), stock.floor().clamp(min=0), torch.full_like(stock, float("inf")))
+
+    def bill_waived(self, stock: torch.Tensor, tech_done: torch.Tensor, kind: torch.Tensor) -> torch.Tensor:
+        """[B, I]: the parts of the bill of ``kind`` [B] that a BUILD on this stock is NOT charged (bill v2): the bill less :meth:`bill_need`.
+        A backend that returns parts on a REMOVE keeps this per standing cell, so that it returns what was charged and no more."""
+        full = self.kind_bill[kind]
+        return full - torch.minimum(full, self._bill_held(stock, tech_done))
 
     def bill_feasible(self, stock: torch.Tensor, tech_done: torch.Tensor, pole_need: torch.Tensor) -> torch.Tensor:
         """[B, K] bool: the bill of the kind (machine, inserters, chests, poles) is in stock or hand-craftable, planned by :meth:`hand_plan`."""
