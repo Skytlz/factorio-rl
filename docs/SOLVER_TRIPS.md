@@ -142,10 +142,11 @@ Reported, not asserted.  Nearest-first is not monotone in the stops: adding a st
 
 **Designed (nobody measured it):** `place_ticks` 30 and `transfer_ticks` 30; the capsule settling time 60; the straight-line path ratio 1.15 and the tree weight 1.3 of the grid walk; the follow factor 1.0; `return_home`;
 the reach used is the measured "yes" and a rock maps to its class by an explicit table; stops are ordered with straight lines; a trip's load is bounded by "everything at once".
+
 **Known limit (walk position):** with a fractional target, the point where `Timeline.walk_to` parks the builder can be more than `reach` from the target by up to about 0.7 tiles, because the points of a grid path are whole tile numbers.
 
 **Not modelled:** the pathfinder's request and snapping time; the character stuck on a big rock and the recovery; steering lag beyond the follow factor; enemies; the position of the character between jobs other than `end_pos`
-(since review 2 it is a point on the measured path, `length - reach` along it, so the character is never farther than `reach` from the target and never in water; with no grid it is the straight line); items that are not in any store being bought or crafted by the executor (an unlimited store stands for it); the second inventory
+(since review 2 it is a point on the measured path, `length - reach` along it, so the character is within `reach` of the target up to the whole-tile slack of the known limit above, and never in water; with no grid it is the straight line); items that are not in any store being bought or crafted by the executor (an unlimited store stands for it); the second inventory
 (ammo, armour) of the character; ghosts and blueprints; the time of a failed placement and the re-plan.
 **Open questions** for slices E3 and M: whether the executor's `ticks` in `logi-job/2` should include the return walk (here it does; one flag, `return_home`); whether the first game runs should record `walk_tiles` per
 trip so that the path ratio and the tree weight can be fitted instead of designed; whether `place_ticks` should differ by entity (a pole against a refinery).
