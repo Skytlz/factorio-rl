@@ -60,7 +60,8 @@ class Rule:
 # A game is a dict (``load_for_compare`` builds it from files, the tests build it by hand):
 #   name, map (the map seed), enemies ("on"/"off"), policy (the strategist; one value for all games), pieces ({piece: scripted | learned:<hash>} or None),
 #   jobs (the validated records of X.jobs.jsonl), game_ticks, factory_eta ({"w600": x, "w3600": y}, None = not measured),
-#   idle ({cause: time-weighted share} or None), virtual_share (float or None), audit ("audited", "failed", ...).
+#   idle ({cause: time-weighted share} or None), virtual_share (float or None), audit ("audited", "failed", ...), jobs_incomplete (True when the game's
+#   final-report marker says the job abort at its end failed: the job log may lack the running job; missing counts as False).
 def load_for_compare(path: str | Path) -> dict:
     """One game from its trace and sidecars, through ``logi_eval.load_game`` (the same numbers as the results table)."""
     path = Path(path)
@@ -80,7 +81,7 @@ def load_for_compare(path: str | Path) -> dict:
             "jobs": load_jobs(jp, spec.items, spec.kind_index) if jp.exists() else [], "game_ticks": float(tr.steps[-1]["after"]["t"]) * TICKS_PER_S,
             "factory_eta": None if isinstance(fe, str) else {k: fe[k]["research"].get("eta") for k in ("w600", "w3600")},
             "idle": None if isinstance(idle, str) else dict(idle), "virtual_share": None if isinstance(vs, str) else vs.get("virtual"),
-            "audit": h["audit"]["status"]}
+            "audit": h["audit"]["status"], "jobs_incomplete": bool(h.get("jobs_incomplete"))}
 
 
 # ------------------------------------------------------------------------------------------------ statistics
@@ -357,6 +358,9 @@ def floor_problems(script: list[dict], learned: list[dict], piece: str, rule: Ru
         thin = sorted(str(m) for m, gs in by.items() if len(gs) < rule.min_games)
         if thin:
             out.append(f"not enough games: maps {thin} have fewer than {rule.min_games} games for the {label} executor")
+    inc = [g["name"] for g in script + learned if g.get("jobs_incomplete")]
+    if inc:
+        out.append(f"the job statistics of {inc} are incomplete (the job abort at the end of the game failed: its final-report marker names it)")
     off = [g["name"] for g in script + learned if g["enemies"] != rule.enemies]
     if off:
         out.append(f"enemies are not '{rule.enemies}' in {off}")

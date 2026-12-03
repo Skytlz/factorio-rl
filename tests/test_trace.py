@@ -201,6 +201,7 @@ def _honest(tr, spec, virtual_scope=VIRTUAL_SCOPE_ALL, moved=None, step=300.0):
     snaps = [tr.start] + [s["after"] for s in tr.steps]
     end = max(s["t"] for s in snaps)
     recs, t = [], step
+    made = {spec.items[i] for i in range(spec.n_items) if (spec.kind_out[:, i] > 0).any()}  # items some machine kind makes
     seen: dict[str, float] = {}  # counters are cumulative: hand_and_mined counts the intermediates as if no stock held any (an upper bound), so the
     #                              difference can dip where the real game crafted fewer; an honest executor's counters never fall
     while True:
@@ -217,8 +218,24 @@ def _honest(tr, spec, virtual_scope=VIRTUAL_SCOPE_ALL, moved=None, step=300.0):
                 for it, v in s["produced"].items()}
         for it, d in path.items():
             d["produced"] = seen[it] = max(d["produced"], seen.get(it, 0.0))
+        # the labs' packs were put in by the daemon (what an honest executor reports: lab_packs, or any flow scope the game declares virtual)
+        feed = next((sc for sc in ("lab_packs", "ingredients", "fuel", "depot_hauling") if sc in virtual_scope), None)
+        for it, d in path.items():
+            if d["consumed"] > 0 and it in spec.science_packs and feed:
+                d["daemon_inserted"] = d["consumed"]
+                r["moved"].setdefault(feed, {"inserted": {}, "removed": {}})["inserted"][it] = d["consumed"]
+        # and took out what the machines made (an honest executor's daemon_removed; the iron plates follow ``moved`` when it is given)
+        sink = next((sc for sc in ("products", "drill_output", "ingredients", "fuel") if sc in virtual_scope), None)
+        for it, d in path.items():
+            if sink and d["produced"] > 0 and it in made and not spec.is_fluid[spec.item_index[it]]:
+                have = float(rem) if (moved and it == "iron-plate") else 0.0  # what ``moved`` already took out of the plates
+                extra = max(0.0, d["produced"] - have)  # the rest of what the machines made, taken out in the sink scope
+                d["daemon_removed"] = have + extra
+                tab = r["moved"].setdefault(sink, {"inserted": {}, "removed": {}})["removed"]
+                tab[it] = tab.get(it, 0.0) + extra
         ip = path.setdefault("iron-plate", {"consumed": 0.0, "daemon_inserted": 0.0, "produced": 0.0, "daemon_removed": 0.0})
-        ip["daemon_inserted"], ip["daemon_removed"] = float(ins), float(rem)
+        if moved:
+            ip["daemon_inserted"], ip["daemon_removed"] = float(ins), max(float(rem), ip["daemon_removed"])
         r["path"] = path
         recs.append(r)
         if tt >= end:

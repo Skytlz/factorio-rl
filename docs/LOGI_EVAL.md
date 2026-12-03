@@ -3,7 +3,7 @@
 Slice G of wave 1 of `docs/LEARNED_LOGISTICS.md` (sections 7 and 8).  Code: `scripts/logi_eval.py` (the evaluation and the
 table), `factorio_rl/flow.py` (the flow reference, shared with the executor's `flow_eta`), `factorio_rl/trace.py` (traces, spec
 lookup, record parsers, the minimum `virtual_scope`), `scripts/audit_trace.py` (the audit).  Tests: `tests/test_logi_eval.py`,
-`tests/test_trace.py`.
+`tests/test_trace.py`, `tests/test_audit_p2.py` (the conservation checks, `real_moves` against the job log, the final-report marker: section 5.1).
 
 Wave 2, slice P of `docs/SCRIPTED_EXECUTOR.md` section 8, adds: the header of a scripted-executor game (the 27 classes in three groups and the
 piece table, section 2), the executor step as an explicit field and the **minimum `virtual_scope` per step** (section 6.1), `logi-job/3` (section 5.2),
@@ -80,9 +80,9 @@ Traces are read with `trace.spec_for_trace`: the spec is the variant of the fing
 
 Exit status of `logi_eval.py`: 0; 2 when any trace was refused (an unknown fingerprint, flags that do not give the fingerprint, a malformed trace or sidecar) or any cell is
 missing (above), which the table lists.  Exit status of `audit_trace.py` (the worst over its traces wins, in the order 2, 1, 3, 0): 1 a finding (an item beyond what was
-produced, a daemon move in a real scope, a missing minimum class, counters that do not cover the game); 2 not auditable (unknown
-fingerprint, unreadable counters); **3 UNAUDITED**: a logistics-variant trace without counters, or a trace of ANY variant whose counters file is empty
-(no line but blanks), which is not a pass.  `logi_eval.py` gives an empty file the same verdict (`unaudited` in the table's header, not a
+produced, a daemon move in a real scope, a missing minimum class, counters that do not cover the game, counters that hide the daemon's moves: section 5.1); 2 not auditable (unknown
+fingerprint, unreadable counters, a malformed final-report marker or jobs file); **3 UNAUDITED**: a logistics-variant trace without counters, or a trace of ANY variant whose counters file is empty
+(no line but blanks), or a game whose final-report marker exists (section 5.1: the evidence is incomplete, nothing is claimed wrong), which is not a pass.  `logi_eval.py` gives an empty file the same verdict (`unaudited` in the table's header, not a
 refusal; one shared reader, `factorio_rl.trace.counters_state`); a file with unreadable lines, or bytes that are not UTF-8, is refused (2) by both.
 
 **The fixed set** (`DESIGN.md` 7.2): map seeds 100 - 800; at most 20 game hours (owner decision), every result also read at the
@@ -100,7 +100,7 @@ checkpoint; games that differ in any of these are in different blocks), one row 
 the detail per game, per-pack values labelled as per-pack.
 
 * **Every group header ends with `AUDIT <status>`**: `AUDITED` (counters present and every audit passed: `audit_trace.py`), `FAILED`
-  (problems listed in the header), `UNAUDITED` (a logistics variant with no counters, or any variant with an empty counters file: nothing was checked, so an unaudited result cannot
+  (problems listed in the header), `UNAUDITED` (a logistics variant with no counters, or any variant with an empty counters file, or a game with a final-report marker: nothing, or not the whole game, was checked, so an unaudited result cannot
   be quoted as audited), `NOT APPLICABLE` (the default variant has no counters to check).  Unreadable records put the trace in the
   REFUSED list instead.  The status is part of the grouping key.
 * **Returns of different variants are not comparable** (`docs/MACRO_SPEC.md` section 10); the table notes it.
@@ -284,11 +284,36 @@ out of the spec-based figures (the statistics cover the spec's items only).
   depot-served item reads daemon share 1 and real 0, and nobody can read inserter swings from a daemon-filled chest as real logistics.
   Cheap emitters count the endpoint swings of inserters per item or the items a
   belt or pipe delivers into a consumer; until one exists the executor omits the key.
+
+  **Backed by cells (second review, bug 2).**  The through-flow bound alone let a game with no real entity report the whole flow as `real_moves`
+  and its daemon moves as zero (a default game: virtual 0.0, hand 0.2, real 0.8).  `trace.audit_real_moves` now needs the **job log**
+  (`X.jobs.jsonl`, an independent record of what was built): a positive `real_moves` at report time `t` needs a cell (a build or rebuild job that
+  placed something, did not end `failed`, and began by `t`) or a `connect` job; a game without a job log or without cells (every default game) has no real
+  moves.  Per item the count is at most 1.10 x what those cells could physically have taken in and put out by `t` (per cell
+  `kind_rate x (t - t_start) + 1` crafts, each `kind_in` in and `kind_out` out: the spec's own numbers) + 100 per cell.  Genuine games sit at 0.8
+  to 1.0 of that capacity (the cells run saturated), so the bound is tight; with a `connect` job in the game the belts' capacity is not sized and only
+  the first rule and the through-flow bound hold.  What it cannot see: a cell's real moves up to its capacity are credited as reported (a forger may hide
+  a cell's worth of daemon moves, never more); a log forged together with the counters; the kind of entity that moved the items (a cell's depot-served
+  swings are real entity moves, section 5.3 item 11).
 * **Cumulative, checked:** no `path`, `moved`, `entities`, `other_moves`, `placed`, `cleared` or `real_moves` counter falls between lines.
   Unknown names are rejected.
 * **Coverage of the game, checked by the audit** (`factorio_rl.trace.audit_coverage`, not by the parser, because it needs the trace):
   every `t` lies inside the game (`0 <= t <= the trace's end`); the first report is at most 600 s from the start, consecutive reports at
-  most 600 s apart, the last at most 600 s before the end of the trace.  A single report at t = 10 s for a one-hour game fails.
+  most 600 s apart, the last at most 600 s before the end of the trace (1 s for a trace stamped `final_report_forced`: see the final-report bullet below).
+  A single report at t = 10 s for a one-hour game fails.
+* **The final report of a game, and the marker.**  `RealBackend` takes a last report when a game ends (`episode_counters` for a game still on,
+  `_close_game_records` for one that ended) and, in a logistics game, aborts the running job so that it gets a record (status `timeout`).  When either
+  fails it writes a marker, `X.final_report_missing.json` = `{"what", "error", "last_report_t", "game_t"}` (`what` is "final counters report", "job
+  abort" or both), and `job_stats["final_report_missing"]` (the error text) in the trace's meta.  The audit reads both (`trace.load_final_report_marker`):
+  **the counters do not cover the game, so the status is never `audited`**: `audit_trace.py` exits 3 (UNAUDITED: the evidence is incomplete, nothing
+  is claimed wrong: the same class as a missing counters file; a finding elsewhere still gives 1) and prints the marker's fields, `logi_eval.py` prints
+  `AUDIT UNAUDITED` with them (and does not use the counters' `real_moves` for the real share).  A marker from the meta alone (the sidecar missing) counts
+  the same.  A malformed marker (not JSON, other keys, wrong types) is refused (exit 2).  If `what` contains "job abort" (or the marker comes from the meta,
+  which cannot say), the **job statistics are incomplete**: the running job's record may be missing from the job log; `audit_trace.py` prints
+  `job statistics: INCOMPLETE`, and `logi_eval.py` marks the skill-reliability figures `incomplete` with a note and a warning.  Independently of the
+  marker: a trace of this version carries `final_report_forced` in its meta (`scripts/play.py`, real backend) and for it the last counters report must
+  lie within 1 s of the end of the game (`FINAL_REPORT_GAP_S`, not 600 s): a final report lost without a marker, or a file cut afterwards, is caught.  Older
+  traces have no such field and keep the 600 s rule (the field is the version gate: a counters line carries no version of the backend).
 * **What ties the daemon counters to reality.**  The check that `moved` sums to `path.daemon_inserted` and `daemon_removed` is a
   **consistency** check of the record with itself: it proves nothing when the emitter defines `daemon_*` as that sum (the executor does).
   What does tie the counters to reality: the **game-side tolerance bands** below (`path.produced` and `path.consumed` against the trace's
@@ -296,6 +321,20 @@ out of the spec-based figures (the statistics cover the spec's items only).
   + 100`: the daemon can only take out of entities what they made or what was put in; a bound on inserts, `daemon_inserted <= consumed + what
   machines hold`, is not possible because depot chests are filled ahead of use), and the executor's **game test on a known layout**
   (section 5.3), which is the only defence against a move counted in the wrong scope.
+* **Conservation: the daemon's moves cannot be hidden** (`audit_coverage`, per report and non-fluid item; second review, bug 2).  The audit can now tell
+  "the daemon moved nothing" from "its moves were not counted", from quantities the daemon does not write: (1) *consumed*: `path.consumed <= 1.10 x
+  (daemon_inserted + C) + H + 100`, where `H` is what the character's hand crafts consumed (the trace, an upper bound) and `C` what the real cells
+  could have delivered: `min(real_moves[item], the capacity of the job log's cells)` (above).  A machine consumes only what something put into it; the movers
+  are the daemon (counted), real cells (capped by the job log) and the hand.  A depot-served cell reads daemon-inserted AND real, which is why `C` only
+  adds.  (2) *produced*: for an item machines make, `daemon_removed >= 0.25 x (path.produced - the character's hand-made and mined output - the cells'
+  real take-out) - 100`: machine output leaves the machines by the daemon, a cell or the hand (genuine games: 0.37 and up, depot-served cells credited).
+  Fluids are left out (pipes move them, their statistics are flows).  Forged counters that zero every `daemon_*` and carry the flow in `real_moves` fail
+  both rules and `audit_real_moves`; zeroing `consumed` as well is caught for science packs only (the finished research needs them) and otherwise
+  **not**: the trace has no consumption statistic.  Also now known from the job log: a job done by the oracle stub (`skill_hash` "oracle") requires
+  `oracle_skill_stub` declared (`audit_skill_stub`); the reverse (the stub declared although jobs ran a learned hash, which the mod's `derive_virtual`
+  does for any kind with a job skill) over-declares and `logi_eval` warns.  **What the checks cannot see:** the hand's share of the flow (`H` is an upper
+  bound), a cell's capacity worth of hidden moves, a daemon move counted in the wrong scope, hidden removals of items that no machine makes, and anything
+  the mod would have to report: per-cell `real_moves` (so the cap could be per cell, not pooled), the entity kind that moved each item, and a `consumed` statistic in the trace.
 * **Agreement with the trace's own production statistics, checked per report and per item** against the snapshots on both sides of the
   report's `t` (the statistics are sampled at decision boundaries).  The game's statistic counts everything made anywhere, **including
   what the character hand crafted and mined, and items no machine makes** (wood from clearing), so the rule takes those out first.
@@ -337,7 +376,7 @@ skill checkpoint or `"oracle"`.  `window`: side of the job's window in tiles; `l
 `connected`.  `flow`, `ideal`: raw measured and ideal flow in items per game second; `job_eta` = `flow / ideal`, 0 to 2, `null`
 when no full window was measured.
 
-**`logi-job/3`** (proposed by slice P, **to be agreed with the builder of E3**; nothing emits it yet; `load_jobs` reads it and still reads `/2`): the `/2` record plus the
+**`logi-job/3`** (emitted by `factorio_rl.skills.jobs.job_record`; `load_jobs` reads it and still reads `/2`.  Python stamps both format tags itself, the mod does not send them, so a tag cannot detect a mod and a Python that disagree about a record: the field checks do): the `/2` record plus the
 required `job_type`, one of `build`, `connect`, `remove`, `haul`, `refuel`, `rebuild`.  A `/2` record may carry `job_type` too.  The replacement test (section 9)
 needs it to separate the housekeeping (`haul`, `refuel`, `rebuild`; `factorio_rl.trace.HOUSEKEEPING_TYPES`; restocking a depot is a `haul`) from the jobs whose reliability and cost it compares.
 The builder's busy share is defined from the log (**[designed]**, PM ruling): the sum of ALL job `ticks` / the game's ticks.  Without `job_type` the housekeeping ticks are "not measured"

@@ -200,12 +200,16 @@ def main() -> int:
         if ground:
             tr.meta["ground_ore"] = ground
         if a.logistics:  # the executor step and its pieces (docs/SCRIPTED_EXECUTOR.md 7.2: R1, slice E); nothing for the default game
-            from factorio_rl.trace import EXECUTOR_PIECES
+            from factorio_rl.trace import scripted_pieces
 
             tr.meta["executor_step"] = "R1"
             if a.job_materials:
                 tr.meta["job_materials"] = True
-            tr.meta["pieces"] = {p: "scripted" for p in EXECUTOR_PIECES}  # the cell skill is the scripted oracle (oracle_skill_stub)
+            # every piece is scripted, and the cell skill is the oracle stub (oracle_skill_stub), unless a job of the game recorded another ``skill_hash``
+            game_jobs = (backend.job_archive[0][-1] if backend.job_archive[0] else backend.job_records[0]) if a.backend == "real" else []
+            tr.meta["pieces"] = scripted_pieces(game_jobs)
+        if a.backend == "real":  # the backend takes a last counters report when the game ends (RealBackend._close_game_records / episode_counters): the audit may demand it within 1 s
+            tr.meta["final_report_forced"] = True
         if a.backend == "real" and a.logistics:  # how many furnace BUILDs ran as jobs and how many fell back to the flat build
             tr.meta["job_stats"] = dict(backend.job_stats_archive[0][-1] if backend.job_stats_archive[0] else backend.job_stats[0])
         tr.save(out)
