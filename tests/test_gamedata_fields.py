@@ -154,6 +154,8 @@ def test_real_dump_inserters_containers_fuels_and_fluid_boxes_equal_the_raw_prot
         assert p["pickup"] == tuple(r["pickup_position"]) and p["drop"] == tuple(r["insert_position"])
         assert (p["rotation_speed"], p["extension_speed"], p["energy_source"]) == (r["rotation_speed"], r["extension_speed"], r["energy_source"]["type"])
         assert p["allow_burner_leech"] is bool(r.get("allow_burner_leech", False))
+    box = d["character"]["character"]["collision_box"]
+    assert real.character["collision_half_width"] == max(abs(v) for pt in box for v in pt) > 0
     assert real.inserter_protos["long-handed-inserter"]["pickup"] == (0, -2) and real.inserter_protos["burner-inserter"]["energy_source"] == "burner"
     assert real.container_protos["wooden-chest"] == {"size": (1, 1), "inventory_size": 16}
     assert real.fuel_items["coal"] == {"categories": ("chemical",), "joules": 4e6} and real.fuel_items["rocket-fuel"]["joules"] == 1e8

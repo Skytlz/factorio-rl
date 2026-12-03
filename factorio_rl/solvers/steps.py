@@ -89,6 +89,7 @@ class Params:
     ore_extra_ticks: int = 0                              # measured ore ticks per unit minus the derived ones (121 - 120)
     facts_hash: str = ""                                  # first 12 hex digits of the sha256 of the data file
     reach_margin: float = 0.0                             # **[designed]** a walk stops this far inside the reach (data file; 0 only for a Params built by hand)
+    char_half_width: float = 0.0                          # GameData: half the character's collision box; a walk ends at least this far from blocked ground
 
     def header(self) -> dict:
         """Every parameter and the data file's hash: what the simulator's duration table records in its header."""
@@ -111,7 +112,7 @@ class Params:
                 source=f"{Path(path or DATA_FILE).name}: {m['source']}", rock_class=dict(d["rock_reach_class"]),
                 ore_extra_ticks=int(m["mining_ticks"]["ore_per_unit"]) - _probe_ore_ticks(gd, m, float(ch["mining_speed"])),
                 facts_hash=hashlib.sha256(Path(path or DATA_FILE).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12],
-                reach_margin=float(d["reach_margin"]))
+                reach_margin=float(d["reach_margin"]), char_half_width=float(ch.get("collision_half_width", 0.0)))
         return replace(p, **override) if override else p
 
     def reach_of(self, proto: str, kind: str) -> float:
@@ -231,8 +232,7 @@ def _first_within(p: Tile, q: Tile, centre: Tile, r: float) -> Optional[float]:
     return t if 0.0 <= t <= 1.0 else None
 
 
-_EDGE = 1e-6          # how far inside a tile a stopping point is kept (so that it floors to that tile)
-_GOAL_SLACK = 1e-5    # a goal tile must reach this far inside ``r``, so that its nearest point (``_EDGE`` inside it) is within ``r``
+_GOAL_SLACK = 1e-5    # a goal tile must reach this far inside ``r``, so that its nearest point is within ``r`` whatever the rounding
 _SQ2 = math.sqrt(2.0)
 _MOVES = ((1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, _SQ2), (1, -1, _SQ2), (-1, 1, _SQ2), (-1, -1, _SQ2))
 
@@ -299,37 +299,46 @@ class GridMetric:
             acc += seg
         return (float(b[0]), float(b[1]))
 
-    def approach(self, a: Tile, target: Tile, r: float) -> tuple:
+    def approach(self, a: Tile, target: Tile, r: float, hw: float = 0.0) -> tuple:
         """The shortest walk from ``a`` (the real position) that ends within ``r`` of ``target``: ``(tiles walked, end point)``.  The walk goes from the
         real start over tile CENTRES (never over a corner, so never into water) to the walkable goal tile, and stops at the first point of that polyline
         within ``r``, which may be partway along a segment; the last segment ends at the point of the goal tile nearest the target.  The goal is any
         walkable tile with a point within ``r`` of the target (the target itself may be a tree, a rock or a machine: blocked), found by one search with
         the heuristic ``max(0, distance from the tile's box to the target - r)``, so the walk charged is the shortest one that gets within reach, not the
-        path to the target less ``r``.  Raises ``Unreachable``."""
+        path to the target less ``r``.  ``hw`` is the character's half width: the walk never ends nearer than ``hw`` to the edge of the tile it
+        is in, so the end point is at least ``hw`` from every blocked tile (a tile is a goal only if its part ``hw`` inside reaches within ``r``).
+        Raises ``Unreachable``."""
         ta = self._tile(a)
-        tx, ty, r = float(target[0]), float(target[1]), float(r)
-        key = (ta, (tx, ty), r)
+        tx, ty, r, hw = float(target[0]), float(target[1]), float(r), float(hw)
+        key = (ta, (tx, ty), r, hw)
         path = self._acache.get(key, 0)
         if path == 0:
-            path = self._approach_search(ta, tx, ty, r)
+            path = self._approach_search(ta, tx, ty, r, hw)
             self._acache[key] = path
         if path is None:
             raise Unreachable(f"no walkable tile within {r} of {(tx, ty)} is reachable from {ta}")
         gx, gy = path[-1]
-        end = (min(max(tx, gx + _EDGE), gx + 1.0 - _EDGE), min(max(ty, gy + _EDGE), gy + 1.0 - _EDGE))   # the point of the goal tile nearest the target
+        end = (min(max(tx, gx + hw), gx + 1.0 - hw), min(max(ty, gy + hw), gy + 1.0 - hw))   # the point of the goal tile, hw inside, nearest the target
         pts = [(float(a[0]), float(a[1]))]
+        s0 = (min(max(pts[0][0], ta[0] + hw), ta[0] + 1.0 - hw), min(max(pts[0][1], ta[1] + hw), ta[1] + 1.0 - hw))
+        clamped = s0 != pts[0]
+        if clamped:                  # the start is nearer the edge of its tile than the character's width: first step in to ``hw`` from the edge
+            pts.append(s0)
         pts += [(x + 0.5, y + 0.5) for x, y in path[1:-1]]
         pts.append(end)
         walked = 0.0
-        for p, q in zip(pts, pts[1:]):
+        for i, (p, q) in enumerate(zip(pts, pts[1:])):
             seg = math.hypot(q[0] - p[0], q[1] - p[1])
-            t = _first_within(p, q, (tx, ty), r)
+            if i == 0 and clamped:   # never stop on that first step (its points can be nearer the edge than the character's width) unless its end is within reach
+                t = 1.0 if math.hypot(q[0] - tx, q[1] - ty) <= r else None
+            else:
+                t = _first_within(p, q, (tx, ty), r)
             if t is not None:
                 return walked + t * seg, (p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]))
             walked += seg
         return walked, pts[-1]
 
-    def _approach_search(self, ta: tuple, tx: float, ty: float, r: float):
+    def _approach_search(self, ta: tuple, tx: float, ty: float, r: float, hw: float = 0.0):
         g = self.grid
         margin = self.margin
         lo_x, hi_x = min(ta[0], int(math.floor(tx - r))), max(ta[0], int(math.floor(tx + r)))
@@ -338,7 +347,7 @@ class GridMetric:
             x0, x1 = max(0, lo_x - margin), min(g.W - 1, hi_x + margin)
             y0, y1 = max(0, lo_y - margin), min(g.H - 1, hi_y + margin)
             full = x0 == 0 and y0 == 0 and x1 == g.W - 1 and y1 == g.H - 1
-            cost, _, path = self._astar(ta, ta, x0, y0, x1, y1, circle=(tx, ty, r))
+            cost, _, path = self._astar(ta, ta, x0, y0, x1, y1, circle=(tx, ty, r, hw))
             if full:
                 return path
             if path is not None and cost <= self._ring_bound_circle(ta, tx, ty, r, x0, y0, x1, y1) + 1e-9:
@@ -427,13 +436,13 @@ class GridMetric:
             def is_goal(x, y):
                 return (x, y) == goal
         else:      # goal: any tile with a point within r of the target (the start tile too, whatever it is)
-            cx, cy, cr = circle[0] - x0, circle[1] - y0, circle[2]
+            cx, cy, cr, chw = circle[0] - x0, circle[1] - y0, circle[2], circle[3]
 
             def hfun(x, y):
                 return max(0.0, math.hypot(max(x - cx, 0.0, cx - x - 1.0), max(y - cy, 0.0, cy - y - 1.0)) - cr)
 
-            def is_goal(x, y):
-                return math.hypot(max(x - cx, 0.0, cx - x - 1.0), max(y - cy, 0.0, cy - y - 1.0)) <= cr - _GOAL_SLACK
+            def is_goal(x, y):      # the tile less the character's half width on every side must reach within r
+                return math.hypot(max(x + chw - cx, 0.0, cx - (x + 1.0 - chw)), max(y + chw - cy, 0.0, cy - (y + 1.0 - chw))) <= cr - _GOAL_SLACK
         heap = [(hfun(*start), 0.0, start[0], start[1])]
         while heap:
             f, gc, x, y = heapq.heappop(heap)
@@ -497,7 +506,7 @@ class Timeline:
         approach = getattr(self.metric, "approach", None)
         if approach is not None:
             m = self.params.reach_margin
-            walk, new = approach(self.pos, (tx, ty), reach - m if reach > 2 * m else reach)
+            walk, new = approach(self.pos, (tx, ty), reach - m if reach > 2 * m else reach, self.params.char_half_width)
             new = (float(new[0]), float(new[1]))
             if walk <= 1e-9:
                 return 0

@@ -366,6 +366,8 @@ class GameData:
             "build_distance": float(ch.get("build_distance", 10)),
             "reach_distance": float(ch.get("reach_distance", 10)),
             "reach_resource_distance": float(ch.get("reach_resource_distance", 2.7)),
+            # half the width of the character's collision box (0 when the data gives none): the game cannot stand it closer than this to blocked ground
+            "collision_half_width": max((abs(float(v)) for pt in (ch.get("collision_box") or ())[:2] for v in pt[:2]), default=0.0),
         }
         silo = next(iter(raw.get("rocket-silo", {}).values()), None)
         if silo:

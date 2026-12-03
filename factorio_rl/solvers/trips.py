@@ -598,9 +598,9 @@ class _Planner:
             if a.throw:
                 capsule_steps(tl, w.caps, gd, p)
             for pl in a.pl:
-                tl.walk_to((pl.x, pl.y), p.build_reach, note="to a placement")
+                tl.walk_to((pl.x, pl.y), p.chest_reach if self.remove else p.build_reach, note="to a placement")   # picking up uses the reach distance, building the build distance
                 if self.remove:
-                    tl.add("pick", p.place_ticks, item=pl.item, count=1, entity=pl.entity or pl.item, to=(pl.x, pl.y), reach=p.build_reach)
+                    tl.add("pick", p.place_ticks, item=pl.item, count=1, entity=pl.entity or pl.item, to=(pl.x, pl.y), reach=p.chest_reach)
                 else:
                     use_crafted(pl.item, 1.0)
                     tl.add("place", p.place_ticks, item=pl.item, count=1, entity=pl.entity or pl.item, to=(pl.x, pl.y), reach=p.build_reach)
@@ -659,7 +659,16 @@ def validate_plan(plan, *, tol: float = 1e-6) -> list:
     errs = []
     cost = getattr(plan.metric, "cost", None)
     for i, s in enumerate(plan.steps):
-        if s.track != "builder" or s.reach <= 0:
+        if s.track != "builder" or s.kind not in ("walk", "place", "pick", "take", "give", "mine", "throw"):
+            continue
+        if s.reach <= 0:
+            errs.append(f"step {i} ({s.kind}): no reach recorded, so none can be checked")
+            continue
+        if s.kind == "walk" and s.target is None:
+            errs.append(f"step {i} ({s.note}): a walk with no target")
+            continue
+        if s.kind != "walk" and s.to is None:
+            errs.append(f"step {i} ({s.kind}): no tile recorded")
             continue
         if s.kind == "walk":
             if s.target is not None and math.hypot(s.to[0] - s.target[0], s.to[1] - s.target[1]) > s.reach + tol:
@@ -706,10 +715,14 @@ def housekeeping_job(kind: str, gives, *, home: Tile = (0.0, 0.0), takes=(), **k
     return JobSpec(kind=kind, stops=tuple(stops), home=home, **kw)
 
 
-def job_from_route(route, *, kind: str = "connect", home: Tile = (0.0, 0.0), **kw) -> JobSpec:
+def job_from_route(route, *, kind: str = "connect", home: Tile = (0.0, 0.0), gd=None, **kw) -> JobSpec:
     """A ``JobSpec`` for a ``router.Route``: its pieces are the placements (the item is the entity), its clearings and capsule tiles ride along.
-    The stop tile is the first piece; the placements keep the route's building order."""
-    pl = tuple(Placement(item=pc.entity, x=float(pc.x), y=float(pc.y), entity=pc.entity) for pc in route.pieces)
-    first = (float(route.pieces[0].x), float(route.pieces[0].y)) if route.pieces else home
+    The stop tile is the first piece; the placements keep the route's building order.  A piece stands at the CENTRE of its footprint (reach is measured
+    to an entity's centre): its tile number plus half the footprint from ``gd.footprints`` (``gd`` None: one tile, half a tile)."""
+    def centre(pc):
+        w, h = (gd.footprints.get(pc.entity, (1, 1)) if gd is not None else (1, 1))
+        return float(pc.x) + w / 2.0, float(pc.y) + h / 2.0
+    pl = tuple(Placement(item=pc.entity, x=centre(pc)[0], y=centre(pc)[1], entity=pc.entity) for pc in route.pieces)
+    first = centre(route.pieces[0]) if route.pieces else home
     return JobSpec(kind=kind, stops=(Stop(tile=first, placements=pl, clearings=tuple(route.clearings),
                                           capsule_tiles=tuple(route.capsules)),), home=home, **kw)

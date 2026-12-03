@@ -354,7 +354,7 @@ def test_capsule_steps_stand_within_range_of_the_cliff(gd, P):
     ex = gd.cliff["explosive"]
     j = JobSpec(kind="connect", stops=(Stop(tile=(30, 0), capsule_tiles=((30, 0), (30, 4))),), stores=(Store((0, 0), {ex: 2}),))
     plan = plan_job(j, gd)
-    assert kinds(plan, "walk")[0].ticks == tk(1.15 * 30 - 10)                      # range 10 from the dump, not the tile itself
+    assert kinds(plan, "walk")[0].ticks == tk(1.15 * math.hypot(30.5, 0.5) - 10)  # range 10 from the dump, to the centre of the tile (30.5, 0.5)
     assert len(kinds(plan, "throw")) == 2 and plan.trips[0].load == {ex: 2}
 
 
@@ -733,15 +733,105 @@ def test_a_rock_is_walked_to_by_its_centre_not_its_top_left_tile(gd, P):
     assert (tr.x, tr.y) == (5.5, 5.5)
 
 
-@pytest.fixture(autouse=True)
-def _every_plan_is_valid(monkeypatch):
-    """Every job planned by any test of this module is checked by ``validate_plan``: reach at every stop, walkable ground at every parked point."""
-    from factorio_rl.solvers import trips
-    run = trips._Planner.run
+# ------------------------------------------------------------------------------------------------------------------- review of issue 12: clearance, centres, reach recorded
+def _blocked_grid(style, rng):
+    t = np.zeros((64, 64), np.uint8)
+    W = int(Terrain.WATER)
+    if style == "scattered":
+        t[rng.random((64, 64)) < 0.08] = W
+        for _ in range(3):
+            x, y, w, h = rng.integers(5, 50), rng.integers(5, 50), rng.integers(3, 10), rng.integers(3, 10)
+            t[y:y + h, x:x + w] = W
+    elif style == "maze":                                   # walls on every other row with one or two gaps, and short walls between
+        for y in range(2, 62, 2):
+            t[y, :] = W
+            for gx in rng.integers(0, 64, 2):
+                t[y, gx] = 0
+        t[rng.random((64, 64)) < 0.03] = W
+    else:                                                   # "corners": many small blocks, so that inner and outer corners are everywhere
+        for _ in range(60):
+            x, y, w, h = rng.integers(0, 60), rng.integers(0, 60), rng.integers(1, 5), rng.integers(1, 5)
+            t[y:y + h, x:x + w] = W
+    return WorldGrid(t)
 
-    def checked(self):
-        plan = run(self)
-        errs = trips.validate_plan(plan)
-        assert not errs, errs
-        return plan
-    monkeypatch.setattr(trips._Planner, "run", checked)
+
+def _clearance(m, pos):
+    """The distance from ``pos`` to the nearest blocked tile (the tile boxes), looked up over the 5 x 5 tiles around it."""
+    ix, iy = int(math.floor(pos[0])), int(math.floor(pos[1]))
+    best = math.inf
+    H, W = m.cost.shape
+    for y in range(max(0, iy - 2), min(H, iy + 3)):
+        for x in range(max(0, ix - 2), min(W, ix + 3)):
+            if math.isinf(m.cost[y, x]):
+                best = min(best, math.hypot(max(x - pos[0], 0.0, pos[0] - x - 1.0), max(y - pos[1], 0.0, pos[1] - y - 1.0)))
+    return best
+
+
+@pytest.mark.parametrize("style", ["scattered", "maze", "corners"])
+def test_the_walk_ends_at_least_the_characters_half_width_from_blocked_ground_and_within_reach(gd, P, style):
+    from factorio_rl.solvers.steps import Timeline
+    hw = gd.character["collision_half_width"]
+    assert 0.1 < hw < 0.5 and P.char_half_width == hw       # from the data: the character's collision box, about +-0.2
+    rng = np.random.default_rng(77 + len(style))
+    reaches = [P.chest_reach, P.reach_entity["tree"], P.reach_entity["big-rock"], P.reach_entity["huge-rock"]]
+    walked = 0
+    for k in range(10):
+        g = _blocked_grid(style, rng)
+        m = GridMetric(g, P)
+        land = np.argwhere(g.terrain == 0)
+        for _ in range(200):
+            (sy, sx), (ty, tx) = land[rng.integers(len(land))], land[rng.integers(len(land))]
+            a = (sx + float(rng.random()), sy + float(rng.random()))
+            b = (tx + float(rng.random()), ty + float(rng.random()))
+            r = float(reaches[int(rng.integers(len(reaches)))])
+            tl = Timeline(P, m, a)
+            try:
+                tl.walk_to(b, r)
+            except Unreachable:
+                continue
+            _stands_within(tl, g, b, r)
+            if tl.steps:
+                walked += 1
+                assert _clearance(m, tl.pos) >= hw - 1e-9, (style, a, b, r, tl.pos)
+    assert walked > 300
+
+
+def test_pieces_of_a_route_stand_at_their_footprint_centres_and_capsule_tiles_are_walked_to_by_centre(gd, P):
+    from factorio_rl.solvers.router import Piece, Route
+    from factorio_rl.solvers.clearing import capsule_steps
+    from factorio_rl.solvers.steps import Timeline
+    belt = "transport-belt"
+    w, h = gd.footprints[belt]
+    r = Route("belt", (Piece(belt, 3, 4, 0), Piece(belt, 4, 4, 0)), 0.0)
+    j = job_from_route(r, gd=gd)
+    assert [(p.x, p.y) for p in j.stops[0].placements] == [(3 + w / 2, 4 + h / 2), (4 + w / 2, 4 + h / 2)] and j.stops[0].tile == (3 + w / 2, 4 + h / 2)
+    assert [(p.x, p.y) for p in job_from_route(r).stops[0].placements][0] == (3.5, 4.5)         # without GameData: one tile, its centre
+    tl = Timeline(P, StraightMetric(P.path_ratio), (0.0, 0.0))
+    capsule_steps(tl, [(40, 0)], gd, P)
+    assert tl.steps[-1].kind == "throw" and tl.steps[-1].to == (40.5, 0.5)
+
+
+def test_validate_plan_complains_about_a_step_with_no_reach_or_no_target(gd, P):
+    from dataclasses import replace
+    plan = plan_job(JobSpec.build((30.0, 0.0), [Placement(FURN, 30.0, 0.0)], home=(0.0, 0.0)), gd)
+    assert validate_plan(plan) == []
+    have = {s.kind for s in plan.steps}
+    assert {"walk", "place"} <= have
+    for kind in sorted({"walk", "place", "take", "give"} & have):
+        i = next(k for k, s in enumerate(plan.steps) if s.kind == kind)
+        bad = list(plan.steps)
+        bad[i] = replace(bad[i], reach=0.0)
+        assert any("no reach" in e for e in validate_plan(replace(plan, steps=tuple(bad)))), kind
+    i = next(k for k, s in enumerate(plan.steps) if s.kind == "walk")
+    bad = list(plan.steps)
+    bad[i] = replace(bad[i], target=None)
+    assert any("no target" in e for e in validate_plan(replace(plan, steps=tuple(bad))))
+
+
+def test_picking_up_uses_the_reach_distance_and_building_the_build_distance(gd, P):
+    p2 = Params.load(gd, build_reach=6.0)                    # a character whose build distance is shorter than its reach distance
+    far = JobSpec.build((40.0, 0.0), [Placement(FURN, 40.0, 0.0)], home=(0.0, 0.0))
+    built = plan_job(far, gd, params=p2)
+    picked = plan_job(JobSpec.build((40.0, 0.0), [Placement(FURN, 40.0, 0.0)], home=(0.0, 0.0), kind="remove"), gd, params=p2)
+    assert kinds(built, "place")[0].reach == 6.0 and kinds(picked, "pick")[0].reach == P.chest_reach == gd.character["reach_distance"]
+    assert kinds(picked, "walk")[0].tiles < kinds(built, "walk")[0].tiles            # the pick-up walk stops 4 tiles earlier

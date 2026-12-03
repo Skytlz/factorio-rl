@@ -126,7 +126,7 @@ def capsule_steps(tl: Timeline, tiles: Iterable, gd, params: Params) -> int:
     """Append one throw per capsule tile, nearest first: walk to within the capsule's range, throw (cooldown plus settling).  Returns the ticks added."""
     t0 = tl.t
     item = capsule_item(gd)
-    pts = [_At(float(x), float(y)) for x, y in tiles]
+    pts = [_At(float(x) + 0.5, float(y) + 0.5) for x, y in tiles]      # the centre of the cliff tile, as for trees and rocks
     for q in nearest_first(pts, tl.pos):
         tl.walk_to((q.x, q.y), params.throw_range, note="to cliff")
         tl.add("throw", params.throw_cooldown_ticks + params.throw_settle_ticks, to=(q.x, q.y), item=item, count=1, reach=params.throw_range)
