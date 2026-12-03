@@ -17,6 +17,7 @@ Everything the agent sees is produced by :class:`~factorio_rl.spec.MacroCodec` f
 from __future__ import annotations
 
 import json
+import logging
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +28,8 @@ import torch
 
 from ..instance import BridgeError, FactorioError, FactorioInstance, map_gen_settings
 from ..spec import IDLE_CAUSES, MINE_TARGETS, RESOURCES, SKILL_RECORD, TICKS_PER_SECOND, MacroSpec, RawObs
+
+_LOG = logging.getLogger(__name__)
 
 # ids 10-29 are reserved for the macro backend (tests use 90+, the micro env 30-49)
 DEFAULT_INSTANCE_BASE = 10
@@ -148,6 +151,8 @@ class RealBackend:
         self.counter_archive: list[list[list[dict]]] = [[] for _ in range(self.num_envs)]  # the finished games' lines, oldest first
         self.job_records: list[list[dict]] = [[] for _ in range(self.num_envs)]  # logi-job/2 lines of the game in progress
         self.job_archive: list[list[list[dict]]] = [[] for _ in range(self.num_envs)]
+        # per finished game, aligned with counter_archive: None, or the marker of a final report that could not be taken (see _close_game_records)
+        self.final_report_archive: list[list[dict | None]] = [[] for _ in range(self.num_envs)]
         self._job_running = [False] * self.num_envs  # a job was running at the last poll
         self.job_stats_archive: list[list[dict]] = [[] for _ in range(self.num_envs)]  # the same, of the finished games
         self.job_stats: list[dict] = [{} for _ in range(self.num_envs)]  # jobs started, BUILDs refused for a busy builder, flat fallbacks (last poll)
@@ -375,14 +380,35 @@ class RealBackend:
 
     # ------------------------------------------------------------------ counters and measured features (slice E)
     def _close_game_records(self, i: int) -> None:
-        """Before a game's server is stopped: take its last counters report and archive its records."""
+        """Before a game's server is stopped: take its last counters report and archive its records.
+
+        A final report or a job abort that fails (the server is gone, the virtual scope changed, ``t`` went back) is NEVER dropped silently:
+        it is logged at WARNING and written down as a marker, ``{"what", "error", "last_report_t", "game_t"}``, in ``final_report_archive``
+        (aligned with ``counter_archive``), in the game's ``job_stats`` (``final_report_missing``, which ``scripts/play.py`` copies into the
+        trace's meta) and, by ``write_sidecars``, in ``X.final_report_missing.json``.  It is not re-raised: this runs in the middle of a reset
+        or a close, where the server may legitimately be dead and an exception would also skip the archiving below (the lines already taken
+        stay, and the other envs' resets must still run); the marker is what tells the audit that the file ends early.  The two steps are tried
+        independently, so a failed report does not cost the running job its record."""
+        failed: list[tuple[str, Exception]] = []
+        last_t = float(self._counters[i][-1]["t"]) if self._counters[i] else None
         if self._obs[i] is not None and self._counters[i]:
             try:
                 self.counters_report(i, force=True)
-                if self.spec.logistics:
+            except Exception as e:
+                failed.append(("final counters report", e))
+            if self.spec.logistics:
+                try:
                     self._poll_jobs(i, abort=self._job_running[i])  # a job still running when the game ends gets its record (status timeout)
-            except Exception:  # the server may be gone already: the reports taken so far stay
-                pass
+                except Exception as e:
+                    failed.append(("job abort", e))
+        marker = None
+        if failed:
+            for what, e in failed:
+                _LOG.warning("env %d: the %s of the game failed (%s: %s); the game's counters end at t=%s, so the audit cannot see its last "
+                             "stretch", i, what, type(e).__name__, e, last_t, exc_info=e)
+            marker = {"what": ", ".join(w for w, _ in failed), "error": "; ".join(f"{type(e).__name__}: {e}" for _, e in failed),
+                      "last_report_t": last_t, "game_t": float(self._obs[i]["t"]) if self._obs[i] is not None and "t" in self._obs[i] else None}
+            self.job_stats[i] = {**self.job_stats[i], "final_report_missing": marker["error"]}
         drv = self._drivers[i]
         if self.job_stats[i] and drv is not None:
             self.job_stats[i].update(actions=drv.actions, rejected=drv.rejected, masked=drv.masked, driver_calls=drv.calls, why=list(drv.why), **({"evidence": drv.evidence} if drv.evidence else {}))
@@ -394,6 +420,7 @@ class RealBackend:
         if self._counters[i] or self.job_records[i]:
             self.counter_archive[i].append(self._counters[i])
             self.job_archive[i].append(self.job_records[i])
+            self.final_report_archive[i].append(marker)
         self._counters[i], self.job_records[i] = [], []
         self._jobs_seen[i], self._builder_busy[i], self._job_running[i] = 0, 0.0, False
         if self._drivers[i] is not None:
@@ -517,6 +544,13 @@ class RealBackend:
             return list(self._counters[env])
         raise IndexError(f"env {env} has played {len(self.counter_archive[env])} finished games")
 
+    def episode_final_report(self, env: int = 0, episode: int = 0) -> dict | None:
+        """The marker of game ``episode`` of the env if its final counters report (or job abort) failed (``_close_game_records``), else None.
+        A game in progress has none."""
+        if episode < len(self.final_report_archive[env]):
+            return self.final_report_archive[env][episode]
+        return None
+
     def episode_jobs(self, env: int = 0, episode: int = 0) -> list[dict]:
         if episode < len(self.job_archive[env]):
             return list(self.job_archive[env][episode])
@@ -527,7 +561,7 @@ class RealBackend:
         section 5).  -> {"counters": path, "jobs": path | None}"""
         from ..trace import sidecar_path
 
-        out = {"counters": None, "jobs": None}
+        out: dict = {"counters": None, "jobs": None}
         if self.spec.logistics and self._job_running[env]:  # the game is still on: a running job ends with its record
             self._poll_jobs(env, abort=True)
         recs = self.episode_counters(env, episode)
@@ -540,6 +574,11 @@ class RealBackend:
             p = sidecar_path(trace_path, ".jobs.jsonl")
             p.write_text("".join(json.dumps(r) + "\n" for r in jobs), encoding="utf-8")
             out["jobs"] = p
+        miss = self.episode_final_report(env, episode)
+        if miss:  # the counters of this game end early: say so beside them (an absent key means the report was taken)
+            p = sidecar_path(trace_path, ".final_report_missing.json")
+            p.write_text(json.dumps(miss, indent=1) + "\n", encoding="utf-8")
+            out["final_report_missing"] = p
         return out
 
     def _measured_features(self, i: int, obs: dict) -> None:
