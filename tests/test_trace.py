@@ -397,7 +397,7 @@ def test_counters_must_cover_the_game_and_agree_with_its_production_statistics(t
     consumed_none = [{**r, "path": {it: {**d, "consumed": 0.0} for it, d in r["path"].items()}} for r in good]
     assert audit_coverage(spec, tr, consumed_none)  # nothing consumed at all: refused (first by the recipes' lower bound: production that consumed nothing)
     empty = [{**r, "path": {}} for r in good]
-    assert any("below 90% of what the game's production" in p for p in audit_coverage(spec, tr, empty))  # empty moved and path
+    assert any("below 98% of what the game's production" in p for p in audit_coverage(spec, tr, empty))  # empty moved and path
     inflated = [{**r, "path": {it: {**d, "produced": d["produced"] * 3 + 500.0} for it, d in r["path"].items()}} for r in good]
     assert any("exceeds the game's production" in p for p in audit_coverage(spec, tr, inflated))
     over = [{**r, "path": {**r["path"], "iron-plate": {**r["path"]["iron-plate"], "consumed": 1e9}}} for r in good]

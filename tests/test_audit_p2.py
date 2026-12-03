@@ -397,6 +397,27 @@ def test_removals_scaled_down_are_refused_beyond_what_the_output_slots_can_hold(
     assert audit_coverage(spec, bare, _scaled(good, spec, rem=0.8)) == []
 
 
+def test_the_yield_of_cleared_rocks_is_not_demanded_back_from_the_daemon(dflt):
+    spec, tr = dflt
+    good = _honest(tr, spec)
+    rock = max(c["yields"].get("coal", 0.0) for c in spec.gd.clearables.values() if c["kind"] == "rock")
+    assert rock > 0
+    forged = copy.deepcopy(good)  # the daemon took out 40 % of the coal: the rest came from rocks, if enough rocks were cleared
+    for r in forged:
+        cut = 0.6 * r["path"]["coal"]["daemon_removed"]
+        r["path"]["coal"]["daemon_removed"] -= cut
+        for sc in r["moved"].values():
+            if "coal" in sc["removed"]:
+                sc["removed"]["coal"] -= cut
+    assert any("daemon removed only" in p for p in audit_coverage(spec, tr, forged))  # no rock was cleared
+    for r in forged:
+        r["cleared"] = {"trees": 0.0, "rocks": 40.0}  # 40 rocks x 37 coal each (the best rock of the game data) cover what the daemon did not take
+    assert not any("coal: path.produced" in p for p in audit_coverage(spec, tr, forged))
+    for r in forged:
+        r["cleared"] = {"trees": 0.0, "rocks": 5.0}  # five rocks cannot
+    assert any("coal: path.produced" in p and "daemon removed only" in p for p in audit_coverage(spec, tr, forged))
+
+
 def test_production_that_consumed_nothing_is_refused_so_consumption_and_inserts_cannot_be_zeroed(dflt, monkeypatch):
     import factorio_rl.trace as trace_mod
     spec, tr = dflt
@@ -412,13 +433,13 @@ def test_production_that_consumed_nothing_is_refused_so_consumption_and_inserts_
 
 
 def test_the_strongest_forgery_that_still_passes_hides_only_a_fraction_and_each_axis_alone_is_refused(dflt):
-    '''The documented residual (docs/LOGI_EVAL.md 5.1): production at 92 % (the floor is 90 %), consumption at the recipes' lower bound (90 % of it, less 10 % for
+    '''The documented residual (docs/LOGI_EVAL.md 5.1): production at 99 % (the floor is 98 %), consumption at the recipes' lower bound (90 % of it, less 10 % for
     productivity), the inserts at what that consumption demands, the removals at 90 % of what the slots do not hold.  Each axis one step further is refused.'''
     spec, tr = dflt
     good = _honest(tr, spec)
-    best = dict(prod=0.92, cons=0.76, ins=0.92, rem=0.83)
+    best = dict(prod=0.99, cons=0.83, ins=0.92, rem=0.90)
     assert audit_counters(spec, tr, _scaled(good, spec, **best)) == []
-    for axis, worse in (("prod", 0.80), ("cons", 0.60), ("ins", 0.60), ("rem", 0.30)):
+    for axis, worse in (("prod", 0.90), ("cons", 0.60), ("ins", 0.60), ("rem", 0.30)):
         probs = audit_counters(spec, tr, _scaled(good, spec, **{**best, axis: worse}))
         assert probs, axis
     hidden = {"produced": 1 - best["prod"], "consumed": 1 - best["prod"] * 0 - best["cons"], "inserted": 1 - best["cons"] * best["ins"], "removed": 1 - best["rem"]}

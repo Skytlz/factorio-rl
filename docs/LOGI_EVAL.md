@@ -297,6 +297,11 @@ out of the spec-based figures (the statistics cover the spec's items only).
   not tight.  What it cannot see: a cell's real moves up to its capacity are credited as reported (a forger may hide
   a cell's worth of daemon moves, never more); a log forged together with the counters; the kind of entity that moved the items (a cell's depot-served
   swings are real entity moves, section 5.3 item 11).
+  **A limit to revisit in the slice that wires `CONNECT`.**  The cap is pooled over the job log's cells and every genuine cell so far moves its items between
+  its own depot chests.  Once belts carry items between cells and non-cell machines (flat builds, drills), genuine `real_moves` will be **refused**, not merely
+  capped: endpoint moves at a machine that is no cell are not covered by the cells' capacity, and an item taken out at one cell and delivered at another counts
+  twice (it exceeds 1.10 x the cells' output as soon as the cells run above about 0.55 of their capacity; genuine cells run at 0.6 to 0.81).  The rule must change
+  in that slice (per-cell `real_moves` from the mod, or a capacity that counts non-cell machines too).
 * **Cumulative, checked:** no `path`, `moved`, `entities`, `other_moves`, `placed`, `cleared` or `real_moves` counter falls between lines.
   Unknown names are rejected.
 * **Coverage of the game, checked by the audit** (`factorio_rl.trace.audit_coverage`, not by the parser, because it needs the trace):
@@ -342,17 +347,20 @@ out of the spec-based figures (the statistics cover the spec's items only).
   item) the machines' products, `path.produced - H'`, need `want` of each ingredient; `path.consumed >= 0.90 x want / 1.10 - 100` (10 % allowed for
   productivity).  This closes "lower consumption and the inserts together": the first rule demands inserts only for the consumption that is reported, and now
   the consumption cannot fall below the production.  Fluids are left out (pipes move them; their statistics are flows).
-  (4) the production floor, below: `path.produced >= 0.90 x (the game's statistic - H')` (it was 0.5).
+  (4) the production floor, below: `path.produced >= 0.98 x (the game's statistic - H') - 100` (it was 0.5, then 0.9).
+  Rocks: clearing a rock gives items no machine made and no counter but `cleared.rocks` records, so rule (2) also subtracts `cleared.rocks` x the largest
+  yield per rock of the item in the game data (`GameData.clearables`: huge rock 37 stone and 37 coal, big rock 20 stone, big sand rock 22 stone); the
+  counters do not say which rock, so the best one is assumed (the genuine games cleared at most 9 rocks in 20 h).
   Also from the job log: a job done by the oracle stub (`skill_hash` "oracle") requires `oracle_skill_stub` declared (`audit_skill_stub`); the reverse (the
   stub declared although jobs ran a learned hash, which the mod's `derive_virtual` does for any kind with a job skill) over-declares and `logi_eval` warns.
   **Where the numbers come from.**  On the 24 genuine games (slice O and E traces, up to 20 game hours) the largest value each rule tolerates is: removed, a
   factor of 0.97 to 1.22 of (made - held) (the audit demands 0.90); consumed, exactly the recipes' figure (the audit demands 0.82 of it); produced,
-  exactly the statistic less `H'` (the audit demands 0.90).  The sampling allowances `1.10` and `100` are the production check's own: the statistics are
+  exactly the statistic less `H'` (the audit demands 0.98).  The sampling allowances `1.10` and `100` are the production check's own: the statistics are
   sampled at decision boundaries and a decision can last minutes; the 24 games need 0.2 % and 1 item, so both are about fifty times wider than the data,
-  and they are the room the residual below lives in (with 1.02 and 10 the strongest forgery below hides 14 to 22 % of the inserts instead of 26 to 35 %).
+  and they are the room the residual below lives in (tightening them to 1.02 and 10 would shrink it; not re-measured at the 0.98 floor).
   **What the checks cannot see.**  The strongest forgery that passes, found by bisection on three genuine games (cmp1h_default, a 1 h game; sliceO_3h; sliceO_20h)
-  scaling every non-pack count together: production at 90.5 % of the truth, consumption at 73 to 81 %, the inserts at 65 to 74 % and the removals at 73 to 82 % (the
-  slots hold more of a short game: 1 h hides the most).  So **up to roughly a quarter to a third of the daemon's inserts and a fifth to a quarter of its removals can be
+  scaling every non-pack count together: production at 98.2 % of the truth, consumption at 79 to 81 %, the inserts at 70 to 74 % and the removals at 80 to 89 % (the
+  slots hold more of a short game: 1 h hides the most).  So **up to roughly a quarter to 30 % of the daemon's inserts and 11 to 20 % of its removals can be
   under-reported**, and a trace can hide a cell's capacity of real moves besides.  Not seen at all: the hand's share of the flow (`H` is an upper bound), a daemon
   move counted in the wrong scope, hidden removals of items no machine makes, a log forged together with the counters, and anything the mod would have to report:
   per-cell `real_moves` (so the cap could be per cell, not pooled), the entity kind that moved each item, and a `consumed` statistic in the trace.  **Consequence for

@@ -936,7 +936,7 @@ def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str
 # ------------------------------------------------------------------------------------------------ coverage of the game
 COVER_GAP_S = 600.0       # reports at most this far apart (and the last one this close to the trace end): section 5.1, "every 10 game minutes"
 PRODUCED_UPPER = 0.10     # path.produced may exceed the trace's production statistics by at most this share ...
-PRODUCED_LOWER = 0.90     # ... and at least this share of what the statistics leave to the machines (statistic minus hand crafts and MINE yields; items no machine makes are exempt)
+PRODUCED_LOWER = 0.98     # ... and at least this share of what the statistics leave to the machines (statistic minus hand crafts and MINE yields; items no machine makes are exempt)
 COUNT_ABS = 100.0         # absolute slack in items (statistics are sampled at step boundaries, the report at its own time)
 REMOVED_MARGIN = 0.90     # path.daemon_removed of a machine-made item is at least this share of what the machines made that neither the character nor a real cell took out, minus what they can hold in their output slots
 REMOVED_LOWER = 0.75      # the same share when the slots cannot be sized (a trace without machine counts): then of everything made that neither of them took out
@@ -957,7 +957,8 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
       consume what something put into it, and the only movers are the daemon (counted), the real cells (``real_moves``, credited only up to what the
       cells of the job records could physically have moved: ``audit_real_moves``) and the character's hand crafts (the trace).  Counters that hide
       the daemon (every ``daemon_*`` set to 0, ``real_moves`` carrying the flow) fail here.  And ``path.daemon_removed`` of an item machines make is
-      at least ``REMOVED_MARGIN`` (90 %) of what they made that the character and the real cells did not take out, **less what the machines can
+      at least ``REMOVED_MARGIN`` (90 %) of what they made that the character and the real cells did not take out, **less the rocks' yield** (the
+      counters' ``cleared.rocks`` x the largest yield per rock in the game data: clearing a rock gives items no machine made) **and less what the machines can
       still hold in their output slots** (the most machines of each kind that made the item, from the trace's own snapshots, x the item's stack size
       from the game data; a trace without machine counts is held to ``REMOVED_LOWER``, 75 %, of it instead).  Production implies consumption: the
       machines' products, ``path.produced`` less what the character made, need their ingredients through the recipes (the spec's ``kind_in`` /
@@ -965,9 +966,9 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
       allowed for productivity, -100) of that: counters cannot lower consumption (and with it the inserts the first rule demands) below the production;
     * per report and item, against the trace's own production statistics (``produced``, the game's counter) of the snapshots on both
       sides of the report's ``t`` (so a report between two steps is compared with both):
-      ``path.produced`` at most 10 % (+100 items) above the larger and at least ``PRODUCED_LOWER`` (90 %, -100) of the smaller **after taking out what
+      ``path.produced`` at most 10 % (+100 items) above the larger and at least ``PRODUCED_LOWER`` (98 %, -100) of the smaller **after taking out what
       the character made**: the statistic counts hand crafts and MINE yields too, which no cell makes, so the lower bound is
-      ``(statistic - hand-crafted products - mined, up to that time) * 0.9 - 100`` (the accounting of ``factorio_rl.flow.free_supply``),
+      ``(statistic - hand-crafted products - mined, up to that time) * 0.98 - 100`` (the accounting of ``factorio_rl.flow.free_supply``),
       and it is not applied to items no machine kind produces (wood and other clearing yields).  A report with an empty ``path`` while
       the game made iron plates fails; ``path.consumed`` at most start inventory + the larger production +10 % (+100); and, for science packs,
       ``path.consumed`` at least 90 % (-100) of what the technologies finished by then needed (labs consume them), which fails
@@ -1019,6 +1020,11 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
     kind_names = [k.name for k in spec.kinds]
     makers = {ii: [k for k in range(len(kind_names)) if float(spec.kind_out[k, ii]) > 0] for ii in range(spec.n_items)}  # the machine kinds that make an item
     needs = _ingredient_needs(spec)
+    rock_max: dict[str, float] = {}  # the most one cleared rock can have given of an item (the game data's rocks; the counters do not say which rock)
+    for c in spec.gd.clearables.values():
+        if c["kind"] == "rock":
+            for item, n in c["yields"].items():
+                rock_max[item] = max(rock_max.get(item, 0.0), float(n))
     have_machines = bool(snaps) and all("machines" in s for s in snaps)  # the machine counts the output slots are sized from (the trace's own snapshots)
     mach_max: dict[str, float] = {}  # the most machines of each kind standing in any snapshot up to the one after the report (machines lost keep their count: they held output)
     mach_next = 0
@@ -1083,7 +1089,7 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
                 if pc > allowed:
                     cons_bad.append(f"{it}: path.consumed {pc:g} but the daemon put in {di:g}, real cells could have delivered {cr_in:g} (real_moves {rmv:g}) and "
                                     f"the character's hand crafts used {hc_hi.get(it, 0.0):g}: machines consumed what no counted mover delivered (the daemon's moves are hidden)")
-                left = pp - hm_hi.get(it, 0.0) - cr_out
+                left = pp - hm_hi.get(it, 0.0) - cr_out - float((rec.get("cleared") or {}).get("rocks", 0.0)) * rock_max.get(it, 0.0)
                 if it in made_by_machines:
                     if have_machines:  # what stays in the machines' output slots has not been taken out yet: stack size x the machines that make the item
                         held = sum(mach_max.get(kind_names[k], 0.0) for k in makers[ii]) * float(spec.gd.items[it].stack_size)
