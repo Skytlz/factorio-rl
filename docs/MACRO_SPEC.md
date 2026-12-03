@@ -368,20 +368,27 @@ when no shape changes.  `tests/test_spec.py` pins the versions, the fingerprints
 
 | setting | keyword | fingerprint | what it changes | observation |
 |---|---|---|---|---|
-| REMOVE (10.2) | `remove=True` | `remove: v1` | adds `REMOVE(kind)` actions | none |
-| bill of materials (10.3) | `bill=True` | `bill: v1` | BUILD is legal only when the bill of the cell is in stock or hand-craftable | none |
+| REMOVE (10.2) | `remove=True` (needs `builder_jobs`) | `remove: v1` | adds `REMOVE(kind)` actions | none |
+| bill of materials (10.3) | `bill=True` (needs `builder_jobs`) | `bill: v1` | BUILD is legal only when the bill of the cell is in stock or hand-craftable | none |
 | builder busy (10.4) | `builder_jobs=True` | `builder_jobs: v1` | BUILD, REMOVE and CONNECT return at issue (30 ticks); while the builder is busy BUILD, REMOVE, CONNECT and MINE are masked | + `jobs_dim` (K + K or 0 + C or 0 + 3) |
 | belts and CONNECT (10.5) | `logistics="belts"` | `logistics: belts/1+connect/1` | adds `CONNECT(target)` actions and the belt vocabulary | none (the logistics block is the stage's) |
 | cliffs (10.6) | `cliffs=True` | `cliffs: v1` | adds the cliff capsule and what it needs | none |
 | caps off (10.7) | `caps_off=True` | `caps_off: v1` | `MacroCodec.caps` returns no cap | none |
 
-Each alone on the default MDP (peaceful; Factorio 2.1.25), all pinned in `tests/test_spec.py`:
+**The rule of combination (slice O, part 1).**  `MacroSpec(remove=True)` and `MacroSpec(bill=True)` without `builder_jobs=True` raise `ValueError` at
+construction: REMOVE and the bill of a BUILD are jobs of the builder, and the simulator already refused them without it, so now both backends see
+the same specs.  Nothing else is refused: `logistics="belts"` without `builder_jobs` stays the selectable variant of 10.5 (its CONNECT is never legal
+while no route is reported), and `builder_jobs`, `cliffs`, `caps_off` stand alone.  Of the 32 combinations of the five settings, 12 are refused
+(`remove` or `bill` without `builder_jobs`), 20 are valid.  The fingerprints of the valid ones are unchanged; the two old pins `remove` alone
+(`43d52d3b0f79`, 810) and `bill` alone (`0117318ec593`, 810) were of refused specs and are now pinned with the builder.
+
+Each alone on the default MDP (peaceful; Factorio 2.1.25), all pinned in `tests/test_spec.py` (`remove` and `bill` with `builder_jobs`, which they need):
 
 | spec | fingerprint | items | kinds | techs | hand | actions | observation |
 |---|---|---|---|---|---|---|---|
 | default | `55897a13be6c` | 61 | 116 | 47 | 36 | 203 | 810 |
-| `remove` | `43d52d3b0f79` | 61 | 116 | 47 | 36 | 319 | 810 |
-| `bill` | `0117318ec593` | 61 | 116 | 47 | 36 | 203 | 810 |
+| `remove` + `builder_jobs` | `c44ad37ce7cb` | 61 | 116 | 47 | 36 | 319 | 1045 |
+| `bill` + `builder_jobs` | `8821ecb15967` | 61 | 116 | 47 | 36 | 203 | 929 |
 | `builder_jobs` | `ef49674aaae2` | 61 | 116 | 47 | 36 | 203 | 929 |
 | `cliffs` | `3cd3ff0eaa05` | 65 | 123 | 51 | 39 | 217 | 862 |
 | `caps_off` | `28213734cd7e` | 61 | 116 | 47 | 36 | 203 | 810 |
@@ -433,7 +440,9 @@ drill + 1 chest; `lab` = lab + 1 inserter + 1 chest; `offshore-pump` = the pump.
 throughput question, slice J); the mask is the floor.  Only the named items count: an iron chest or a medium pole in stock does not make
 a bill complete (open question 1 below).  Construction raises `ValueError` if a bill or CONNECT item is outside the hand planner's levels, or if the game's data does not hold it with the expected prototype type (the inserter, belt and pipe by their own types, the chest a container, the pole an electric pole, `"water"` a fluid).
 
-**Status of the bill: `bill: v1`, a floor.**  Burner drills and boilers get no fuel inserter yet; slice J's counts will make `bill: v2` with re-pinned tests.  The clause is **much stricter** than the default clauses: on 256 envs x 150 steps the reviewer counted 116,808 BUILDs legal under the default only and 10,128 under the bill only.  **The simulator does not execute `build_execute`** until the follow-up of slice M; until then the bill gates the mask only.
+**Status of the bill: `bill: v1`, a floor.**  Burner drills and boilers get no fuel inserter yet; slice J's counts will make `bill: v2` with re-pinned tests.  The clause is **much stricter** than the default clauses: on 256 envs x 150 steps the reviewer counted 116,808 BUILDs legal under the default only and 10,128 under the bill only.  **The simulator executes `build_execute`** (slice M2, `docs/SIM.md` 14.13): the bill is taken at the start of the job, the hand-craft seconds are added to the job's ticks, and the machine appears at the first sub-step boundary (300 ticks) at or after the job's due tick.
+
+`MacroCodec.connect_execute(stock, tech_done, target, need) -> (ok, consume, gain, seconds)` is the same for one CONNECT (`need` [B, C] = the pieces of each target's mover, as `RawObs.connect_need`; a route is the backend's and is not in it); the simulator calls it.
 
 `MacroCodec.bill_feasible(stock, tech_done, pole_need) -> [B, K]` is the clause; `MacroCodec.build_execute(stock, tech_done, kind, pole_need) -> (ok, consume, gain, seconds)`
 is the same plan with its flows, as `craft_execute` is for CRAFT: `consume` leaves the stock at the start of the job (stock items used, and the ingredients of
@@ -445,7 +454,7 @@ execution cannot disagree.  Cost note: the clause runs the planner on `[B, K, I]
 One builder, the character (decided, `docs/LEARNED_LOGISTICS.md` section 3.3, `docs/SCRIPTED_EXECUTOR.md` section 5).
 * **BUILD, REMOVE and CONNECT return at issue.**  Their duration is `DUR_ISSUE` = 30 ticks (the time of a CRAFT), not `DUR_BUILD`; the job runs
 beside the strategist for as long as the backend says.  The effect of the job is the backend's: the machine appears when the job ends
-(simulator: at `pend_due`; real game: when the executor places it).  The bill is taken at the start.
+(simulator: at the first sub-step boundary at or after `pend_due`, at most 5 s late, `docs/SIM.md` 14.1; real game: when the executor places it).  The bill is taken at the start.
 * **The mask.**  While `RawObs.builder_busy > 0`: BUILD, REMOVE, CONNECT and MINE are masked (MINE is the same character).  WAIT, WAIT_LONG, CRAFT, RESEARCH
 and LAUNCH go on (that CRAFT may go on while a character without a player walks is `[unverified]`, probe E0).  `builder_busy = 0` gives the mask of the spec without the setting.
 * **Observation**, appended after everything else (`MacroCodec._jobs_features`, `jobs_dim` = 2 + K + (K with `remove`) + (C with `"belts"`) + 1): `log1p(builder_busy) / 6`; the busy flag; a one-hot
@@ -511,6 +520,8 @@ What waits for slice E and E3: reading `connect_ok`, `connect_need`, `pending_jo
 3. **REMOVE returns what share of the bill** is the backend's measurement; the silo is never offered.
 4. **CONNECT's minimum run** (`connect_need`) is a backend input; with an empty report CONNECT is never legal, which is what keeps `--logistics belts` playable today.
 5. `caps_off` removes the cap only; whether a game without it is honest also depends on what holds the items back (chests and belts that fill), which is M's and E5's work.
+6. **The bill cannot be met from the start inventory (found by slice O, simulator, 4 seeds).**  The start stock is 1 wood, 8 iron plates, 1 burner drill and 1 stone furnace.  Under `bill` every BUILD of a furnace kind asks for 3 inserters and 2 wooden chests; the inserter needs the technology `electronics`, whose trigger is 10 copper plates produced, which only a furnace makes: the first furnace cannot be built, and a game that starts from the start stock stays at one burner drill for ever (the scripted strategist, 4 seeds, 20 game hours: 1 machine, 0 technologies; no policy can do better: the mask offers nothing else that makes copper).  The real backend does not have this loop because it never refuses a BUILD for a missing bill (it builds flat).  Until the owners decide (a start stock with the first bill, a bill of zero inserters for the entry furnace until `electronics`, or a flat first furnace), `bill` games need a seeded start (slice O's measurements use `set_state(stock={"inserter": 6, "wooden-chest": 4})`, the bill of the first two furnaces, in its measurement script only, and say so).  The reviewer's pick, **open, an owner question, not built**: in `MacroCodec.bill_need` an item whose hand recipe is not unlocked yet does not count until it is (`bill: v2`; early furnaces are fed by hand, as a player does); a burner-inserter bill is the more faithful later option.  The strategist meanwhile leaves a candidate whose bill stays incomplete for 90 s alone for 300 s (so it does not wait on it for ever), which does not remove the deadlock.
+7. **The spec's bill and the real job's differ** (slice O, from the code): the spec's v1 bill of `stone-furnace:iron-plate` is 1 furnace + 3 inserters + 2 wooden chests (one inserter for the ore, one for the plates, one for the fuel; a depot chest each for ingredients and products); the real backend's job takes the level task's inventory, 1 stone furnace + 2 inserters + 1 wooden chest (`level-4` of `micro_levels.py`; the depot chest of the cell is the arena's scenery chest, granted by the executor, `macro_skill.lua` `begin`; the level's inventory has no inserter beyond those two), and falls back to the flat build when it is not in stock.  They agree on the furnace and disagree by one inserter and one chest.  `docs/SCRIPTED_EXECUTOR.md` O says how the strategist bridges it.
 
 ## 11. Mask-only variants: `force_research`, `force_launch`, `craft_cap`
 

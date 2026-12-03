@@ -454,6 +454,46 @@ of the technology and the capsule; mismatched backends are refused; a test that 
 `CONNECT`, and decides whether to make explosives when a cliff crossing is worth it.  *Done means.*  Default behaviour byte-identical (the existing
 tests); under the variant in the simulator with a prior table it reaches the first running lab on 4 seeds, counts named; the real run is E4's.
 
+*Status (slice O, built; `factorio_rl/baselines/scripted.py`, `tests/test_scripted_jobs.py`).*  What the strategist now does, and what it does not:
+
+* **Simulator, `remove` + `bill` + `builder_jobs`** (`FactorySim` with `DurationTable.load()`): before a BUILD it crafts what the cell's bill lacks with CRAFT
+  actions (the bill is `spec.kind_bill`; the planner would craft it inside the job, which lengthens the job and blocks the builder); it issues BUILD and
+  REMOVE only when `builder_busy` is 0 and `pending_job` is idle, otherwise it crafts ahead, researches, launches or waits (a 10 s WAIT while the job
+  has under 90 s left, not a 60 s one), and never re-issues a pending job; a kind whose `skill_record` has at least 3 jobs and a success share under 0.5 is tried
+  once per 900 s; REMOVE is used for one case only (every slot of a resource taken, ore left in the ground, the standing drills reaching under half a
+  slot's ore: the weakest removable drill goes, so that a drill that reaches the whole slot can stand there).  It never issues CONNECT (no belts logic yet).
+* **Caps** are the codec's: `ScriptedStrategist._cap` reads `MacroCodec.caps(machines)`, so `caps_off` is honoured; the hardcoded 120 s of `_Tables` is gone.  The
+  other two numbers that looked like caps are planner horizons, not codec knowledge: `ammo_seconds` (120 s in which missing magazines are to be produced) and `missing / 120.0`
+  (trigger-technology items produced within 120 s) are rates the plan asks for, unrelated to when machines stop outputting.
+* **Real game, `--logistics inserters` (step R1), opt-in with `scripts/play.py --job-materials` (`ScriptedConfig.job_materials`, off by default until a 20 h job-play game launches, `docs/EXECUTOR.md` 14.4)**: for the kinds the real backend runs as jobs (the furnace kinds of the entry tier, derived from `GameData` and `spec.item_value`:
+  the stone furnace; steel and electric furnaces are flat builds) it crafts the **spec's bill** before the BUILD and does not start such a BUILD while `builder_busy > 0`
+  (nor while `pending_job` names a job).  If an item of the bill cannot be hand-crafted yet (no `electronics`), or is not complete after `bill_patience` = 90 s, it builds flat
+  as before.  **The two bills disagree** (read from the code): the spec's v1 bill of a stone furnace is 1 furnace + 3 inserters + 2 wooden chests, the real job takes the level-4
+  task's inventory, 1 stone furnace + 2 inserters + 1 wooden chest (the depot chest is the arena's scenery chest, granted).  The bridge is the superset: the strategist crafts the spec's
+  bill, the job finds its 2 + 1 in stock and 1 inserter + 1 chest stay in the stockpile (a standing reserve of one of each, not a cost per furnace: the next bill needs 2 more
+  inserters and 1 more chest, which are what the job takes).  What this costs is a chest more at every moment: the wood.  When the trees near the base are gone (the 3 h game of
+  seed 100: from 2 h) chests cannot be made, the bill stays incomplete and the furnace is built flat after the patience, although the job would have found its single chest.
+  The two numbers should come from one place (the level's `TaskSpec` through `RealConfig.job_level`, or a `bill` setting that the real backend reads); that is a change of the real backend, not made here.
+* **Plain `--logistics inserters` (simulator or real game without the flag) is origin's game, action for action** (a stored-sequence test, default config).  Switching the job materials on in the simulator's
+  plain inserters game crafts inserters and chests it never uses (measured on 4 seeds, simulator, virtual logistics, no table: launch at 4.41 / 5.21 / 4.16 / 5.13 h without, 4.37 / 5.28 / 4.20 / 5.20 h with them).
+* **Under `bill`, patience.**  A candidate whose bill stays incomplete for `bill_patience` (90 s; typically an item hand crafting cannot make yet) is left alone for `bill_skip` (300 s) so that other work goes on.
+  The start deadlock itself stays open (MACRO_SPEC 10.9, 6).
+* **Recovery rule: tried and left out.**  A rule that rebuilds the coal supply and poles when the coal drills are gone, coal is out and power is down (a raid) was written and tested, and it fires in the stored defence game
+  (first changed decision at step 6661 of environment 0, 35 collapse steps), so it cannot keep the default decisions identical to origin.  Left out; it stays an owner question whether the plain game should
+  get it as its own change with its own sequences.  It would apply to job play and the plain game alike.
+* **The default game is unchanged**: with none of the settings and no logistics variant, the decisions are those of origin e6eb835, action for action, over the stored games of `tests/data/scripted_sequences.json.gz`
+  (default, defence and research switch, 2 seeded envs each; `tests/seq_baseline.py` regenerates them from a given commit).
+* **Found, open for the owners** (docs/MACRO_SPEC.md 10.9, 6): under `bill` the first furnace cannot be built from the start inventory (3 inserters need `electronics`, which needs 10 copper plates, which need a furnace): 4 seeds, 20 game hours, 1 machine, 0 technologies.
+  The simulator numbers below therefore start from 6 inserters and 4 wooden chests in the start stock (the first two furnaces' bill); that seed lives in the measurement script only, nowhere in the repository.
+  Open, not built (reviewer's picks): in `MacroCodec.bill_need` an item whose hand recipe is not unlocked yet does not count until it is (bill v2; early furnaces fed by hand, as a player does), with a burner-inserter bill as the more faithful later option;
+  one source for the bill (the real job takes 2 inserters + 1 chest plus a granted scenery depot, the spec says 3 + 2; a mixed-fuel cell of furnace + 2 inserters + 2 chests taken from stock and read by the real job from the spec); the real backend
+  should publish its job kinds and report `pending_job` while a job runs (`busy_seconds` reads 0 a moment before the job ends: the cause of the 2 refusals); `_Tables.job_kind` re-derives which kinds the mod runs as jobs and can disagree with the mod.  All owner questions.
+
+*Numbers (point results, each on its abstraction; one game per seed).*  **Simulator, virtual logistics, stub duration table `DurationTable.load()`, scripted strategist, `SimConfig()` randomised maps, seeds 0 to 3, 20 game hours**: `remove` + `bill` + `builder_jobs` with the seeded start:
+zero invalid actions, every build a job (589 / 519 / 602 / 586 jobs finished), first lab running at 0.16 h on all four, all 48 technologies and the launch at 6.75 / 7.12 / 6.17 / 6.14 h, the builder busy 0.40 to 0.55 of the time, no REMOVE issued (the case it is for did not arise);
+the same seeds with the settings off (plain `inserters`, origin's decisions): first lab 0.09 h, launch at 4.41 / 5.21 / 4.16 / 5.13 h, 742 / 647 / 771 / 559 machines against 528 / 473 / 562 / 517; the strict start (no seeded stock): all four stay at one machine for 20 h.
+**Real game, `--logistics inserters --defence --enemies`, seed 100, one game each, loaded PC**: see `docs/EXECUTOR.md` 14.4.
+
 **E4, every solid-item kind (R3).**  *Goal.*  Every solid-item kind is built as a scripted cell from J and K's plans; the planner stops
 packing four machines to a block and reserves the cell's area; the courier hauls, refuels and restocks as housekeeping (section 5); `REMOVE`;
 `real_moves` emitted from inserter counts; `derive_virtual` for R3.  *Done means.*  A known-layout game test of the counters (the ledger's

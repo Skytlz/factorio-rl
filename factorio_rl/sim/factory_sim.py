@@ -1057,12 +1057,10 @@ class FactorySim:
         if self.spec.connect:  # the run of the target: the pieces of its mover, planned by the codec like a bill
             tgt = self.act_cn[a].unsqueeze(1)
             route, run = self._connect_view()
-            need = torch.zeros_like(cn_cons).unsqueeze(1)
-            need.scatter_(2, self.codec.connect_mover[tgt].unsqueeze(2), run.gather(1, tgt).unsqueeze(2))
-            p_ok, p_cons, p_gain, p_sec = self.codec._bill_plan(self.whole_stock(), self.tech_done, need, True)
-            cn_ok = (typ == 7) & free & route.gather(1, tgt)[:, 0] & p_ok[:, 0]
+            p_ok, p_cons, p_gain, p_sec = self.codec.connect_execute(self.whole_stock(), self.tech_done, self.act_cn[a], run)
+            cn_ok = (typ == 7) & free & route.gather(1, tgt)[:, 0] & p_ok
             gate = cn_ok.to(_F32).unsqueeze(1)
-            cn_cons, cn_gain, cn_sec = p_cons[:, 0] * gate, p_gain[:, 0] * gate, p_sec[:, 0] * cn_ok
+            cn_cons, cn_gain, cn_sec = p_cons * gate, p_gain * gate, p_sec * cn_ok
         start = build | rm_ok | cn_ok
         row = torch.where(build, k, torch.where(rm_ok, torch.full_like(k, dur.row_remove), torch.full_like(k, dur.row_connect)))
         ok = u[:, 1] < (dur.pok[row, bucket] * self.job_p_scale).clamp_(max=1.0)

@@ -48,8 +48,12 @@ def main() -> int:
                          "--force-research)")
     ap.add_argument("--craft-cap", action="store_true", help="MacroSpec(craft_cap=True) (policies trained with --craft-cap)")
     ap.add_argument("--force-launch", action="store_true", help="MacroSpec(force_launch=True) (policies trained with --force-launch)")
+    ap.add_argument("--job-materials", action="store_true",
+                    help="--policy scripted with --logistics inserters: the strategist crafts a furnace cell's bill so that furnace BUILDs run as jobs (opt-in; docs/EXECUTOR.md 14.4)")
     ap.add_argument("--no-render", action="store_true")
     a = ap.parse_args()
+    if a.job_materials and not (a.logistics == "inserters" and a.policy == "scripted"):
+        ap.error("--job-materials needs --logistics inserters and --policy scripted")
     if a.research_switch and a.policy == "scripted":  # play.py refuses it (see there); say so before a game is started
         ap.error("--policy scripted cannot be evaluated with --research-switch: the scripted strategist would replace the "
                  "running research at almost every decision.  Its baseline is the evaluation without --research-switch.")
@@ -83,6 +87,8 @@ def main() -> int:
                 cmd.append("--craft-cap")
             if a.force_launch:
                 cmd.append("--force-launch")
+            if a.job_materials:
+                cmd.append("--job-materials")
             log = open(ROOT / "runs" / "play" / f"{name}.log", "w")
             running[seed] = (subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT), inst, time.time())
         time.sleep(1.0)

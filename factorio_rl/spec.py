@@ -343,6 +343,12 @@ class MacroSpec:
         # cliff capsule joins the vocabulary.  caps_off: no stock caps.  connect: CONNECT(target) actions, from stage "belts" on.
         # All off by default; the vocabularies, actions, masks and encoding of a spec without them are unchanged by these arguments.
         self.remove, self.bill, self.builder_jobs = bool(remove), bool(bill), bool(builder_jobs)
+        # REMOVE and the bill are jobs of the builder (docs/MACRO_SPEC.md 10.1): without builder_jobs the simulator refuses both, so the spec
+        # refuses them too and both backends see the same specs.  logistics="belts" is NOT refused: it is a selectable variant of its own whose CONNECT is
+        # never legal while the backend reports no route (10.5).
+        if (self.remove or self.bill) and not builder_jobs:
+            raise ValueError("MacroSpec(remove=True) and MacroSpec(bill=True) are jobs of the builder and need builder_jobs=True "
+                             "(docs/MACRO_SPEC.md section 10.1): REMOVE and the bill of a BUILD without the builder have no semantics")
         self.cliffs, self.caps_off = bool(cliffs), bool(caps_off)
         self.connect = "belts" in stages
         # force_research=True: while no research runs and an available technology has every science pack it
@@ -1108,6 +1114,16 @@ class MacroCodec:
     def bill_feasible(self, stock: torch.Tensor, tech_done: torch.Tensor, pole_need: torch.Tensor) -> torch.Tensor:
         """[B, K] bool: the bill of the kind (machine, inserters, chests, poles) is in stock or hand-craftable, planned by :meth:`hand_plan`."""
         return self._bill_plan(stock, tech_done, self.bill_need(pole_need), False)[0]
+
+    def connect_execute(self, stock: torch.Tensor, tech_done: torch.Tensor, target: torch.Tensor, need: torch.Tensor):
+        """Plan the minimum run of one CONNECT to ``target`` [B] (``need`` [B, C]: the pieces of each target's mover, as ``RawObs.connect_need``)
+        as a bill of the mover.  -> (ok [B], consume [B, I], gain [B, I], seconds [B]) exactly as :meth:`build_execute`; route existence
+        (``connect_ok``) is the backend's and is not part of it."""
+        tgt = target.unsqueeze(1)
+        full = torch.zeros(target.shape[0], 1, self.spec.n_items, device=stock.device)
+        full.scatter_(2, self.connect_mover[tgt].unsqueeze(2), need.gather(1, tgt).unsqueeze(2))
+        ok, consume, extra, seconds = self._bill_plan(stock, tech_done, full, True)
+        return ok[:, 0], consume[:, 0], extra[:, 0], seconds[:, 0]
 
     def build_execute(self, stock: torch.Tensor, tech_done: torch.Tensor, kind: torch.Tensor, pole_need: torch.Tensor):
         """Plan the bill of one BUILD of ``kind`` [B] under ``bill``.  -> (ok [B], consume [B, I], gain [B, I], seconds [B]): what leaves

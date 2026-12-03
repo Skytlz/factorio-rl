@@ -918,13 +918,16 @@ def dc_fields_of(raw):
 SETTINGS = tuple(JOB_SETTINGS)  # remove, bill, builder_jobs, cliffs, caps_off
 # fingerprint, (items, kinds, techs, hand, actions) and observation size of each setting alone on the default MDP (peaceful), pinned
 JOB_PINS = {
-    "remove": ("43d52d3b0f79", (61, 116, 47, 36, 319), 810),
-    "bill": ("0117318ec593", (61, 116, 47, 36, 203), 810),
+    # remove and bill are jobs of the builder: the spec refuses them without builder_jobs (slice O, part 1), so these two are pinned WITH it
+    # (the old pins of the refused combinations were remove alone 43d52d3b0f79 / 810 and bill alone 0117318ec593 / 810)
+    "remove": ("c44ad37ce7cb", (61, 116, 47, 36, 319), 1045),
+    "bill": ("8821ecb15967", (61, 116, 47, 36, 203), 929),
     "builder_jobs": ("ef49674aaae2", (61, 116, 47, 36, 203), 929),
     "cliffs": ("3cd3ff0eaa05", (65, 123, 51, 39, 217), 862),
     "caps_off": ("28213734cd7e", (61, 116, 47, 36, 203), 810),
 }
 BELTS_PINS = {"belts": ("b2491f05333d", (67, 128, 48, 42, 268), 2237)}
+JOB_PIN_KW = {"remove": dict(remove=True, builder_jobs=True), "bill": dict(bill=True, builder_jobs=True)}  # the valid spec each pin is of
 
 
 def sizes(sp):
@@ -955,28 +958,36 @@ def test_the_job_settings_are_versioned_and_each_has_its_own_fingerprint_part(sp
     base = MacroSpec(spec.gd)
     seen = {base.fingerprint}
     for name, (fp, size, obs) in JOB_PINS.items():
-        sp = MacroSpec(spec.gd, **{name: True})
+        kw = JOB_PIN_KW.get(name, {name: True})
+        sp = MacroSpec(spec.gd, **kw)
         assert (sp.fingerprint, sizes(sp), MacroCodec(sp).obs_dim) == (fp, size, obs), name
         assert getattr(sp, name) is True and f"+{name.replace('_', '-')}" in sp.summary() and sp.to_json()[name] is True
         # the blob: the default's, plus ONE key of its own, "v<version>"
         blob = {"items": sp.items, "kinds": [k.name for k in sp.kinds], "hand": sp.hand, "techs": sp.techs, "n_actions": sp.n_actions,
-                "version": sp.gd.version, name: f"v{JOB_SETTINGS[name]}"}
+                "version": sp.gd.version, **{k: f"v{JOB_SETTINGS[k]}" for k in kw}}
         assert sp.fingerprint == hashlib.sha1(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:12]
         seen.add(sp.fingerprint)
     assert len(seen) == 1 + len(SETTINGS)
     # settings that change nothing in the vocabulary or the action table are told apart by their key alone
-    assert sizes(MacroSpec(spec.gd, bill=True)) == sizes(base) == sizes(MacroSpec(spec.gd, caps_off=True))
-    assert MacroSpec(spec.gd, bill=True).fingerprint != base.fingerprint != MacroSpec(spec.gd, caps_off=True).fingerprint
+    bj = MacroSpec(spec.gd, bill=True, builder_jobs=True)
+    assert sizes(bj) == sizes(base) == sizes(MacroSpec(spec.gd, caps_off=True))
+    assert bj.fingerprint != base.fingerprint != MacroSpec(spec.gd, caps_off=True).fingerprint
     # every combination of the five is an MDP of its own, on the default and on the other stages, and the default is the default
     import itertools
-    fps = set()
+    fps, valid = set(), 0
     for stage in (None, "inserters", "belts"):
         for combo in itertools.product((False, True), repeat=len(SETTINGS)):
-            sp = MacroSpec(spec.gd, logistics=stage, **dict(zip(SETTINGS, combo)))
+            given = dict(zip(SETTINGS, combo))
+            if (given["remove"] or given["bill"]) and not given["builder_jobs"]:  # refused by the spec (the next test)
+                with pytest.raises(ValueError, match="builder_jobs"):
+                    MacroSpec(spec.gd, logistics=stage, **given)
+                continue
+            valid += 1
+            sp = MacroSpec(spec.gd, logistics=stage, **given)
             fps.add(sp.fingerprint)
             if not any(combo) and stage is None:
                 assert sp.fingerprint == "55897a13be6c"
-    assert len(fps) == 3 * 2 ** len(SETTINGS)
+    assert len(fps) == valid == 3 * 20  # of the 32 combinations of the five, 12 ask for REMOVE or the bill without the builder
     # belts: CONNECT is part of the logistics key of the fingerprint
     for stage, (fp, size, obs) in BELTS_PINS.items():
         sp = MacroSpec(spec.gd, logistics=stage)
@@ -990,9 +1001,50 @@ def test_the_job_settings_are_versioned_and_each_has_its_own_fingerprint_part(sp
     sim = FactorySim(base, 1, "cpu", SimConfig.deterministic())
     for name in SETTINGS:
         with pytest.raises(ValueError, match="different specs"):
-            MacroVecEnv(sim, MacroCodec(MacroSpec(spec.gd, **{name: True})))
+            MacroVecEnv(sim, MacroCodec(MacroSpec(spec.gd, **JOB_PIN_KW.get(name, {name: True}))))
         with pytest.raises(ValueError, match="another spec"):
-            FactorySim(base, 1, "cpu", SimConfig.deterministic(), codec=MacroCodec(MacroSpec(spec.gd, **{name: True})))
+            FactorySim(base, 1, "cpu", SimConfig.deterministic(), codec=MacroCodec(MacroSpec(spec.gd, **JOB_PIN_KW.get(name, {name: True}))))
+
+
+def test_remove_and_bill_are_refused_without_the_builder_and_belts_are_not(spec):
+    """Slice O part 1: the rule is the simulator's (REMOVE and the bill of a BUILD are jobs of the builder), so both backends see the same specs.
+    logistics=\"belts\" alone stays selectable: its CONNECT is never legal while no route is reported."""
+    for kw in (dict(remove=True), dict(bill=True), dict(remove=True, bill=True), dict(remove=True, cliffs=True), dict(logistics="inserters", bill=True),
+               dict(logistics="belts", remove=True, bill=True, caps_off=True)):
+        with pytest.raises(ValueError, match="builder_jobs"):
+            MacroSpec(spec.gd, **kw)
+    for kw in (dict(logistics="belts"), dict(builder_jobs=True), dict(remove=True, builder_jobs=True), dict(bill=True, builder_jobs=True),
+               dict(logistics="belts", remove=True, bill=True, builder_jobs=True), dict(cliffs=True, caps_off=True)):
+        MacroSpec(spec.gd, **kw)
+    assert MacroSpec(spec.gd, logistics="belts").connect is True and MacroSpec(spec.gd, logistics="belts").builder_jobs is False
+
+
+def test_connect_execute_is_the_plan_of_a_connect_and_agrees_with_the_mask(spec):
+    """Slice O part 1b: the public twin of build_execute for CONNECT (the simulator calls it); the same planner as the mask, per env."""
+    s = MacroSpec(spec.gd, logistics="belts", builder_jobs=True)
+    c = MacroCodec(s)
+    B, C = 12, len(s.connect_items)
+    g = torch.Generator().manual_seed(4)
+    raw = c.blank_raw(B)
+    raw.tech_done[:] = True
+    stock = (torch.rand(B, s.n_items, generator=g) * 12).floor()
+    target = torch.randint(0, C, (B,), generator=g)
+    need = torch.randint(0, 9, (B, C), generator=g).float()
+    ok, consume, gain, seconds = c.connect_execute(stock, raw.tech_done, target, need)
+    assert ok.shape == (B,) and consume.shape == gain.shape == (B, s.n_items) and seconds.shape == (B,)
+    for b in range(B):
+        t = int(target[b])
+        full = torch.zeros(1, 1, s.n_items)
+        full[0, 0, c.connect_mover[t]] = need[b, t]
+        rok, rcons, rgain, rsec = c._bill_plan(stock[b:b + 1], raw.tech_done[b:b + 1], full, True)
+        assert bool(ok[b]) == bool(rok[0, 0]) and torch.equal(consume[b], rcons[0, 0]) and torch.equal(gain[b], rgain[0, 0]) and float(seconds[b]) == float(rsec[0, 0])
+    assert ok.any() and (~ok).any()
+    # the mask's own clause is the same planner: a target is feasible there exactly when the plan is ok and a route exists
+    raw.stock = stock
+    raw.connect_ok = torch.ones(B, C, dtype=torch.bool)
+    raw.connect_need = need
+    feas = c.connect_feasible(raw)
+    assert torch.equal(feas[torch.arange(B), target], ok)
 
 
 def test_the_new_raw_fields_default_to_not_reported():
@@ -1015,7 +1067,7 @@ def test_the_new_raw_fields_default_to_not_reported():
 # ---------------------------------------------------------------------------------------------------------------- REMOVE
 @pytest.fixture(scope="module")
 def rspec(spec):
-    return MacroSpec(spec.gd, logistics="belts", remove=True)
+    return MacroSpec(spec.gd, logistics="belts", remove=True, builder_jobs=True)
 
 
 def test_remove_actions_come_after_launch_and_connect_after_remove(spec, rspec):
@@ -1036,9 +1088,9 @@ def test_remove_actions_come_after_launch_and_connect_after_remove(spec, rspec):
     with pytest.raises(ValueError):  # the verb does not exist in the spec without the setting
         MacroSpec(spec.gd).encode_action("remove", "lab")
     assert [s.decode_action(a) for a in range(s.A_LAUNCH + 1)] == [plain.decode_action(a) for a in range(s.A_LAUNCH + 1)]
-    # durations: flat 120 ticks without builder_jobs, the issue time with it
-    assert {int(s.action_durations[a]) for a in range(s.remove_slice.start, s.n_actions)} == {DUR_BUILD}
-    j = MacroSpec(spec.gd, logistics="belts", remove=True, builder_jobs=True)
+    # durations: the issue time (REMOVE needs builder_jobs); belts alone keep the flat 120 ticks for CONNECT
+    assert {int(plain.action_durations[a]) for a in range(plain.connect_slice.start, plain.n_actions)} == {DUR_BUILD}
+    j = s
     assert {int(j.action_durations[a]) for a in range(j.remove_slice.start, j.n_actions)} == {DUR_ISSUE}
     assert {int(j.action_durations[a]) for a in range(j.build_slice.start, j.build_slice.stop)} == {DUR_ISSUE}
     assert j.action_durations[j.A_WAIT] == 600 and j.action_durations[j.mine_slice.start] == 600 and j.action_durations[j.A_LAUNCH] == 60
@@ -1068,7 +1120,7 @@ def test_the_remove_mask_offers_a_kind_that_stands_and_never_the_silo(spec, rspe
 # -------------------------------------------------------------------------------------------------------------------- bill
 @pytest.fixture(scope="module")
 def bspec(spec):
-    return MacroSpec(spec.gd, logistics="inserters", bill=True)
+    return MacroSpec(spec.gd, logistics="inserters", bill=True, builder_jobs=True)
 
 
 @pytest.fixture(scope="module")
@@ -1266,7 +1318,7 @@ def test_the_bill_clause_is_off_without_the_setting_and_the_table_is_always_ther
     raw = with_stock(c, stone_furnace=1)
     assert c.action_mask(raw)[0, spec.build_slice.start + spec.kind_index["stone-furnace:iron-plate"]]  # the default rule: the machine suffices
     assert "bill_items" not in spec.to_json() and "kind_bill" not in spec.to_json()
-    sp = MacroSpec(spec.gd, bill=True)
+    sp = MacroSpec(spec.gd, bill=True, builder_jobs=True)
     assert sp.to_json()["bill_items"] == dict(BILL_ITEMS) and len(sp.to_json()["kind_bill"]) == sp.n_kinds
 
 
@@ -1301,12 +1353,13 @@ def test_a_busy_builder_masks_jobs_and_hand_mining_only(spec, jspec, jcodec):
     assert m[1, s.A_WAIT] and m[1, s.A_WAIT_LONG] and m[1, s.A_LAUNCH] and m[1, s.craft_slice].any()
     assert torch.equal(m[0, s.craft_slice], m[1, s.craft_slice]) and torch.equal(m[0, s.research_slice], m[1, s.research_slice])
     # an idle builder (busy 0) gives the mask of the spec without the clause, and a busy builder changes nothing without the setting
-    pc = MacroCodec(MacroSpec(spec.gd, logistics="belts", remove=True))
+    pc = MacroCodec(MacroSpec(spec.gd, logistics="belts"))  # (REMOVE needs the builder: compare the ids both tables have)
     raw.builder_busy[:] = 0.0
     idle = c.action_mask(raw)
-    assert torch.equal(pc.action_mask(raw), idle) and idle[0, s.build_slice].any()
+    same = lambda a, b: torch.equal(a[:, :s.A_LAUNCH + 1], b[:, :s.A_LAUNCH + 1]) and torch.equal(a[:, pc.spec.connect_slice], b[:, s.connect_slice])
+    assert same(pc.action_mask(raw), idle) and idle[0, s.build_slice].any()
     raw.builder_busy[:] = 1e6
-    assert torch.equal(pc.action_mask(raw), idle)
+    assert same(pc.action_mask(raw), idle)
     assert not c.action_mask(raw)[:, s.build_slice].any()
 
 
@@ -1329,7 +1382,7 @@ def test_the_jobs_block_of_the_observation_shows_the_builder_and_its_job(spec, j
     obs = c.encode(raw, c.init_state(raw))
     assert obs.shape == (4, c.obs_dim) and torch.equal(obs[:, -c.jobs_dim:], f)  # appended last
     # without the setting the fields are not read: the observation does not depend on them
-    plain = MacroCodec(MacroSpec(spec.gd, logistics="belts", remove=True))
+    plain = MacroCodec(MacroSpec(spec.gd, logistics="belts"))
     raw2 = plain.blank_raw(4)
     o1 = plain.encode(raw2, plain.init_state(raw2))
     raw2.pending_job[:] = s.build_slice.start
@@ -1545,8 +1598,8 @@ def test_to_json_of_specs_without_job_settings_is_byte_identical_to_origin(spec,
 
 def test_to_json_new_keys_only_when_set(spec):
     base = set(spec.to_json())
-    assert set(MacroSpec(spec.gd, remove=True).to_json()) == base | {"remove"}
-    assert set(MacroSpec(spec.gd, bill=True).to_json()) == base | {"bill", "bill_items", "kind_bill"}
+    assert set(MacroSpec(spec.gd, remove=True, builder_jobs=True).to_json()) == base | {"remove", "builder_jobs"}
+    assert set(MacroSpec(spec.gd, bill=True, builder_jobs=True).to_json()) == base | {"bill", "bill_items", "kind_bill", "builder_jobs"}
     assert "connect_items" in MacroSpec(spec.gd, logistics="belts").to_json() and "connect_items" not in spec.to_json()
 
 
@@ -1634,8 +1687,8 @@ def test_no_combination_of_the_flags_leaves_an_empty_mask(spec, logistics):
 def test_mask_order_craft_cap_then_bill_then_job_clauses_then_the_forced_rules(spec):
     """The merged action_mask applies the owner's craft_cap to the craft slice, the bill to the build slice, then REMOVE / CONNECT / the builder, then
     force_research and force_launch last (they clear what the clauses before them set)."""
-    both = MacroSpec(spec.gd, craft_cap=True, bill=True)
-    cc, bi = MacroSpec(spec.gd, craft_cap=True), MacroSpec(spec.gd, bill=True)
+    both = MacroSpec(spec.gd, craft_cap=True, bill=True, builder_jobs=True)
+    cc, bi = MacroSpec(spec.gd, craft_cap=True), MacroSpec(spec.gd, bill=True, builder_jobs=True)
     codec = MacroCodec(both)
     raw = merged_state(codec, 256, 5)
     raw.stock[:, :] = 5000.0  # far above every cap: craft_cap bites
@@ -1668,7 +1721,7 @@ def test_base_of_forced_passes_the_job_settings_through(spec, tmp_path):
 
     from factorio_rl.train_macro import _base_of_forced
 
-    for jobs in (dict(remove=True), dict(bill=True, builder_jobs=True), dict(cliffs=True, caps_off=True)):
+    for jobs in (dict(remove=True, builder_jobs=True), dict(bill=True, builder_jobs=True), dict(cliffs=True, caps_off=True)):
         sp = MacroSpec(spec.gd, force_research=True, force_launch=True, **jobs)
         env = SimpleNamespace(spec=sp)
         ck = tmp_path / "base.pt"
