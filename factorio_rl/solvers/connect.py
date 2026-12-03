@@ -178,6 +178,7 @@ class ConnectPlan:
     fraction: float = 0.0
     fed_after: float = 0.0
     notes: tuple = ()
+    proven: bool = True     # False: a candidate whose lower bound is below this plan's cost was cut by the work budget, so a cheaper plan may exist (the plan is the best FOUND)
 
     def placements(self, grid: WorldGrid | None = None) -> list:
         """The arena encoding ``(entity, x, y, direction, variant)`` of the pieces in building order (world tiles if ``grid`` is given)."""
@@ -533,16 +534,17 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
     # router), and (inside ``find_route``) a goal with no way in.  There is NO "failed twice, so shut in" rule any more (second review, bug 4): a
     # failure says something about one pair of ends, and a consumer that two pocketed producers cannot reach may be reached from a third.  The
     # bound is ``_MAX_ROUTES`` candidates that share ONE router work budget (``default_search_cap``, or ``MASK_BUDGET`` at mask time): a plan costs the time of one search at most.
-    # The budget is shared FAIRLY (issue 11): the candidates are searched in rounds, each search of a round gets a slice of work units that doubles every round
-    # (``_SLICE0``, 2 000, then 4 000, ...); a search that runs out of its slice waits for the next round and starts again with the doubled one, so one hard
-    # candidate (a wall to walk round) cannot take the units an easy one needs.  The order of the searches does not depend on the total budget, so the searches
-    # of a small budget are a prefix of those of a large one: what a plan with the mask budget finds, a plan with the execution budget finds too.
+    # The budget is shared FAIRLY (issue 11) without a restart in the common case: the first pass goes through the candidates in order of the lower bound and gives
+    # each search a QUARTER of what is left (at least ``_SLICE0``), so a hard candidate (a wall to walk round) takes at most a quarter and an easy one behind
+    # five hard ones still has 24 % of the budget; a search that finds its run does not run again.  Only the searches that ran out of their share wait for a
+    # later round, which gives each at least twice its last share.  A plan that finds a run while other candidates could still be cheaper but were cut says so
+    # (``ConnectPlan.proven`` False).
     banned_all = idx.slot_tiles
     budget = [default_search_cap(g.W, g.H) if budget is None else int(budget)]       # ONE work budget for every route search of this plan (the router counts its work in it)
     reach = kit.belt_mover.hop_reach if kit.belt_mover.hop_entity else 1
     comp = _components(world, Stock.of(stock, kit.costs.explosive)[kit.costs.explosive] >= 1)
     prepared, cut = {}, {}        # candidate -> (chests to lift, source tile, sink tile); candidate -> the ``search_cap`` of its last search
-    queue, sl = cands_left, _SLICE0
+    queue, rnd, gave, cut_lb = cands_left, 0, {}, {}
     while queue and budget[0] > 0:
         waiting = []
         for entry in queue:
@@ -572,15 +574,22 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
             if budget[0] <= 0:
                 waiting.append(entry)
                 continue
-            sub = [min(sl, budget[0])]
-            used0 = sub[0]
+            if rnd == 0:     # the first pass is in order of the lower bound, each search gets a QUARTER of what is left (an easy candidate behind hard ones still gets a share)
+                a = min(budget[0], max(_SLICE0, budget[0] // 4))
+            else:            # later rounds: only a search that can be given more than last time is run again (it starts again, so it must be at least twice as long)
+                a = min(budget[0], max(2 * gave.get(ci, 0), budget[0] // max(1, len(queue))))
+                if a <= gave.get(ci, 0):
+                    continue
+            gave[ci] = a
+            sub = [a]
+            used0 = a
             saved = _clear_tiles(work, [t for ch in (pch, cch) if ch is not None for t in ch.tiles])
             try:
                 route = find_route(work, kit.belt_mover, src, dst, costs=kit.costs, stock=stock, end_heading=cd.heading, banned=banned_all - {src, dst},
                                    max_nodes=sub)
             except NoRoute as e:
                 if e.code == "search_cap":
-                    cut[ci] = e
+                    cut[ci], cut_lb[ci] = e, lb
                     waiting.append(entry)
                 else:
                     cut.pop(ci, None)
@@ -599,10 +608,11 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
             k = (round(route.cost, 9), key)
             if best is None or k < best[0]:
                 best = (k, cd, route, pch, cch)
-        queue, sl = waiting, sl * 2
+        queue, rnd = waiting, rnd + 1
     errors.extend(cut[ci] for ci in sorted(cut))     # a candidate that is still waiting when the budget is gone: no verdict (search_cap)
     if best is None:
         raise _pick_error(errors, f"a {item} run")
+    proven = not any(lb <= best[0][0] + 1e-9 for lb in [e[0] for e in queue] + [cut_lb[ci] for ci in cut])     # nothing that could still be cheaper was cut or left unsearched
     _, cd, route, pch, cch = best
     ps = world.slot(cd.p)
     last = route.pieces[-1]
@@ -634,7 +644,7 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
         target=item, kind=cd.kind, mover=kit.belt, item=item, src=cd.p, dst=dst_ref, routes=(route,), pieces=tuple(route.pieces), removed=tuple(removed),
         bill=bill, returned=dict(Counter(r.entity for r in removed)), mover_count=int(bill.get(kit.belt, 0)), joins=cd.li, merge_tile=cd.sink,
         end_heading=cd.heading, clearings=tuple(route.clearings), capsules=tuple(route.capsules), builder_seconds=float(route.builder_seconds),
-        cost=float(route.cost), capacity=cap, carried=float(carried), fraction=float(fraction), fed_after=float(fed_after), notes=tuple(notes))
+        cost=float(route.cost), capacity=cap, carried=float(carried), fraction=float(fraction), fed_after=float(fed_after), notes=tuple(notes), proven=proven)
 
 # ------------------------------------------------------------------------------------------------------------ power
 def _rect_gap(e, pole: tuple) -> float:

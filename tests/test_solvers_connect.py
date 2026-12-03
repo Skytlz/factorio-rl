@@ -733,7 +733,7 @@ def wall_world(kit, behind=True, island=False, easy=True):
 
 def test_one_hard_candidate_does_not_starve_an_easy_one_of_the_mask_budget(kit):
     """Issue 11, point 1: the 50 000 mask units were per plan, so the producer behind the wall (nearer by lower bound, searched first) used all of them and the
-    easy producer got none: adding a producer removed an action.  Now the candidates share the budget in rounds (slices that double)."""
+    easy producer got none: adding a producer removed an action.  Now a search gets a quarter of what is left, so the easy one still has its share, and the plan says that it is not proven (``proven`` False: the cut candidate could be cheaper)."""
     easy = build(kit, (lambda g: (water(g, 38, 46, 0, 196), g)[1])(blank(130, 200)), [(GEAR, (80, 10), {"utilisation": 0.2}), (FURNACE, (100, 70))])
     both = wall_world(kit, behind=True)
     m1 = connect_masks(easy, ["iron-plate"])
@@ -742,6 +742,7 @@ def test_one_hard_candidate_does_not_starve_an_easy_one_of_the_mask_budget(kit):
     assert m2.ok[0], m2.codes                       # before: search_cap, while the execution below plans the easy one
     pl = plan_connect(both, "iron-plate")
     assert validate_connect(both, pl) == [] and pl.src.cell == 1 and pl.cost == m2.plans["iron-plate"].cost == m1.plans["iron-plate"].cost
+    assert m1.plans["iron-plate"].proven and pl.proven and not m2.plans["iron-plate"].proven      # the mask plan is the best FOUND; the execution plan searched everything
 
 
 def test_a_budget_cut_candidate_makes_the_code_search_cap_not_no_path(kit):

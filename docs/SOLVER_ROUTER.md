@@ -36,8 +36,8 @@ from factorio_rl.solvers import (WorldGrid, Terrain, Own, Mover, CostModel, Stoc
   `default_search_cap()` = `SEARCH_BUDGET` = 1 000 000 work units): no verdict, a run may or may not exist.  After the second review's round 2 `stock` is true to its
   word: every search stage re-checks the hop and capsule counts of its run against the stock, so it is raised only when no run fits the stock and one with an unlimited stock exists.
   `src_feed` must name the heading of an own belt that really feeds the source tile, and no other own belt may feed that tile from the side (else `blocked_endpoint`: it used to side-load the entry silently).
-* `validate_route(grid, route, mover, ...)` (slice H4) also checks the pieces' entities against the mover, `Route.needs` against what the pieces and capsules consume, and a head-on `end_heading`.  `max_hops=0` means
-  "no undergrounds": a run that needs one is `no_path` where no run exists, `stock` where an underground would give one (it used to raise `stock` regardless).
+* `validate_route(grid, route, mover, ...)` (slice H4) also checks the pieces' entities against the mover, `Route.needs` against what the pieces and capsules consume, and a head-on `end_heading`.  `max_hops` is the caller's
+  cap, not a stock: with `max_hops=0` a grid whose only runs need an underground is `no_path` (it used to raise `stock` regardless), and the `stock` diagnosis keeps the cap (`stock` is raised only where a run with the cap exists and the stock is what is short).
 * `stock`: a mapping item -> count.  Items not listed are unlimited, except the cliff explosive, which counts 0 unless listed.
 ## 2. What it does
 
@@ -61,7 +61,7 @@ answer; if it stands on a tile twice, split into two sub-problems, one that bans
 use of the tile, and for a clash of two undergrounds the hop edge), and take the cheaper valid answer of the best-first queue; a sub-problem whose relaxed cost is not below the best valid run is dropped.
 A step that reverses the one before it is never taken (a U-turn on one tile is not a branch), which keeps the tree small.  The old "simple" heuristic, the hash-keyed "exact" search and the quarter,
 sixteenth and thirty-second of the budget are gone: no stage keys a partial run by a hash of its tiles.  The state is a packed integer `(tile, heading, inside-a-hop)`; the counters of hops
-and capsules are added to it only for the nodes whose relaxed run exceeds the stock (a flag per node).  Memory is one entry per live state, and the answer is **independent of the budget**:
+and capsules are added to it only for the nodes whose relaxed run exceeds the stock (a flag per node).  Memory is one entry per live state (and bounded, see the memory table of section 3), and the answer is **independent of the budget**:
 a budget that is too small raises `search_cap`, it never returns a dearer run (the old "cheapest" depended on how much of the budget the heuristic stage had left).  The end rule of a belt run (the
 last belt faces a tile that is not a tile of the run) is decomposed the same way, by banning the tile the last belt faces, so a head-on `end_heading` (the last belt facing back at the tile it came
 from) is no longer a run: `find_route` and `validate_route` both reject it (issue 15; the old brute-force oracles of the suite accepted it too).  A sink with no free neighbour is `no_path`
@@ -75,7 +75,7 @@ surely no run) still answers `no_path` once an eighth of the budget is spent.
 **Counters and the budget.**  `router.STATS` (`searches`, `expanded`, `peak_entries`, `nodes`) is reset by every `find_route` and describes the last call: the tests bound work units and live entries, never a
 wall clock or a memory meter.  **One work budget bounds the time of a call**: a single list of work units shared by every search of the call, the stock diagnosis and the pre-checks; `max_nodes` may be such a
 list so that several calls share it (CONNECT shares one per target, fluids one per plan: `FluidParams.search_budget`, default `SEARCH_BUDGET`; before slice H4 every pipe run of a plan had its own 1 000 000
-units).  A relaxed expansion is 1 unit (about 19 us on 256 x 256), a flood-fill node 1 unit, the pre-check W x H / 20.  No wall clock is read, so a call is deterministic.  Default (`SEARCH_BUDGET`) 1 000 000
+units).  A relaxed expansion is 1 unit (about 19 us on 256 x 256), the flood fill of the pocket check is not charged (at most 128 tiles per end), the pre-check W x H / 20.  No wall clock is read, so a call is deterministic.  Default (`SEARCH_BUDGET`) 1 000 000
 units for every grid.  CONNECT passes 50 000 per target while it builds the masks (`connect.MASK_BUDGET`), in round-robin slices per candidate (docs/SOLVER_CONNECT.md), and the default when it plans the chosen
 target.  **Worst case:** at most 1 000 000 x 19 us = 19 s per call if every unit were a full relaxed expansion; the hardest instance built so far (the island of the table in section 3) takes 1.6 s at 128 x 128 and
 5.0 s at 256 x 256.  The earlier text of this section, that the budget is split in fractions between a heuristic and an exact stage, described the code of slice H3 and is gone with it.
@@ -99,7 +99,7 @@ than the stock raises `NoRoute("stock")` when a valid one exists with more stock
 
 ## 3. Tests and measurements
 
-`tests/test_solvers_router.py` (122 pure tests after slice H4; 107 after slice H3 and its round 2) on synthetic maps (text maps, random maps of 8x8 to 45x45, seeds named in the tests).  Adversarial cases:
+`tests/test_solvers_router.py` (124 pure tests after the review fixes of slice H4; 107 after slice H3 and its round 2) on synthetic maps (text maps, random maps of 8x8 to 45x45, seeds named in the tests).  Adversarial cases:
 water wider than the reach (no route), no undergrounds in stock, a full-height own belt (must be crossed under), cliff with stock 0 (detour or no route), with
 stock and a dear detour (crosses, capsules listed), with stock and a cheap detour (detours), the same map flipped by the stock alone, a cliff band thicker than one
 blast (two capsules; stock 1 fails), an underground under a cliff with no explosives, dear against cheap clearing flipping the route, a multi-tile rock charged once,
@@ -127,7 +127,7 @@ own belt or a wrong heading, capsules on tiles that are not cliffs.  Each fails 
 **Slice H4 tests (issues 10 and 15, router items).**  Each fails on the router of 520008f.  Bounds are work units and entry counts from `router.STATS`, never seconds: a corpus of 7 small grids that the old router
 capped (`HARD_CASES`: 3 x 19 pipes, 17 x 20 belts and others) gets the right verdict in at most 30 000 of a 50 000 budget and 250 000 live entries each; a sink whose only free neighbour is the run is proved
 `no_path` in at most 6 n^2 expansions and 30 n^2 entries on n x n grids; a sink shut in by unexplored ground is answered with no search; the verdict is the same for budgets of three sizes and a search that runs
-short raises `search_cap`; a head-on `end_heading` is `no_path` for `find_route` and an error for `validate_route`; `validate_route` rejects a wrong entity and a wrong `needs`; `max_hops=0` is `no_path` / `stock`
+short raises `search_cap`; a head-on `end_heading` is `no_path` for `find_route` and an error for `validate_route`; `validate_route` rejects a wrong entity and a wrong `needs`; `max_hops=0` is `no_path`
 as stated above; the two exhaustive oracles of the suite (`_brute_cost`, `_brute2`) now reject the head-on end, and their 1 600 and 330 grid comparisons still pass.  Independent check (24 000 seeded grids of 15 to
 60 tiles in four runs, belt and pipe, unit and real prices, the reviewer's brute force with the new end rule): 0 missed, 0 dearer, 0 invalid, 0 `search_cap`.
 
@@ -151,6 +151,24 @@ as stated above; the two exhaustive oracles of the suite (`_brute_cost`, `_brute
 The old router's memory grew with the budget (a table of hashed partial runs); the peak in the table is at a budget of 200 000, so at the default 1 000 000 it is larger (not measured here).  The 7 of 200 random routes
 that are `no_path` now were routes in the old code: each ended with a head-on `end_heading` (checked on three of them: the last belt faces the tile it came from), which `validate_route` rejects.  The island on
 512 x 512 still ends in `search_cap` at the default budget: it is the one known instance above 1 000 000 units (open item below).
+
+**Slice H4 review fixes: memory, execution-time planning, a known limit.**
+
+*Memory at the default budget* (1 000 000 units, real prices, one call per process, Windows peak working set minus the process at the start of the call, and the `tracemalloc` peak; the old router, as the reviewer measured it: island on 512 x 512 420 MB process / 289 MB tracemalloc with 3.45 million entries, 256 x 256 169 MB).  Entries are smaller and bounded: the heap holds `(f, h, count, node)` (no `g`: a superseded entry is recognised by `f != best[node] + h`), a heap of more than 300 000 entries is compacted, more than 450 000 live entries after that is a `search_cap` (deterministic, like the work budget), the two dicts `best` and `prev` become flat arrays indexed by the packed state once they pass 150 000 states (16 bytes a state instead of about 110; where the state space is at most 6.5 million), and a dict of more than 1.5 million states is a `search_cap`.
+
+| shape (default budget, real prices) | 60 | 128 | 256 | 512 |
+|---|---|---|---|---|
+| island that only a hop reaches: process / tracemalloc, code, CPU | 8 / 6 MB, `no_path`, 0.1 s | 31 / 23 MB, `no_path`, 1.5 s | 84 / 67 MB, `no_path`, 4.9 s | 152 / 138 MB, `search_cap`, 10.0 s |
+| U-turn ring (own belts on three sides of the sink): process / tracemalloc | 0 / 1 MB | 3 / 3 MB | 12 / 11 MB | 45 / 41 MB |
+| dead-end room behind a hop exit (`uturn_hopexit`): units, process peak incl. about 80 MB of imports | 5.5 k, 81 MB | 17.7 k, 81 MB | 68.5 k, 122 MB | 406 k, 201 MB |
+
+The `tracemalloc` runs are 40 to 70 times slower than the others (the island on 512 x 512 took 351 s under it), so the table's CPU figures are from the process-peak runs.  Under 200 MB of growth per call at the default budget on 512 x 512: the largest is the island, 152 MB.  The island on 512 x 512 still ends in `search_cap`.
+
+*Execution-time planning* (the 100-decision world of the reviewer's `world100.py`, total CPU and slowest `plan_connect`; this PC was loaded by other jobs, so compare within a column set, not with the reviewer's idle-machine 16.0 s / 3.2 s): the code before slice H4 (520008f) 29.3 s / 8.2 s, the first H4 commit (every search sliced at 2 000 units, restarted each round) 38.4 s / 6.2 s (the reviewer: 38.9 s / 6.1 s), after the quarter rule 27.1 s / 5.5 s.  The first pass no longer slices: a search that finds its run is never run again, and only the searches that ran out of a quarter of the budget are restarted, with at least twice the units.  `connect_masks` over the 46 targets of that world: 0.14, 0.11, 0.12, 1.06 s (0.12, 0.17, 0.20, 0.86 s before).
+
+*Typical calls* (200 random routes on 128 x 128, 20 to 45 % water, own belts, hop budgets None, 0, 1, 2, 3; `_builds/h4/bench.py`, **seed 11**, `random.Random(11)` and `numpy.random.default_rng(11)`): median 15.6 ms with real prices and 46.9 ms with unit prices after this fix (15.6 and 62.5 ms before slice H4); mean 24.8 / 71.2 ms; the slowest 234 / 406 ms.
+
+*Known limit: a source that faces into a dead-end room.*  A source facing (`src_feed`) into a 1-wide corridor that ends in a k x k room whose far side is beyond the hop reach, so that the only way out is back through the corridor, makes the branch and bound grow quickly: the relaxed run goes in, turns, and comes back over the corridor tiles, and every ban of a corridor tile state gives a sibling that does the same one tile further.  There is no run (`no_path`), the proof is the cost.  Measured (`h3review/attack.py uturn_room N`, one call each, unit prices, default budget; N is the side of the grid, the room is N / 8 tiles wide): N = 48 100 k units (0.44 s), 56 294 k, 64 385 k (1.8 s), 128 and 192 `search_cap` after 1 000 000 units (5.2 s); with real prices N = 60 276 k units (1.5 s), 128 745 k (4.4 s), 256 and 512 `search_cap` (about 6 s); the reviewer's runs: 105 tiles 319 k units, 273 tiles 873 k, 345 tiles `search_cap`.  Memory stays small (the live entries are few, 6 000 to 18 000).  No dominance rule was implemented: the two the reviewer named (ban a tile's first visit only for the tile nearest the conflict; memoise sub-problems by their ban set) were not tried, they are open ideas, and neither was checked for exactness. The verdict is honest (`search_cap`, never a wrong run), the time is bounded by the budget, and the shape needs a hand-built corridor with a forced feed heading; it is documented here and not fixed.
 
 **Open item.**  Every call costs time proportional to the whole grid, even for a 5-tile route (the reviewer measured about 11 ms on 256x256 and 35 to 55 ms on 512x512):
 the per-tile arrays (`CostModel.tile_arrays`, the masks, the list conversions) are rebuilt per call.  Remedy: cache the arrays per grid version (a grid is rebuilt rarely, routes are many), or search a window around the

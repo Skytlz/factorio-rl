@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import heapq
 import math
+from array import array
 from dataclasses import dataclass, field
 from typing import Iterable, Mapping
 
@@ -164,6 +165,26 @@ def _pair_clash(a, b, c, d, W) -> bool:
 STATS = {"searches": 0, "expanded": 0, "peak_entries": 0, "nodes": 0}
 
 
+class _Inf(dict):
+    """``best`` of a search while it is small: a missing state costs INF (nothing is inserted by a read)."""
+    def __missing__(self, key):
+        return INF
+
+
+class _Neg(dict):
+    """``prev`` of a search while it is small: a missing state has no predecessor (-1)."""
+    def __missing__(self, key):
+        return -1
+
+
+# Memory bounds of one relaxed search (slice H4 review): a live heap of more than ``_HEAP_SOFT`` entries is compacted (superseded entries dropped); more than
+# ``_HEAP_CAP`` live entries after that, or a dict of more than ``_STATE_CAP`` states, is a ``_SearchCap`` (deterministic, like the work budget).  Past
+# ``_MIGRATE`` states the two dicts become flat arrays indexed by the packed state (16 bytes a state instead of about 110) when the state space is at most
+# ``_ARRAY_MAX``.  About 150 bytes a heap entry, so the heap is at most about 70 MB; with the arrays a call on 512 x 512 stays under 200 MB.
+_HEAP_SOFT, _HEAP_CAP, _MIGRATE, _ARRAY_MAX, _STATE_CAP = 300_000, 450_000, 150_000, 6_500_000, 1_500_000
+_CHECK = 8191     # the bounds are checked every 8 192 expansions (a mask: the tests set it to 0 to exercise them on small grids)
+
+
 class _SearchCap(Exception):
     """Internal: a search used up its node budget (``find_route`` turns it into ``NoRoute("search_cap")``)."""
 
@@ -178,7 +199,7 @@ SEARCH_BUDGET = 1_000_000   # work units of a ``find_route`` call by default (ex
 
 def default_search_cap(W: int = 0, H: int = 0) -> int:
     """The work budget of one ``find_route`` call (all its searches, the stock diagnosis and the pre-check together), ``SEARCH_BUDGET`` = 1 000 000 units,
-    the same for every grid.  A unit is one relaxed node expansion (about 19 us of CPython on 256 x 256 with real prices) and no more.  One unit is also charged per node a bounded flood fill touches, and the pre-checks count W x H / 20.
+    the same for every grid.  A unit is one relaxed node expansion (about 19 us of CPython on 256 x 256 with real prices) and no more.  The bounded flood fill of ``_closed_off`` (at most 128 tiles per end) is not charged; the pre-check ``_same_part`` counts W x H / 20.
     What it bounds is TIME, not a clock (determinism).  The budget never changes WHICH run is the cheapest: a search that runs out raises
     ``search_cap``, it never returns a dearer run (slice H4).  ``router.STATS`` counts expansions, searches and live entries of the last call, the proxy
     that the tests bound instead of a clock or a memory meter; docs/SOLVER_ROUTER.md has the tables.  ``find_route(max_nodes=...)`` takes an int or a
@@ -256,7 +277,8 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
         if max_k is not None and max_k < 1:
             return None
         cost0, k0, c0 = cost0 + cap_price, (1 if max_k is not None else 0), tpc - 1
-    best, prev, heap, cnt = {}, {}, [], 0
+    best, prev, heap, cnt, hmax = _Inf(), _Neg(), [], 0, 0
+    SZ = N8 * U * K * (tpc if cliff is not None else 1)
     h0 = hs * (abs(P[0] - tx) + abs(P[1] - ty))
     if cost0 + h0 < INF:
         for h in start_heads:
@@ -264,24 +286,44 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
             if sban is not None and b0 in sban:
                 continue
             n = b0 + N8 * U * (k0 + K * c0)
-            best[n], prev[n] = cost0, None
-            heap.append((cost0 + h0, h0, cnt, cost0, n))
+            best[n], prev[n] = cost0, -1
+            heap.append((cost0 + h0, h0, cnt, n))
             cnt += 1
     heapq.heapify(heap)
     goal = None
     nexp = 0
     try:
         while heap:
-            _, _, _, g, node = heapq.heappop(heap)
-            if g > best[node]:
+            f, _, _, node = heapq.heappop(heap)
+            base, ext = node % N8, node // N8
+            via, h, idx = base & 1, (base >> 1) & 3, base >> 3
+            x, y = idx % W, idx // W
+            g = best[node]
+            if f != g + hs * (abs(x - tx) + abs(y - ty)):      # a superseded entry (the node was reached cheaper after this one was pushed)
                 continue
             nexp += 1
             if budget is not None:
                 budget[0] -= 1
                 if budget[0] < floor:
                     raise _SearchCap()
-            base, ext = node % N8, node // N8
-            via, h, idx = base & 1, (base >> 1) & 3, base >> 3
+            if not nexp & _CHECK:
+                if len(heap) > hmax:
+                    hmax = len(heap)
+                if len(heap) > _HEAP_SOFT:
+                    heap = [e for e in heap if e[0] == best[e[3]] + hs * (abs((e[3] % N8 >> 3) % W - tx) + abs((e[3] % N8 >> 3) // W - ty))]
+                    heapq.heapify(heap)
+                    if len(heap) > _HEAP_CAP:
+                        raise _SearchCap()
+                if isinstance(best, dict):
+                    if len(best) > _MIGRATE and SZ <= _ARRAY_MAX:
+                        nb_, np_ = array("d", [INF]) * SZ, array("q", [-1]) * SZ
+                        for k_, v_ in best.items():
+                            nb_[k_] = v_
+                        for k_, v_ in prev.items():
+                            np_[k_] = v_
+                        best, prev = nb_, np_
+                    elif len(best) > _STATE_CAP:
+                        raise _SearchCap()
             if ext:
                 u = ext % U
                 k = (ext // U) % K
@@ -321,9 +363,9 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
                 ng = g + add
                 hh = hs * (abs(nx - tx) + abs(ny - ty))
                 nn = nb + N8 * (u + U * (nk + K * nc))
-                if ng < best.get(nn, INF):
+                if ng < best[nn]:
                     best[nn], prev[nn] = ng, node
-                    heapq.heappush(heap, (ng + hh, hh, cnt, ng, nn))
+                    heapq.heappush(heap, (ng + hh, hh, cnt, nn))
                     cnt += 1
             if hop and not via and (max_u is None or u < max_u) and not bad[h % 2][idx] and not (idx == pidx and src_hop is not None and h != src_hop):
                 ax, bd, pcs = h % 2, bad[h % 2], pc[h % 2]
@@ -350,20 +392,20 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
                                 ng = g + add
                                 hh = hs * (abs(ex - tx) + abs(ey - ty))
                                 nn = nb + N8 * ((u + 1 if max_u is not None else 0) + U * (nk + K * nc))
-                                if ng < best.get(nn, INF):
+                                if ng < best[nn]:
                                     best[nn], prev[nn] = ng, node
-                                    heapq.heappush(heap, (ng + hh, hh, cnt, ng, nn))
+                                    heapq.heappush(heap, (ng + hh, hh, cnt, nn))
                                     cnt += 1
                     if nogap[e] or pcs[e]:
                         break
     finally:       # the counters of the tests (a proxy for time and memory, no clock): see ``STATS``
         STATS["searches"] += 1
         STATS["expanded"] += nexp
-        STATS["peak_entries"] = max(STATS["peak_entries"], len(best) + len(prev) + cnt)
+        STATS["peak_entries"] = max(STATS["peak_entries"], (len(best) if isinstance(best, dict) else SZ) + max(hmax, len(heap)))
     if goal is None:
         return None
     chain, kinds, node = [], [], goal
-    while node is not None:
+    while node != -1:
         base, ext = node % N8, node // N8
         via = base & 1
         chain.append((base >> 3, (base >> 1) & 3, bool(via), ext % U, (ext // U) % K, ext // (U * K), 0))

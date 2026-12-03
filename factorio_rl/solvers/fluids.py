@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import math
+import functools
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -366,6 +367,7 @@ class FluidParams:
     near_weight: float = 0.1
     search_budget: int | None = None      # router work units of one whole plan (every pipe run and every candidate of it share them); None: the router's SEARCH_BUDGET
     _budget: object = field(default=None, repr=False, compare=False)   # the one-item list of work units left, made by ``_with_budget`` at the entry of a plan
+    _unproven: object = field(default=None, repr=False, compare=False)  # a list that a search of candidates appends to when a candidate that could win was cut (``FluidPlan.proven``)
 
 
 def _with_budget(params: "FluidParams") -> "FluidParams":
@@ -373,7 +375,88 @@ def _with_budget(params: "FluidParams") -> "FluidParams":
     ``_connect`` had its own 1 000 000 units, so a plan's worst case was the number of candidates times several seconds (issue 10)."""
     if params._budget is not None:
         return params
-    return replace(params, _budget=[SEARCH_BUDGET if params.search_budget is None else int(params.search_budget)])
+    return replace(params, _budget=[SEARCH_BUDGET if params.search_budget is None else int(params.search_budget)], _unproven=[])
+
+
+_FAIR_FLOOR = 100     # work units: the least a candidate's first search gets (a run of a plan is short; a hard one is cut and waits for a later round)
+
+
+def _lb_per_tile(costs, mover) -> float:
+    """The router's per-tile lower bound of a run (``hs`` of ``router._search``): a run of Manhattan distance d between two tile ends costs at least this x d."""
+    pb = _price(costs, mover.entity)
+    if mover.hop_entity and mover.hop_reach >= 2:
+        return max(0.0, min(pb, (2 * _price(costs, mover.hop_entity) - pb) / mover.hop_reach))
+    return pb
+
+
+def _fair(params, items, run, cost_of=None, lb_of=None, first: bool = False) -> tuple:
+    """Search the candidates ``items`` (in the order given) with ``run(item, params2)`` so that no candidate can starve another of the plan's work budget (issue 11
+    in the fluid planners).  The first pass gives each candidate a QUARTER of the budget left (at least ``_FAIR_FLOOR``), so a hard candidate takes a quarter at
+    most; the candidates that ran out wait for later rounds, which give each at least twice its last share.  ``params2`` carries the candidate's own budget list.
+    ``cost_of(item, result)`` and ``lb_of(item)`` (a lower bound of the cost) let a candidate that surely cannot beat the best result be skipped; ``first`` means that
+    the first candidate in the order that works is the answer (later ones are not needed).  Returns ``(results, errors, cut)``: dicts by index; ``cut`` has a
+    ``search_cap`` for every candidate that ran out of budget or was never searched.  When a result exists but a candidate that could still beat it (or, with
+    ``first``, one that comes before it) was cut, the plan is marked unproven (``params._unproven``)."""
+    total = params._budget
+    res, errs, cut, gave = {}, {}, {}, {}
+    queue, rnd = list(range(len(items))), 0
+
+    def best():
+        return min((cost_of(items[i], r) for i, r in res.items()), default=None) if cost_of is not None else None
+    while queue and total[0] > 0:
+        wait = []
+        for pos, i in enumerate(queue):
+            if total[0] <= 0:
+                wait.extend(queue[pos:])
+                break
+            if first and res and i > min(res):
+                continue
+            bc = best()
+            if bc is not None and lb_of is not None and lb_of(items[i]) > bc + 1e-9:
+                continue
+            if rnd == 0:
+                a = min(total[0], max(_FAIR_FLOOR, total[0] // 4))
+            else:
+                a = min(total[0], max(2 * gave[i], total[0] // max(1, len(queue))))
+                if a <= gave[i]:
+                    continue
+            gave[i] = a
+            sub = [a]
+            try:
+                r = run(items[i], replace(params, _budget=sub))
+            except NoRoute as e:
+                total[0] -= min(a, a - sub[0])
+                if e.code == "search_cap":
+                    cut[i] = e
+                    wait.append(i)
+                else:
+                    cut.pop(i, None)
+                    errs[i] = e
+                continue
+            total[0] -= min(a, a - sub[0])
+            cut.pop(i, None)
+            res[i] = r
+        queue, rnd = wait, rnd + 1
+    for i in queue:
+        if i not in res and i not in errs and i not in cut:
+            cut[i] = NoRoute("search_cap", "the plan's work budget ran out before this candidate was searched")
+    if res and cut and params._unproven is not None:
+        bc = best()
+        lo = min(res)
+        if any((i < lo) if first else (bc is None or lb_of is None or lb_of(items[i]) <= bc + 1e-9) for i in cut):
+            params._unproven.append(True)
+    return res, errs, cut
+
+
+def _proven(fn):
+    """The public planners: one budget and one "unproven" list per plan, and ``FluidPlan.proven`` False when a candidate that could have been cheaper was cut."""
+    @functools.wraps(fn)
+    def wrapper(*a, **k):
+        params = _with_budget(k.get("params") or FluidParams())
+        k["params"] = params
+        plan = fn(*a, **k)
+        return replace(plan, proven=False) if params._unproven else plan
+    return wrapper
 
 
 @dataclass(frozen=True)
@@ -389,6 +472,7 @@ class FluidPlan:
     reserved: tuple = ()                            # rectangles (x0, y0, x1, y1), end exclusive, in grid tiles
     warnings: tuple = ()
     info: dict = field(default_factory=dict)
+    proven: bool = True      # False: a candidate that could have been cheaper (or came first) was cut by the work budget, so this is the best plan FOUND, not the best
 
     def arena(self, grid: WorldGrid | None = None) -> list:
         """``(entity, x, y, direction, variant)`` in the arena's shape; ``x``, ``y`` the top-left tile of the footprint (world tiles if ``grid`` is given)."""
@@ -1126,7 +1210,7 @@ def plan_power(grid: WorldGrid, data: FluidProtos, gd, *, demand_w: float | None
     nx, ny = near if near is not None else (grid.W // 2, grid.H // 2)
     sites.sort(key=lambda s: (abs(s[0] - nx) + abs(s[1] - ny), s[1], s[0], s[2]))
     pipe_here = (grid.own == int(Own.PIPE)) | (grid.own == int(Own.PIPE_UG)) | (grid.own_fluid != 0)
-    best, best_key, first_err, skipped_open = None, None, None, 0
+    items, skipped_open = [], 0
     tried = 0
     for (px, py, pd) in sites:
         if tried >= params.pump_candidates:
@@ -1173,18 +1257,24 @@ def plan_power(grid: WorldGrid, data: FluidProtos, gd, *, demand_w: float | None
                 continue
             usable += 1
             clr = _clearings(grid, costs, tiles)
-            g = _stamp_entities(grid, data, machines, ids, clr)
-            try:
-                route = _connect(g, pend, FluidEnd(inlet, toward), ids[water], mover, costs, stock, set(banned) | set(open_tiles), params, "water run")
-            except NoRoute as err:
-                first_err = first_err or err
-                continue
-            placements = [pump] + _run_placed(route, "run") + block
-            key = (route.cost + sum(_price(costs, p.entity) for p in machines) + sum((costs.clearing(c.proto) or (0, 0))[1] for c in clr), score, d, e, ox, oy, px, py)
-            if best_key is None or key < best_key:
-                best_key = key
-                best = (placements, clr, route, (ox, oy, ox + tem["W"], oy + tem["H"]), (px, py, pd), d, ox, oy, open_tiles)
+            items.append({"score": score, "d": d, "e": e, "ox": ox, "oy": oy, "px": px, "py": py, "pd": pd, "pump": pump, "block": block, "machines": machines, "clr": clr,
+                          "pend": pend, "inlet": inlet, "toward": toward, "open": open_tiles, "rect": (ox, oy, ox + tem["W"], oy + tem["H"]),
+                          "base": sum(_price(costs, p.entity) for p in machines) + sum((costs.clearing(c.proto) or (0, 0))[1] for c in clr)})
+    ppt = _lb_per_tile(costs, mover)
+
+    def run(it, p2):
+        g = _stamp_entities(grid, data, it["machines"], ids, it["clr"])
+        return _connect(g, it["pend"], FluidEnd(it["inlet"], it["toward"]), ids[water], mover, costs, stock, set(banned) | set(it["open"]), p2, "water run")
+    res, errs, cut = _fair(params, items, run, cost_of=lambda it, r: it["base"] + r.cost, lb_of=lambda it: it["base"] + ppt * max(0, _dist(it["pend"].tile, it["inlet"]) - 1))
+    best, best_key = None, None
+    for i in sorted(res):
+        it, route = items[i], res[i]
+        key = (route.cost + it["base"], it["score"], it["d"], it["e"], it["ox"], it["oy"], it["px"], it["py"])
+        if best_key is None or key < best_key:
+            best_key = key
+            best = ([it["pump"]] + _run_placed(route, "run") + it["block"], it["clr"], route, it["rect"], (it["px"], it["py"], it["pd"]), it["d"], it["ox"], it["oy"], it["open"])
     if best is None:
+        first_err = cut[min(cut)] if cut else (errs[min(errs)] if errs else None)
         if first_err is not None:
             raise FluidError(first_err.code, f"no pump and boiler block could be connected: {first_err.reason}", first_err.needs)
         if skipped_open:
@@ -1268,24 +1358,24 @@ def _route_machine(grid, data, gd, machine: Placed, feeds: dict, sinks: dict, id
     for o in [order0, order0[::-1]] + [order0[i:] + order0[:i] for i in range(1, n)]:
         if o not in orders:
             orders.append(o)
-    err = None
-    for order in orders[:6]:
+    def attempt(order, p2):
         routed = []
-        try:
-            for pos, i in enumerate(order):
-                g = base
-                for j in order[pos + 1:]:
-                    g = _stamp_pipe(g, starts[j].tile, ids[used[j].fluid])
-                for (j, r) in routed:
-                    g = g.with_route(r, fluid=ids[used[j].fluid])
-                routed.append((i, _connect(g, starts[i], ends[i], ids[used[i].fluid], mover, costs, stock, ban, params, f"{label}: {used[i].fluid} run")))
-        except NoRoute as e:
-            err = err or e
-            continue
+        for pos, i in enumerate(order):
+            g = base
+            for j in order[pos + 1:]:
+                g = _stamp_pipe(g, starts[j].tile, ids[used[j].fluid])
+            for (j, r) in routed:
+                g = g.with_route(r, fluid=ids[used[j].fluid])
+            routed.append((i, _connect(g, starts[i], ends[i], ids[used[i].fluid], mover, costs, stock, ban, p2, f"{label}: {used[i].fluid} run")))
+        return routed
+    res, errs, cut = _fair(params, orders[:6], attempt, first=True)
+    if res:
+        routed = res[min(res)]
         final = base
         for (j, r) in routed:
             final = final.with_route(r, fluid=ids[used[j].fluid])
         return [(used[i], r) for i, r in sorted(routed)], final
+    err = cut[min(cut)] if cut else errs[min(errs)]
     raise FluidError(err.code, err.reason, err.needs)
 
 
@@ -1425,16 +1515,16 @@ def _join(g, start: FluidEnd, trunk: list, fid: int, mover, costs, stock, banned
             t = (x + dx, y + dy)
             if g.in_bounds(*t) and int(g.own[t[1], t[0]]) == int(Own.NONE):
                 cands.add(t)
-    best, err = None, None
-    for t in sorted(cands, key=lambda t: (_dist(t, start.tile), t))[:6]:
-        try:
-            r = _connect(g, start, FluidEnd(t, None), fid, mover, costs, stock, banned, params, label)
-        except NoRoute as e:
-            err = err or e
-            continue
-        if best is None or r.cost < best.cost:
-            best = r
+    ts = sorted(cands, key=lambda t: (_dist(t, start.tile), t))[:6]
+    ppt = _lb_per_tile(costs, mover)
+    res, errs, cut = _fair(params, ts, lambda t, p2: _connect(g, start, FluidEnd(t, None), fid, mover, costs, stock, banned, p2, label),
+                           cost_of=lambda t, r: r.cost, lb_of=lambda t: ppt * max(0, _dist(start.tile, t) - 1))
+    best = None
+    for i in sorted(res):
+        if best is None or res[i].cost < best.cost:
+            best = res[i]
     if best is None:
+        err = cut[min(cut)] if cut else (errs[min(errs)] if errs else None)
         raise err or FluidError("no_path", f"{label}: no free tile beside the trunk")
     return best
 
@@ -1558,15 +1648,20 @@ def plan_oil_field(grid: WorldGrid, data: FluidProtos, gd, wells, entity: str, r
         sites = find_machine_sites(grid, data, gd, entity, recipe, centre, costs=costs, banned=banned, params=params, limit=params.site_candidates)
         if not sites:
             raise FluidError("no_site", f"no free site for {entity} with its port tiles")
+    res, errs, cut = _fair(params, sites, lambda st, p2: _oil_field_at(grid, data, gd, wells, entity, recipe, st, feeds, sinks, count, costs, stock, banned, p2, fluid_ids, pumpjack),
+                           first=True)
     first = None
-    for s in sites:
-        try:
-            return _oil_field_at(grid, data, gd, wells, entity, recipe, s, feeds, sinks, count, costs, stock, banned, params, fluid_ids, pumpjack)
-        except NoRoute as e:
-            first = first or e
-            if e.code in ("missing_endpoint", "recipe", "stock"):
-                break
+    for i in range(len(sites)):
+        if i in res:
+            return res[i]
+        e = errs.get(i) or cut.get(i)
+        first = first or e
+        if i in errs and errs[i].code in ("missing_endpoint", "recipe", "stock"):
+            break
     raise FluidError(first.code, f"no site worked, first failure: {first.reason}", first.needs)
+
+
+plan_power, plan_fluid_machine, plan_pumpjacks, plan_oil_field = _proven(plan_power), _proven(plan_fluid_machine), _proven(plan_pumpjacks), _proven(plan_oil_field)
 
 
 __all__ = ["FluidError", "FluidProtos", "FluidParams", "FluidPlan", "FluidEnd", "Placed", "Port", "validate_fluid_plan", "plan_power", "blocks_for_demand",

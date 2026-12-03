@@ -1932,3 +1932,53 @@ def test_max_hops_zero_is_no_path_not_a_stock_shortage(belt, unit):
     with pytest.raises(NoRoute) as ei:      # a real stock shortage still says what to craft, and ``max_hops`` still binds in the diagnosis
         find_route(g, belt, (0, 0), (4, 0), costs=unit, stock={UG: 0}, max_hops=0)
     assert ei.value.code == "no_path"
+
+
+def test_the_flat_array_and_compacted_heap_paths_give_the_same_runs_as_the_dict_path(gd, unit, monkeypatch):
+    """Slice H4 review (memory): past ``_MIGRATE`` states the search keeps ``best`` and ``prev`` in flat arrays and a big heap is compacted; the bounds are checked every
+    ``_CHECK`` + 1 expansions.  Force both on small grids (check at every expansion, migrate at once, compact at once) and compare with the default path."""
+    from factorio_rl.solvers import router as R
+    belt = Mover.belt(gd)
+    rng = random.Random(41)
+    grids = []
+    for _ in range(40):
+        W, H = rng.randint(6, 14), rng.randint(6, 14)
+        rows = ["".join(rng.choice("......~~#") for _ in range(W)) for _ in range(H)]
+        rows[0] = "." + rows[0][1:]
+        rows[-1] = rows[-1][:-1] + "."
+        grids.append(WorldGrid.from_text(rows))
+
+    def run():
+        out = []
+        for g in grids:
+            try:
+                r = find_route(g, belt, (0, 0), (g.W - 1, g.H - 1), costs=unit)
+                out.append((round(r.cost, 6), [(p.x, p.y, p.direction, p.role) for p in r.pieces]))
+            except NoRoute as e:
+                out.append(e.code)
+        return out
+    base = run()
+    assert any(isinstance(o, tuple) for o in base) and any(isinstance(o, str) for o in base)
+    monkeypatch.setattr(R, "_CHECK", 0)
+    monkeypatch.setattr(R, "_MIGRATE", 0)
+    monkeypatch.setattr(R, "_HEAP_SOFT", 0)
+    assert run() == base
+
+
+def test_a_search_with_too_many_live_entries_is_a_search_cap(gd, unit, monkeypatch):
+    """The entry bounds are a deterministic second budget: past ``_HEAP_CAP`` live heap entries, or ``_STATE_CAP`` states, the call raises ``search_cap``."""
+    from factorio_rl.solvers import router as R
+    belt = Mover.belt(gd)
+    g = WorldGrid.empty(40, 40)
+    monkeypatch.setattr(R, "_CHECK", 0)
+    monkeypatch.setattr(R, "_HEAP_SOFT", 0)
+    monkeypatch.setattr(R, "_HEAP_CAP", 5)
+    with pytest.raises(NoRoute) as ei:
+        find_route(g, belt, (0, 0), (39, 39), costs=unit)
+    assert ei.value.code == "search_cap"
+    monkeypatch.undo()
+    monkeypatch.setattr(R, "_CHECK", 0)
+    monkeypatch.setattr(R, "_STATE_CAP", 50)
+    with pytest.raises(NoRoute) as ei:
+        find_route(g, belt, (0, 0), (39, 39), costs=unit)
+    assert ei.value.code == "search_cap"
