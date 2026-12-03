@@ -58,14 +58,13 @@ class NoConnect(NoRoute):
 # ------------------------------------------------------------------------------------------------------------ data
 class ConnectKit:
     """The cell kit (``CellKit``: ``GameData``, the cell prototypes, rates, the cost model) plus what a run needs: the belt and pole movers and the
-    belt's throughput from the belt prototype's speed.  ``lanes`` is how many lanes of a belt the solver counts on (1, **[designed]**: which lane an
-    inserter loads is **[unverified]**)."""
+    belt's throughput from the belt prototype's speed.  ``lanes`` is how many lanes of a belt the solver counts on (must be 1: no lane logic, see docs/SOLVER_CONNECT.md section 11)."""
 
     _cache: dict = {}
 
     def __init__(self, cells: CellKit, belt_speed: float, flow: Mapping, *, belt: str = "transport-belt", pole: str = "small-electric-pole", lanes: int = 1):
-        if lanes not in (1, 2):
-            raise ValueError("lanes is 1 or 2")
+        if lanes != 1:
+            raise ValueError("lanes must be 1: lane logic is not modelled, and the reviewer's probe (Factorio 2.1.25) put an inserter-loaded belt and a side-load from the far side on the SAME lane, so a two-lane count would over-promise (docs/SOLVER_CONNECT.md section 11)")
         self.cells, self.gd, self.costs = cells, cells.gd, cells.costs
         self.belt, self.pole, self.lanes = belt, pole, lanes
         self.belt_mover = Mover.belt(self.gd, belt)
@@ -598,14 +597,14 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
         dst_ref = world.links[cd.li].dst
         need = world.slot(dst_ref).rate
         got = min(cap, sum(world.links[j].flow for j in idx.into[dst_ref]))
-        carried = max(0.0, min(flow, cap - got))
         remaining = need * (1.0 - world.fed(dst_ref))
+        carried = max(0.0, min(flow, cap - got, remaining))      # never more than the consumer still needs
     fraction = 1.0 if remaining <= _EPS else min(1.0, carried / remaining)
     fed_after = 1.0 if need <= _EPS else min(1.0, (got + carried) / need)
     notes = [f"one item per belt; {kit.lanes} lane(s) counted at {kit.lane_rate:.3f} items/s per lane (belt speed {kit.belt_speed} tiles/tick from the prototype)",
-             "[unverified] the lane an inserter drops onto, an inserter picking from a belt end, and the side-load of a merge fill one lane (probes in docs/SOLVER_CONNECT.md)"]
-    if route.pieces[0].role or last.role:
-        notes.append("[unverified] the run starts or ends on an underground belt end next to an inserter")
+             "one lane is right: the reviewer's probe put an inserter-loaded belt and a far-side side-load on the same lane; [unverified] the lane of a side-load from the near side and the throughput of a busy belt with several merged producers (docs/SOLVER_CONNECT.md section 11)"]
+    if route.pieces[0].role:
+        notes.append("[unverified] the run starts on an underground ENTRY that an inserter drops onto (picking from an underground exit was confirmed by review)")
     if carried < ps.rate - 1e-9:
         notes.append(f"the producer slot makes {ps.rate:.3f} items/s, the run carries {carried:.3f}")
     bill = dict(route.needs)
@@ -773,6 +772,14 @@ def _v_tile(x: int, y: int, w: int, h: int, vec, d: int) -> Tile:
     return math.floor(x + w / 2.0 + vx + 1e-9), math.floor(y + h / 2.0 + vy + 1e-9)
 
 
+def _v_dir(a: Tile, b: Tile) -> int | None:
+    """Heading from tile a to tile b along a row or column (0 N, 1 E, 2 S, 3 W), by its own table."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    if (dx == 0) == (dy == 0):
+        return None
+    return {(0, -1): 0, (1, 0): 1, (0, 1): 2, (-1, 0): 3}[((dx > 0) - (dx < 0), (dy > 0) - (dy < 0))]
+
+
 def _v_belt_tiles(g: WorldGrid) -> dict:
     ys, xs = np.nonzero((g.own == int(Own.BELT)) | (g.own == int(Own.UNDERGROUND)))
     return {(int(x), int(y)): int(g.own_dir[y, x]) for x, y in zip(xs, ys)}
@@ -862,8 +869,22 @@ def _v_belt(world: ConnectWorld, plan: ConnectPlan, stock) -> list:
                 g2.own[rm.y + dy, rm.x + dx], g2.proto[rm.y + dy, rm.x + dx] = int(Own.NONE), -1
     if tuple(p for rt in plan.routes for p in rt.pieces) != tuple(plan.pieces):
         errs.append("the pieces are not the pieces of the routes")
+    # the heading of the last belt is derived HERE from the geometry, never taken from the plan: towards the unloading inserter for a run, into the
+    # belt joined for a merge
+    if plan.kind == "run":
+        hd = _v_dir(last.tile, tuple(cs.inserter)) if cs.inserter is not None else None
+        if hd is None:
+            errs.append("the unloading inserter is not in line with the last belt tile")
+    else:
+        hd = _v_dir(last.tile, tuple(plan.merge_tile))
+        if hd is None or abs(last.x - plan.merge_tile[0]) + abs(last.y - plan.merge_tile[1]) != 1:
+            errs.append("the last piece is not next to the belt it joins")
+    if hd is not None and plan.end_heading != hd and plan.kind == "run":
+        errs.append(f"end_heading {plan.end_heading} of the plan is not the heading {hd} towards the unloading inserter")
+    if hd is not None and last.role is None and last.direction != hd:
+        errs.append("the last belt does not face " + ("the unloading inserter" if plan.kind == "run" else "the belt it joins"))
     for rt in plan.routes:
-        errs += ["route: " + e for e in validate_route(g2, rt, kit.belt_mover, costs=kit.costs, end_heading=plan.end_heading)]
+        errs += ["route: " + e for e in validate_route(g2, rt, kit.belt_mover, costs=kit.costs, end_heading=hd)]
     # the inserters, by the prototype vectors and this module's own turning
     ents = cell_p.entities
     mach = ents[0]
@@ -930,8 +951,8 @@ def _v_belt(world: ConnectWorld, plan: ConnectPlan, stock) -> list:
         carried, remaining = flow, need
     else:
         got = min(cap, sum(l.flow for l in world.links if l.dst == plan.dst))
-        carried = max(0.0, min(flow, cap - got))
         remaining = need * (1.0 - min(1.0, got / need if need > _EPS else 1.0))
+        carried = max(0.0, min(flow, cap - got, remaining))
     if abs(plan.capacity - cap) > 1e-6 or abs(plan.carried - carried) > 1e-6:
         errs.append(f"capacity/carried {plan.capacity}/{plan.carried} differ from {cap}/{carried}")
     if abs(plan.fraction - (1.0 if remaining <= _EPS else min(1.0, carried / remaining))) > 1e-6:

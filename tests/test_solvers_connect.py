@@ -146,10 +146,11 @@ def test_two_cells_in_a_layout_are_connected_by_a_belt_with_both_inserters(kit):
     assert all(int(w2.grid.own[p.y, p.x]) == int(Own.BELT) for p in pl.pieces)
 
 
-def test_two_lane_capacity_is_the_measured_fifteen_items_per_second():
-    k2 = ConnectKit.load(lanes=2)
-    assert k2.capacity == pytest.approx(15.0)    # docs/MICRO.md 13.1: the yellow belt, both lanes; the number is the prototype's speed x the lane density
-    assert ConnectKit.load().capacity == pytest.approx(7.5)
+def test_the_belt_capacity_is_one_lane_of_the_measured_fifteen_and_two_lanes_are_refused():
+    k = ConnectKit.load()
+    assert k.capacity == pytest.approx(7.5) and k.lane_rate * 2 == pytest.approx(15.0)   # docs/MICRO.md 13.1: 15.0 items/s on both lanes of the yellow belt
+    with pytest.raises(ValueError):                                                      # lane logic is not modelled: a two-lane count would over-promise
+        ConnectKit.load(lanes=2)
 
 
 def test_the_power_target_name_is_the_specs():
@@ -231,7 +232,7 @@ def test_a_second_producer_merges_into_an_existing_belt_of_the_same_item_with_en
     w2 = apply_connect(w1, pl)
     check_world(w2)
     assert w2.fed(first.dst) == pytest.approx(1.0) and pl.fed_after == pytest.approx(1.0) and pl.fraction == pytest.approx(1.0)
-    assert pl.carried == pytest.approx(0.3125)
+    assert pl.carried == pytest.approx(0.4 - 0.3125)                          # capped at what the consumer still needs (0.0875), not the producer's 0.3125
     with pytest.raises(NoConnect) as e:                                       # nothing left to feed
         plan_connect(w2, "iron-plate")
     assert e.value.code == "fed"
@@ -293,6 +294,27 @@ def test_a_slot_that_serves_several_items_is_refused_because_one_belt_carries_on
     w2 = build(kit, blank(64, 24), [("assembling-machine-1:automation-science-pack", (2, 4)), ("lab", (30, 4), {"mix": False})])
     pl = plan_connect(w2, "automation-science-pack")
     assert validate_connect(w2, pl) == [] and pl.kind == "run"
+
+
+def test_a_lab_planned_with_mix_false_is_connectable_for_each_of_its_packs(kit):
+    lab = plan_cell("lab", (2, 2), None, blank(30, 30), None, kit=kit.cells, power="free", mix=False)
+    packs = sorted({s.items[0] for s in lab.slots if s.kind == "in"})
+    assert len(packs) >= 2 and all(len(s.items) == 1 for s in lab.slots if s.kind == "in")
+    done = []
+    for pack in packs:
+        g = blank(70, 24)
+        for mach in ("assembling-machine-2", "assembling-machine-3", "assembling-machine-1"):
+            try:
+                w = build(kit, g, [(f"{mach}:{pack}", (2, 4)), ("lab", (40, 4), {"mix": False})])
+                break
+            except NoCell:
+                continue
+        else:
+            continue
+        pl = plan_connect(w, pack)
+        assert validate_connect(w, pl) == [] and pl.kind == "run" and pl.item == pack
+        done.append(pack)
+    assert len(done) == len(packs), (packs, done)
 
 
 def test_fluids_are_refused_until_the_fluid_solver_exists_and_the_hook_is_called_when_given(kit):
@@ -454,6 +476,21 @@ def test_the_validator_rejects_hand_broken_plans(kit):
         cells = tuple(dataclasses.replace(c, entities=ents) if i == ci else c for i, c in enumerate(w.cells))
         errs = validate_connect(dataclasses.replace(w, cells=cells), pl)
         assert any("inserter" in e or "drill" in e for e in errs), f"{role}: {errs}"
+    # one check at a time: long-handed inserters drop (or pick up) two tiles away but still touch the machine, so ONLY the drop / pickup check can see them
+    for ci, role, key in ((0, "output", "drop onto the first belt tile"), (1, "input", "pick up from the last belt tile")):
+        ents = tuple(dataclasses.replace(e, entity="long-handed-inserter") if e.role == role else e for e in w.cells[ci].entities)
+        cells = tuple(dataclasses.replace(c, entities=ents) if i == ci else c for i, c in enumerate(w.cells))
+        errs = validate_connect(dataclasses.replace(w, cells=cells), pl)
+        assert any(key in e for e in errs), f"{role}: {errs}"
+    # the last belt turned away from the unloading inserter, with the plan's own end_heading left as it was, and an end_heading that lies
+    turned = dataclasses.replace(rt.pieces[-1], direction=(pl.end_heading + 1) % 4)
+    cut = dataclasses.replace(rt, pieces=rt.pieces[:-1] + (turned,))
+    errs = validate_connect(w, dataclasses.replace(pl, routes=(cut,), pieces=cut.pieces))
+    assert any("does not face the unloading inserter" in e for e in errs), errs
+    assert any("end_heading" in e for e in validate_connect(w, dataclasses.replace(pl, end_heading=(pl.end_heading + 1) % 4)))
+    # a planner that turns the last belt away AND records the same wrong end_heading in the plan: only a validator that derives the heading itself sees it
+    lie = dataclasses.replace(pl, routes=(cut,), pieces=cut.pieces, end_heading=turned.direction)
+    assert any("does not face the unloading inserter" in e or "end_heading" in e for e in validate_connect(w, lie))
     w1 = apply_connect(w, pl)
     assert any("already feeds" in e or "already ends" in e or "already" in e for e in validate_connect(w1, pl))
     pw = power_world(kit)

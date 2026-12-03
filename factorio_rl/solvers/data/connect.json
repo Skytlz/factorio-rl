@@ -3,9 +3,9 @@
   "belt": {
     "items_per_lane_per_tile": {
       "value": 4,
-      "status": "derived",
-      "source": "The yellow belt carries 15.0 items/s in both lanes (docs/MICRO.md section 13.1, measured in the game, slice A; docs/SCRIPTED_EXECUTOR.md section 4.4).  The transport-belt prototype speed is 0.03125 tiles per tick = 1.875 tiles/s, so 15.0 / 1.875 = 8 items per tile = 4 per lane.  tests/test_solvers_connect.py checks that the real dump's belt speed times this value times 2 lanes is 15.0.",
-      "unverified": "the lane an inserter drops onto and the lane a side-loaded run fills are not measured; the solver therefore counts ONE lane by default (lanes=1) and says so in every plan"
+      "status": "measured",
+      "source": "docs/MICRO.md section 13.1 (slice A, measured in the game): the yellow belt holds 8.0 items per tile, 4.0 per lane, and carries 7.5 items/s per lane and 15.0 items/s on both lanes.  The prototype speed 0.03125 tiles/tick = 1.875 tiles/s agrees (7.5 / 1.875 = 4).  tests/test_solvers_connect.py checks that the real dump's belt speed times this value is 7.5 per lane and 15.0 for two.",
+      "note": "the solver counts ONE lane and refuses lanes=2: the reviewer's probe (Factorio 2.1.25, one run) put an inserter-loaded belt and a side-load from the far side on the same lane"
     }
   }
 }

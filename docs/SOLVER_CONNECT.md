@@ -22,7 +22,7 @@ plan  = plan_join(world, src_slot, run_index)            # a producer's run join
 
 `ConnectWorld(kit, grid, cells, links=(), power_sources=None)`: `cells` are the placed `CellPlan`s (`SlotRef.cell` indexes them, `SlotRef.slot` indexes `plan.slots`), `links` the belt runs built
 so far, `power_sources` the tiles of the powered poles (None: every own pole of the grid is powered, as in `plan_cell`).  `ConnectKit` holds the cell kit and the belt: its throughput is the belt
-prototype's `speed` (tiles per tick, read from the dump) x 60 x the lane density of `connect.json` x `lanes` (default 1).
+prototype's `speed` (tiles per tick, read from the dump) x 60 x the lane density of `connect.json` x 1 lane (`lanes` must be 1: `ConnectKit(lanes=2)` raises, see section 11).
 
 **`ConnectPlan`**: `kind` (`run`, `merge`, `power`), `mover` (the entity of the mover), `item`, `src` and `dst` (`SlotRef`; power: `dst = SlotRef(cell, -1)`), `routes` (the router's `Route`s),
 `pieces` (building order; `placements()` is the arena encoding), `removed` (`Removal`s), `bill` (item -> count: belts, undergrounds, cliff explosives, poles), `returned` (what the removals give back),
@@ -49,16 +49,21 @@ would fail and the plan would be refused.)  A merge removes only the producer's 
 ## 3. Decisions **[designed]** (the project manager's rulings and what follows from them)
 
 * One item per belt, no lane logic, no splitters, no balancing: a belt that would need to carry two items is refused.  A slot that serves several items (the cell slice's `mix=True` shares an
-  inserter and a chest between low-rate items, so a lab's four packs are one slot) is refused with `mixed_slot`; plan such a cell with `mix=False` to connect it.
+  inserter and a chest between low-rate items, so a lab's four packs are one slot) is refused with `mixed_slot`; plan such a cell with `mix=False` to connect it (see the `mixed_slot` bullet below).
 * The solver picks the producer slot, the consumer slot and the sink by **route cost** (the router's own price, clearings included), ties by (producer cell, producer slot, run before merge,
   consumer cell, consumer slot, sink tile, heading).  Candidates are searched in order of the router's lower bound (per-tile heuristic x Manhattan distance) and the search stops when no later one can
   win, at most 80 route searches per call.  Pairs inside one cell are not made.
 * A consumer slot that is already fully fed (the flows of the runs into it reach its planned rate) is refused with `fed`.  A partly fed consumer can be joined by another producer's run (a merge).
 * Every search is given `banned` = the far tile of every other port, so a belt never passes where a different inserter would load or unload it; every search passes `end_heading` (towards the
   unloading inserter for a run, into the belt joined for a merge).
-* `carried` = the producer slot's planned rate capped by the belt capacity (`capacity` = belt speed x 60 x lane density x `lanes`, one lane by default: **[designed]**, which lane an inserter loads is
-  **[unverified]**); `fraction` = what the run adds over the consumer's remaining need (at most 1); a merge adds only what the belt still has room for.  The plan never reports more than it carries.
-* The choice of what to connect is a **scripted decider**.  Its virtual-scope class is **`port_selection`** (`trace.DECIDER_CLASSES`; its comment is "the nearest-port rule picks the source port and the
+* `carried` = the producer slot's planned rate capped by the belt capacity (`capacity` = belt speed x 60 x the measured lane density, ONE lane); `fraction` = what the run adds over the consumer's
+  remaining need (at most 1); a merge adds only what the belt still has room for **and at most what the consumer still needs** (`carried` is capped at the consumer slot's remaining need, so a merge
+  never reports more than the consumer can use).  The plan never reports more than it carries.  **`lanes=2` is forbidden** (`ValueError`) until lanes are modelled: the reviewer's probe showed an
+  inserter-loaded belt and a side-load from the far side put both items on the SAME lane (Factorio 2.1.25, one run), so the one-lane count is right and a two-lane count would over-promise.
+* **`mixed_slot`.**  With the cell slice's default `mix=True`, 24 of the 111 plannable kinds (the lab and all the science-pack assemblers among them) cannot be connected, because one of their slots serves
+  several items; on realistic layouts about 4.3 of the 46 targets are connectable per world (reviewer's figure).  The remedy, ruled by the project manager **[designed]**: under `logistics="belts"` the cells are
+  planned with `mix=False` (and that variant's bill uses `mix=False`), which costs on average 1.54 more inserters and chests per affected kind.  `cells.py`'s default is not changed.  A test plans a lab with
+  `mix=False` and connects each of its packs.* The choice of what to connect is a **scripted decider**.  Its virtual-scope class is **`port_selection`** (`trace.DECIDER_CLASSES`; its comment is "the nearest-port rule picks the source port and the
   starved machine"); the pole runs fall under the existing `pole_lattice_wiring` decider.  A learned connector may replace it later; whether a scripted CONNECT may be permanent is open question 6 of
   `docs/SCRIPTED_EXECUTOR.md` and is not presumed here.  The belts and inserters themselves are real, so no physics class is declared by this solver.
 * Search shortcuts **[designed]**, all of which only skip searches that the router would answer `no_path`: an end with no free neighbour is skipped; two ends in different parts of a conservative
@@ -82,7 +87,7 @@ Cost: section 7.
 | `no_target` | no placed cell consumes the item (power: no cell) |
 | `fed` | every consumer slot of the item is fully fed or its belt is at capacity (power: every cell is powered) |
 | `no_source` | no free producer slot makes it (each already feeds a run, or none exists); power: no powered pole |
-| `mixed_slot` | the only slots for the item serve several items |
+| `mixed_slot` | the only slots for the item serve several items (`mix=True` cells; plan with `mix=False`, section 3) |
 | `mixed_items` | `plan_join` onto a run of another item |
 | `no_path`, `blocked_endpoint`, `conflict` | the router's: water wider than the underground reach, a port shut in, a pole line over water wider than the wire |
 | `stock` | a run exists with more pieces than held; `needs` is item -> count (the whole run, so the executor crafts the difference) |
@@ -98,15 +103,17 @@ power the wire chain, the supply of every electric entity and the bill.  The ins
 fields into `GameData` the switch is that one method.
 ## 7. Results (every number names what it was measured on)
 
-Tests: `tests/test_solvers_connect.py`, 22 pure tests (they need the local game data cache and skip without it; the cells are planned on the real dump, the grids are synthetic).  Each fails without the
-behaviour it tests; four mutations of the code were run (chests not removed, `end_heading` not passed, a fully fed consumer still joined, the validator's drop check removed): the first three fail a test,
-the last one is caught only by the hand-computed geometry of the first test (the attack test also breaks the pickup check), which is where the geometry is pinned.  Cases: two cells joined by a belt
+Tests: `tests/test_solvers_connect.py`, 23 pure tests (they need the local game data cache and skip without it; the cells are planned on the real dump, the grids are synthetic).  Each fails without the
+behaviour it tests; mutations of the code were run (chests not removed, `end_heading` not passed, a fully fed consumer still joined) and each fails a test; the validator's own checks were then mutated one at a time (the
+loading-drop check, the unloading-pickup check, the last-belt-faces-the-unloading-inserter check with the heading taken from the plan instead of derived) and each fails the validator attack test, which
+uses long-handed inserters (a drop or pickup two tiles away that still touches the machine) and a last belt turned away with the plan's `end_heading` changed to match.  The validator derives the end heading
+itself (towards the unloading inserter for a run, into the belt joined for a merge) and hands that to `validate_route`; it never trusts `plan.end_heading`.  Cases: two cells joined by a belt
 with both inserters (pickup and drop tiles recomputed by hand from the raw vectors, the chests removed and returned, the throughput worked from the recipe), a consumer across three tiles of water (a pair of
 undergrounds, 4 to 5 tiles apart), the same with no undergrounds in stock (the detour, longer than the hop), water wider than the reach (`no_path`), a stock shortage (`stock` with `needs` {underground: 2}), a
 second producer merging into an existing run with `end_heading` passed on every search (spy on the router), a belt of another item never joined and a forged join refused, an already fed consumer refused, power
 to a cell 30 tiles from the only pole (the chain within wire reach, a supply area over the machine, the pole count bracketed by hand), power across water within and beyond the wire reach, `no_source`, `fed`,
 `mixed_slot`, fluids refused and the hook called, a drill as the source and coal to a fuel slot, the nearest producer by route cost (the Manhattan-nearest one stands behind water), determinism, the trips
-duration, the validator attacked with seven hand-broken plans, `connect_ok` and `connect_need` against planning every one of the 46 `connect_items` of `MacroSpec(logistics="belts")` on a world of 12
+duration, the validator attacked with hand-broken plans (nine kinds), `connect_ok` and `connect_need` against planning every one of the 46 `connect_items` of `MacroSpec(logistics="belts")` on a world of 12
 cells (ok exactly when a plan exists, need equal to the plan's mover count and to the belt pieces counted by hand), and a **CellLayout of 50 mixed cells then 100 random CONNECT decisions on a 150 x 110
 map with 400 trees, three ponds and two poles (seed 5): 30 plans accepted (runs, merges and power lines), every one valid, no two runs ever on one tile, no belt feeding a belt of another item**.
 
@@ -124,14 +131,16 @@ the network can carry the cell); removing a connection; the choice among targets
 
 ## 9. Findings for other slices
 
-* **Router (slice H), found by this slice's random worlds, `router.py` is not ours:** `find_route` can raise `stock` with the message "the stock holds inf undergrounds" when the stock is unlimited: its
-  first search fails in path-checking mode and its unlimited search then returns a run that stands on one tile twice.  This slice turns it into `no_path` (`needs` non-empty and the stock listing no limit
-  on those items).  Such a search takes 5 to 7 s under load.  A repro: `scenery_world(kit, 5)` of the test file, targets `iron-plate` and `copper-cable`.  Every failing search also costs a whole-grid
-  exploration; an early exit for ends in separate parts of the ground would remove most of the cost for every caller.
+* **Router (slice H), open items for the router's owner; `router.py` is not ours.**  (1) `find_route` can raise `stock` with the message "the stock holds inf undergrounds" when the stock is unlimited: its
+  first search fails in path-checking mode and its unlimited search then returns a run that stands on one tile twice.  This slice keeps a workaround (`connect.py` turns such an error into `no_path`: `needs`
+  non-empty and the stock listing no limit on those items) and the cost of those searches (5 to 7 s under load) is cut by treating the ends as shut in.  (2) Every failing search explores the whole grid
+  before it says no (0.8 s for a sink in a pocket on the 150 x 110 map of the repro); an early exit for ends in separate parts of the ground would help every caller.  Repro for both: `scenery_world(kit, 5)`
+  of `tests/test_solvers_connect.py`, calling `find_route` directly for the ends of `plan_connect(world, "iron-plate")` and `"copper-cable"` after the first 45 and 63 decisions of the 100-decision test.
 * **Cells (slice J):** far tiles of neighbouring slots sit next to each other (the gear assembler's three input slots on one row) and a port can be shut in by neighbours' ports and inserters; the
-  solver refuses such an end, so a cell layout that leaves one side of each port open (the corridor strip) matters for CONNECT.  `mix=True` makes a lab's packs one slot that cannot take a belt.
+  solver refuses such an end, so a layout that leaves one side of each port open (the corridor strip) matters for CONNECT.  `mix=True` makes a lab's packs one slot that cannot take a belt (section 3).
+* **Slice H2** moves the inserter vectors into `GameData` (`CellProtos` keeps the same keys) and adds a belt speed field.  Switching `ConnectKit.inserter_vectors` and the belt speed read to `GameData` is a
+  later one-line change each; it is **not done here**.
 * **Simulator (slice M):** see section 10.
-
 ## 10. For the simulator's CONNECT distance model
 
 The simulator has no map.  `connect_need[t]` (belts for a solid, poles for power) on 4 random worlds of 50 mixed cells each (seeds 1 to 4 of `scenery_world`: 150 x 110, 400 trees, three ponds, two
@@ -148,25 +157,43 @@ poles, the layout of `CellLayout`, kinds drawn from 11 solid kinds, cells planne
 | all solids | 101 | 13.5 (median 10, p10 4, p90 24) | 1 | 65 |
 | power | 24 | 1.46 poles (median 1) | 1 | 3 |
 
-Targets with no producer or no consumer are not `ok` (about 5 of 46 are `ok` per decision, 4 to 6).  These are distances inside one dense layout (rows of cells packed by `CellLayout`, the nearest feasible
-pair), not the long distances of a real map (a second iron patch 150 to 200 tiles away: `docs/MAP_SURVEY.md`); a simulator model should add the distance between the cells' districts and treat these
-numbers as the local part.  Fit the belts as a heavy-tailed positive count (mean 13.5, median 10), power as a small count (mean 1.46, median 1, at most 3 inside a layout); a cell far from the network needs
-about `distance / 7.5` poles (the small pole's wire reach from the dump), which the pole test shows for 30 tiles (4 poles).  The simulator should also know that a connection removes the depot chest
-(the courier's route loses that stop) and that a run carries at most one lane of the belt (`capacity` 7.5 items/s), each slot at most what its inserters carry.
+Targets with no producer or no consumer are not `ok` (about 5 of 46 are `ok` per decision, 4 to 6; the reviewer's recount with the default `mix=True` gives 4.3 of 46).  These are distances inside one dense layout
+(rows of cells packed by `CellLayout`, the nearest feasible pair), not the long distances of a real map (a second iron patch 150 to 200 tiles away: `docs/MAP_SURVEY.md`); a simulator model should add the
+distance between the cells' districts and treat these numbers as the local part.  The reviewer recomputed the figures on more worlds:
 
-## 11. **[unverified]** (what only the game can settle) and the probe
+| cells planned with | belt need mean | median | p90 | max |
+|---|---|---|---|---|
+| `mix=True` (default) | 19.2 | 13 | 39 | 136 |
+| `mix=False` (the belts variant) | 22.7 | 14 | 53 | (not given) |
 
-1. Which lane an inserter drops onto and whether it can drop onto a belt tile at all while the belt moves at full flow: place one output inserter beside a belt, run 1 000 ticks, read both lanes
-   of `get_transport_line(1/2)`.  The solver counts one lane.
-2. An inserter picking from the last tile of a belt (a dead end) at the measured inserter rate: a belt of plates ending at an inserter into an assembler; compare plates/s with 0.857.
-3. A side-load (a run ending beside a belt, `end_heading` into it) fills one lane of the belt it joins: put a belt of items, side-load a second one, read the lanes.
-4. An inserter dropping onto, or picking from, an underground belt end (a plan can start or end on one when a hop is cheaper): same rig with an underground entry as the first tile.
-5. Removing the depot chest while the inserter holds an item (what the inserter does with it) and what the chest's contents become in the builder's inventory.
-6. The belt throughput of 15.0 items/s is **[measured]** (`docs/MICRO.md` 13.1); the lane density 4 per tile per lane is **[derived]** from it and the prototype speed.
+Power: poles mean 1.92.  Fit the belts as a heavy-tailed positive count and power as a small count; a cell far from the network needs about `distance / 7.5` poles (the small pole's wire reach from the
+dump), which the pole test shows for 30 tiles (4 poles).  **The simulator stub's median (26.7 tiles) is about twice these medians, and its `connect_ok` is far more permissive** (this solver refuses
+unreachable, fed, mixed and sourceless targets); and compact layouts do not represent the 150 to 200 tile base-to-patch distances, so the local figures above are a floor, not the whole distance.  The simulator should
+also know that a connection removes the depot chest (the courier's route loses that stop) and that a run carries at most one lane of the belt (`capacity` 7.5 items/s), each slot at most what its inserters carry.
+## 11. Probes: the reviewer's point results and what is still open
+
+The reviewer ran four point probes (Factorio 2.1.25, one run each).  They are **[measured]** as single results, not as rates:
+
+1. An inserter drops onto a belt tile: works.
+2. An inserter picks from a belt dead end (the last tile): works.
+3. An inserter picks from an underground exit: works.
+4. Removing a chest under a working inserter is harmless.
+
+A fifth probe, the lane probe: an inserter-loaded belt and a side-load from the far side put both items on the **same lane**.  So the solver counts ONE lane, and **`lanes=2` is forbidden** (`ConnectKit`
+raises) until lanes are modelled: a two-lane count would promise capacity the game does not deliver.
+
+Still open **[unverified]**:
+
+1. An inserter dropping onto an underground ENTRY (a plan can start on one when a hop is cheaper; the plan carries a note for it).
+2. Throughput on a busy belt with three merged producers over 10 minutes (does the belt keep the 7.5 items/s the plan counts, with no starved merge).
+3. Which lane a side-load fills from the near side (only the far side was probed).
+
+The belt throughput of 15.0 items/s (both lanes) and the lane density of 8.0 items per tile (4 per lane) are **[measured]** (`docs/MICRO.md` 13.1: 8.0 per tile, 7.5 per lane, 15.0 both lanes), not derived;
+`connect.json` cites that section.
 
 ## 12. Open questions
 
-1. Should a lab (or any `mix=True` slot) be connectable by lanes or by a second chest on another tile?  Today it is refused; the cell slice's `mix=False` avoids it at the price of one inserter per pack.
-2. May the connection be planned with the router's undergrounds at the very first or last tile (next to an inserter)?  Today it may; probe 4 decides.
+1. Should a lab (or any `mix=True` slot) be connectable by lanes or by a second chest on another tile?  Today it is refused; the project manager's ruling is `mix=False` for `logistics="belts"` **[designed]**.
+2. May the connection be planned with the router's undergrounds at the very first or last tile (next to an inserter)?  Today it may; open probe 1 decides.
 3. Should a producer be allowed to feed two consumers (a splitter)?  A later slice; the plan type would need `branches`.
-4. Is one lane the right default for `capacity`?  Probes 1 and 3 decide; `ConnectKit.load(lanes=2)` switches the whole solver.
+4. Lanes: **forbidden until modelled** (`ConnectKit(lanes=2)` raises); modelling them needs the near-side side-load probe (open probe 3) and the item-per-lane rules.
