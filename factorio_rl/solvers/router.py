@@ -180,19 +180,20 @@ def _zob(v: int) -> int:
 _WALK = 64
 
 
+SEARCH_BUDGET = 1_000_000   # work units of a ``find_route`` call by default (execution-time planning); CONNECT's mask-time planning passes far less
+
+
 def default_search_cap(W: int = 0, H: int = 0) -> int:
-    """The work budget of one ``find_route`` call (all its searches, the stock diagnosis and the pre-check together) in units of one relaxed node
-    expansion plus one unit per 64 steps a path-checking expansion walks along its partial run (a pre-check counts W x H / 20).  The default is
-    400 000 units for a grid of 4096 tiles or more and 150 more per missing tile below that.  What it bounds is TIME: on the shared dev PC (CPU
-    seconds) 400 000 units were 3.1 s on the hardest 256 x 256 instance built (a sink on a two-tile island that only an underground reaches, a worst case
-    of the relaxed search plus the exact search), 2 to 3 s on speckled-water maps whose runs need many hops, and 7 to 19 us per unit on average; the old,
-    uncapped code needed 4.6 s for a run that exists and 17.6 s for a goal that cannot be reached.  The worst case is therefore about 400 000 x 19 us =
-    7.6 s (every unit a full-price relaxed expansion), measured at most 3.1 s.  A small grid gets more units because a proof "no run" by the exact search
-    does not shrink with the grid (the 7 x 6 grid of the second review needs a few hundred thousand, 0.1 s).  A run that exists is found in a part of the
-    grid (a 60 x 60 open grid on tie-rich unit prices takes about 25 000 units); a goal walled off by terrain is caught long before the cap by the
-    connectivity pre-check (``_same_part``).  ``find_route(max_nodes=...)`` takes an int or a shared one-item list (CONNECT shares one budget over the
-    searches of a plan)."""
-    return 400_000 + 150 * max(0, 4096 - W * H)
+    """The work budget of one ``find_route`` call (all its searches, the stock diagnosis and the pre-check together), ``SEARCH_BUDGET`` = 1 000 000 units,
+    the same for every grid.  A unit is one relaxed node expansion (about 19 us of CPython on 256 x 256 with real prices) plus one unit per 64 steps a
+    path-checking expansion walks along its partial run; the pre-check counts W x H / 20.  What it bounds is TIME, not a clock (determinism):
+    in the worst case every unit is a full-price relaxed expansion, 1 000 000 x 19 us = 19 s per call; measured (CPU seconds on the shared dev PC)
+    the hardest 256 x 256 instance built, a sink on a two-tile island that only an underground reaches, takes about 3.1 s per 400 000 units, see
+    docs/SOLVER_ROUTER.md for the table.  A run that exists is found in a part of the grid (a 60 x 60 open grid on tie-rich unit prices takes about
+    25 000 units, the 7 x 6 grid of the second review proves "no run" in at most 16 000), a goal walled off by terrain is caught long before the cap
+    by the connectivity pre-check (``_same_part``).  ``find_route(max_nodes=...)`` takes an int or a shared one-item list; CONNECT passes 50 000 per
+    target when it builds the masks (``connect.MASK_BUDGET``)."""
+    return SEARCH_BUDGET
 
 
 def _same_part(surch, W: int, H: int, P: tuple, T: tuple, reach: int) -> bool:
@@ -517,8 +518,7 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
     heading the hop runs in, equals ``dst_open``; with ``dst_open=None`` (or -1) the run ends in a plain pipe, as before.  None means "no rule" and
     gives exactly the results of a call without the keyword.  The search itself keeps the rule (it finds the cheapest run that satisfies it, it
     does not repair a cheaper one), and ``validate_route`` checks it with the same keywords.
-    ``max_nodes``: the work budget of the whole call (default ``default_search_cap()``, 400 000 units of one relaxed node expansion, 3 s at
-    the most measured on a 256 x 256 grid; the path-checking and exact searches, the stock diagnosis and the pre-check are charged to it too), or a one-item
+    ``max_nodes``: the work budget of the whole call (default ``default_search_cap()`` = ``SEARCH_BUDGET``, 1 000 000 work units, see there; the path-checking and exact searches, the stock diagnosis and the pre-check are charged to it too), or a one-item
     list that several calls share (CONNECT).  A call that uses it up raises ``NoRoute("search_cap")``, which says nothing about whether a run exists.
     ``src_feed`` must name the heading of an own belt that really feeds the source tile (else ``blocked_endpoint``).
     Raises ``NoRoute``; for ``stock`` its ``needs`` says what the run would consume (only when a valid run exists with an unlimited stock).
@@ -590,6 +590,12 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
         if not (grid.in_bounds(bx, by) and int(grid.own[by, bx]) in (int(Own.BELT), int(Own.UNDERGROUND)) and int(grid.own_dir[by, bx]) == int(src_feed)):
             raise NoRoute("blocked_endpoint", f"src_feed={int(src_feed)}, but no own belt at {(bx, by)} faces {int(src_feed)} into the source tile {src} "
                                               "(an entry or a belt that does not continue the feeding belt would side-load it)")
+    if src_feed is not None:
+        for d2, (ddx, ddy) in enumerate(DIRV):          # a second own belt that feeds the source from the side would be merged into it: refused
+            if d2 != int(src_feed):
+                ox, oy = src[0] - ddx, src[1] - ddy
+                if grid.in_bounds(ox, oy) and int(grid.own[oy, ox]) in (int(Own.BELT), int(Own.UNDERGROUND)) and int(grid.own_dir[oy, ox]) == d2:
+                    raise NoRoute("blocked_endpoint", f"src_feed={int(src_feed)}, but another own belt at {(ox, oy)} also feeds the source tile {src} from the side")
     if mover.kind == "belt" and src != dst and not any(grid.in_bounds(dst[0] + dx, dst[1] + dy) and sl_on[(dst[1] + dy) * W + dst[0] + dx] < INF
                                                       for dx, dy in DIRV):   # cliffs count: with explosives in stock they are ground (``stock`` says so)
         # a belt run enters its sink from a neighbouring tile (an underground never ends ON the sink: the sink is "entered by a belt, never left behind")

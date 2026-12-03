@@ -647,3 +647,59 @@ def test_the_router_failure_of_a_stock_error_with_unlimited_stock_is_gone(kit):
     g = WorldGrid.from_text(rows)
     r = find_route(g, kit.belt_mover, (6, 1), (6, 3), costs=kit.costs, end_heading=0)
     assert [p.tile for p in r.pieces][:2] == [(6, 1), (6, 5)]
+
+
+def test_mask_time_budget_is_small_and_a_mask_ok_target_also_plans_at_execution_time(kit, monkeypatch):
+    """Round 2 of the H3 review: ``connect_masks`` gives every target ``MASK_BUDGET`` router work units (a target that runs out is masked out as
+    ``search_cap``); the chosen target is planned again at execution time with the router's default (1 000 000), and anything ok at mask time must plan then
+    too.  100 decisions on a world of 50 cells: the mask's ok targets always plan, a plan never costs more than the mask's plan of the same target."""
+    import factorio_rl.solvers.connect as C
+    from factorio_rl.spec import MacroSpec
+    from factorio_rl.solvers.router import default_search_cap
+    assert C.MASK_BUDGET == 50_000 and default_search_cap() == 1_000_000
+    spec = MacroSpec(kit.gd, logistics="belts")
+    rng, w, _ = scenery_world(kit, 5)
+    present = sorted({it for c in w.cells for s in c.slots for it in s.items})
+    seen = []
+    orig = C.find_route
+    def spy(*a, **k):
+        seen.append(k["max_nodes"][0])
+        return orig(*a, **k)
+    monkeypatch.setattr(C, "find_route", spy)
+    n_ok = 0
+    for step in range(100):
+        t = rng.choice(present) if rng.random() < 0.8 else rng.choice(spec.connect_items)
+        if step % 10 == 0:
+            seen.clear()
+            m = connect_masks(w, spec.connect_items)
+            assert all(b <= C.MASK_BUDGET for b in seen)
+            seen.clear()
+            for i, it in enumerate(spec.connect_items):
+                if m.ok[i]:
+                    pl = plan_connect(w, it)
+                    assert validate_connect(w, pl) == [] and pl.cost <= m.plans[it].cost + 1e-9, it
+                    n_ok += 1
+                else:
+                    assert m.codes[it] in ("no_target", "fed", "no_source", "mixed_slot", "unsupported", "no_path", "stock", "search_cap", "conflict", "blocked_endpoint", "mixed_items")
+            seen.clear()
+        try:
+            w = apply_connect(w, plan_connect(w, t))
+        except NoConnect:
+            pass
+    assert n_ok >= 5
+
+
+def test_a_mask_target_that_runs_out_of_its_budget_is_masked_out_as_search_cap(kit, monkeypatch):
+    import factorio_rl.solvers.connect as C
+    from factorio_rl.spec import MacroSpec
+    spec = MacroSpec(kit.gd, logistics="belts")
+    _, w, _ = scenery_world(kit, 3, n=12, w=90, h=60)
+    base = connect_masks(w, spec.connect_items)
+    monkeypatch.setattr(C, "MASK_BUDGET", 1)
+    m = connect_masks(w, spec.connect_items)
+    lost = [t for i, t in enumerate(spec.connect_items) if base.ok[i] and not m.ok[i]]
+    assert lost and all(m.codes[t] == "search_cap" for t in lost), (lost, m.codes)
+    try:
+        plan_connect(w, "iron-plate")           # the execution-time planning is not limited by the mask budget
+    except NoConnect as e:
+        assert e.code != "search_cap"

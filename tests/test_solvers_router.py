@@ -1367,11 +1367,10 @@ def test_the_last_belt_never_faces_an_own_belt_without_an_end_heading(gd, belt):
 
 
 def test_a_search_cap_ends_a_hopeless_search_with_a_clear_code(gd, belt):
-    """Second review: no node cap, an unreachable goal explored the grid twice (17.6 s on 256 x 256).  The default budget is 400 000 work units
-    (more on grids under 4096 tiles); ``max_nodes`` overrides it; ``search_cap`` says nothing about whether a run exists."""
+    """Second review: no node cap, an unreachable goal explored the grid twice (17.6 s on 256 x 256).  The default budget is 1 000 000 work units
+    (the same on every grid); ``max_nodes`` overrides it; ``search_cap`` says nothing about whether a run exists."""
     from factorio_rl.solvers.router import default_search_cap
-    assert [default_search_cap(w, h) for w, h in ((64, 64), (256, 256), (1000, 1000))] == [400_000] * 3
-    assert default_search_cap(7, 6) > 400_000 and default_search_cap() > 400_000      # small grids get room for a proof
+    assert {default_search_cap(w, h) for w, h in ((7, 6), (64, 64), (256, 256), (1000, 1000))} == {default_search_cap()} == {1_000_000}      # flat: no small-grid bonus
     cm = CostModel.unit(gd)
     g = WorldGrid.empty(60, 60)
     with pytest.raises(NoRoute) as e:
@@ -1695,7 +1694,7 @@ def test_a_sink_whose_only_neighbours_are_cliffs_is_a_stock_error_not_no_path(gd
     assert validate_route(g, r, belt, costs=cm) == [] and r.capsules
 
 
-def test_small_grids_get_a_proof_not_a_search_cap(gd):
+def test_small_grids_get_a_proof_with_a_small_budget(gd):
     """Item 4: the exact search's budget used to have a floor of 5000 expansions; on this 7 x 6 pipe grid that ended in ``search_cap``."""
     pm, cm = Mover.pipe(gd), CostModel.unit(gd)
     g = grid("#.~.#~.", ".#.~.~#", "#..~..~", "..~.#..", ".....~.", "#~.#~~.")
@@ -1706,6 +1705,9 @@ def test_small_grids_get_a_proof_not_a_search_cap(gd):
         find_route(g, pm, (0, 0), (6, 0), costs=cm, stock={EXPL: 2, PTG: 0}, src_open=-1, dst_open=3, max_nodes=1_000_000)
     assert e.value.code == "no_path"
     assert _brute2(g, pm, cm, (0, 0), (6, 0), max_pairs=0, max_caps=2, src_open=-1, dst_open=3) is None
+    with pytest.raises(NoRoute) as e:                      # the proof needs at most 16 000 work units (no small-grid bonus is needed)
+        find_route(g, pm, (0, 0), (6, 0), costs=cm, stock={EXPL: 2, PTG: 0}, src_open=-1, dst_open=3, max_nodes=16_000)
+    assert e.value.code == "no_path"
 
 
 def test_src_feed_must_match_the_belt_that_feeds_the_source(gd, belt):
@@ -1720,6 +1722,11 @@ def test_src_feed_must_match_the_belt_that_feeds_the_source(gd, belt):
         find_route(g, belt, (3, 1), (7, 1), costs=cm, src_feed=1)
     assert e.value.code == "blocked_endpoint" and "src_feed" in e.value.reason
     assert find_route(g, belt, (1, 0), (7, 0), costs=cm, src_feed=1).pieces[0].tile == (1, 0)
+    g2 = grid(">.......", ".v......", "........")        # the belt at (1, 1), turned north, also feeds the source
+    g2.own_dir[1, 1] = 0
+    with pytest.raises(NoRoute) as e:
+        find_route(g2, belt, (1, 0), (7, 0), costs=cm, src_feed=1)
+    assert e.value.code == "blocked_endpoint" and "side" in e.value.reason
 
 
 def test_one_work_budget_bounds_the_whole_call_including_the_diagnosis(gd, belt):

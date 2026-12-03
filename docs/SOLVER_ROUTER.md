@@ -33,9 +33,9 @@ from factorio_rl.solvers import (WorldGrid, Terrain, Own, Mover, CostModel, Stoc
 * `NoRoute(code, reason, needs)`, codes `blocked_endpoint`, `no_path`, `stock`, `conflict`, `search_cap`; for `stock`, `needs` is a dict item -> count that the run would consume,
   so that the executor knows what to craft (the router does not search for a run that fits the stock: no material-limited search).  `stock` is raised only where a VALID run
   (one that never stands on a tile twice) exists with an unlimited stock.  `search_cap` (slice H3) says that the search used up its work budget (`max_nodes`, default
-  `default_search_cap(W, H)` = 400 000 work units, more on grids under 4096 tiles): no verdict, a run may or may not exist.  After the second review's round 2 `stock` is true to its
+  `default_search_cap()` = `SEARCH_BUDGET` = 1 000 000 work units): no verdict, a run may or may not exist.  After the second review's round 2 `stock` is true to its
   word: every search stage re-checks the hop and capsule counts of its run against the stock, so it is raised only when no run fits the stock and one with an unlimited stock exists.
-  `src_feed` must name the heading of an own belt that really feeds the source tile (else `blocked_endpoint`: it used to side-load the entry silently).
+  `src_feed` must name the heading of an own belt that really feeds the source tile, and no other own belt may feed that tile from the side (else `blocked_endpoint`: it used to side-load the entry silently).
 * `stock`: a mapping item -> count.  Items not listed are unlimited, except the cliff explosive, which counts 0 unless listed.
 ## 2. What it does
 
@@ -69,11 +69,13 @@ the second review; the stock diagnosis was the second search).  Now: a search th
 tiles that a run may stand on, parts joined across straight gaps up to the hop reach: an over-approximation, so "different parts" means surely no run) and answers `no_path`
 at once if the ends are in different parts; otherwise it goes on to the whole budget and then raises `search_cap`.  **One work budget bounds the time of a call** (round 2): the budget is a single list of work units shared by every stage (relaxed, `simple`, `exact`, the stock diagnosis, the pre-check), and
 `max_nodes` may be such a list so that several calls share it (CONNECT shares one per plan).  A relaxed expansion is 1 unit (about 19 us on 256 x 256), a path-checking expansion is 1 plus one unit per 64 steps it
-walks along its partial run (measured 363 us per `simple` and 534 us per `exact` expansion on long runs), the pre-check W x H / 20.  No wall clock is read, so a call is deterministic.  Default 400 000
-units, 150 more per tile below 4096 tiles (a proof "no run" on a 7 x 6 grid takes a few hundred thousand units but 0.1 s).  **Worst case:** at most 400 000 x 19 us = 7.6 s if every unit were a full relaxed
-expansion; measured, CPU time on a shared PC, the hardest 256 x 256 instance built (a sink on a two-tile island that only an underground reaches, asked with and without undergrounds in stock) takes
-2.4 to 3.1 s and ends in `search_cap`; the old code needed 4.1 to 4.5 s there (and 17.6 s on the unreachable-goal grid of the first review).  Cost of the cap: on 90 random 256 x 256 maps with 20 to 45 % water,
-5 runs that exist (found by the old code in 2.2 to 4.6 s, 13 to 16 hops) now end in `search_cap`; `max_nodes` asks for more.  The typical call is unchanged (median 30 to 60 ms).
+walks along its partial run (measured 363 us per `simple` and 534 us per `exact` expansion on long runs), the pre-check W x H / 20.  No wall clock is read, so a call is deterministic.  Default (`SEARCH_BUDGET`) 1 000 000
+units, the same for every grid (the small-grid bonus of the first round 2 commit is gone: the 7 x 6 proof needs at most 16 000 units, and the bonus let a hopeless call on a 14 x 10 to 40 x 40 grid run 9.5 to 15.5 s).
+CONNECT passes 50 000 per target while it builds the masks (`connect.MASK_BUDGET`) and the default 1 000 000 when it plans the chosen target.  **Worst case:** at most 1 000 000 x 19 us = 19 s per call if every unit
+were a full relaxed expansion.  Measured (CPU seconds on a shared PC, one call): the hardest 256 x 256 instance built (a sink on a two-tile island that only an underground reaches) 0.53 s at 50 000 units, 5.7 to 8.1 s at
+1 000 000 (the old code 4.1 to 4.5 s, and 17.6 s on the unreachable-goal grid of the first review); a hopeless call on a 16 x 17 to 33 x 24 grid with stock limits 11 to 11.5 s at 1 000 000, about 0.5 s at 50 000.
+Typical calls are unchanged (median 30 to 60 ms).  Cost of a cap: at 400 000 units 5 of 60 runs that exist on random 256 x 256 maps with 20 to 45 % water (old code 2.2 to 5.2 s, 10 to 16 hops) ended in
+`search_cap`; at 1 000 000 all of them are found again (the slowest 5.2 s).
 
 **Prices** (`costs.py`).  piece = raw-material value of its recipe closure from `GameData` (`raw_values`: ore, coal, stone, wood 1, crude oil 0.1, water 0, plus
 0.05 per crafting second; the idea of `MacroSpec._item_values` over all recipes); clearing a tree or rock = `max(0, lam * mining_time / mining_speed -

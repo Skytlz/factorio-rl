@@ -431,6 +431,7 @@ def _unpowered(world: ConnectWorld, net: list) -> dict:
     return out
 
 # ------------------------------------------------------------------------------------------------------------ belts
+MASK_BUDGET = 50_000   # router work units per target while the masks are built (``connect_masks``); execution-time ``plan_connect`` uses the router's 1 000 000
 _MAX_ROUTES = 80   # route searches per call; candidates are searched in order of their lower bound and the loop stops when no later one can win
 
 
@@ -458,7 +459,7 @@ def _pick_error(errors: list, what: str) -> NoConnect:
     return NoConnect("no_path", f"no candidate for {what}")
 
 
-def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = None, join: int | None = None) -> ConnectPlan:
+def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = None, join: int | None = None, budget: int | None = None) -> ConnectPlan:
     kit, idx, g = world.kit, world.index, world.grid
     cap = kit.capacity
     cons = idx.consumers.get(item, [])
@@ -513,9 +514,9 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
     # run: a producer whose own endpoint is blocked (``dead``), two ends in separate parts of the ground (``_components``, an over-approximation of the
     # router), and (inside ``find_route``) a goal with no way in.  There is NO "failed twice, so shut in" rule any more (second review, bug 4): a
     # failure says something about one pair of ends, and a consumer that two pocketed producers cannot reach may be reached from a third.  The
-    # bound is ``_MAX_ROUTES`` searches that share ONE router work budget (``default_search_cap``): a plan costs the time of one search at most.
+    # bound is ``_MAX_ROUTES`` searches that share ONE router work budget (``default_search_cap``, or ``MASK_BUDGET`` at mask time): a plan costs the time of one search at most.
     banned_all = idx.slot_tiles
-    budget = [default_search_cap(g.W, g.H)]       # ONE work budget for every route search of this plan (the router counts its work in it)
+    budget = [default_search_cap(g.W, g.H) if budget is None else int(budget)]       # ONE work budget for every route search of this plan (the router counts its work in it)
     reach = kit.belt_mover.hop_reach if kit.belt_mover.hop_entity else 1
     comp = _components(world, Stock.of(stock, kit.costs.explosive)[kit.costs.explosive] >= 1)
     while heap and n < _MAX_ROUTES:
@@ -679,8 +680,9 @@ def plan_join(world: ConnectWorld, src: SlotRef, joins: int, *, stock: Mapping |
 
 
 # ------------------------------------------------------------------------------------------------------------ the solver call
-def plan_connect(world: ConnectWorld, target: str, *, stock: Mapping | None = None, fluid_solver: Callable | None = None) -> ConnectPlan:
+def plan_connect(world: ConnectWorld, target: str, *, stock: Mapping | None = None, fluid_solver: Callable | None = None, budget: int | None = None) -> ConnectPlan:
     """The cheapest connection for ``target`` (see the module docstring).  ``stock``: item -> count, items not listed unlimited (as the router).  The
+    ``budget``: the router work units the plan may use (default the router's ``SEARCH_BUDGET``, 1 000 000; ``connect_masks`` passes ``MASK_BUDGET``).  The
     plan is deterministic: candidates are compared by route cost, then by (producer cell, producer slot, kind, consumer cell, consumer slot, sink tile)."""
     gd = world.kit.gd
     try:
@@ -694,7 +696,7 @@ def plan_connect(world: ConnectWorld, target: str, *, stock: Mapping | None = No
                 raise NoConnect("unsupported", f"{target} is a fluid: its pipe run belongs to slice Q (solvers/fluids.py, whose FluidPlan is not yet adapted to cell ports); "
                                                "pass fluid_solver(world, target, stock) -> ConnectPlan")
             return fluid_solver(world, target, stock)
-        return _plan_belt(world, target, stock)
+        return _plan_belt(world, target, stock, budget=budget)
     except NoConnect:
         raise
     except NoRoute as e:
@@ -722,12 +724,14 @@ def apply_connect(world: ConnectWorld, plan: ConnectPlan) -> ConnectWorld:
 
 def connect_masks(world: ConnectWorld, targets: Sequence[str], *, stock: Mapping | None = None, fluid_solver: Callable | None = None) -> ConnectMasks:
     """``connect_ok`` and ``connect_need`` for every target: plan each one from the current world; ``ok`` exactly when a plan exists, ``need`` its
-    ``mover_count`` (pieces of the mover entity).  The plans are kept (``plans``) so the chosen target is not planned twice."""
+    ``mover_count`` (pieces of the mover entity).  Each target gets ``MASK_BUDGET`` router work units, so a call costs 46 x 50 000 units at most; a target whose
+    search runs out is masked out (``codes[t] == "search_cap"``): conservative, the policy cannot choose what only a longer search finds, and planning the chosen
+    target again at execution time (``plan_connect`` default budget) is never worse.  The plans are kept (``plans``) so the chosen target is not planned twice."""
     t0 = time.perf_counter()
     m = ConnectMasks(tuple(targets), np.zeros(len(targets), bool), np.zeros(len(targets), np.float32))
     for i, t in enumerate(targets):
         try:
-            pl = plan_connect(world, t, stock=stock, fluid_solver=fluid_solver)
+            pl = plan_connect(world, t, stock=stock, fluid_solver=fluid_solver, budget=MASK_BUDGET)
         except NoConnect as e:
             m.codes[t], m.reasons[t] = e.code, e.reason
             continue
