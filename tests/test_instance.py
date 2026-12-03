@@ -1,4 +1,6 @@
 """Smoke tests for the launcher + bridge (need a local Factorio install)."""
+import os
+
 import pytest
 
 from factorio_rl.instance import FactorioInstance, map_gen_settings
@@ -33,7 +35,10 @@ def test_a_new_map_stands_paused_at_tick_zero_at_every_start(mod):
     server took to accept its first command (it used to: 2 to 4 ticks on one machine).  Both mods use the same
     instance id in turn: the launcher removes the mod links an earlier use left behind (both define /rl)."""
     with FactorioInstance(instance_id=93, mods=(mod,)) as i:
-        assert sorted(p.name for p in i.mods_dir.iterdir() if p.is_dir()) == [mod]  # a symlink, a junction (Windows) or a marked copy
+        if os.name == "nt":  # a symlink, a junction or a marked copy
+            assert sorted(p.name for p in i.mods_dir.iterdir() if p.is_dir()) == [mod]
+        else:
+            assert sorted(p.name for p in i.mods_dir.iterdir() if p.is_symlink()) == [mod]
         for _ in range(3):
             i.start(i.create_map("tick0", seed=1234, map_gen_settings=map_gen_settings()))
             info = i.call("info") if mod == "factorio_rl_bridge" else None

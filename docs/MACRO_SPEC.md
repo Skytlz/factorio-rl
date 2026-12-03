@@ -568,7 +568,7 @@ carries the flags).
   30 by default.  The craft is queued and runs as before; only the time until the next decision
   changes, in both backends (`MacroSpec.action_duration` is where each takes its durations from).
   With 120, the duration of a BUILD, no decision but a RESEARCH start is shorter than two
-  seconds, so the half-second craft cannot serve as a filler that multiplies the decisions of a
+  seconds (without `builder_jobs`: with it, BUILD, REMOVE and CONNECT issues last 30 ticks (`DUR_ISSUE`) whatever `craft_ticks` is, the two settings were not designed together and the combination is untrained), so the half-second craft cannot serve as a filler that multiplies the decisions of a
   game (`docs/PPO.md` section 12, finding 7: no run collapses with it, and the games are
   slower).  Vocabularies, mask and observation are unchanged; the timing is another MDP, so any
   value but 30 enters the fingerprint (`d1e413eae47d` for the recipe's flags with 120), and

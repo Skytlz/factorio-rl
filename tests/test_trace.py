@@ -107,7 +107,7 @@ def _short_trace(tmp_path, spec, hours=0.5, name="t.jsonl"):
 
 def test_every_variant_has_its_fingerprint_and_is_found_by_it():
     variants = spec_variants()
-    # 12 (logistics: default, inserters, belts; x defence x research_switch) times the 8 combinations of the three mask-only flags of docs/MACRO_SPEC.md section 11
+    # 12 (logistics: default, inserters, belts; x defence x research_switch) times the 8 combinations of the three mask-only flags of docs/MACRO_SPEC.md section 11 times the 2 craft_ticks values (30, 120) = 192
     assert len(variants) == 192 and set(KNOWN.values()) <= set(variants)
     # the owner's branch computes these (default MDP, no defence, no research switch) for force_research / force_launch / craft_cap;
     # compared on a git archive of his commit when the branches were merged
@@ -877,7 +877,8 @@ def _eval_dry(tmp_path, *paths):
         sys.argv = old
 
 
-@pytest.mark.parametrize("kw", [dict(remove=True, builder_jobs=True), dict(logistics="inserters", builder_jobs=True, bill=True)])
+@pytest.mark.parametrize("kw", [dict(remove=True, builder_jobs=True), dict(logistics="inserters", builder_jobs=True, bill=True),
+                                dict(craft_ticks=90)])  # 90 is outside the table (30, 120): found only by its header flags
 def test_the_audit_tools_recognise_a_trace_of_a_job_setting_and_refuse_wrong_flags(tmp_path, capsys, kw):
     sp = MacroSpec(**kw)
     tr, path = _short_trace(tmp_path, sp, hours=0.1)

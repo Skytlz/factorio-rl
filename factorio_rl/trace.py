@@ -57,7 +57,7 @@ VARIANT_AXES: tuple[VariantAxis, ...] = (
 
 # THE JOB SETTINGS (slice N, docs/MACRO_SPEC.md section 10): remove, bill, builder_jobs, cliffs, caps_off.  They are NOT rows of the table above (five
 # more booleans would multiply the product by 32: 3,072 specs at every start of an audit).  A trace played with one carries the spec's flags in its
-# header (``meta["spec_flags"]``, written by ``record_episode`` only when a job setting is set, so the traces of every other spec stay what they were)
+# header (``meta["spec_flags"]``, written by ``record_episode`` only when a job setting is set or ``craft_ticks`` is not 30, so the traces of every other spec stay what they were)
 # and ``spec_for_fingerprint`` rebuilds the spec from them and checks the fingerprint.  tests/test_trace.py fails for a MacroSpec flag that is in
 # neither this tuple nor ``VARIANT_AXES``.
 JOB_SETTING_FLAGS: tuple[str, ...] = tuple(JOB_SETTINGS)
@@ -289,7 +289,7 @@ def record_episode(
     spec = env.spec
     obs, mask = env.reset()
     tr = Trace(spec.fingerprint, backend_name, dict(meta or {}), snapshot(spec, env.raw, env_index))
-    if any(getattr(spec, n) for n in JOB_SETTING_FLAGS):  # the spec is not in the table of variants: its flags go in the header
+    if any(getattr(spec, n) for n in JOB_SETTING_FLAGS) or spec.craft_ticks != DUR_CRAFT:  # a job setting, or any craft_ticks (30 and 120 are in the table, 90 is not): the flags go in the header
         tr.meta["spec_flags"] = spec_flags(spec)
     # MacroVecEnv resets a finished env inside ``step`` and calls ``on_episode_end`` first, while ``env.raw`` is still the final state:
     # take the terminal snapshot there (and pass the call on to a hook the caller installed, e.g. play.py's picture of the factory)

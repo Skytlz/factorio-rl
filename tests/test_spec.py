@@ -1749,3 +1749,12 @@ def test_base_of_forced_passes_the_job_settings_through(spec, tmp_path):
         assert _base_of_forced(env, ck) is True
         torch.save({"spec_fingerprint": MacroSpec(spec.gd, force_research=True).fingerprint}, ck)  # the base WITHOUT the settings: another MDP
         assert _base_of_forced(env, ck) is False
+
+
+def test_build_env_refuses_craft_ticks_zero_like_the_spec_does():
+    import torch
+    from factorio_rl import train_macro
+    with pytest.raises(ValueError, match="craft_ticks"):
+        train_macro.build_env({"backend": "sim", "num_envs": 2, "craft_ticks": 0}, 2, torch.device("cpu"), 0)
+    env = train_macro.build_env({"backend": "sim", "num_envs": 2, "craft_ticks": 90}, 2, torch.device("cpu"), 0)
+    assert env.spec.craft_ticks == 90
