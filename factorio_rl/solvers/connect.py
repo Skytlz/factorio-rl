@@ -12,7 +12,7 @@ INTERFACE (fixed by the first commit of slice R; what the executor slices, the m
 * ``target``: one of the spec's ``connect_items``.  A solid item: a belt run from the output slot of a producer cell to the input (or fuel) slot of a
   consumer cell, or a merge of the producer's run into an existing belt of the same item.  ``"power"``: pole lines from the powered network to the
   cells that have an electric entity no powered pole supplies.  A fluid: refused with code ``unsupported`` unless a fluid solver is passed
-  (``fluid_solver(world, target, stock) -> ConnectPlan``; slice Q's, not merged yet).
+  (``fluid_solver(world, target, stock) -> ConnectPlan``; slice Q's; fluids.py has merged but its FluidPlan is not yet adapted to cell ports).
 * ``ConnectPlan``: what is removed (``removed``: the depot chests at the two ports, a REMOVE-like step that the executor performs first), what is
   placed (``pieces`` in building order, arena encoding through ``placements``), the bill (``bill``: pieces of the mover and of the underground, cliff
   explosives), what goes back to the inventory (``returned``), clearings, the number of mover pieces (``mover_count``, which is ``connect_need``), and the
@@ -716,7 +716,7 @@ def plan_connect(world: ConnectWorld, target: str, *, stock: Mapping | None = No
             raise NoConnect("unsupported", f"{target!r} is not an item or fluid of the data")
         if it.is_fluid:
             if fluid_solver is None:
-                raise NoConnect("unsupported", f"{target} is a fluid: its pipe run belongs to slice Q (solvers/fluids.py, not merged); "
+                raise NoConnect("unsupported", f"{target} is a fluid: its pipe run belongs to slice Q (solvers/fluids.py, whose FluidPlan is not yet adapted to cell ports); "
                                                "pass fluid_solver(world, target, stock) -> ConnectPlan")
             return fluid_solver(world, target, stock)
         return _plan_belt(world, target, stock)

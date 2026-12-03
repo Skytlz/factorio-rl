@@ -78,7 +78,7 @@ Cost: section 7.
 
 | code | when |
 |---|---|
-| `unsupported` | a fluid target with no `fluid_solver` (pipes are slice Q's, not merged), a name the data does not know |
+| `unsupported` | a fluid target with no `fluid_solver` (pipes are slice Q's: `solvers/fluids.py` has merged with its own `FluidPlan`, not yet adapted to cell ports), a name the data does not know |
 | `no_target` | no placed cell consumes the item (power: no cell) |
 | `fed` | every consumer slot of the item is fully fed or its belt is at capacity (power: every cell is powered) |
 | `no_source` | no free producer slot makes it (each already feeds a run, or none exists); power: no powered pole |
@@ -117,7 +117,7 @@ cheap ones.  Before them, the 100-decision test took 189 s on the same loaded PC
 
 ## 8. Not covered
 
-Splitters, lane logic and balancing; a belt of two items (a lab's packs on one belt, a mixed chest's items); fluids (the call is defined, the solver is slice Q's); a producer that feeds two consumers
+Splitters, lane logic and balancing; a belt of two items (a lab's packs on one belt, a mixed chest's items); fluids (the call is defined; slice Q's `FluidPlan` still has to be adapted to the ports of placed cells); a producer that feeds two consumers
 (one slot, one belt: a branch needs a splitter); a consumer that takes from a belt passing by (it would need no run, only the inserter); several producers into one consumer beyond what one belt run carries
 (the merge counts `capacity`); belts on cliffs only with explosives in the stock (the router's switch); big poles and substations (the router refuses them); the generation behind the poles (`power` assumes
 the network can carry the cell); removing a connection; the choice among targets (the strategist's).
