@@ -844,7 +844,15 @@ entities' inventories and fluid boxes, the stockpile, the turrets' ammunition sl
 
 `RealBackend` asks the mod for a report (`macro_counters`) at the start of every game, whenever `RealConfig.counters_every` (300) game
 seconds have passed since the last one (the format asks for at most 600), and when a game ends (`_close_game_records`, before the server is
-stopped) or when `scripts/play.py` asks for the end of a game it has not reset; `scripts/play.py` writes `X.counters.jsonl` (and
+stopped) or when `scripts/play.py` asks for the end of a game it has not reset.  A final report (or the abort of a running job) that
+fails there is never swallowed (review 2, bug 5): it is logged at WARNING and written down as a marker (`what`, `error`, `last_report_t`,
+`game_t`) in `RealBackend.final_report_archive` (aligned with `counter_archive`), in the game's `job_stats` as `final_report_missing`
+(`scripts/play.py` copies `job_stats` into the trace's meta) and by `write_sidecars` in `X.final_report_missing.json`.  It is recorded and
+not re-raised: the call runs in the middle of a reset or a close, where a dead server is a normal cause and an exception would skip the
+archiving and the other envs' resets; the two steps (report, job abort) are tried independently, so a failed report does not cost the
+running job its record.  **Audit gap (open, `trace.py` / `scripts/audit_trace.py` are not this slice's files):** the audit does not read
+the marker yet, so a counters file that ends early still passes `audit_coverage` while the marker says the last stretch is missing; the
+audit should refuse (or flag) a game whose `X.final_report_missing.json` exists.  `scripts/play.py` writes `X.counters.jsonl` (and
 `X.jobs.jsonl` when jobs ran, a later stage) beside the trace.  Emitting counters changes nothing in the game: the counters are additions in Lua tables,
 the reports are read-only calls between steps.
 
@@ -918,7 +926,8 @@ the arena).  It is not in the bill and costs nothing; it is scaffolding named un
 `builder_busy` and nothing happens (its own `refused` reason and counter, not an enemy block).
 
 **Lifecycle.**  `begin`: the planner chooses the cell's block (`planner_site_choice`), the trees and rocks on it are cleared
-(`free_clearing`, counted from before the site is prepared), the bill is taken, the poles of the cell are placed as for any build
+(`free_clearing`; the job's own count, fixed at the end of `begin` from the planner's counter as it stood before the site was
+prepared), the bill is taken, the poles of the cell are placed as for any build
 (`pole_lattice_wiring`), the depot is placed.  `walk`: `ceil(straight-line tiles / running speed)` ticks are charged, then the character is
 placed at the block: a **teleport after a charged straight-line walk that ignores obstacles**, named under `character_only_courier`
 (no class of its own; the ruling is the coordinator's).  `act`: the skill acts through the interface below; every action costs `place_ticks`
@@ -929,10 +938,25 @@ every placement was refused; the parts are taken back), `entity_destroyed`, `cha
 
 **The record is true.**  `removed` is counted after the undo (every part taken back counts one, a `remove` action counts one);
 `items_spent` is what was really consumed (taken minus returned: a failed job spends only its poles, which stay in the world);
-`clearing` is counted from before `prepare_site`; undo returns the CONTENTS of the parts to the stockpile (counted as removals in
+`clearing` is what the planner removed for THIS job's block and poles, between the start of the BUILD and the end of `begin` (not the
+difference of the global counter at the job's end, which also held the trees and rocks of the flat BUILDs the strategist makes while the
+job runs: review 2, bug 8); undo returns the CONTENTS of the parts to the stockpile (counted as removals in
 `depot_hauling`, `ingredients`, `products` and `fuel` by where they were) and then the parts themselves; `trips` is 0 and `store_dist` 0
 (the depot is beside the cell: there is no carrying); `actions` counts the actions used.  A failed job leaves the site free for the
 next one (`plan.free_site`) and the registry as it was (checked by the tests on the unit table).
+
+**The job's window and its parts (review 2, `tests/test_skill_job_e7.py`).**  `macro_job_obs` writes every entity of the window that the
+job did not place as FIXED.  The set of the job's parts is keyed by `unit_number`, not by the LuaEntity (find_entities_filtered returns
+other objects than the ones `J.owner` holds, so every part read as FIXED: the game test fails on that before the change).  The API doc
+(`LuaEntity.unit_number`): set only for entities inheriting from `EntityWithOwnerPrototype` (and item-request proxies and ghosts), which
+is every type the job places; for one that has none the code falls back to the tile of the entity's position and its name (it does not use
+`script.register_on_object_destroyed`, whose registration number is stable for any object but is a permanent global side effect).  The
+depot is registered only once the machine stands, so a depot destroyed before that told nobody: `macro_job_obs` and `macro_job_step` now
+end the job `entity_destroyed` (`the depot chest is gone`) instead of reading an invalid entity.  A cell lost in the game counts its
+inserters (`inserters`) and chests (`other`) as lost beside the machine, and a job that builds the cell again counts the machine and
+its parts as rebuilt (it counted one lost machine and no rebuilt before).  `do_build` refreshes the planner's plans before it reads
+`S.cell_ok` for a job kind (a stale 1 refused the BUILD with "no site").  All of it is inside the job protocol: with the variant off no
+job kind exists and none of these code paths runs.
 
 **The action interface (what a policy trained in the arena sees).**  Two bridge ops, with the arena's own encoding
 (`factorio_rl/envs/micro_env.py` `ArenaSpec`, level 4 of `micro_levels.py`: vocabulary inserter, stone furnace, wooden chest, electric
