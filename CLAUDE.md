@@ -92,9 +92,11 @@ tables and the crafting planner against the running game.
 
 **Checkpoints are tied to the spec.** `MacroSpec.fingerprint` hashes the vocabularies, the
 action count and the game version, plus each of the flags `research_switch`, `force_research`, `craft_cap` and `force_launch`
-that is set and `craft_ticks` when it is not the default (the default spec's fingerprint is unchanged by them). PPO checkpoints store it and
+that is set, `craft_ticks` when it is not the default, the `logistics` stage and each job setting (`remove`, `bill`, `builder_jobs`, `cliffs`,
+`caps_off`, each as its own version `v<n>`, `JOB_SETTINGS`: bump it when the setting's meaning changes) that is set (the default spec's
+fingerprint is unchanged by them). PPO checkpoints store it and
 refuse to load against a different spec. Changing the vocabularies or the action set (including
-`--defence`) or the research-switching variant invalidates existing checkpoints; a checkpoint may
+`--defence`), the research-switching variant, the logistics stage or a job setting invalidates existing checkpoints; a checkpoint may
 be trained on with more of the mask-only flags (`force_research`, `craft_cap`, `force_launch`;
 docs/MACRO_SPEC.md section 11). `MacroVecEnv` and `FactorySim`
 refuse a backend or codec built from another spec.
