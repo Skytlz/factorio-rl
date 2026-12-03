@@ -85,8 +85,9 @@ LOGISTICS_ITEMS = {
 # prerequisites follow from the closure), so the list cannot drift from the game.
 # What can be selected today.  "robots" has its vocabulary (above) but its wave has not landed (docs/LEARNED_LOGISTICS.md section
 # 8): MacroSpec refuses it, except through the private ``_unlanded`` argument that keeps the nesting of the stages and their closure
-# under test.  "belts" is selectable from slice N: it adds the CONNECT(item) actions (docs/MACRO_SPEC.md section 10.5).  Both
-# backends can only report "no connection possible" for them until the executor (slice E3 onwards) and the simulator (slice M) land.
+# under test.  "belts" is selectable from slice N: it adds the CONNECT(item) actions (docs/MACRO_SPEC.md section 10.5).  The simulator
+# reports a route and charges and completes the run (slice M2, a stub); the real backend reports no route, so a CONNECT is never legal there
+# until the executor builds runs (slice E5).
 LOGISTICS_SELECTABLE = ("inserters", "belts")
 # Measured features of the variant (RawObs, appended to the observation): the causes an idle machine is idle for, and
 # the numbers of a kind's skill record over its last jobs (the job count tells a success share of 0 from "no jobs yet").
@@ -107,7 +108,9 @@ LOGISTICS_FIELDS = ("idle_cause", "flow_eta", "site_dist", "ore_dist", "water_di
 # encoding, a duration, the bill table), also when no shape changes: a checkpoint trained on the old meaning must not load silently.
 # tests/test_spec.py pins the versions.  ``logistics="belts"`` is a setting of its own (CONNECT, version CONNECT_LAYOUT, part of the
 # "logistics" key of the fingerprint).
-JOB_SETTINGS = {"remove": 1, "bill": 1, "builder_jobs": 1, "cliffs": 1, "caps_off": 1}
+# bill 2 (this slice, second review bug 1): a bill part that cannot be obtained yet does not count, and a burner crafter has no fuel inserter
+# (bill v1, retired: nothing was trained on it, its bill+builder_jobs fingerprint was 8821ecb15967).
+JOB_SETTINGS = {"remove": 1, "bill": 2, "builder_jobs": 1, "cliffs": 1, "caps_off": 1}
 CONNECT_LAYOUT = 1
 # The RawObs fields that these settings read (all default to "not reported", see RawObs.__post_init__).
 JOB_FIELDS = ("pending_job", "connect_ok", "connect_need")
@@ -742,13 +745,21 @@ class MacroSpec:
         # The bill of a cell (docs/MACRO_SPEC.md section 10.3): what one BUILD of the kind puts into the world, without the electric
         # poles (RawObs.pole_need, a state of the map).  Static, always built (the simulator returns it on a REMOVE); the BUILD mask reads it
         # only under ``bill``.  A MINIMUM bill, one piece per port (the cell solvers may use more): the machine; for crafters and the silo one
-        # inserter per solid ingredient, one per solid product and, for a burner crafter, one for its fuel; one depot chest for the
-        # ingredients and one for the products; for a lab and a turret one inserter and one chest; for a miner the chest it drops into.
-        # Fluid ports (pipes) belong to the fluid solvers and are not in it.
-        _check_bill_items(gd)
-        for role, name in BILL_ITEMS.items():
-            if name not in ix:
-                raise ValueError(f"bill: item {name!r} ({role}) is not in the vocabulary of this game (data version {gd.version})")
+        # inserter per solid ingredient and one per solid product (the fuel of a burner crafter rides in the ingredient chest and on the
+        # ingredient inserter: a mixed chest, bill v2); one depot chest for the ingredients (and fuel) and one for the products; for a lab and a
+        # turret one inserter and one chest; for a miner the chest it drops into.  Fluid ports (pipes) belong to the fluid solvers and are not in it.
+        # The default spec does not depend on the bill's items (review 2, "should fix"): a game whose data lacks one of them only refuses the settings that
+        # use the table (bill, remove, CONNECT); the other specs get a table of the machine items alone and no waivable part.
+        bill_ok = True
+        try:
+            _check_bill_items(gd)
+            for role, name in BILL_ITEMS.items():
+                if name not in ix:
+                    raise ValueError(f"bill: item {name!r} ({role}) is not in the vocabulary of this game (data version {gd.version})")
+        except ValueError:
+            if self.bill or self.remove or self.connect:
+                raise
+            bill_ok = False
         self.hand_final_items = hand_items[depth[hand_items] == 0]  # hand-craftable and used in no hand recipe: the first level of a bill plan
         self.kind_bill = np.zeros((K, I), f32)
         for k in self.kinds:
@@ -756,16 +767,22 @@ class MacroSpec:
             n_out = int(((self.kind_out[k.index] > 0) & ~self.is_fluid).sum())
             ins = chests = 0
             if k.role in ("crafter", "silo"):
-                ins = n_in + n_out + int(k.role == "crafter" and self.kind_fuel_w[k.index] > 0)
+                ins = n_in + n_out
                 chests = int(n_in > 0) + int(n_out > 0)
             elif k.role in ("lab", "turret"):
                 ins, chests = 1, 1
             elif self.kind_needs_chest[k.index]:
                 chests = 1
             self.kind_bill[k.index, self.kind_item[k.index]] += 1.0
-            self.kind_bill[k.index, ix[BILL_ITEMS["inserter"]]] += ins
-            self.kind_bill[k.index, ix[BILL_ITEMS["chest"]]] += chests
+            if bill_ok:
+                self.kind_bill[k.index, ix[BILL_ITEMS["inserter"]]] += ins
+                self.kind_bill[k.index, ix[BILL_ITEMS["chest"]]] += chests
         self.kind_removable = np.array([k.role != "silo" for k in self.kinds], bool)  # a REMOVE of the rocket silo is never offered
+        # bill v2: the parts of a bill that are not required while nothing can make them (MacroCodec.bill_need): the inserter and the chest, the two
+        # roles the design names for a cell's ports.  The machine and the poles stay required: the kind's own unlock and the site decide those.
+        self.bill_waivable = np.zeros(I, bool)
+        if bill_ok:
+            self.bill_waivable[[ix[BILL_ITEMS["inserter"]], ix[BILL_ITEMS["chest"]]]] = True
         self.bill_covered = np.zeros(I, bool)  # the items a bill plan can see: the levels of the hand planner and the final-product level
         for lv in [self.hand_final_items] + self.hand_levels:
             self.bill_covered[lv] = True
@@ -775,7 +792,7 @@ class MacroSpec:
         # the planner of a bill only sees the items of its levels: everything a bill or a CONNECT run takes must be one of them
         seen_by_plan = np.nonzero(self.kind_bill.sum(0) > 0)[0].tolist() + self.connect_mover.tolist()
         blind = [self.items[i] for i in seen_by_plan if not self.bill_covered[i]]
-        if blind:
+        if blind and bill_ok:
             raise ValueError(f"bill: items {blind} appear in no hand recipe, so the hand planner cannot plan a bill that holds them")
 
     def _item_values(self, time_cost: float = 0.05) -> np.ndarray:
@@ -1019,7 +1036,8 @@ class MacroCodec:
         self.kind_bill, self.kind_removable = t(s.kind_bill), t(s.kind_removable)
         self.bill_levels = ([t(s.hand_final_items)] if len(s.hand_final_items) else []) + self.hand_levels
         self.connect_mover = t(s.connect_mover, torch.long)
-        self.bill_pole = int(s.item_index[BILL_ITEMS["pole"]])
+        self.bill_pole = int(s.item_index.get(BILL_ITEMS["pole"], 0))  # (a game without the item has no bill that uses it: see MacroSpec)
+        self.bill_waivable = t(s.bill_waivable, torch.bool)
         self.pending_slices = (s.build_slice, s.remove_slice, s.connect_slice)
         self.jobs_dim = (2 + sum(sl.stop - sl.start for sl in self.pending_slices) + 1) if s.builder_jobs else 0
         self.obs_dim += self.jobs_dim
@@ -1128,15 +1146,24 @@ class MacroCodec:
         table that is checked at construction).  -> (feasible [B, X], consume, extra, seconds) as :meth:`hand_plan`."""
         return self.hand_plan(stock, need, self.hand_unlocked(tech_done), want_flows, levels=self.bill_levels)
 
-    def bill_need(self, pole_need: torch.Tensor) -> torch.Tensor:
-        """[B, K, I]: the bill of every kind plus the electric poles its next placement takes (``RawObs.pole_need``: small poles)."""
+    def bill_unobtainable(self, tech_done: torch.Tensor) -> torch.Tensor:
+        """[B, I] bool: the parts of a bill that cannot be obtained yet (bill v2): the inserter and the chest (``MacroSpec.bill_waivable``) while no
+        unlocked hand recipe makes them.  Such a part is required only up to what the stock already holds (:meth:`bill_need`); a REMOVE returns none of it."""
+        makes = (self.hand_unlocked(tech_done).float() @ (self.hand_out > 0).float()) > 0  # [B, I]: an unlocked hand recipe makes the item
+        return self.bill_waivable.unsqueeze(0) & ~makes
+
+    def bill_need(self, stock: torch.Tensor, tech_done: torch.Tensor, pole_need: torch.Tensor) -> torch.Tensor:
+        """[B, K, I]: the bill of every kind plus the electric poles its next placement takes (``RawObs.pole_need``: small poles).  Bill v2: a part
+        that cannot be obtained yet (:meth:`bill_unobtainable`: no unlocked hand recipe makes it) does not count beyond what the stock holds, so the
+        first furnace cell, whose inserters need technology that only copper can pay for, is a cell hand-fed until then (as a player builds it)."""
         need = self.kind_bill.unsqueeze(0).repeat(pole_need.shape[0], 1, 1)
         need[:, :, self.bill_pole] += pole_need.clamp(min=0)
-        return need
+        held = torch.where(self.bill_unobtainable(tech_done), stock.floor().clamp(min=0), torch.full_like(stock, float("inf")))
+        return torch.minimum(need, held.unsqueeze(1))
 
     def bill_feasible(self, stock: torch.Tensor, tech_done: torch.Tensor, pole_need: torch.Tensor) -> torch.Tensor:
         """[B, K] bool: the bill of the kind (machine, inserters, chests, poles) is in stock or hand-craftable, planned by :meth:`hand_plan`."""
-        return self._bill_plan(stock, tech_done, self.bill_need(pole_need), False)[0]
+        return self._bill_plan(stock, tech_done, self.bill_need(stock, tech_done, pole_need), False)[0]
 
     def connect_execute(self, stock: torch.Tensor, tech_done: torch.Tensor, target: torch.Tensor, need: torch.Tensor):
         """Plan the minimum run of one CONNECT to ``target`` [B] (``need`` [B, C]: the pieces of each target's mover, as ``RawObs.connect_need``)
@@ -1152,7 +1179,7 @@ class MacroCodec:
         """Plan the bill of one BUILD of ``kind`` [B] under ``bill``.  -> (ok [B], consume [B, I], gain [B, I], seconds [B]): what leaves
         the stockpile now, the surplus intermediates that return when the hand crafts finish, and the hand-craft seconds (the executor
         crafts what is missing from stock while it walks).  The same planner as the mask, so mask and execution cannot disagree."""
-        need = self.bill_need(pole_need)[torch.arange(kind.shape[0], device=kind.device), kind].unsqueeze(1)
+        need = self.bill_need(stock, tech_done, pole_need)[torch.arange(kind.shape[0], device=kind.device), kind].unsqueeze(1)
         ok, consume, extra, seconds = self._bill_plan(stock, tech_done, need, True)
         return ok[:, 0], consume[:, 0], extra[:, 0], seconds[:, 0]
 
