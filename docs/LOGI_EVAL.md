@@ -329,9 +329,14 @@ out of the spec-based figures (the statistics cover the spec's items only).
   trace's meta both present and different is refused (`trace.resolve_forced`, exit 2 in `audit_trace.py`, an error line in `logi_eval.py`); either alone decides.  `RealBackend.write_sidecars`
   for a game that is still running no longer raises when the last report or the job abort fails: it writes the marker, sets `job_stats["final_report_missing"]` and writes the counters it has, so
   `play.py` can still save the trace.  `play.py` deletes the sidecars of an earlier game of the same `--name` before it starts (`trace.SIDECAR_SUFFIXES`: a stale marker or counters file would
-  otherwise be read as this game's).  `logi_eval.kill_tree` also looks for a leftover Factorio server, but only when `play.py` did not exit cleanly (the wall limit, an error, a nonzero exit; after a clean exit our own server is
-  closed, so any match would be someone else's), and only for a process that has `--start-server` AND this checkout's absolute `<INSTANCES_DIR>/instNN` write-data path in its command line (the path
-  `FactorioInstance.start` gives it) AND was created at or after the start of this game.  The ports never match on their own: another worktree or agent on the same instance id is not touched.* **What ties the daemon counters to reality.**  The check that `moved` sums to `path.daemon_inserted` and `daemon_removed` is a
+  otherwise be read as this game's).  `logi_eval.kill_tree` also looks for a leftover Factorio server, but only when `play.py` did not exit cleanly (the wall limit, an error, a nonzero exit; after a clean exit our own server is closed, so any match would be
+  someone else's).  A process is stopped only if ALL of this holds, and a process with a field that cannot be read is left alone: its parent process id is the pid of the `play.py` this run started (Windows keeps `ParentProcessId`
+  after the parent dies; on POSIX an orphan is re-parented, so there a server whose parent is no longer `play.py` is not proven ours and survives); its executable is the Factorio binary this checkout launches
+  (`paths.factorio_binary()`, `FACTORIO_HOME`, resolved paths compared, never a name); its command line has `--start-server` and this checkout's absolute `<INSTANCES_DIR>/instNN` path; it was created at or after the start of
+  this game; and, where the table still holds a process with `play.py`'s pid, that process started at or after the game's start and not after the server (a reused pid).  The ports never match, and another agent's
+  command that merely quotes these strings (another image) or a second run on the same directory (another parent) is not touched.  **So a server left by a `play.py` that died may survive when its parentage cannot be
+  proven (the safe side).**  Find it by hand: the process whose command line has `--start-server ...\.instances\instNN\...` (`Get-CimInstance Win32_Process | Where CommandLine -like '*--start-server*inst94*'` on Windows,
+  `pgrep -af -- --start-server` on POSIX), check that its image is the Factorio binary and that nobody else is using the instance, then stop that one pid.* **What ties the daemon counters to reality.**  The check that `moved` sums to `path.daemon_inserted` and `daemon_removed` is a
   **consistency** check of the record with itself: it proves nothing when the emitter defines `daemon_*` as that sum (the executor does).
   What does tie the counters to reality: the **game-side tolerance bands** below (`path.produced` and `path.consumed` against the trace's
   own statistics), one **non-circular bound** (per non-fluid item and report, `daemon_removed <= 1.10 x the game's produced + daemon_inserted
@@ -375,7 +380,8 @@ out of the spec-based figures (the statistics cover the spec's items only).
   short game with no job log could show a false finding on stone or coal.  None of the genuine traces audited does.
   *The last report of a stale trace* (the report is after the last known snapshot, so the statistics cannot be compared) is no longer a pass: the conservation and removal rules and the
   statistic floors run against the last known snapshot, with the last decision's hand flows as an allowance; only the upper bounds against the statistics are skipped.  When the
-  trace has no snapshot after the report the statistics themselves cannot be read for it: that is stated, not hidden.  Also from the job log: a job done by the oracle stub (`skill_hash` "oracle") requires `oracle_skill_stub` declared (`audit_skill_stub`); the reverse (the
+  trace has no snapshot after the report the statistics themselves cannot be read for it: that is stated, not hidden.  **Not pinned:** the hand-craft allowance of the last decision has no test that fails without it (the fixture's hand-crafting decisions are under the 100 items of absolute slack); the test only shows that
+  a genuine blind report with hand crafts passes.  Also from the job log: a job done by the oracle stub (`skill_hash` "oracle") requires `oracle_skill_stub` declared (`audit_skill_stub`); the reverse (the
   stub declared although jobs ran a learned hash, which the mod's `derive_virtual` does for any kind with a job skill) over-declares and `logi_eval` warns.
   **Where the numbers come from.**  On the 24 genuine games (slice O and E traces, up to 20 game hours) the largest value each rule tolerates is: removed, a
   factor of 0.97 to 1.22 of (made - held) (the audit demands 0.95: the genuine worst is 0.972); consumed, exactly the recipes' figure (the audit demands 0.82 of it); produced,
@@ -669,7 +675,7 @@ is noise**; differences between rows, and between these rows and `DESIGN.md`, ar
 * The wall-clock start tick (ledger follow-up) decides whether a row of this table can be reproduced; until fixed every row is one draw.
 * Relax `lab_packs` and `silo_parts` in the stage 1 minimum `virtual_scope` once the executor makes lab and silo feeding real (they are
   required virtual today because stage 2 is where the design removes them).
-* `kill_tree` also looks for a leftover server of this game (section 5.1: not after a clean exit; this checkout's write-data path and the game's start time in the match, never the ports alone).  Its POSIX path has not been run (section 1).
+* `kill_tree` also looks for a leftover server of this run (section 5.1: not after a clean exit; parent = this run's play.py, the Factorio binary, this checkout's write-data path and the game's start in the match; never the ports; what cannot be proven is left running).  Its POSIX path has not been run (section 1).
 * **The mod should report the contents of the machines' output slots**, measured and summed over the machine records, in the counters: the removal rule's `held` term (section 5.1, rule (2)) is a bound (stack size x
   machines that make the item), and a measured figure would replace it, which is what remains of the removal residual of short games.  Specified here, not implemented.
 * **A mod bug to fix**: in the steam loop `remove_fluid` takes `r.amount` while `insert_fluid` may insert less, and the difference is counted as removed but never inserted.  Reported, not fixed (the mod's Lua is not this slice's file).

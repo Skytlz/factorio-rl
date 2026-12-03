@@ -931,54 +931,85 @@ def _kill_posix(proc: subprocess.Popen, grace_s: float) -> str:
 
 
 def _process_table() -> str:
-    """``<pid> <start, epoch seconds> <command line>`` per running process (Windows: the CIM process table; POSIX: ``ps``)."""
+    """One line per running process, tab separated: ``pid, parent pid, start (epoch seconds), executable path, command line``.  A field that cannot be read is
+    left empty (Windows: the CIM process table, which keeps ``ParentProcessId`` after the parent has died; POSIX: ``ps`` and ``/proc/<pid>/exe``)."""
     if os.name == "nt":
         return subprocess.run(["powershell", "-NoProfile", "-Command",
-                               "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CreationDate } | ForEach-Object { \"$($_.ProcessId) $(([DateTimeOffset]$_.CreationDate).ToUnixTimeSeconds()) $($_.CommandLine)\" }"],
+                               "Get-CimInstance Win32_Process | ForEach-Object { $s = ''; if ($_.CreationDate) { $s = ([DateTimeOffset]$_.CreationDate).ToUnixTimeSeconds() }; "
+                               "\"$($_.ProcessId)`t$($_.ParentProcessId)`t$s`t$($_.ExecutablePath)`t$($_.CommandLine)\" }"],
                               capture_output=True, text=True, timeout=90).stdout
     now = time.time()
-    out = subprocess.run(["ps", "-e", "-o", "pid=,etimes=,args="], capture_output=True, text=True, timeout=20).stdout
+    out = subprocess.run(["ps", "-e", "-o", "pid=,ppid=,etimes=,args="], capture_output=True, text=True, timeout=20).stdout
     lines = []
     for line in out.splitlines():
-        f = line.strip().split(None, 2)
-        if len(f) == 3 and f[0].isdigit() and f[1].isdigit():
-            lines.append(f"{f[0]} {now - int(f[1]):.0f} {f[2]}")
+        f = line.strip().split(None, 3)
+        if len(f) == 4 and f[0].isdigit() and f[1].isdigit() and f[2].isdigit():
+            try:
+                exe = os.readlink(f"/proc/{f[0]}/exe")
+            except OSError:
+                exe = ""
+            lines.append(f"{f[0]}\t{f[1]}\t{now - int(f[2]):.0f}\t{exe}\t{f[3]}")
     return "\n".join(lines)
 
 
-def server_pids(instance_id: int, since: float, table: str | None = None, write_dir: Path | str | None = None) -> list[int]:
-    """The pids of the Factorio server that THIS checkout started for instance ``instance_id`` at or after ``since`` (epoch seconds: the start of the game).
-    ``FactorioInstance.start`` gives the server ``-c <write_dir>/config.ini --mod-directory <write_dir>/mods --start-server ...`` with ``write_dir =
-    <INSTANCES_DIR>/instNN``: a process matches only when its command line has ``--start-server`` AND this checkout's absolute ``write_dir`` path (so another
-    worktree or another agent on the same instance id does not match) AND it was created at or after ``since`` (a server of an earlier run is not this
-    game's).  The ports alone never match.  ``table``: lines ``<pid> <start epoch> <command line>`` (the tests)."""
+START_TOLERANCE_S = 1.0  # the process table's start times are whole seconds: a process that started in the same second as ``since`` may read up to a second early
+
+
+def server_pids(instance_id: int, play_pid: int, since: float, table: str | None = None, write_dir: Path | str | None = None,
+                binary: Path | str | None = None) -> list[int]:
+    """The pids of the Factorio server that THIS run's ``play.py`` (pid ``play_pid``, started at or after ``since``, epoch seconds) left behind for instance
+    ``instance_id``.  A process is one only if ALL of these hold, and a process whose field cannot be read is NOT touched:
+    (1) its parent process id is ``play_pid`` (Windows keeps it after the parent has died; on POSIX an orphan is re-parented, so there a server whose parent is no
+    longer ``play_pid`` is not proven ours and is left alone); (2) its executable image is the Factorio binary this checkout launches (``paths.factorio_binary()``,
+    ``FACTORIO_HOME``; resolved paths compared, never a name alone); (3) its command line has ``--start-server`` and this checkout's absolute
+    ``<INSTANCES_DIR>/instNN`` write-data path (with a separator after it: inst09 is not inst094); (4) it was created at or after ``since``; and, against the reuse of
+    ``play_pid``, (5) when the table still has a process of that pid, it started at or after ``since`` and not after the candidate.  The ports never match.
+    ``table``: the lines of ``_process_table`` (the tests)."""
     from factorio_rl import paths as _paths
 
     wd = Path(write_dir) if write_dir is not None else Path(_paths.INSTANCES_DIR) / f"inst{int(instance_id):02d}"
+    try:
+        exe_ref = os.path.normcase(os.path.realpath(binary if binary is not None else _paths.factorio_binary()))
+    except (FileNotFoundError, OSError):
+        return []  # the binary this checkout launches cannot be resolved: nothing is provably ours
     norm = lambda s: os.path.normcase(str(s)).replace("/", os.sep)
-    mine = norm(os.path.abspath(wd)) + os.sep  # the trailing separator: inst09 is not inst094
+    mine = norm(os.path.abspath(wd)) + os.sep
     if table is None:
         table = _process_table()
-    out = []
+    rows: dict[int, tuple] = {}
     for line in table.splitlines():
-        f = line.strip().split(None, 2)
-        if len(f) != 3 or not f[0].isdigit():
+        f = line.split("\t", 4)
+        if len(f) != 5 or not f[0].strip().isdigit():
             continue
         try:
-            start = float(f[1])
+            start = float(f[2]) if f[2].strip() else None
+            ppid = int(f[1]) if f[1].strip() else None
         except ValueError:
             continue
-        if "--start-server" in f[2] and mine in norm(f[2]) and start >= since:
-            out.append(int(f[0]))
+        rows[int(f[0])] = (ppid, start, f[3].strip(), f[4])
+    play = rows.get(int(play_pid))
+    out = []
+    for pid, (ppid, start, exe, cmd) in rows.items():
+        if ppid is None or start is None or not exe or not cmd:
+            continue  # a field that cannot be read: not touched
+        if ppid != int(play_pid) or start < since - START_TOLERANCE_S:
+            continue
+        if os.path.normcase(os.path.realpath(exe)) != exe_ref:
+            continue
+        if "--start-server" not in cmd or mine not in norm(cmd):
+            continue
+        if play is not None and (play[1] is None or play[1] < since - START_TOLERANCE_S or play[1] > start + START_TOLERANCE_S):
+            continue  # the pid of play.py was reused by another process: its children are not ours
+        out.append(pid)
     return out
 
 
-def kill_leftover_servers(instance_id: int, since: float, table: str | None = None) -> list[int]:
-    """Stop the server of ``instance_id`` that this game started (``server_pids``) and that outlived ``play.py`` (it died before the wall limit: its parent is gone,
-    so ``taskkill /T`` has nothing to walk).  Returns the pids it signalled."""
+def kill_leftover_servers(instance_id: int, play_pid: int, since: float, table: str | None = None) -> list[int]:
+    """Stop the server of ``instance_id`` that this run's ``play.py`` (``play_pid``) started and left running (``server_pids``: only what can be proven ours).
+    Returns the pids it signalled."""
     import signal
 
-    pids = server_pids(instance_id, since, table)
+    pids = server_pids(instance_id, play_pid, since, table)
     for pid in pids:
         if os.name == "nt":
             subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=60)
@@ -1018,7 +1049,7 @@ def kill_tree(proc: subprocess.Popen, grace_s: float = KILL_GRACE_S, instance_id
         except subprocess.TimeoutExpired:
             proc.kill()
     if instance_id is not None and since is not None and not clean:  # play.py did not exit cleanly (wall limit, error, nonzero exit) and may have left its server behind (its parent is gone: nothing to walk)
-        left = kill_leftover_servers(instance_id, since)
+        left = kill_leftover_servers(instance_id, proc.pid, since)
         if left:
             method += f"; stopped {len(left)} leftover server(s) of instance {instance_id} (pid {', '.join(map(str, left))}) that play.py left running"
     return method

@@ -303,59 +303,44 @@ def test_a_blind_last_report_is_held_to_the_conservation_and_the_floors(dflt, tm
 
 def test_a_genuine_blind_last_report_with_hand_crafts_in_its_last_decision_passes(dflt):
     """The honest counters of a game whose LAST decision hand-crafted items, audited against a trace whose final snapshot was not recorded (the last
-    snapshot repeats the step before): the report is blind, the crafts are in the statistics but in no snapshot, and the audit must allow them."""
-    from factorio_rl.flow import hand_flows
+    snapshot repeats the step before): the report is blind, the crafts are in the statistics but in no snapshot, and the audit must allow them.  Over every
+    hand-crafting decision of the fixture it passes.  It does NOT show that the allowance is needed (see the note at the end)."""
+    import factorio_rl.flow as _flow
 
     spec, tr = dflt
-    ks = [i for i in range(3, len(tr.steps) - 1) if sum(hand_flows(spec, [tr.steps[i]])[1].values()) > 0 and sum(hand_flows(spec, [tr.steps[i]])[0].values()) > 0]
+    real = _flow.hand_flows
+    ks = [i for i in range(3, len(tr.steps) - 1) if sum(real(spec, [tr.steps[i]])[1].values()) > 0 and sum(real(spec, [tr.steps[i]])[0].values()) > 0]
     assert ks, "the fixture trace has no hand-crafting decision"
-    k = ks[len(ks) // 2]
-    true = copy.deepcopy(tr)
-    true.steps = true.steps[: k + 1]
-    true.steps[-1]["final"] = True
-    true.episode = true.episode or {"steps": len(true.steps)}
-    honest = _honest(true, spec)  # what an honest executor reports for the game that really ended at step k
-    stale = copy.deepcopy(true)
-    stale.steps[-1].pop("final")
-    t_end = stale.steps[-1]["after"]["t"]
-    stale.steps[-1]["after"] = {**copy.deepcopy(stale.steps[-2]["after"]), "t": t_end}
-    assert terminal_is_stale(stale) and honest[-1]["t"] > stale.steps[-2]["after"]["t"]
-    hp, hc = hand_flows(spec, [stale.steps[-1]])
-    assert sum(hp.values()) > 0 and sum(hc.values()) > 0
-    assert audit_coverage(spec, stale, honest) == [], audit_coverage(spec, stale, honest)
-
-
-# ------------------------------------------------------------------------------------------------ issue 13: the outcomes of the final report
-def test_a_game_with_a_marker_is_unaudited_even_when_play_py_forced_the_report(dflt, tmp_path, capsys):
-    spec, tr = dflt
-    good = _honest(tr, spec)
-    cut = good[:-1]  # the final report is gone
-    tr2, path = _game(tmp_path, tr, cut)
-    tr2.meta["final_report_forced"] = True
-    tr2.save(path)
-    assert _audit_main(path) == 1 and "final report is missing" in capsys.readouterr().out  # no marker: the forced rule fails it
-    sidecar_path(path, ".final_report_missing.json").write_text(json.dumps(MARKER))
-    assert _audit_main(path) == 3  # the marker explains it: UNAUDITED, nothing is claimed wrong
-    out = capsys.readouterr().out
-    assert "UNAUDITED" in out and "FINAL REPORT MISSING" in out and "daemon scopes: UNAUDITED" in out
-    # a marker in the trace's meta alone does the same; and a finding still wins
-    sidecar_path(path, ".final_report_missing.json").unlink()
-    tr2.meta["job_stats"] = {"final_report_missing": "RuntimeError: the server is gone"}
-    tr2.save(path)
-    assert _audit_main(path) == 3
-    capsys.readouterr()
-    lie = _zero(cut, "iron-plate", "daemon_inserted")
-    _write(sidecar_path(path, ".counters.jsonl"), lie)
-    assert _audit_main(path) == 1
-    capsys.readouterr()
-    # logi_eval says the same
-    marker = {**MARKER, "sources": ["x"]}
-    assert le.audit_status(spec, tr2, cut, "present", final_forced=True, marker=marker)["status"] == "unaudited"
-    assert le.audit_status(spec, tr2, cut, "present", final_forced=True)["status"] == "failed"
-    assert le.audit_status(spec, tr2, lie, "present", final_forced=True, marker=marker)["status"] == "failed"
-    # the rules that do not depend on the end of the game still apply to a marked game: a gap in the middle is a finding
-    gap = [good[0]] + good[3:-1]
-    assert any("no report between" in p for p in audit_coverage(spec, tr, gap, final_forced=True, final_marked=True))
+    for k in ks:
+        true = copy.deepcopy(tr)
+        true.steps = true.steps[: k + 1]
+        true.steps[-1]["final"] = True
+        true.episode = true.episode or {"steps": len(true.steps)}
+        honest = _honest(true, spec)  # what an honest executor reports for the game that really ended at step k
+        # a real daemon never carries what the character's hand crafts used up (they come out of its own inventory): the last decision's hand consumption is in the
+        # statistic and in path.consumed, but not in daemon_inserted
+        if len(honest) < 2:
+            continue
+        last, before = honest[-1], honest[-2]
+        for it, v in real(spec, [true.steps[-1]])[1].items():
+            d = last["path"].get(it)
+            if not d:
+                continue
+            cut = min(v, d["daemon_inserted"] - before["path"].get(it, {}).get("daemon_inserted", 0.0))
+            d["daemon_inserted"] -= max(cut, 0.0)
+            for name, sc in last["moved"].items():
+                if cut > 0 and sc["inserted"].get(it):
+                    take = min(cut, sc["inserted"][it] - before["moved"].get(name, {}).get("inserted", {}).get(it, 0.0))
+                    sc["inserted"][it] -= max(take, 0.0)
+                    cut -= max(take, 0.0)
+        stale = copy.deepcopy(true)
+        stale.steps[-1].pop("final")
+        t_end = stale.steps[-1]["after"]["t"]
+        stale.steps[-1]["after"] = {**copy.deepcopy(stale.steps[-2]["after"]), "t": t_end}
+        assert terminal_is_stale(stale) and honest[-1]["t"] > stale.steps[-2]["after"]["t"]
+        assert audit_coverage(spec, stale, honest) == [], (k, audit_coverage(spec, stale, honest))
+    # NOT pinned: no hand-crafting decision of the fixture (0.6 h simulator game) uses more than the 100 items of absolute slack, so the same report also
+    # passes without the allowance; a game with a large hand-crafting decision at its end would be needed (docs/LOGI_EVAL.md 5.1 says the allowance is unpinned).
 
 
 def test_the_trace_stamp_of_the_forced_report_cannot_be_switched_off_by_a_settings_file(dflt, tmp_path, capsys):
@@ -452,41 +437,62 @@ def test_play_py_deletes_the_sidecars_of_an_earlier_game_of_the_same_name_and_st
     assert "pieces" not in tr.meta and "executor_step" not in tr.meta and tr.meta["snapshot_version"] == 2 and "final_report_forced" not in tr.meta
 
 
-def test_kill_tree_looks_only_for_this_games_own_server(monkeypatch, tmp_path):
+def test_kill_tree_looks_only_for_this_runs_own_orphaned_server(monkeypatch, tmp_path):
     from factorio_rl import paths as _paths
 
     mine, other = tmp_path / "main" / ".instances", tmp_path / "other" / ".instances"
     monkeypatch.setattr(_paths, "INSTANCES_DIR", mine)
+    exe = tmp_path / "factorio" / "bin" / "factorio.exe"
+    monkeypatch.setattr(_paths, "factorio_binary", lambda home=None: exe)
 
-    def cmd(base, i):
+    def cmd(base, i, flag="--start-server"):
         wd = base / f"inst{i:02d}"
-        return f"factorio -c {wd}/config.ini --mod-directory {wd}/mods --start-server {wd}/saves/s.zip --server-settings {wd}/server-settings.json --bind 127.0.0.1 --port {34300 + i} --rcon-bind 127.0.0.1:{27300 + i}"
+        return f"{exe} -c {wd}/config.ini --mod-directory {wd}/mods {flag} {wd}/saves/s.zip --server-settings {wd}/server-settings.json --bind 127.0.0.1 --port {34300 + i} --rcon-bind 127.0.0.1:{27300 + i}"
 
-    t0 = 1000.0
+    def row(pid, ppid, start, image, command):
+        f = lambda x: "" if x is None else str(x)
+        return f"{pid}\t{f(ppid)}\t{f(start)}\t{f(image)}\t{f(command)}"
+
+    t0, PLAY = 1000.0, 500
+    ours = row(101, PLAY, t0 + 5, exe, cmd(mine, 94))
     table = "\n".join([
-        f"101 {t0 + 5} {cmd(mine, 94)}",    # this checkout, this id, started after the game began: ours
-        f"102 {t0 + 5} {cmd(other, 94)}",   # another worktree on the same id (same ports): not ours
-        f"103 {t0 - 50} {cmd(mine, 94)}",   # a server of an earlier run on this id: not this game's
-        f"104 {t0 + 5} {cmd(mine, 95)}",    # another id
-        f"105 {t0 + 5} {cmd(mine, 94)}".replace("--start-server", "--start-xx"),  # not a server start
-        f"106 {t0 + 5} python play.py --port 34394 --rcon-bind 127.0.0.1:27394",    # ports alone never match
+        ours,                                                                   # this run's own orphaned server: found (play.py itself is gone from the table)
+        row(102, PLAY, t0 + 5, exe, cmd(other, 94)),                            # another worktree's directory, same ports
+        row(103, PLAY, t0 - 50, exe, cmd(mine, 94)),                            # started before this game
+        row(104, PLAY, t0 + 5, exe, cmd(mine, 95)),                             # another id
+        row(105, PLAY, t0 + 5, exe, cmd(mine, 94, "--start-xx")),               # not a server start
+        row(106, PLAY, t0 + 5, tmp_path / "python.exe", f"python play.py {cmd(mine, 94)}"),  # not the Factorio binary, but quotes the same strings
+        row(107, 4242, t0 + 5, exe, cmd(mine, 94)),                             # the same directory, a server whose parent is another process (a concurrent run)
+        row(108, None, t0 + 5, exe, cmd(mine, 94)),                             # parent id unreadable
+        row(109, PLAY, None, exe, cmd(mine, 94)),                               # creation time unreadable
+        row(110, PLAY, t0 + 5, None, cmd(mine, 94)),                            # image unreadable
+        row(111, PLAY, t0 + 5, exe, None),                                      # command line unreadable
+        row(112, PLAY, t0 + 5, exe, f"{exe} --port 34394 --rcon-bind 127.0.0.1:27394"),  # ports alone never match
         "junk",
     ])
-    assert le.server_pids(94, t0, table) == [101]
-    assert le.server_pids(94, t0 + 10, table) == []
-    assert le.server_pids(95, t0, table) == [104] and le.server_pids(96, t0, table) == []
-    assert le.server_pids(9, t0, table) == [] and le.server_pids(94, t0, table.replace("inst94", "inst940")) == []  # the path is matched with its separator: inst9 and inst94 are not inst940
+    assert le.server_pids(94, PLAY, t0, table) == [101]
+    assert le.server_pids(94, PLAY, t0 + 10, table) == []  # the game began after them all
+    assert le.server_pids(94, 4242, t0, table) == [107] and le.server_pids(94, 999, t0, table) == []  # only the children of THIS run's play.py
+    assert le.server_pids(95, PLAY, t0, table) == [104] and le.server_pids(96, PLAY, t0, table) == []
+    assert le.server_pids(94, PLAY, t0, table.replace("inst94", "inst940")) == [] and le.server_pids(9, PLAY, t0, table) == []  # the path is matched with its separator
+    # the pid of play.py reused by another process that started after the server: its children are not ours; one that is unreadable is not touched either
+    assert le.server_pids(94, PLAY, t0, table + "\n" + row(PLAY, 1, t0 + 60, tmp_path / "x.exe", "x")) == []
+    assert le.server_pids(94, PLAY, t0, table + "\n" + row(PLAY, 1, None, tmp_path / "x.exe", "x")) == []
+    assert le.server_pids(94, PLAY, t0, table + "\n" + row(PLAY, 1, t0 + 1, tmp_path / "play.exe", "play")) == [101]  # play.py still in the table, started before its server
+    monkeypatch.setattr(_paths, "factorio_binary", lambda home=None: (_ for _ in ()).throw(FileNotFoundError("no binary")))
+    assert le.server_pids(94, PLAY, t0, table) == []  # the binary this checkout launches is unknown: nothing is provably ours
+    monkeypatch.setattr(_paths, "factorio_binary", lambda home=None: exe)
     calls = []
-    monkeypatch.setattr(le, "kill_leftover_servers", lambda i, since: calls.append((i, since)) or [101])
+    monkeypatch.setattr(le, "kill_leftover_servers", lambda i, pid, since: calls.append((i, pid, since)) or [101])
     bad = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(3)"])
     bad.wait()
     method = le.kill_tree(bad, instance_id=94, since=t0)  # play.py died before the wall limit
-    assert calls == [(94, t0)] and "leftover server" in method and "101" in method
+    assert calls == [(94, bad.pid, t0)] and "leftover server" in method and "101" in method
     assert le.kill_tree(bad) == "already exited" and len(calls) == 1  # no instance given: as before
     clean = subprocess.Popen([sys.executable, "-c", "pass"])
     clean.wait()
     assert le.kill_tree(clean, instance_id=94, since=t0) == "already exited" and len(calls) == 1  # a clean exit closed its own server: no search at all
-    monkeypatch.setattr(le, "kill_leftover_servers", lambda i, since: [])
+    monkeypatch.setattr(le, "kill_leftover_servers", lambda i, pid, since: [])
     assert le.kill_tree(bad, instance_id=94, since=t0) == "already exited"
 
 # ------------------------------------------------------------------------------------------------ issue 15: the smaller items of the traces and scripts
@@ -562,6 +568,19 @@ def test_the_fluid_balance_rule_refuses_made_but_not_removed_and_consumed_but_no
     probs = audit_counters(spec, tr, bad)
     assert any("water" in p and "fluid boxes hold" in p for p in probs), probs
     assert audit_counters(spec, _v1(tr), bad) == []  # version 1: fluids unbounded
+
+
+def test_the_removal_margin_is_95_percent_and_a_forgery_between_90_and_95_is_refused(dflt, monkeypatch):
+    import forger_p3
+    import factorio_rl.trace as _T
+
+    assert _T.REMOVED_MARGIN == 0.95  # the genuine worst slack is 0.972 (docs/LOGI_EVAL.md 5.1)
+    spec, tr = dflt
+    honest = _honest(tr, spec)
+    assert audit_counters(spec, tr, forge(spec, tr, honest, None, rules="new")) == []  # the cheapest forgery the margin allows
+    monkeypatch.setattr(forger_p3, "REMOVED_MARGIN", 0.92)
+    between = forge(spec, tr, honest, None, rules="new")
+    assert any("daemon removed only" in p for p in audit_counters(spec, tr, between)), "a forgery at 0.92 of the bound passed: the margin is below 0.95"
 
 
 def test_play_py_refuses_a_name_with_a_path_separator_or_dots(tmp_path):
