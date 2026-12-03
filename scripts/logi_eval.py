@@ -48,7 +48,7 @@ from factorio_rl.spec import LOGISTICS_SELECTABLE, MINE_TARGETS, MacroSpec  # no
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
 from factorio_rl.trace import (ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
                                UnknownFingerprint, audit_counters, check_pieces, check_step, counters_state, describe_variant, executor_info,
-                               load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, scope_groups, sidecar_path,
+                               forced_flag, load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, scope_groups, sidecar_path,
                                spec_for_trace)
 
 STANDARD_SEEDS = tuple(range(100, 900, 100))  # the eight maps of DESIGN.md section 7.2
@@ -380,8 +380,9 @@ def audit_status(spec: MacroSpec, tr: Trace, counters: list[dict] | None, counte
         if problems:
             return {"status": "failed", "problems": problems + note}
         return {"status": "unaudited", "problems": note} if marker else {"status": "audited", "problems": []}
-    if spec.logistics or counters_file == "empty" or marker:
-        return {"status": "unaudited", "problems": [f"the counters file is {'empty' if counters_file == 'empty' else 'missing'}"] + note}
+    if spec.logistics or counters_file == "empty" or marker or final_forced:  # a backend that forces a final report always writes counters: a game of it without any is unaudited too
+        return {"status": "unaudited", "problems": [f"the counters file is {'empty' if counters_file == 'empty' else 'missing'}"
+                                                    + (" (this game's backend always writes counters)" if final_forced and not spec.logistics else "")] + note}
     return {"status": "not applicable", "problems": []}
 
 
@@ -446,7 +447,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         enemies, enemies_src = "unknown", "not recorded: neither X.logi.json nor the trace says"
     ex = executor_info({**tr.meta, **settings})
     if final_forced is None:
-        final_forced = bool({**tr.meta, **settings}.get("final_report_forced", False))
+        final_forced = forced_flag({**tr.meta, **settings})  # a non-boolean is a ValueError (REFUSED), as in audit_trace.py
     caps_off = bool(getattr(spec, "caps_off", False))  # the setting is the SPEC's (slice N); no operator flag can say it
     step_note = (STEP_NOT_RECORDED if counters and spec.logistics and ex["executor_step"] is None else None)
     if counters:

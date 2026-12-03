@@ -198,6 +198,8 @@ def _honest(tr, spec, virtual_scope=VIRTUAL_SCOPE_ALL, moved=None, step=300.0):
     every ``step`` s up to the end of the game, ``path.produced`` = the game's counter MINUS what the character made (the trace's own
     hand-crafted products and MINE yields up to then: no cell made them), ``path.consumed`` = the packs the finished research needed (labs consume them), and the
     daemon moves ``moved`` = {scope: (inserted, removed)} of iron-plate (cumulative: the same in every report)."""
+    from factorio_rl.spec import START_ITEMS
+    from factorio_rl.trace import _ingredient_needs
     snaps = [tr.start] + [s["after"] for s in tr.steps]
     end = max(s["t"] for s in snaps)
     recs, t = [], step
@@ -236,6 +238,21 @@ def _honest(tr, spec, virtual_scope=VIRTUAL_SCOPE_ALL, moved=None, step=300.0):
         ip = path.setdefault("iron-plate", {"consumed": 0.0, "daemon_inserted": 0.0, "produced": 0.0, "daemon_removed": 0.0})
         if moved:
             ip["daemon_inserted"], ip["daemon_removed"] = float(ins), max(float(rem), ip["daemon_removed"])
+        # production implies consumption (slice P2): the machines' products need their ingredients through the recipes, and the daemon put them in
+        feed2 = next((sc for sc in ("ingredients", "fuel", "lab_packs", "depot_hauling") if sc in virtual_scope), None)
+        if feed2:
+            for y, xs in _ingredient_needs(spec).items():
+                want = sum(rr * path.get(spec.items[x], {}).get("produced", 0.0) for x, rr in xs)
+                want = min(want, START_ITEMS.get(spec.items[y], 0) + float(s["produced"].get(spec.items[y], 0.0)))  # an artificial statistic may not allow it all
+                if want <= 0:
+                    continue
+                d = path.setdefault(spec.items[y], {"consumed": 0.0, "daemon_inserted": 0.0, "produced": 0.0, "daemon_removed": 0.0})
+                d["consumed"] = max(d["consumed"], want)
+                extra = d["consumed"] - d["daemon_inserted"]
+                if extra > 0:
+                    d["daemon_inserted"] += extra
+                    tab = r["moved"].setdefault(feed2, {"inserted": {}, "removed": {}})["inserted"]
+                    tab[spec.items[y]] = tab.get(spec.items[y], 0.0) + extra
         r["path"] = path
         recs.append(r)
         if tt >= end:
@@ -375,10 +392,12 @@ def test_counters_must_cover_the_game_and_agree_with_its_production_statistics(t
         assert any(re.search(why, p) for p in audit_coverage(spec, tr, recs)), name
     for s in (tr.steps[-1]["after"], tr.steps[-2]["after"]):
         s["techs"] = list(spec.techs[:8])  # research finished by the end: the labs must have consumed its packs
-    consumed0 = [{**r, "path": {it: {**d, "consumed": 0.0} for it, d in r["path"].items()}} for r in good]
-    assert any("finished research needed" in p for p in audit_coverage(spec, tr, consumed0))  # consumed = 0 everywhere
+    consumed0 = [{**r, "path": {it: {**d, "consumed": 0.0} if it in spec.science_packs else d for it, d in r["path"].items()}} for r in good]
+    assert any("finished research needed" in p for p in audit_coverage(spec, tr, consumed0))  # the packs consumed = 0 everywhere
+    consumed_none = [{**r, "path": {it: {**d, "consumed": 0.0} for it, d in r["path"].items()}} for r in good]
+    assert audit_coverage(spec, tr, consumed_none)  # nothing consumed at all: refused (first by the recipes' lower bound: production that consumed nothing)
     empty = [{**r, "path": {}} for r in good]
-    assert any("below half of what the game's production" in p for p in audit_coverage(spec, tr, empty))  # empty moved and path
+    assert any("below 90% of what the game's production" in p for p in audit_coverage(spec, tr, empty))  # empty moved and path
     inflated = [{**r, "path": {it: {**d, "produced": d["produced"] * 3 + 500.0} for it, d in r["path"].items()}} for r in good]
     assert any("exceeds the game's production" in p for p in audit_coverage(spec, tr, inflated))
     over = [{**r, "path": {**r["path"], "iron-plate": {**r["path"]["iron-plate"], "consumed": 1e9}}} for r in good]
@@ -692,8 +711,8 @@ def test_counters_are_not_compared_with_a_stale_terminal_snapshot_but_earlier_di
     spec = MacroSpec(MacroSpec().gd, logistics="inserters")
     tr, path = _short_trace(tmp_path, spec, hours=0.6)
     assert tr.steps[-1]["final"] is True
-    before = tr.steps[-2]["after"]["produced"].get("iron-plate", 0.0)
-    tr.steps[-1]["after"]["produced"]["iron-plate"] = before + 10 * (before + 100.0)  # the last decision made far more than 10 %: a pumpjack's wait
+    before = tr.steps[-2]["after"]["produced"].get("coal", 0.0)  # (an item with no recipe: the plates of a recipe would imply the ore they cost)
+    tr.steps[-1]["after"]["produced"]["coal"] = before + 10 * (before + 100.0)  # the last decision made far more than 10 %: a pumpjack's wait
     good = _honest(tr, spec)  # honest counters of the REAL game, final report included
     assert audit_coverage(spec, tr, good) == []
     # the trace as the old recorder wrote it: the terminal snapshot repeats the step before it

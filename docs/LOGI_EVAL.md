@@ -100,7 +100,7 @@ checkpoint; games that differ in any of these are in different blocks), one row 
 the detail per game, per-pack values labelled as per-pack.
 
 * **Every group header ends with `AUDIT <status>`**: `AUDITED` (counters present and every audit passed: `audit_trace.py`), `FAILED`
-  (problems listed in the header), `UNAUDITED` (a logistics variant with no counters, or any variant with an empty counters file, or a game with a final-report marker: nothing, or not the whole game, was checked, so an unaudited result cannot
+  (problems listed in the header), `UNAUDITED` (a logistics variant with no counters, or any variant with an empty counters file, or a game with a final-report marker or one stamped `final_report_forced` without counters: nothing, or not the whole game, was checked, so an unaudited result cannot
   be quoted as audited), `NOT APPLICABLE` (the default variant has no counters to check).  Unreadable records put the trace in the
   REFUSED list instead.  The status is part of the grouping key.
 * **Returns of different variants are not comparable** (`docs/MACRO_SPEC.md` section 10); the table notes it.
@@ -288,11 +288,13 @@ out of the spec-based figures (the statistics cover the spec's items only).
   **Backed by cells (second review, bug 2).**  The through-flow bound alone let a game with no real entity report the whole flow as `real_moves`
   and its daemon moves as zero (a default game: virtual 0.0, hand 0.2, real 0.8).  `trace.audit_real_moves` now needs the **job log**
   (`X.jobs.jsonl`, an independent record of what was built): a positive `real_moves` at report time `t` needs a cell (a build or rebuild job that
-  placed something, did not end `failed`, and began by `t`) or a `connect` job; a game without a job log or without cells (every default game) has no real
+  placed something, did not end `failed`, and began by `t`); a game without a job log or without cells (every default game) has no real
   moves.  Per item the count is at most 1.10 x what those cells could physically have taken in and put out by `t` (per cell
-  `kind_rate x (t - t_start) + 1` crafts, each `kind_in` in and `kind_out` out: the spec's own numbers) + 100 per cell.  Genuine games sit at 0.8
-  to 1.0 of that capacity (the cells run saturated), so the bound is tight; with a `connect` job in the game the belts' capacity is not sized and only
-  the first rule and the through-flow bound hold.  What it cannot see: a cell's real moves up to its capacity are credited as reported (a forger may hide
+  `kind_rate x (t - t_start) + 1` crafts, each `kind_in` in and `kind_out` out: the spec's own numbers) + 100 per cell.  **A `connect` job adds no
+  capacity and is no mover:** belts carry what the cells at their ends make and take, so the cells' figures bound them too (the third review's
+  forgery, one `connect` job in an otherwise empty job log, used to switch every bound off because belts had no capacity figure).  On the 24 genuine
+  games the busiest items reach 0.6 to 0.81 of that capacity (steel and stone 0.2 to 0.6), so the bound is loose by a quarter to a factor of five,
+  not tight.  What it cannot see: a cell's real moves up to its capacity are credited as reported (a forger may hide
   a cell's worth of daemon moves, never more); a log forged together with the counters; the kind of entity that moved the items (a cell's depot-served
   swings are real entity moves, section 5.3 item 11).
 * **Cumulative, checked:** no `path`, `moved`, `entities`, `other_moves`, `placed`, `cleared` or `real_moves` counter falls between lines.
@@ -314,6 +316,9 @@ out of the spec-based figures (the statistics cover the spec's items only).
   marker: a trace of this version carries `final_report_forced` in its meta (`scripts/play.py`, real backend) and for it the last counters report must
   lie within 1 s of the end of the game (`FINAL_REPORT_GAP_S`, not 600 s): a final report lost without a marker, or a file cut afterwards, is caught.  Older
   traces have no such field and keep the 600 s rule (the field is the version gate: a counters line carries no version of the backend).
+  A game stamped `final_report_forced` with **no counters file at all** is `UNAUDITED` in every variant (`audit_trace.py` exit 3, `logi_eval`
+  `AUDIT UNAUDITED`): the real backend always writes counters, so their absence is lost evidence, not "nothing to audit".  `logi_eval` reads the field the
+  same way (the trace's meta, the settings file over it) and refuses a value that is not a boolean, as `audit_trace.py` does.
 * **What ties the daemon counters to reality.**  The check that `moved` sums to `path.daemon_inserted` and `daemon_removed` is a
   **consistency** check of the record with itself: it proves nothing when the emitter defines `daemon_*` as that sum (the executor does).
   What does tie the counters to reality: the **game-side tolerance bands** below (`path.produced` and `path.consumed` against the trace's
@@ -321,20 +326,38 @@ out of the spec-based figures (the statistics cover the spec's items only).
   + 100`: the daemon can only take out of entities what they made or what was put in; a bound on inserts, `daemon_inserted <= consumed + what
   machines hold`, is not possible because depot chests are filled ahead of use), and the executor's **game test on a known layout**
   (section 5.3), which is the only defence against a move counted in the wrong scope.
-* **Conservation: the daemon's moves cannot be hidden** (`audit_coverage`, per report and non-fluid item; second review, bug 2).  The audit can now tell
-  "the daemon moved nothing" from "its moves were not counted", from quantities the daemon does not write: (1) *consumed*: `path.consumed <= 1.10 x
-  (daemon_inserted + C) + H + 100`, where `H` is what the character's hand crafts consumed (the trace, an upper bound) and `C` what the real cells
-  could have delivered: `min(real_moves[item], the capacity of the job log's cells)` (above).  A machine consumes only what something put into it; the movers
-  are the daemon (counted), real cells (capped by the job log) and the hand.  A depot-served cell reads daemon-inserted AND real, which is why `C` only
-  adds.  (2) *produced*: for an item machines make, `daemon_removed >= 0.25 x (path.produced - the character's hand-made and mined output - the cells'
-  real take-out) - 100`: machine output leaves the machines by the daemon, a cell or the hand (genuine games: 0.37 and up, depot-served cells credited).
-  Fluids are left out (pipes move them, their statistics are flows).  Forged counters that zero every `daemon_*` and carry the flow in `real_moves` fail
-  both rules and `audit_real_moves`; zeroing `consumed` as well is caught for science packs only (the finished research needs them) and otherwise
-  **not**: the trace has no consumption statistic.  Also now known from the job log: a job done by the oracle stub (`skill_hash` "oracle") requires
-  `oracle_skill_stub` declared (`audit_skill_stub`); the reverse (the stub declared although jobs ran a learned hash, which the mod's `derive_virtual`
-  does for any kind with a job skill) over-declares and `logi_eval` warns.  **What the checks cannot see:** the hand's share of the flow (`H` is an upper
-  bound), a cell's capacity worth of hidden moves, a daemon move counted in the wrong scope, hidden removals of items that no machine makes, and anything
-  the mod would have to report: per-cell `real_moves` (so the cap could be per cell, not pooled), the entity kind that moved each item, and a `consumed` statistic in the trace.
+* **Conservation: the daemon's moves cannot be hidden** (`audit_coverage`, per report and non-fluid item; second and third review, bug 2).  The audit
+  tells "the daemon moved nothing" from "its moves were not counted" with quantities the daemon does not write.  Four rules, each on its own record and
+  each refused by its own forged trace (`tests/test_audit_p2.py`):
+  (1) *consumed needs movers*: `path.consumed <= 1.10 x (daemon_inserted + C) + H + 100`, where `H` is what the character's hand crafts consumed (the trace,
+  an upper bound) and `C` what the real cells could have delivered: `min(real_moves[item], the capacity of the job log's cells)` (above).  A machine
+  consumes only what something put into it; the movers are the daemon (counted), real cells (capped by the job log) and the hand.  A depot-served cell
+  reads daemon-inserted AND real, which is why `C` only adds.
+  (2) *removed needs the output slots*: for an item machines make, `daemon_removed >= 0.90 x (path.produced - H' - R - held) - 100`, with `H'` the
+  character's hand-made and mined output, `R` the cells' real take-out and `held` what the machines can still hold in their output slots: the most
+  machines of each kind that make the item in any snapshot up to the report (the trace's `machines`) x the item's stack size (`GameData`).  A trace without
+  machine counts is held to 0.75 x (`path.produced - H' - R`) - 100 instead.  The old rule, a fixed quarter of what was made, passed counters whose removals
+  were scaled by 0.3.
+  (3) *production implies consumption*: through the recipes (the spec's `kind_in` / `kind_out`; the kind that needs the least ingredient when several make an
+  item) the machines' products, `path.produced - H'`, need `want` of each ingredient; `path.consumed >= 0.90 x want / 1.10 - 100` (10 % allowed for
+  productivity).  This closes "lower consumption and the inserts together": the first rule demands inserts only for the consumption that is reported, and now
+  the consumption cannot fall below the production.  Fluids are left out (pipes move them; their statistics are flows).
+  (4) the production floor, below: `path.produced >= 0.90 x (the game's statistic - H')` (it was 0.5).
+  Also from the job log: a job done by the oracle stub (`skill_hash` "oracle") requires `oracle_skill_stub` declared (`audit_skill_stub`); the reverse (the
+  stub declared although jobs ran a learned hash, which the mod's `derive_virtual` does for any kind with a job skill) over-declares and `logi_eval` warns.
+  **Where the numbers come from.**  On the 24 genuine games (slice O and E traces, up to 20 game hours) the largest value each rule tolerates is: removed, a
+  factor of 0.97 to 1.22 of (made - held) (the audit demands 0.90); consumed, exactly the recipes' figure (the audit demands 0.82 of it); produced,
+  exactly the statistic less `H'` (the audit demands 0.90).  The sampling allowances `1.10` and `100` are the production check's own: the statistics are
+  sampled at decision boundaries and a decision can last minutes; the 24 games need 0.2 % and 1 item, so both are about fifty times wider than the data,
+  and they are the room the residual below lives in (with 1.02 and 10 the strongest forgery below hides 14 to 22 % of the inserts instead of 26 to 35 %).
+  **What the checks cannot see.**  The strongest forgery that passes, found by bisection on three genuine games (cmp1h_default, a 1 h game; sliceO_3h; sliceO_20h)
+  scaling every non-pack count together: production at 90.5 % of the truth, consumption at 73 to 81 %, the inserts at 65 to 74 % and the removals at 73 to 82 % (the
+  slots hold more of a short game: 1 h hides the most).  So **up to roughly a quarter to a third of the daemon's inserts and a fifth to a quarter of its removals can be
+  under-reported**, and a trace can hide a cell's capacity of real moves besides.  Not seen at all: the hand's share of the flow (`H` is an upper bound), a daemon
+  move counted in the wrong scope, hidden removals of items no machine makes, a log forged together with the counters, and anything the mod would have to report:
+  per-cell `real_moves` (so the cap could be per cell, not pooled), the entity kind that moved each item, and a `consumed` statistic in the trace.  **Consequence for
+  `logi_compare`:** under-counting lowers a game's virtual share, so its guard (the learned executor's virtual share is not higher than the script's) favours an
+  executor that under-counts: a gap smaller than the residual above is not evidence of anything.
 * **Agreement with the trace's own production statistics, checked per report and per item** against the snapshots on both sides of the
   report's `t` (the statistics are sampled at decision boundaries).  The game's statistic counts everything made anywhere, **including
   what the character hand crafted and mined, and items no machine makes** (wood from clearing), so the rule takes those out first.

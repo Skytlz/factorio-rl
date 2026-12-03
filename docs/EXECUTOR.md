@@ -861,7 +861,7 @@ running job its record.  **The audit reads the marker (slice P2, `trace.load_fin
 is refused (exit 2), and a marker that names the job abort (or comes from the meta alone) flags the job statistics INCOMPLETE.  `scripts/play.py` stamps
 `final_report_forced` in the real game's trace meta: for such a trace the last counters report must lie within 1 s of the end of the game, which catches a
 final report that went missing without a marker (docs/LOGI_EVAL.md section 5.1).  `scripts/play.py` writes `X.counters.jsonl` (and
-`X.jobs.jsonl` when jobs ran, a later stage) beside the trace.  Emitting counters changes nothing in the game: the counters are additions in Lua tables,
+`X.jobs.jsonl` when jobs ran, a later stage) beside the trace, **before** it reads the job records for the piece table and the job statistics (the write ends a job still running with its record, so that job's `skill_hash` is in them).  Emitting counters changes nothing in the game: the counters are additions in Lua tables,
 the reports are read-only calls between steps.
 
 
@@ -1048,7 +1048,7 @@ ends with status `timeout` and the reason "the game ended while the job was runn
 job has still to act, so it overstates for a job that ends early (the level-4 cell is 4 charged actions: about 120 ticks of the estimate are
 never spent); it drops to 0 when the job ends.
 
-**Executor step and pieces.**  `scripts/play.py` writes `executor_step` "R1" and a piece table (all nine pieces `scripted`; the cell skill is
+**Executor step and pieces.**  `scripts/play.py` writes `executor_step` "R1" (the real backend only: the simulator has no executor) and a piece table (all nine pieces `scripted`; the cell skill is
 the scripted oracle, `oracle_skill_stub`, unless a job of the game recorded another `skill_hash`: `trace.scripted_pieces` then writes `cells` as
 `learned:<hash>`; `logi_eval` warns when the table and the jobs' hashes disagree) into the trace meta under `--logistics inserters`, where `trace.run_settings` reads them, and nothing
 for the default game.  A difference with the design: docs/SCRIPTED_EXECUTOR.md 7.2 names one cell kind (`stone-furnace:iron-plate`) for R1;

@@ -174,8 +174,8 @@ def main() -> int:
                 print("  note: no repairs (an operator label until the executor writes it: the game is labelled so, the audit relaxes `repairs` at R5 on it)")
             print(f"  daemon scopes: {len(counters)} reports, virtual_scope {len(counters[-1]['virtual_scope'])} classes"
                   + ("   " + "; ".join(scope_problems) if scope_problems else "   no item moved in a real scope, every class the variant must declare virtual is declared, and the counters cover the game"))
-        elif spec.logistics or state == "empty":  # an empty file says "there were counters" and holds none: unaudited in every variant
-            print(f"  daemon scopes: UNAUDITED (variant {describe_variant(spec)}: the counters file is {state})")
+        elif spec.logistics or state == "empty" or forced:  # an empty file says "there were counters" and holds none: unaudited in every variant, and a game of a backend that always writes them
+            print(f"  daemon scopes: UNAUDITED (variant {describe_variant(spec)}: the counters file is {state}" + (", and this game's backend always writes counters" if forced and not spec.logistics else "") + ")")
             worst = bump(worst, 3)
         if marker:
             print(f"  FINAL REPORT MISSING: {marker_text(marker)}")

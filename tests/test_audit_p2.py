@@ -70,7 +70,7 @@ def _flow(good, hide=False):
     for r in out:
         for it in FLOW:
             p = r["path"].setdefault(it, {"consumed": 0.0, "daemon_inserted": 0.0, "produced": 0.0, "daemon_removed": 0.0})
-            p["consumed"] = 0.9 * p["produced"]
+            p["consumed"] = max(p["consumed"], 0.9 * p["produced"])  # (the honest counters' recipe consumption of the item is kept)
             ins, rem = (0.0, 0.0) if hide else (p["consumed"], p["produced"])
             p["daemon_inserted"], p["daemon_removed"] = ins, rem
             r["moved"].setdefault("ingredients", {"inserted": {}, "removed": {}})["inserted"][it] = ins
@@ -162,15 +162,18 @@ def test_real_moves_need_cells_in_the_job_log_and_stay_within_what_they_could_mo
     assert audit_real_moves(spec, [rec(1000.0)], []) == []  # nothing real reported: nothing to back
     assert audit_real_moves(spec, [rec(1000.0, **{"iron-ore": 0.0})], None) == []
     assert any("no job log" in p for p in audit_real_moves(spec, [rec(1000.0, **{"iron-ore": 1.0})], None))
-    assert any("no cell or connection" in p for p in audit_real_moves(spec, [rec(1000.0, **{"iron-ore": 1.0})], []))
-    assert any("no cell or connection" in p for p in audit_real_moves(spec, [rec(50.0, **{"iron-ore": 1.0})], [_cell(100.0)]))  # the cell began later
-    assert any("no cell or connection" in p for p in audit_real_moves(spec, [rec(1000.0, **{"iron-ore": 1.0})], [_cell(100.0, status="failed")]))  # undone
-    assert any("no cell or connection" in p for p in audit_real_moves(spec, [rec(1000.0, **{"iron-ore": 1.0})], [_cell(100.0, placements=0)]))
+    assert any("no cell had been built" in p for p in audit_real_moves(spec, [rec(1000.0, **{"iron-ore": 1.0})], []))
+    assert any("no cell had been built" in p for p in audit_real_moves(spec, [rec(50.0, **{"iron-ore": 1.0})], [_cell(100.0)]))  # the cell began later
+    assert any("no cell had been built" in p for p in audit_real_moves(spec, [rec(1000.0, **{"iron-ore": 1.0})], [_cell(100.0, status="failed")]))  # undone
+    assert any("no cell had been built" in p for p in audit_real_moves(spec, [rec(1000.0, **{"iron-ore": 1.0})], [_cell(100.0, placements=0)]))
     # an item no cell handles (steam, copper plates from an iron cell) has no capacity
     assert any("copper-plate" in p for p in audit_real_moves(spec, [rec(1000.0, **{"copper-plate": 300.0})], [_cell(100.0)]))
-    # a connect job: belts are not sized, only their existence is required; a /3 housekeeping job (haul) is not a cell
+    # a connect job is no mover of its own (belts carry what cells make and take) and adds no capacity: alone it backs nothing, beside a cell the
+    # cell's figures still bound everything; a /3 housekeeping job (haul) is not a cell
     belts = _cell(100.0, format="logi-job/3", job_type="connect")
-    assert audit_real_moves(spec, [rec(1000.0, **{"copper-plate": 9000.0})], [belts]) == []
+    assert any("no cell had been built" in p and "connect job" in p for p in audit_real_moves(spec, [rec(1000.0, **{"copper-plate": 9000.0})], [belts]))
+    assert any("exceeds the 410" in p for p in audit_real_moves(spec, [rec(1000.0, **{"iron-ore": 500.0})], [_cell(100.0), belts]))
+    assert audit_real_moves(spec, [rec(1000.0, **{"iron-ore": 400.0})], [_cell(100.0), belts]) == []
     assert any("no cell" in p for p in audit_real_moves(spec, [rec(1000.0, **{"iron-ore": 1.0})], [_cell(100.0, format="logi-job/3", job_type="haul")]))
     assert audit_real_moves(spec, [rec(1000.0, **{"iron-ore": 400.0})], [_cell(100.0, format="logi-job/3", job_type="rebuild")]) == []
     # the default game has no job path at all
@@ -338,3 +341,142 @@ def test_the_replacement_test_gives_no_verdict_on_games_whose_job_statistics_are
     s2, l2 = _sets()
     l2[0]["audit"] = "unaudited"  # and the marker alone already fails the audit row
     assert any(r["name"] == "audit" and not r["ok"] for r in lc.compare_sets(s2, l2, "trips", RULE)["guards"])
+
+
+# ------------------------------------------------------------------------------------------------ review 3 of slice P2: the hidden-daemon bounds, tightened
+def _scaled(good, spec, *, prod=1.0, cons=1.0, ins=1.0, rem=1.0):
+    '''``good`` with the counts of every item but the science packs scaled: ``path.produced`` by ``prod``, ``path.consumed`` by ``cons``, what the daemon put in
+    by ``cons * ins`` and what it took out by ``rem`` (the moved tables follow).  The review's forgeries are such scalings of genuine counters.'''
+    out = copy.deepcopy(good)
+    for r in out:
+        for it, d in r["path"].items():
+            if it in spec.science_packs:
+                continue
+            d["produced"] *= prod
+            d["consumed"] *= cons
+            d["daemon_inserted"] *= cons * ins
+            d["daemon_removed"] *= rem
+            for sc in r["moved"].values():
+                if it in sc["inserted"]:
+                    sc["inserted"][it] *= cons * ins
+                if it in sc["removed"]:
+                    sc["removed"][it] *= rem
+    return out
+
+
+def test_removals_scaled_down_are_refused_beyond_what_the_output_slots_can_hold(dflt, monkeypatch):
+    import factorio_rl.trace as trace_mod
+    spec, tr = dflt
+    good = _honest(tr, spec)
+    assert audit_counters(spec, tr, good) == []
+    forged = _scaled(good, spec, rem=0.3)  # the review's forgery: every removal x 0.3, which the old bound (a quarter of what was made) accepted
+    last = forged[-1]["path"]["iron-plate"]
+    assert last["daemon_removed"] >= 0.25 * last["produced"] - 100
+    monkeypatch.setattr(trace_mod, "REMOVED_MARGIN", 0.0)  # the old bound alone: nothing else in the audit looks at removals
+    assert audit_coverage(spec, tr, forged) == []
+    monkeypatch.undo()
+    probs = audit_coverage(spec, tr, forged)
+    assert any("daemon removed only" in p and "output slots hold" in p for p in probs), probs
+    # what the slots can hold is not demanded: the furnaces of the game (21 x a stack of 100) still stand full of plates, and the audit cannot see it
+    slots = copy.deepcopy(good)
+    snaps = [tr.start] + [x["after"] for x in tr.steps]
+    for r in slots:
+        furnaces = max(s["machines"].get("stone-furnace:iron-plate", 0.0) for s in snaps if s["t"] <= r["t"])
+        d = r["path"]["iron-plate"]
+        cut = min(d["daemon_removed"], 0.9 * furnaces * spec.gd.items["iron-plate"].stack_size)
+        d["daemon_removed"] -= cut
+        r["moved"]["products"]["removed"]["iron-plate"] -= cut
+    assert audit_coverage(spec, tr, slots) == []
+    # and a trace without machine counts is held to the fraction instead (75 %)
+    bare = copy.deepcopy(tr)
+    for s in [bare.start] + [x["after"] for x in bare.steps]:
+        s.pop("machines")
+    assert audit_coverage(spec, bare, good) == []
+    probs = audit_coverage(spec, bare, _scaled(good, spec, rem=0.5))
+    assert any("daemon removed only" in p and "no machine counts" in p for p in probs), probs
+    assert audit_coverage(spec, bare, _scaled(good, spec, rem=0.8)) == []
+
+
+def test_production_that_consumed_nothing_is_refused_so_consumption_and_inserts_cannot_be_zeroed(dflt, monkeypatch):
+    import factorio_rl.trace as trace_mod
+    spec, tr = dflt
+    good = _honest(tr, spec)
+    nothing = _scaled(good, spec, cons=0.0)  # the review's forgery: no consumption and no inserts for every item but the packs (labs consume those)
+    monkeypatch.setattr(trace_mod, "CONSUMED_LOWER", 0.0)
+    assert audit_counters(spec, tr, nothing) == []  # the old audit: nothing contradicts a factory that made gears from nothing
+    monkeypatch.undo()
+    probs = audit_counters(spec, tr, nothing)
+    assert any("production that consumed nothing" in p for p in probs), probs
+    # the recipes: iron plates made from ore (1 for 1), gears from plates (2 for 1)
+    assert any("iron-ore: path.consumed 0 but the machines made" in p for p in probs)
+
+
+def test_the_strongest_forgery_that_still_passes_hides_only_a_fraction_and_each_axis_alone_is_refused(dflt):
+    '''The documented residual (docs/LOGI_EVAL.md 5.1): production at 92 % (the floor is 90 %), consumption at the recipes' lower bound (90 % of it, less 10 % for
+    productivity), the inserts at what that consumption demands, the removals at 90 % of what the slots do not hold.  Each axis one step further is refused.'''
+    spec, tr = dflt
+    good = _honest(tr, spec)
+    best = dict(prod=0.92, cons=0.76, ins=0.92, rem=0.83)
+    assert audit_counters(spec, tr, _scaled(good, spec, **best)) == []
+    for axis, worse in (("prod", 0.80), ("cons", 0.60), ("ins", 0.60), ("rem", 0.30)):
+        probs = audit_counters(spec, tr, _scaled(good, spec, **{**best, axis: worse}))
+        assert probs, axis
+    hidden = {"produced": 1 - best["prod"], "consumed": 1 - best["prod"] * 0 - best["cons"], "inserted": 1 - best["cons"] * best["ins"], "removed": 1 - best["rem"]}
+    assert 0.0 < hidden["inserted"] < 0.35 and hidden["removed"] < 0.2  # what can be hidden: a third of the inserts, a sixth of the removals at most
+
+
+def test_one_connect_job_no_longer_disables_the_bounds_and_a_belt_adds_no_capacity(logi):
+    spec, tr = logi
+    forged = _flow(_honest(tr, spec), hide=True)
+    belt = _cell(100.0, format="logi-job/3", job_type="connect")
+    probs = audit_counters(spec, tr, forged, jobs=[belt])  # the review's forgery: the only job is a connect job (the old audit credited the whole real_moves)
+    assert any("no cell had been built" in p and "connect job" in p for p in probs), probs
+    assert any("path.consumed" in p and "hidden" in p for p in probs)
+    probs = audit_counters(spec, tr, forged, jobs=[_cell(100.0), belt])  # beside a cell the cell's capacity still bounds real_moves and the credit
+    assert any("could have moved" in p for p in probs) and any("path.consumed" in p and "hidden" in p for p in probs)
+    assert audit_counters(spec, tr, _flow(_honest(tr, spec)), jobs=[_cell(100.0), belt]) == []
+    res = le.evaluate_trace(tr, spec, counters=forged, jobs=[belt], counters_file="present", with_eta=False)
+    assert res["header"]["audit"]["status"] == "failed" and res["virtual_share"]["real"] is None
+
+
+def test_logi_eval_reads_final_report_forced_from_the_meta_and_refuses_a_non_boolean(logi, tmp_path):
+    spec, tr = logi
+    good = _honest(tr, spec)
+    cut = good[:-1]  # the final report is gone
+    jobs = [_cell(100.0)]
+    meta = copy.deepcopy(tr)
+    ev = lambda t, **kw: le.evaluate_trace(t, spec, counters=kw.pop("counters", cut), jobs=jobs, counters_file="present", with_eta=False, **kw)
+    assert ev(meta)["header"]["audit"]["status"] == "audited"  # an older trace: the 600 s rule
+    meta.meta["final_report_forced"] = True
+    res = ev(meta)
+    assert res["header"]["audit"]["status"] == "failed" and any("final report is missing" in p for p in res["header"]["audit"]["problems"])
+    assert ev(meta, counters=good)["header"]["audit"]["status"] == "audited"
+    assert ev(meta, settings={"final_report_forced": False})["header"]["audit"]["status"] == "audited"  # the settings file wins, as in audit_trace.py
+    for bad in ("yes", 1, None):
+        meta.meta["final_report_forced"] = bad
+        with pytest.raises(ValueError, match="final_report_forced"):
+            ev(meta)
+    meta.meta["final_report_forced"] = True
+    with pytest.raises(ValueError, match="final_report_forced"):
+        ev(meta, settings={"final_report_forced": "no"})
+    tr2, path = _game(tmp_path, tr, good, jobs)
+    tr2.meta["final_report_forced"] = "yes"
+    tr2.save(path)
+    with pytest.raises(ValueError):
+        le.load_game(path)  # the game is REFUSED in the table, as audit_trace.py exits 2
+
+
+def test_a_game_that_forces_a_final_report_and_has_no_counters_is_unaudited_in_every_variant(dflt, tmp_path, capsys):
+    spec, tr = dflt
+    tr2, path = _game(tmp_path, tr)
+    assert _audit_main(path) == 0  # an older default trace: nothing to audit
+    capsys.readouterr()
+    tr2.meta["final_report_forced"] = True  # the real backend always writes counters
+    tr2.save(path)
+    assert _audit_main(path) == 3
+    out = capsys.readouterr().out
+    assert "UNAUDITED" in out and "always writes counters" in out
+    assert le.audit_status(spec, tr2, None, "missing")["status"] == "not applicable"
+    assert le.audit_status(spec, tr2, None, "missing", final_forced=True)["status"] == "unaudited"
+    assert le.evaluate_trace(tr2, spec, counters_file="missing", with_eta=False)["header"]["audit"]["status"] == "unaudited"
+    assert le.evaluate_trace(tr, spec, counters_file="missing", with_eta=False)["header"]["audit"]["status"] == "not applicable"
