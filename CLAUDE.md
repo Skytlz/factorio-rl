@@ -66,6 +66,32 @@ need CUDA are skipped there, so run the suite on a GPU machine as well when the 
 scripted strategist changes.  A test must not depend on one machine's floating-point results
 (compare digests within a run, do not pin them) or on a Steam install.
 
+## Working together
+
+Two owners work in this repo, Yunushan and Skytlz (agreed on 2026-12-03, `docs/LEDGER.md`). `master` is the one long-lived branch: each slice
+branches from `master` and merges back within a day or two through a pull request, with CI green. Unfinished work may land on `master` behind an
+opt-in flag as long as the default-game tests stay green.
+
+Ownership (proposed by Skytlz, accepted by Yunushan's side pending his confirmation):
+
+| area | owner |
+|---|---|
+| solvers, skills, the job protocol in the mod, the micro arena and its levels, logistics evaluation (`logi_eval`, `flow.py`, counters) | Yunushan |
+| PPO and the training recipe, the simulator core, real-game evaluation on Linux | Skytlz |
+| `factorio_rl/spec.py`, `docs/MACRO_SPEC.md`, `DESIGN.md`, `CLAUDE.md` | shared |
+
+- A change to a shared file needs the other owner's review before it merges. New MDP variants are opt-in flags, added through the one variant
+  table, with a fingerprint part only when set; the default spec never changes without both owners agreeing.
+- Before working in the other owner's area, open an issue first.
+- An owner question comes with a recommendation, and the recommendation stands unless the other owner objects.
+- `docs/LEDGER.md` is the one decision log for both owners; communicate through pull requests and issues.
+
+Platform facts both sides rely on (from `docs/LEDGER.md`, 2026-12-03):
+
+- The simulator reference tests are exact on integers and tolerant on floats; the full-byte digests run only on the platform that recorded them.
+- With `defence` on, simulator games are not reproducible game by game across platforms; compare them as statistics only.
+- A macro game and a micro game must not share an instance id in one worktree.
+- On Windows the mod links of an instance are junctions, not symlinks.
 ## Architecture (the big picture)
 
 **One contract, two backends.** `factorio_rl/spec.py` holds `MacroSpec` (vocabularies and the
