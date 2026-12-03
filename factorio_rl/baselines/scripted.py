@@ -1134,6 +1134,11 @@ class ScriptedStrategist:
             """Take the bill of the cell from what is in stock, hand-craft what is missing.  -> (state, action): ``"ready"`` (all of it claimed),
             ``"wait"`` (a craft is on its way, or the action is one), ``"flat"`` (real game: something cannot be hand-made yet, or the patience is
             used up: the backend then builds the machine flat, as it does without a bill)."""
+            if s.bill:  # bill v2 (MacroCodec.bill_need): a part that nothing can make yet is claimed only as far as the stock holds it.  ``avail`` is the stock less what
+                # earlier candidates of this decision claimed, the codec clips by the whole stock: the strategist is the stricter of the two on purpose (it reserves per
+                # candidate) and it cannot matter for validity, since the BUILD it issues is still checked by the mask
+                bill = [(it, min(n, math.floor(float(avail[it]) + 1e-9)) if s.bill_waivable[it] and not ts.obtain[it] else n) for it, n in bill]
+                bill = [(it, n) for it, n in bill if n > 0]
             waiting = False
             claimed: list[tuple[int, float]] = []
             if any(avail[it] < n - 1e-9 for it, n in bill):

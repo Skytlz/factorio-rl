@@ -69,7 +69,7 @@ def test_the_bill_of_the_cell_is_crafted_before_its_build(jspec, table):
     # the machine is in stock, its inserters and chests are not: the strategist crafts them (the planner would craft them inside the job: seconds on the builder)
     got, why = decide_build(jspec, agent, sim, raw, FURNACE)
     bill = {jspec.items[i]: n for i, n in agent._bill_list(jspec.kind_index[FURNACE])}
-    assert bill == {"inserter": 3.0, "wooden-chest": 2.0}  # the spec's bill (codec), read not repeated
+    assert bill == {"inserter": 2.0, "wooden-chest": 2.0}  # the spec's bill (codec), read not repeated
     assert got is not None and got[0] == "craft" and got[1] in bill, (got, why)
     # with the whole bill in stock the BUILD follows
     sim, raw = state(jspec, agent, table, **rich(jspec, inserter=3.0, **{"wooden-chest": 2.0}))
@@ -315,19 +315,30 @@ def test_real_game_decisions_without_builder_fields_are_unchanged(rspec_real):
 
 
 # ----------------------------------------------------------------------------- under bill: the start deadlock does not freeze the strategist
-def test_an_uncraftable_bill_is_left_after_the_patience_and_other_work_goes_on(jspec, table):
-    """Under bill a furnace needs inserters that hand crafting cannot make yet (no electronics): the BUILD is masked for ever.  The strategist
-    does not wait on it: after bill_patience it skips the candidate for bill_skip seconds.  (The deadlock itself stays open: MACRO_SPEC 10.9.)"""
+def test_the_start_deadlock_is_gone_the_first_furnace_needs_the_chests_only(jspec, table):
+    """Under bill v2 a furnace asks for the inserters only once something can make them (no electronics: none).  From the start stock
+    (the furnace, a drill, 8 plates, wood) the strategist crafts the two chests and builds; the inserters it cannot make are not waited for."""
     agent = ScriptedStrategist(jspec)
     kw = rich(jspec)
     kw["techs"] = []
     kw["stock"] = {"stone-furnace": 1.0, "wood": 10.0, "iron-plate": 8.0, "burner-mining-drill": 1.0, "wooden-chest": 1.0}
     sim, raw = state(jspec, agent, table, **kw)
-    drill = "burner-mining-drill:iron-ore"
-    first, _ = decide_many(jspec, agent, sim, raw, [FURNACE, drill])
-    assert first == ("craft", "wooden-chest")  # it keeps working on the furnace's bill (the chests), the inserters it cannot make
-    raw.t[:] = raw.t + agent.cfg.bill_patience + 1
-    got, _ = decide_many(jspec, agent, sim, raw, [FURNACE, drill])
-    assert got == ("build", drill)  # the furnace is left, the drill (a chest, no inserter) goes on
-    mem = agent._memory(0, view(agent, raw)[0])
-    assert mem.bill_skip[jspec.kind_index[FURNACE]] > float(raw.t[0])
+    first, _ = decide_many(jspec, agent, sim, raw, [FURNACE])
+    assert first == ("craft", "wooden-chest")  # the one chest it lacks
+    kw["stock"]["wooden-chest"] = 2.0
+    sim, raw = state(jspec, agent, table, **kw)
+    assert decide_many(jspec, agent, sim, raw, [FURNACE])[0] == ("build", FURNACE)  # no inserter in the bill: it waits for nothing
+
+
+def test_an_unobtainable_bill_part_is_still_claimed_from_the_stock(jspec, table):
+    """A stock that holds an inserter before electronics (a seeded game) has it taken by the job: the strategist reserves it, as the plan consumes it."""
+    agent = ScriptedStrategist(jspec)
+    kw = rich(jspec)
+    kw["techs"] = []
+    kw["stock"] = {"stone-furnace": 2.0, "wood": 10.0, "iron-plate": 8.0, "wooden-chest": 4.0, "inserter": 1.0}
+    sim, raw = state(jspec, agent, table, **kw)
+    cands = [_Cand(jspec.kind_index[FURNACE], 0.0, 0, 1), _Cand(jspec.kind_index[FURNACE], 0.0, 0, 1)]
+    v, ts = view(agent, raw)
+    mask = sim.codec.action_mask(raw)[0].numpy()
+    a, _, _ = agent._build(v, ts, mask, cands, {}, True, agent._memory(0, v))
+    assert jspec.decode_action(a) == ("build", FURNACE)

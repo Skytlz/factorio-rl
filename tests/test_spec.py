@@ -941,7 +941,8 @@ JOB_PINS = {
     # remove and bill are jobs of the builder: the spec refuses them without builder_jobs (slice O, part 1), so these two are pinned WITH it
     # (the old pins of the refused combinations were remove alone 43d52d3b0f79 / 810 and bill alone 0117318ec593 / 810)
     "remove": ("c44ad37ce7cb", (61, 116, 47, 36, 319), 1045),
-    "bill": ("8821ecb15967", (61, 116, 47, 36, 203), 929),
+    # bill v2 (second review, bug 1: v1 could not be played from the start inventory); v1, retired, was 8821ecb15967 (nothing was trained on it)
+    "bill": ("9d267b85af4b", (61, 116, 47, 36, 203), 929),
     "builder_jobs": ("ef49674aaae2", (61, 116, 47, 36, 203), 929),
     "cliffs": ("3cd3ff0eaa05", (65, 123, 51, 39, 217), 862),
     "caps_off": ("28213734cd7e", (61, 116, 47, 36, 203), 810),
@@ -972,7 +973,7 @@ def test_the_eight_existing_fingerprints_and_sizes_are_what_they_were(spec):
 
 
 def test_the_job_settings_are_versioned_and_each_has_its_own_fingerprint_part(spec):
-    assert JOB_SETTINGS == {"remove": 1, "bill": 1, "builder_jobs": 1, "cliffs": 1, "caps_off": 1} and CONNECT_LAYOUT == 1
+    assert JOB_SETTINGS == {"remove": 1, "bill": 2, "builder_jobs": 1, "cliffs": 1, "caps_off": 1} and CONNECT_LAYOUT == 1
     assert JOB_FIELDS == ("pending_job", "connect_ok", "connect_need") and (PENDING_NONE, PENDING_HOUSEKEEPING) == (-1, -2)
     assert (DUR_ISSUE, DUR_CRAFT, DUR_BUILD) == (30, 30, 120)
     base = MacroSpec(spec.gd)
@@ -1156,8 +1157,8 @@ def bill_of(sp, kind):
 def test_the_bill_table_is_derived_and_hand_worked_for_five_kinds(bspec):
     s = bspec
     assert BILL_ITEMS == {"inserter": "inserter", "chest": "wooden-chest", "pole": "small-electric-pole", "belt": "transport-belt", "pipe": "pipe"}
-    # iron ore to plate in a stone furnace (burner): the machine, an inserter for the ore, one for the plate, one for the fuel, two depot chests
-    assert bill_of(s, "stone-furnace:iron-plate") == {"stone-furnace": 1.0, "inserter": 3.0, "wooden-chest": 2.0}
+    # iron ore to plate in a stone furnace (burner): the machine, an inserter for the ore (and the fuel: a mixed chest), one for the plate, two depot chests
+    assert bill_of(s, "stone-furnace:iron-plate") == {"stone-furnace": 1.0, "inserter": 2.0, "wooden-chest": 2.0}
     # a drill drops into its chest: no inserter
     assert bill_of(s, "electric-mining-drill:iron-ore") == {"electric-mining-drill": 1.0, "wooden-chest": 1.0}
     # a lab: one inserter, one chest of packs; a pump: the machine alone (its water goes by pipe)
@@ -1173,8 +1174,7 @@ def test_the_bill_table_is_derived_and_hand_worked_for_five_kinds(bspec):
             rec = gd.recipes[k.recipe]
             n_in = sum(1 for i in rec.ingredients if not gd.items[i].is_fluid)
             n_out = sum(1 for p in rec.products if p in s.item_index and not gd.items[p].is_fluid)
-            fuel = int(k.role == "crafter" and gd.machines[k.machine].energy_source == "burner")
-            assert row.get("inserter", 0.0) == n_in + n_out + fuel and row.get("wooden-chest", 0.0) == int(n_in > 0) + int(n_out > 0), k.name
+            assert row.get("inserter", 0.0) == n_in + n_out and row.get("wooden-chest", 0.0) == int(n_in > 0) + int(n_out > 0), k.name
         elif k.role in ("lab", "turret"):
             assert (row.get("inserter"), row.get("wooden-chest")) == (1.0, 1.0)
         elif k.role == "miner":
@@ -1204,10 +1204,10 @@ def test_the_bill_clause_changes_the_build_mask_both_ways(spec, bspec, bcodec):
     a_d, a_b = d.build_slice.start + d.kind_index[f], bspec.build_slice.start + bspec.kind_index[f]
     # (1) the machine alone: the default builds, the bill does not (no inserters, no chests)
     assert dc.action_mask(with_stock(dc, stone_furnace=1))[0, a_d] and not bcodec.action_mask(with_stock(bcodec, stone_furnace=1))[0, a_b]
-    # (2) the machine, the three inserters and the two chests in stock: both build; one chest short: the bill does not
-    full = dict(stone_furnace=1, inserter=3, wooden_chest=2)
+    # (2) the machine, the two inserters and the two chests in stock: both build; one chest short: the bill does not
+    full = dict(stone_furnace=1, inserter=2, wooden_chest=2)
     assert dc.action_mask(with_stock(dc, **full))[0, a_d] and bcodec.action_mask(with_stock(bcodec, **full))[0, a_b]
-    assert not bcodec.action_mask(with_stock(bcodec, stone_furnace=1, inserter=3, wooden_chest=1))[0, a_b]
+    assert not bcodec.action_mask(with_stock(bcodec, stone_furnace=1, inserter=2, wooden_chest=1))[0, a_b]
     # (3) nothing built but raw material: the default refuses, the bill hand-crafts the cell (furnace from stone, inserters from plates, chests from wood)
     raw_stock = dict(stone=5, iron_plate=60, copper_plate=40, wood=4)
     assert not dc.action_mask(with_stock(dc, **raw_stock))[0, a_d] and bcodec.action_mask(with_stock(bcodec, **raw_stock))[0, a_b]
@@ -1241,7 +1241,8 @@ def test_the_bill_clause_changes_the_build_mask_both_ways(spec, bspec, bcodec):
 
 
 def reference_feasible(sp, hand_ok, stock, need):
-    """An independent hand planner: the items in an order where each comes after everything that needs it; an item is taken from stock
+    """(bill v2) The parts of a bill that nothing can make (the inserter and the chest while their recipe is locked) count only as far as the stock holds them.
+    An independent hand planner: the items in an order where each comes after everything that needs it; an item is taken from stock
     first and the rest is crafted by the hand recipe that makes it, whose ingredients join the needs.  No tensors, no levels."""
     gd = sp.gd
     rec = {}
@@ -1260,6 +1261,9 @@ def reference_feasible(sp, hand_ok, stock, need):
     for n in sp.items:
         visit(n)
     req = {n: float(v) for n, v in need.items() if v > 0}
+    for n in ("inserter", "wooden-chest"):
+        if n in req and n not in rec:
+            req[n] = min(req[n], math.floor(stock.get(n, 0.0)))
     ok = True
     for n in reversed(order):  # parents first
         q = req.get(n, 0.0)
@@ -1312,7 +1316,7 @@ def test_build_execute_plans_the_bill_with_the_planner_of_the_mask(bspec, bcodec
     raw = c.blank_raw(2)
     raw.stock[:] = 0
     raw.tech_done[:] = True
-    for n, a in (("stone-furnace", 1.0), ("inserter", 3.0), ("wooden-chest", 2.0)):  # the bill itself
+    for n, a in (("stone-furnace", 1.0), ("inserter", 2.0), ("wooden-chest", 2.0)):  # the bill itself
         raw.stock[0, s.item_index[n]] = a
     for n, a in (("stone", 5.0), ("iron-plate", 60.0), ("copper-plate", 40.0), ("wood", 4.0)):  # raw material
         raw.stock[1, s.item_index[n]] = a
