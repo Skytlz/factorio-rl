@@ -326,3 +326,33 @@ def test_the_wood_runs_out_and_the_game_goes_on():
     wood = list(MINE_TARGETS).index("wood")
     assert (~raw.mine_ok[:, wood]).float().mean() > 0.5  # the premise: no more wood to mine in most envs
     assert not ever.any() and (made[:, 0] > 0).float().mean() >= 0.4, (ever.any(1).float().mean(), (made > 0).float().mean(0))
+
+
+def test_what_a_build_takes_of_the_waivable_parts_plus_what_it_waives_is_the_bill(bspec, codec):
+    """The invariant of the refund (the simulator keeps ``bill_waived`` per cell and a REMOVE leaves it out): where the parts are in the stock (here
+    their recipes are locked, so nothing is crafted) the BUILD takes exactly the bill less what it waives, in the item of the part (the chest role: wooden
+    and iron chests together)."""
+    g = torch.Generator().manual_seed(5)
+    B, K = 96, bspec.n_kinds
+    ix = bspec.item_index
+    ins, wch, ich = ix["inserter"], ix["wooden-chest"], ix["iron-chest"]
+    raw = codec.blank_raw(B)
+    raw.stock[:] = 0
+    raw.tech_done[:] = False
+    raw.stock[:, ins] = torch.randint(0, 3, (B,), generator=g).float()
+    raw.stock[:, wch] = torch.randint(0, 3, (B,), generator=g).float()
+    raw.stock[:, ich] = torch.randint(0, 3, (B,), generator=g).float()
+    full = codec.kind_bill
+    n_waived = 0
+    for k in range(K):
+        raw.stock[:, ix[bspec.kinds[k].machine]] += 1
+        kk = torch.full((B,), k)
+        ok, consume, _, _ = codec.build_execute(raw.stock, raw.tech_done, kk, raw.pole_need)
+        waived = codec.bill_waived(raw.stock, raw.tech_done, kk)
+        raw.stock[:, ix[bspec.kinds[k].machine]] -= 1
+        if not ok.any() or full[k, ins] + full[k, wch] == 0:
+            continue
+        assert (consume[ok, ins] + waived[ok, ins] == full[k, ins]).all(), bspec.kinds[k].name
+        assert (consume[ok, wch] + consume[ok, ich] + waived[ok, wch] == full[k, wch]).all(), bspec.kinds[k].name
+        n_waived += int((waived[ok] > 0).any(1).sum())
+    assert n_waived > 50  # the waiver is active in many of the samples
