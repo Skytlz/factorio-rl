@@ -49,18 +49,24 @@ def test_bill_v1_and_v2_are_retired_and_v3_has_its_own_fingerprint(bspec):
     assert bspec.fingerprint not in RETIRED_FINGERPRINTS and spec_module.JOB_SETTINGS["bill"] == 3
 
 
-def test_the_first_furnace_cell_is_legal_from_the_start_stock_once_the_chests_can_be_made(bspec, codec):
-    """The deadlock itself: START_ITEMS (8 iron plates, 1 wood, a drill, a furnace) and no technology.  v1 asked for 3 inserters; v2 asks for the two
-    chests only (an inserter cannot be made yet), and the wood for them (2 each) is what the player mines."""
+def test_the_first_furnace_cell_is_legal_from_the_start_stock_and_takes_the_chests_the_wood_covers(bspec, codec):
+    """The deadlock itself: START_ITEMS (8 iron plates, 1 wood, a drill, a furnace) and no technology.  v1 asked for 3 inserters; v2 for the two chests
+    only (an inserter cannot be made yet); v3 builds the plate furnace with the chests the wood covers (2 wood each, none with the start's one), as a
+    player hand-feeds it, because iron plates, which an iron chest is made of, come from that cell."""
     k = bspec.kind_index[FURNACE]
     a = bspec.build_slice.start + k
-    raw = start_raw(codec)
-    need = codec.bill_need(raw.stock, raw.tech_done, raw.pole_need)[0, k]
-    assert need[bspec.item_index["inserter"]] == 0 and need[bspec.item_index["wooden-chest"]] == 2 and need[bspec.item_index["stone-furnace"]] == 1
-    assert not codec.action_mask(raw)[0, a]  # one wood: no chests yet
-    assert codec.action_mask(start_raw(codec, wood=4))[0, a]  # mined: the first furnace cell is legal
-    assert not codec.action_mask(start_raw(codec, wood=3))[0, a]  # a chest short (two wood each)
+    ins, ch = bspec.item_index["inserter"], bspec.item_index["wooden-chest"]
+    for wood, chests in ((1, 0), (2, 1), (3, 1), (4, 2)):
+        raw = start_raw(codec, wood=wood)
+        need = codec.bill_need(raw.stock, raw.tech_done, raw.pole_need)[0, k]
+        assert need[ins] == 0 and need[ch] == chests and need[bspec.item_index["stone-furnace"]] == 1, wood
+        assert codec.action_mask(raw)[0, a], wood
     assert not codec.action_mask(start_raw(codec, wood=4, stone_furnace=0))[0, a]  # the machine itself is never waived
+    drill = bspec.kind_index["electric-mining-drill:iron-ore"]  # a kind that makes no raw material of its chest keeps its chest
+    raw = start_raw(codec, electric_mining_drill=1, wood=1)
+    assert not codec.bill_feasible(raw.stock, raw.tech_done, raw.pole_need)[0, drill]
+    raw.stock[0, bspec.item_index["wood"]] = 2
+    assert codec.bill_feasible(raw.stock, raw.tech_done, raw.pole_need)[0, drill]
 
 
 def test_a_part_that_cannot_be_obtained_counts_up_to_the_stock_and_the_job_takes_what_is_there(bspec, codec):
@@ -227,27 +233,49 @@ def test_mask_execution_and_waived_parts_agree_on_random_stocks(bspec, codec):
 
 def test_any_container_item_fills_the_chest_role_cheapest_first(bspec, codec):
     """Issue 6's own finding (1 of 16 scripted games stalled when the wood ran out): an iron chest in the stock is a chest for the bill, taken after
-    the wooden ones, and the mask asks for wood only for the chests that are still to be made."""
+    the wooden ones, and a cell that is not a bootstrap cell asks for wood only for the chests that are still to be made."""
     s = bspec.item_index
     wood, wch, ich = s["wood"], s["wooden-chest"], s["iron-chest"]
     assert [bspec.items[i] for i in bspec.bill_containers] == ["wooden-chest", "iron-chest"]  # cheapest first, read from the recipes
-    k = bspec.kind_index[IRON_CELL]
+    k = bspec.kind_index["electric-mining-drill:iron-ore"]  # machine + one chest
     kk = torch.tensor([k])
+    drill = dict(electric_mining_drill=1)
+    raw = plate_state(codec, 40, wood=0, iron_chest=1, **drill)  # no wood at all: the iron chest is the chest of the cell
+    ok, consume, _, _ = codec.build_execute(raw.stock, raw.tech_done, kk, raw.pole_need)
+    assert ok[0] and consume[0, ich] == 1 and consume[0, wch] == 0 and consume[0, wood] == 0
+    assert codec.bill_waived(raw.stock, raw.tech_done, kk)[0, wch] == 0
+    raw = plate_state(codec, 40, wood=0, **drill)  # none: the hand can make an iron chest, so CRAFT is legal where the cell is not
+    assert not codec.bill_feasible(raw.stock, raw.tech_done, raw.pole_need)[0, k]
+    assert codec.action_mask(raw)[0, bspec.craft_slice.start + bspec.hand_index["iron-chest"]]
+    raw = plate_state(codec, 40, wood=2, **drill)  # the chest is made from the wood
+    ok, consume, _, _ = codec.build_execute(raw.stock, raw.tech_done, kk, raw.pole_need)
+    assert ok[0] and consume[0, wood] == 2
+    raw = plate_state(codec, 40, wood=0, wooden_chest=1, iron_chest=5, **drill)  # the wooden one first
+    ok, consume, _, _ = codec.build_execute(raw.stock, raw.tech_done, kk, raw.pole_need)
+    assert ok[0] and consume[0, wch] == 1 and consume[0, ich] == 0
+    # two chests (the lab's bill is 1; the plate furnace's is 2, but it is a bootstrap cell, see the next test): a lab with an iron chest and no wood
+    lab = bspec.lab_kinds[0]
+    raw = plate_state(codec, 40, wood=0, iron_chest=1, inserter=1, **{bspec.kinds[lab].machine.replace("-", "_"): 1})
+    assert codec.bill_feasible(raw.stock, raw.tech_done, raw.pole_need)[0, lab]
+
+
+def test_the_plate_furnace_is_a_bootstrap_cell_of_the_chest_role_too_when_the_wood_is_gone(bspec, codec):
+    """The chest dead end (review of v3): wood gone, no container in stock, fewer than 16 iron plates and no iron cell: a wooden chest needs wood, an
+    iron chest needs the plates only the iron cell makes.  The iron chest is made of iron plates, so the plate furnaces are bootstrap cells of the chest
+    role (``bill_bootstrap`` reads the closure of every container item), charged the chests the stock and the planner cover, down to 0."""
+    k = bspec.kind_index[IRON_CELL]
     a = bspec.build_slice.start + k
-    raw = plate_state(codec, 40, wood=0, iron_chest=2)  # no wood at all: two iron chests are the two chests of the cell
-    assert codec.action_mask(raw)[0, a] and codec.bill_waived(raw.stock, raw.tech_done, kk)[0, wch] == 0
-    ok, consume, _, _ = codec.build_execute(raw.stock, raw.tech_done, kk, raw.pole_need)
-    assert ok[0] and consume[0, ich] == 2 and consume[0, wch] == 0 and consume[0, wood] == 0
-    raw = plate_state(codec, 40, wood=0, iron_chest=1)  # one iron chest, and no wood for the second
-    assert not codec.action_mask(raw)[0, a]  # the chest is not waived (wood is mined): the policy mines wood or crafts an iron chest
-    raw = plate_state(codec, 40, wood=2, iron_chest=1)  # the missing one is a wooden chest made from the wood
-    ok, consume, _, _ = codec.build_execute(raw.stock, raw.tech_done, kk, raw.pole_need)
-    assert ok[0] and consume[0, ich] == 1 and consume[0, wood] == 2
-    raw = plate_state(codec, 40, wood=0, wooden_chest=1, iron_chest=5)  # the wooden one first, then the iron
-    ok, consume, _, _ = codec.build_execute(raw.stock, raw.tech_done, kk, raw.pole_need)
-    assert ok[0] and consume[0, wch] == 1 and consume[0, ich] == 1
-    raw = plate_state(codec, 40, wood=0)  # the hand can make an iron chest: CRAFT is legal where BUILD is not, so the game goes on
-    assert not codec.action_mask(raw)[0, a] and codec.action_mask(raw)[0, bspec.craft_slice.start + bspec.hand_index["iron-chest"]]
+    assert bspec.bill_bootstrap[k].all()  # both parts
+    wch = bspec.item_index["wooden-chest"]
+    for iron in (0, 7, 40):
+        raw = plate_state(codec, iron, wood=0, standing=None)
+        assert codec.action_mask(raw)[0, a], iron
+        assert codec.bill_counts(raw.stock, raw.tech_done)[0, k, 1] == 0  # no chest made of no wood
+        assert codec.bill_waived(raw.stock, raw.tech_done, torch.tensor([k]))[0, wch] == 2
+    raw = plate_state(codec, 40, wood=3, standing=None)
+    assert codec.bill_counts(raw.stock, raw.tech_done)[0, k, 1] == 1  # what the wood covers
+    raw = plate_state(codec, 40, wood=0, iron_chest=2, standing=None)
+    assert codec.bill_counts(raw.stock, raw.tech_done)[0, k, 1] == 2  # and what the stock holds of any container
 
 
 def test_connect_execute_does_not_charge_a_negative_report():
@@ -259,52 +287,68 @@ def test_connect_execute_does_not_charge_a_negative_report():
     assert ok[0] and (consume >= 0).all() and consume.sum() == 0 and (gain >= 0).all() and secs[0] == 0
 
 
-def dead_items(spec, codec, raw, items=("iron-plate", "copper-plate")):
+def sim_reach(sim):
+    """[B, 5] what the simulator still lets the hand mine of each MINE target (the quantity ``mine_ok`` compares with one mine's yield)."""
+    return sim.S[:, sim.sX].index_select(1, sim.mine_cols)
+
+
+def dead_items(spec, codec, raw, reach, items=("iron-plate", "copper-plate")):
     """[B, len(items)] bool, the "is this state dead" search of the tests: for each plate, no cell of a kind that makes it stands AND none can be
-    built even if every raw item the hand can mine at this moment (``mine_ok``) were unlimited and every container the hand can craft now were in
-    stock.  Then no sequence of MINE, CRAFT, BUILD and RESEARCH can ever make that plate again: iron plates come from furnace cells only, so
-    with no iron cell standing and none buildable the bill of the game has no way out.  One bill evaluation per state: cheap."""
-    st = raw.stock.clone()
-    mined = spec.mine_item_idx
-    st[:, mined] = torch.where(raw.mine_ok, torch.full_like(st[:, mined], 1e6), st[:, mined])
-    crafts = codec.craft_feasible(raw.stock, raw.tech_done)
-    for c in spec.bill_containers:
-        if spec.item_hand[c] >= 0:
-            st[:, int(c)] += 2 * crafts[:, spec.item_hand[c]].float()
-    can = codec.bill_feasible(st, raw.tech_done, raw.pole_need) & codec.kinds_unlocked(raw.tech_done) & raw.site_ok
-    out = []
-    for n in items:
-        ks = [k for k in range(spec.n_kinds) if spec.kind_out[k, spec.item_index[n]] > 0 and spec.kind_role[k] == "crafter"]
-        out.append(~((raw.machines[:, ks].sum(1) > 0) | can[:, ks].any(1)))
-    return torch.stack(out, 1)
+    built even if the hand mined everything it can still reach (``reach`` [B, 5], ``sim_reach``: the simulator's own pools, whole mines of
+    ``mine_yield`` each, no assumption of unlimited wood or stone) and crafted every container it can craft now.  Then no sequence of MINE, CRAFT,
+    BUILD and RESEARCH can make that plate again: iron plates come from furnace cells only.  One bill evaluation per state: cheap."""
+    base = raw.stock.clone()
+    yld = torch.as_tensor(spec.mine_yield, dtype=base.dtype)
+    base[:, spec.mine_item_idx] += torch.floor(reach / yld) * yld
+    makers = {n: [k for k in range(spec.n_kinds) if spec.kind_out[k, spec.item_index[n]] > 0 and spec.kind_role[k] == "crafter"] for n in items}
+    live = torch.zeros(len(raw.stock), len(items), dtype=torch.bool)
+    for _ in range(len(items) + 1):  # the closure: a plate cell that stands or can be built keeps making its plate (its ore is within reach), so the
+        st = base.clone()  # plate is not scarce, and the hand crafts the containers (the chest role takes them from the stock) out of what it has
+        for j, n in enumerate(makers):
+            st[:, spec.item_index[n]] = torch.where(live[:, j], torch.full_like(st[:, 0], 1e6), st[:, spec.item_index[n]])
+        crafts = codec.craft_feasible(st, raw.tech_done)
+        for c in spec.bill_containers:
+            if spec.item_hand[c] >= 0:
+                st[:, int(c)] += 2 * crafts[:, spec.item_hand[c]].float()
+        can = codec.bill_feasible(st, raw.tech_done, raw.pole_need) & codec.kinds_unlocked(raw.tech_done) & raw.site_ok
+        live = torch.stack([(raw.machines[:, ks].sum(1) > 0) | can[:, ks].any(1) for ks in makers.values()], 1)
+    return ~live
 
 
-def _random_games(spec, B, steps, seed, sim_cfg=None, every=25):
-    """Random masked play (the masks are the codec's): -> (the iron and copper plates made, per env; the share of envs that were dead at some
-    checkpoint, ``dead_items``; the final raw)."""
+def make_game(spec, B, seed, sim_cfg=None, ore=None, steps=0):
     codec = MacroCodec(spec)
     sim = FactorySim(spec, B, "cpu", sim_cfg or SimConfig.deterministic(), seed=seed, duration_table=DurationTable.load())
     env = MacroVecEnv(sim, codec, EnvConfig(max_steps=steps + 10))
     _, mask = env.reset()
+    if ore:  # a scarce map (the reviewer's setup: wood = 12 is a third of one mine)
+        sim.set_state(ore=ore)
+        _, mask, _, _, _ = env.step(torch.full((B,), spec.A_WAIT, dtype=torch.long))
+    return codec, sim, env, mask
+
+
+def _random_games(spec, B, steps, seed, sim_cfg=None, ore=None, every=25):
+    """Random masked play (the masks are the codec's): -> (the iron and copper plates made, per env; which envs were dead at some checkpoint,
+    ``dead_items``; the final raw)."""
+    codec, sim, env, mask = make_game(spec, B, seed, sim_cfg, ore, steps)
     g = torch.Generator().manual_seed(seed)
     ever = torch.zeros(B, 2, dtype=torch.bool)
     for i in range(steps):
         a = torch.multinomial(mask.float(), 1, generator=g)[:, 0]
         _, mask, _, _, _ = env.step(a)
         if (i + 1) % every == 0:
-            ever |= dead_items(spec, codec, env.raw)
+            ever |= dead_items(spec, codec, env.raw, sim_reach(sim))
     return env.raw.produced[:, [spec.item_index["iron-plate"], spec.item_index["copper-plate"]]], ever, env.raw
 
 
 def test_the_dead_state_search_finds_a_state_with_no_way_to_make_a_plate(bspec, codec):
     raw = plate_state(codec, 40, standing=None)
-    raw.mine_ok[:] = True
-    assert not dead_items(bspec, codec, raw).any()  # iron plates, a furnace buildable from mined stone and wood: alive
-    raw.mine_ok[:] = False
+    reach = torch.full((1, 5), 1e6)
+    assert not dead_items(bspec, codec, raw, reach).any()  # iron plates, a furnace buildable from mined stone and wood: alive
+    reach[:] = 0
     raw.stock[:] = 0
-    assert dead_items(bspec, codec, raw).all()  # nothing to mine, nothing in stock, no cell: dead
+    assert dead_items(bspec, codec, raw, reach).all()  # nothing to mine, nothing in stock, no cell: dead
     raw.machines[0, bspec.kind_index[IRON_CELL]] = 1
-    assert dead_items(bspec, codec, raw)[0].tolist() == [False, True]  # an iron cell stands, no copper one
+    assert dead_items(bspec, codec, raw, reach)[0].tolist() == [False, True]  # an iron cell stands, no copper one
 
 
 @pytest.mark.parametrize("name,kw", [("bill", {}), ("bill+remove", {"remove": True})])
@@ -326,6 +370,43 @@ def test_the_wood_runs_out_and_the_game_goes_on():
     wood = list(MINE_TARGETS).index("wood")
     assert (~raw.mine_ok[:, wood]).float().mean() > 0.5  # the premise: no more wood to mine in most envs
     assert not ever.any() and (made[:, 0] > 0).float().mean() >= 0.4, (ever.any(1).float().mean(), (made > 0).float().mean(0))
+
+
+def test_on_a_map_with_12_wood_every_random_game_makes_iron_plates():
+    """The chest dead end of the first v3 (found in review): 12 wood in reach is a third of one mine, so the start's wood is all there is.  Every
+    cell then needs wooden chests, an iron chest needs 8 plates that only the iron cell makes: all 128 random games of the reviewer made no iron
+    plate and had no legal BUILD, while the same map without ``bill`` made plates in every env.  The plate furnaces are bootstrap cells of the chest
+    role now (their containers are made of plates): every env makes iron plates and none is dead."""
+    sp = MacroSpec(bill=True, builder_jobs=True)
+    made, ever, raw = _random_games(sp, 32, 120, seed=1, ore={"wood": 12.0})
+    assert not ever.any() and (made[:, 0] > 0).all(), (ever.any(1).float().mean(), (made > 0).float().mean(0))
+
+
+@pytest.mark.parametrize("how", ["remove", "enemy"])
+def test_the_iron_cell_is_lost_after_the_wood_is_gone_and_the_cell_can_be_built_again(how):
+    """Lose the iron cell once the wood is gone, by REMOVE or the way the enemy does it (the machine count drops, nothing is refunded): no wood, no
+    plates, a stone furnace and stone in stock.  A chest needs wood or 8 plates here, so before the fix this state was dead; now the iron cell is
+    legal again with the chests the stock covers (none)."""
+    sp = MacroSpec(bill=True, builder_jobs=True, remove=(how == "remove"))
+    codec, sim, env, mask = make_game(sp, 4, 3, ore={"wood": 0.0})
+    k = sp.kind_index[IRON_CELL]
+    sim.set_state(stock={"iron-plate": 0.0, "wood": 0.0, "stone-furnace": 1.0, "stone": 50.0, "wooden-chest": 0.0, "iron-chest": 0.0},
+                  techs=["electronics"], machines={IRON_CELL: 1})
+    if how == "remove":
+        _, mask, _, _, _ = env.step(torch.full((4,), sp.A_WAIT, dtype=torch.long))  # (the mask after the state was set)
+        a = torch.full((4,), sp.encode_action("remove", IRON_CELL))
+        assert mask[:, int(a[0])].all()
+        _, mask, _, _, _ = env.step(a)
+        for _ in range(20):  # (a REMOVE is a job: it takes game time)
+            if float(env.raw.machines[:, k].sum()) == 0:
+                break
+            _, mask, _, _, _ = env.step(torch.full((4,), sp.A_WAIT, dtype=torch.long))
+    else:
+        sim.set_state(machines={IRON_CELL: 0})
+    raw = env.raw
+    assert float(raw.machines[:, k].sum()) == 0
+    assert not dead_items(sp, codec, raw, sim_reach(sim)).any()
+    assert codec.action_mask(raw)[:, sp.build_slice.start + k].all()
 
 
 def test_what_a_build_takes_of_the_waivable_parts_plus_what_it_waives_is_the_bill(bspec, codec):

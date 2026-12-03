@@ -792,7 +792,7 @@ class MacroSpec:
         # hand planner sees) fills it, cheapest first (the raw units of its hand recipe); the design's wooden chest stays the item that is crafted
         # for it and the one a REMOVE returns.  (2) The bootstrap table [K, W]: W = the waivable items in item order; a kind is a bootstrap kind of a
         # part when it makes (``kind_out``) a raw material of the part, an item of its hand-recipe closure that no hand recipe makes (the iron and
-        # copper plates of the inserter): such a cell is how that supply starts, so it is built with what the stock and the planner can cover.
+        # copper plates of the inserter; for the chest role the closures of every container item count, and the iron chest is made of iron plates): such a cell is how that supply starts, so it is built with what the stock and the planner can cover.
         self.bill_wcols = np.nonzero(self.bill_waivable)[0]
         self.bill_w_chest = np.array([self.items[i] == BILL_ITEMS["chest"] for i in self.bill_wcols], bool)
         cost: dict[int, float] = {}
@@ -814,7 +814,7 @@ class MacroSpec:
         self.bill_containers = np.array(sorted(cont, key=lambda i: (hand_cost(i), i)), np.int64)
         self.bill_bootstrap = np.zeros((K, len(self.bill_wcols)), bool)
         for w, i in enumerate(self.bill_wcols):
-            roots = leaves(int(i), set())
+            roots = set().union(*(leaves(int(j), set()) for j in ([i] if not self.bill_w_chest[w] else self.bill_containers)))  # (the chest role: every container item)
             for k in self.kinds:
                 self.bill_bootstrap[k.index, w] = bool(roots & set(np.nonzero(self.kind_out[k.index] > 0)[0].tolist())) and self.kind_bill[k.index, i] > 0
         # the mover item of a CONNECT target: belts for solids, pipes for fluids, poles for the power network

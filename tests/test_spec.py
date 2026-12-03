@@ -1202,19 +1202,22 @@ def test_the_bill_clause_changes_the_build_mask_both_ways(spec, bspec, bcodec):
     dc = MacroCodec(d)
     f = "stone-furnace:iron-plate"
     a_d, a_b = d.build_slice.start + d.kind_index[f], bspec.build_slice.start + bspec.kind_index[f]
-    # (1) the machine alone: the default builds, the bill does not (no inserters, no chests)
-    assert dc.action_mask(with_stock(dc, stone_furnace=1))[0, a_d] and not bcodec.action_mask(with_stock(bcodec, stone_furnace=1))[0, a_b]
+    # (1) the machine alone: the default builds; the bill builds the plate furnace bare (v3, 0 plates: nothing it is charged can be made) but not a lab
+    assert dc.action_mask(with_stock(dc, stone_furnace=1))[0, a_d] and bcodec.action_mask(with_stock(bcodec, stone_furnace=1))[0, a_b]
+    assert not bcodec.action_mask(with_stock(bcodec, lab=1))[0, bspec.build_slice.start + bspec.kind_index["lab"]]
     # (2) the machine, the two inserters and the two chests in stock: both build; one chest short: the bill does not
     full = dict(stone_furnace=1, inserter=2, wooden_chest=2)
     assert dc.action_mask(with_stock(dc, **full))[0, a_d] and bcodec.action_mask(with_stock(bcodec, **full))[0, a_b]
-    assert not bcodec.action_mask(with_stock(bcodec, stone_furnace=1, inserter=2, wooden_chest=1))[0, a_b]
+    assert bcodec.action_mask(with_stock(bcodec, stone_furnace=1, inserter=2, wooden_chest=1))[0, a_b]  # (bill v3) one chest short: the plate furnace is charged the one it has
     # (3) nothing built but raw material: the default refuses, the bill hand-crafts the cell (furnace from stone, inserters from plates, chests from wood)
     raw_stock = dict(stone=5, iron_plate=60, copper_plate=40, wood=4)
     assert not dc.action_mask(with_stock(dc, **raw_stock))[0, a_d] and bcodec.action_mask(with_stock(bcodec, **raw_stock))[0, a_b]
     # (bill v3) no copper: no circuits, no inserters: the lab's bill is out of reach, the plate furnace (a bootstrap cell) is built with the inserters the hand can make (none)
     assert not bcodec.action_mask(with_stock(bcodec, lab=1, wooden_chest=1, iron_plate=60, copper_plate=0))[0, bspec.build_slice.start + bspec.kind_index["lab"]]
     assert bcodec.action_mask(with_stock(bcodec, **{**raw_stock, "copper_plate": 0}))[0, a_b]
-    assert not bcodec.action_mask(with_stock(bcodec, **{**raw_stock, "wood": 3}))[0, a_b]  # a chest short (two wood each)
+    assert bcodec.action_mask(with_stock(bcodec, **{**raw_stock, "wood": 3}))[0, a_b]  # (bill v3) a chest short (two wood each): the plate furnace is charged the one it can make
+    rl = with_stock(bcodec, lab=1, inserter=1, wood=1)
+    assert not bcodec.action_mask(rl)[0, bspec.build_slice.start + bspec.kind_index["lab"]]  # the lab is charged its chest in full
     # (4) poles are in the bill: a lab with pole_need 2 asks for two small poles, stocked or crafted
     kl = bspec.kind_index["lab"]
     al = bspec.build_slice.start + kl
@@ -1242,7 +1245,7 @@ def test_the_bill_clause_changes_the_build_mask_both_ways(spec, bspec, bcodec):
     assert bcodec.action_mask(r4)[0, bspec.build_slice.start + ks]
 
 
-def reference_feasible(sp, hand_ok, stock, need, bootstrap=False):
+def reference_feasible(sp, hand_ok, stock, need, bootstrap=(False, False)):
     """(bill v3) An independent statement of the waiver rule (10.3) and an independent hand planner for the plan itself.  The rule: the parts of a bill that
     nothing can make (the inserter and the chest while their recipe is locked) count only as far as the stock holds them; the chest role is filled by the
     wooden chests in stock, then the iron chests, and the rest is crafted as wooden chests; a ``bootstrap`` cell (it makes a plate its inserters are made of)
@@ -1284,11 +1287,10 @@ def reference_feasible(sp, hand_ok, stock, need, bootstrap=False):
                 req[ing] = req.get(ing, 0.0) + crafts * a
         return ok
 
-    def with_parts(n_ins):
+    def with_parts(n_ins, chests):
         req = {k: v for k, v in base.items() if k not in ("inserter", "wooden-chest")}
         if n_ins:
             req["inserter"] = n_ins
-        chests = base.get("wooden-chest", 0.0)
         if "wooden-chest" not in rec:  # (the recipe is locked: only what the containers in stock cover)
             chests = min(chests, math.floor(stock.get("wooden-chest", 0.0)) + math.floor(stock.get("iron-chest", 0.0)))
         use_w = min(chests, math.floor(stock.get("wooden-chest", 0.0)))
@@ -1300,12 +1302,18 @@ def reference_feasible(sp, hand_ok, stock, need, bootstrap=False):
         return req
 
     n_ins = base.get("inserter", 0.0)
+    n_ch = base.get("wooden-chest", 0.0)
     if "inserter" not in rec:
         n_ins = min(n_ins, math.floor(stock.get("inserter", 0.0)))
-    elif bootstrap:
-        while n_ins > 0 and not plan(with_parts(n_ins)):
+    elif bootstrap[0]:
+        while n_ins > 0 and not plan(with_parts(n_ins, n_ch)):
             n_ins -= 1
-    req = with_parts(n_ins)
+    if "wooden-chest" not in rec:  # (the recipe is locked: only what the containers in stock cover)
+        n_ch = min(n_ch, math.floor(stock.get("wooden-chest", 0.0)) + math.floor(stock.get("iron-chest", 0.0)))
+    if bootstrap[1]:  # (the chest role too: its containers are made of plates as well)
+        while n_ch > 0 and not plan(with_parts(n_ins, n_ch)):
+            n_ch -= 1
+    req = with_parts(n_ins, n_ch)
     if poles > 0:
         req["small-electric-pole"] = poles
     return plan(req)
@@ -1335,7 +1343,7 @@ def test_the_bill_clause_agrees_with_the_hand_planner_on_random_stocks(bspec, bc
         for k in range(s.n_kinds):
             need = dict(bill_of(s, s.kinds[k].name))
             need["small-electric-pole"] = need.get("small-electric-pole", 0.0) + float(pole_need[b, k])
-            want = reference_feasible(s, hand_ok[b], st, need, bootstrap=bool(s.bill_bootstrap[k].any()))
+            want = reference_feasible(s, hand_ok[b], st, need, bootstrap=(bool(s.bill_bootstrap[k][~s.bill_w_chest].any()), bool(s.bill_bootstrap[k][s.bill_w_chest].any())))
             assert bool(got[b, k]) == want, (b, s.kinds[k].name, need)
             n_true += want
     assert 100 < n_true < B * s.n_kinds - 100  # the sample has both answers, many times
@@ -1363,9 +1371,12 @@ def test_build_execute_plans_the_bill_with_the_planner_of_the_mask(bspec, bcodec
     # from raw material: only raw material leaves, and hand-craft time is charged
     assert consume[1, s.item_index["stone-furnace"]] == 0 and consume[1, s.item_index["stone"]] == 5 and secs[1] > 0
     assert consume[1, s.item_index["wood"]] == 4 and consume[1, s.item_index["iron-plate"]] > 0 and consume[1, s.item_index["copper-plate"]] > 0
-    # what cannot be made is not ok
-    raw.stock[1, s.item_index["wood"]] = 0
+    # what cannot be made is not ok: the machine (a plate furnace is built with the chests the wood covers, v3)
+    raw.stock[1, s.item_index["stone"]] = 4
     assert not c.build_execute(raw.stock, raw.tech_done, kk, raw.pole_need)[0][1]
+    raw.stock[1, s.item_index["stone"]] = 5
+    raw.stock[1, s.item_index["wood"]] = 0  # no wood: the chests are iron chests of the plates (the plate furnace is a bootstrap cell of the chest role)
+    assert c.build_execute(raw.stock, raw.tech_done, kk, raw.pole_need)[0][1]
 
 
 def test_the_bill_clause_is_off_without_the_setting_and_the_table_is_always_there(spec):
