@@ -336,7 +336,11 @@ out of the spec-based figures (the statistics cover the spec's items only).
   this game; and, where the table still holds a process with `play.py`'s pid, that process started at or after the game's start and not after the server (a reused pid).  The ports never match, and another agent's
   command that merely quotes these strings (another image) or a second run on the same directory (another parent) is not touched.  **So a server left by a `play.py` that died may survive when its parentage cannot be
   proven (the safe side).**  Find it by hand: the process whose command line has `--start-server ...\.instances\instNN\...` (`Get-CimInstance Win32_Process | Where CommandLine -like '*--start-server*inst94*'` on Windows,
-  `pgrep -af -- --start-server` on POSIX), check that its image is the Factorio binary and that nobody else is using the instance, then stop that one pid.* **What ties the daemon counters to reality.**  The check that `moved` sums to `path.daemon_inserted` and `daemon_removed` is a
+  `pgrep -af -- --start-server` on POSIX), check that its image is the Factorio binary and that nobody else is using the instance, then stop that one pid.
+  **Measured on the PC (review): under a venv launcher (`.venv\Scripts\python.exe` on Windows runs the real interpreter as a child) `proc.pid` is the launcher, `play.py` runs in its child and the
+  Factorio server's parent is that child, so the parent check never matches and the leftover search stops nothing on such a setup.  That is the safe side and is accepted.**  `taskkill /T` on a `play.py` that is still alive
+  stops its whole tree as before, so only the case of a dead `play.py` is left to the hand: close that server yourself, as above.  Possible hardening, not done: skip a pid that appears twice in the process table.
+* **What ties the daemon counters to reality.**  The check that `moved` sums to `path.daemon_inserted` and `daemon_removed` is a
   **consistency** check of the record with itself: it proves nothing when the emitter defines `daemon_*` as that sum (the executor does).
   What does tie the counters to reality: the **game-side tolerance bands** below (`path.produced` and `path.consumed` against the trace's
   own statistics), one **non-circular bound** (per non-fluid item and report, `daemon_removed <= 1.10 x the game's produced + daemon_inserted
