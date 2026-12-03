@@ -23,7 +23,7 @@ from factorio_rl.solvers import (WorldGrid, Terrain, Own, Mover, CostModel, Stoc
 * `CostModel.from_gamedata(gd, lam=1.0, credit_yield=0.0, ore_penalty=3.0, value_overrides=None)` and `CostModel.unit(gd)` (every piece costs 1, trees and rocks
   are walls, ore is ordinary ground: the model of `BeltOracle` at `hop_cost=1`).  Prices must be positive and an underground pair may not cost less than one belt
   (`ValueError`).
-* `find_route(grid, mover, src, dst, *, costs, stock=None, end_heading=None, banned=(), max_hops=None, fluid=1, src_feed=None, allow_fed_dst=False) -> Route`: belts and pipes.
+* `find_route(grid, mover, src, dst, *, costs, stock=None, end_heading=None, banned=(), max_hops=None, fluid=1, src_feed=None, allow_fed_dst=False, src_open=None, dst_open=None) -> Route`: belts and pipes.
   `src_feed` (a heading) says that an own belt already feeds the source tile: the run continues it, and an underground entry at the source may only face that heading;
   `allow_fed_dst=True` lets the sink be a tile that an own belt feeds (a merge).  Both are additive; without them such an endpoint is `blocked_endpoint` with the reason
   "an own belt feeds into it".  A pipe end beside a different fluid is `blocked_endpoint` ("beside a foreign fluid").
@@ -97,3 +97,47 @@ cliff tile is never considered; capsule reach (range 10) and the real number of 
 direction convention need a game test; belts and pipes next to an existing underground pair's end are checked only by gap and axis.  Character walking is not
 this grid's job: it will use the game's own pathfinder (`LuaSurface.request_path`, confirmed by the E0 probes, `entity_to_ignore` set to the character); this
 grid plans routes and may estimate trip costs, it does not steer.
+
+## 5. GameData prototype fields (slice H2)
+
+`gamedata/model.py` gained these fields (additive; every existing field, the spec fingerprints and the observation sizes are untouched).  They are parsed in `GameData._parse_protos` from the
+same dump `GameData` already loads, and shaped exactly as the solver readers that opened the dump themselves parsed it (so those readers could switch with no change of result).  There is no
+other game-data document in the repo; this table is it.  `FluidBox`, `FluidConn` and `BuildRule` are frozen dataclasses in `model.py`.
+
+| Field | Shape | Read by |
+|---|---|---|
+| `inserter_protos` | name -> `{pickup (x, y), drop (x, y), energy_source (type string, "void" if none), rotation_speed, extension_speed}`; only inserters that have both positions | `CellProtos`; fluid slice (`inserter_tiles`) |
+| `container_protos` | name -> `{size (w, h) from the collision box rounded up, inventory_size}` | `CellProtos` |
+| `fuel_items` | item -> `{categories (tuple: `fuel_categories`, else the singular `fuel_category`, else ("chemical",)), joules}`; items with a `fuel_value` of any item type.  `CellProtos.fuel_items` lists an item under each of its categories (uranium-fuel-cell: nuclear, 8 GJ) | `CellProtos` |
+| `burner_protos` | any entity with a burner energy source -> `{fuel_categories, effectivity}` | `CellProtos` (machines only) |
+| `fluid_boxes` | entity -> tuple of `FluidBox(index, source, production_type, filter, volume, connections)`; `FluidConn(position, positions, direction 0..3, flow_direction, connection_type, max_underground_distance)`.  `index` counts the keys `fluid_boxes`, `fluid_box`, `output_fluid_box`, `input_fluid_box`, `fluid_boxes_off_when_no_fluid_recipe` in that order (`source` names the key) | `CellProtos` (`fluid_ports`); fluid slice (`boxes`, `reach`, `boiler_fluids`) |
+| `tile_sizes` | every entity with a collision box or a tile size -> `(w, h)`: `tile_width` / `tile_height` where both are given (the offshore pump), else the collision box rounded up | fluid slice (`size`) |
+| `entity_types` | every entity with a collision box -> its `data.raw` type | fluid slice (`type_of`) |
+| `build_rules` | entity -> tuple of `BuildRule(area (x0, y0, x1, y1), required_layers, colliding_layers)` from `tile_buildability_rules` (the pump's placement rule) | fluid slice (`pump_rules`) |
+| `recipe_io` | recipe -> `{ingredients, products, optional_fluidbox_indexes}`; entry `{name, type ("item" / "fluid"), amount (expected), fluidbox_index (1-based or None), optional_fluidbox_indexes}` | fluid slice (`_recipe_slots`) |
+| `fluid_protos` | fluid -> `{heat_capacity (J per unit and degree), default_temperature, max_temperature}`, None where the prototype lacks it | fluid slice (`fluid_heat`, boiler rates) |
+| `generator_protos` | name -> `{fluid_usage_per_tick, maximum_temperature}` | fluid slice (engine steam use) |
+| `boiler_protos` | name -> `{energy_consumption_w, target_temperature}` | fluid slice (boiler rates) |
+| `tile_fluids` | tile -> fluid (tiles with a `fluid`) | fluid slice (`water_fluid`) |
+| `mining_max` | tree / simple-entity -> `{item: largest amount one mining can give}` (`amount` or `amount_max`, plus 1 where `extra_count_fraction` > 0; not weighted by probability) | `clearing.yields_of` |
+| `ammo_magazines` | ammo category -> `{item: magazine size}` | `CellProtos` |
+| `belt_speeds` | transport belt -> `speed` (tiles per tick; belt, fast and express in this dump) | slice R (`ConnectKit.from_raw`, to switch after it merges) |
+| `ammo_turrets` | ammo turret -> `{ammo_category, cooldown (ticks, default 60)}` | `CellProtos` |
+
+**Defaults applied when a field is absent** (silent fallbacks, none is a game rule: they only fill a gap in a prototype): an ammo turret's `cooldown` 60 ticks; an inserter's `rotation_speed` and `extension_speed` 0.0; an inserter's `energy_source` "void" (so neither electric nor burner); a burner energy source's fuel categories ("chemical",) when it names none; an item's fuel categories ("chemical",) when it names none; a generator's `fluid_usage_per_tick` 0.0; a boiler's `energy_consumption_w` 0.0 (`parse_energy(None)`); a connection's `flow_direction` "input-output", `connection_type` "normal", `direction` 0 (north); a recipe entry's `type` "item".  Fluid temperatures, heat capacity, `maximum_temperature` and `target_temperature` have no default: they are None when absent.  The maps keyed by entity name (`fluid_boxes`, `entity_types`, `tile_sizes`, `build_rules`, `burner_protos`) raise `ValueError` at load if a name occurs in two `data.raw` types; there is no collision in the 2.1.25 dump.
+
+Not added because it exists: a machine's `fixed_recipe` is `GameData.machines[name].extra["fixed_recipe"]` (crafting machines and silos); a drill's `resource_categories`, a resource's category and fluid
+products are in `machines` / `resources`; engine and pump numbers are in `machines[...].extra` (`fluid_per_s`, `maximum_temperature`, `pumping_speed_per_s`, `target_temperature`).  Not parsed because nobody reads it: the
+maximum amount of a resource's products, the turrets' range and min range beyond `threat["turrets"]`.
+
+**What the fluid slice's `FluidProtos` should read from `GameData`** (so that its builder can switch in a few lines; names are the ones of its branch `wave2-slice-Q`):
+`type_of`: `gd.entity_types[name]` (else `gd.machines[name].proto_type`); `size`: `gd.tile_sizes[entity]`; `boxes`: `gd.fluid_boxes[entity]`, keeping only boxes
+whose `source` is `fluid_boxes`, `fluid_box` or `output_fluid_box` (what `FluidProtos.boxes` reads, so its indices stay the same), skipping connections whose `connection_type` is `underground`, per connection `position` or
+`positions[d]`, `direction` (already 0..3: no `_dir4`), `flow_direction`; `reach`: `gd.undergrounds[entity]["reach"]`; `crafting_categories`: `gd.machines[entity].crafting_categories`; `_recipe_slots`: `gd.recipe_io[recipe]`
+(`ingredients` / `products` entries: `type == "fluid"`, `fluidbox_index`; refuse when `optional_fluidbox_indexes` is non-empty on the recipe or on any entry) and `gd.recipes[recipe].categories`; `boiler_fluids`: the `filter` of the
+boiler's boxes in `gd.fluid_boxes`; `fluid_heat`: `gd.fluid_protos[name]["heat_capacity"]` and `["default_temperature"]` (None: refuse); `water_fluid`: `gd.tile_fluids.get("water", "water")`; `well_fluid`: for the sorted
+resources whose `category` is in `gd.machines[entity].resource_categories`, the first product `n` of `resource.products` with `gd.items[n].is_fluid`; `pump_rules`: `gd.build_rules[entity]` (`area`, `required_layers`,
+`colliding_layers` are the fields of its `Rule`); `inserter_tiles`: `gd.inserter_protos[entity]["pickup"]` and `["drop"]`; `boiler_rates`: `gd.boiler_protos[boiler]["energy_consumption_w"]` and `["target_temperature"]`, the
+engine's use per second `gd.generator_protos[engine]["fluid_usage_per_tick"] * 60`, the pump's `gd.machines[pump].extra["pumping_speed_per_s"]`.  `load_raw` and `FluidProtos.raw` can then go.
+
+**Proof that cells and clearing did not change** (scratch script, old code from commit b96425c against the new): `plan_cell` for every kind of the default, `logistics=inserters` and `defence` specs (130 kinds) with three parameter sets each, on the real dump, plus six kinds on the synthetic dump of `tests/test_solvers_cells.py`, and `yields_of` for every clearable: 442 results, all identical as printed text; the view `CellProtos` has the same content (only the order of the `burners` entries differs, which nothing reads).  `tests/test_solvers_cells.py`, `test_solvers_trips.py` and `test_spec.py` pass unmodified; `tests/test_gamedata_fields.py` (8 tests) pins the new fields on a hand-made dump and on the real one.

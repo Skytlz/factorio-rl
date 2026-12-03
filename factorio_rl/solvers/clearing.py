@@ -38,38 +38,10 @@ class Clear:
     reach: float
 
 
-_MAX_YIELDS: dict = {}
-
-
-def _dump_max_yields() -> dict:
-    """{prototype: {item: largest amount one mining can give}} for trees and rocks, read once from the game's data dump (GameData keeps only the
-    expected amounts).  Empty when the dump is not on disk."""
-    if not _MAX_YIELDS:
-        import json
-        from factorio_rl import paths
-        f = paths.GAMEDATA_CACHE / "data-raw-dump.json"
-        if f.exists():
-            raw = json.loads(f.read_text(encoding="utf-8"))
-            for typ in ("tree", "simple-entity"):
-                for name, p in (raw.get(typ) or {}).items():
-                    m = p.get("minable")
-                    if not m:
-                        continue
-                    ents = m["results"] if "results" in m else ([{"name": m["result"], "amount": m.get("count", 1)}] if "result" in m else [])
-                    out = {}
-                    for e in ents:
-                        a = float(e["amount"]) if "amount" in e else float(e.get("amount_max", 0))
-                        a += 1.0 if float(e.get("extra_count_fraction", 0.0)) > 0 else 0.0
-                        out[e["name"]] = out.get(e["name"], 0.0) + a
-                    _MAX_YIELDS[name] = out
-        _MAX_YIELDS.setdefault("", {})
-    return _MAX_YIELDS
-
-
 def yields_of(gd, proto: str) -> tuple:
     """What one mining can put into the inventory, as (item, whole count): the dump's MAXIMUM amount (the inventory bound must hold for the
-    luckiest mining); GameData's expected amount rounded up where the dump is not on disk."""
-    mx = _dump_max_yields().get(proto)
+    luckiest mining; ``GameData.mining_max``); the expected amount rounded up where the prototype gives no maximum."""
+    mx = gd.mining_max.get(proto)
     exp = gd.clearables[proto]["yields"]
     if not mx or set(mx) != set(exp):
         mx = exp
