@@ -105,17 +105,19 @@ def play(spec, mode, steps, B=4):
         a = agent.act(env.raw, mask) if mode == "scripted" else torch.multinomial(mask.float(), 1, generator=g)[:, 0]
         _, mask, _, _, _ = env.step(a)
     raw = env.raw
-    return raw.machines[:, fur].sum(1), raw.tech_done.sum(1)
+    lab_techs = torch.tensor([bool(spec.gd.techs[n].unit_ingredients) for n in spec.techs])  # a technology a lab researches (its unit has ingredients), read from the data
+    return raw.machines[:, fur].sum(1), raw.tech_done.sum(1), (raw.tech_done & lab_techs).sum(1)
 
 
 def test_the_scripted_game_places_its_first_furnace_and_reaches_science_from_the_start_in_the_simulator(bspec):
     """bill + builder_jobs, the default start, the scripted strategist: under v1 this game ends with 0 furnaces and 0 technologies."""
-    furnaces, techs = play(bspec, "scripted", 200)
-    assert (furnaces >= 1).all() and (techs >= 1).all(), (furnaces, techs)  # a technology is research: science packs reached a lab
+    furnaces, techs, researched = play(bspec, "scripted", 200)
+    assert (furnaces >= 1).all() and (techs >= 3).all(), (furnaces, techs)
+    assert (researched >= 1).all(), researched  # a technology that needs a lab: science packs reached one (electronics alone is a trigger technology)
 
 
 def test_a_random_masked_game_places_its_first_furnace_and_makes_progress_from_the_start_in_the_simulator(bspec):
-    furnaces, techs = play(bspec, "random", 800)
+    furnaces, techs, _ = play(bspec, "random", 800)
     assert (furnaces >= 1).all() and (techs >= 1).any(), (furnaces, techs)  # (256 games of 3000 decisions had 0 furnaces under v1)
 
 
