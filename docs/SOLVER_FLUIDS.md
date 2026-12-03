@@ -32,7 +32,8 @@ and is a bug).
 * `plan_pumpjacks(grid, data, gd, wells, dst, count=None | crude_per_s=None)`: pumpjacks on wells (`[(x, y)]` or `[(x, y, yield_fraction)]`) and the crude run to `dst`.
 * `plan_fluid_machine(grid, data, gd, entity, recipe, site, feeds=, sinks=)`: refinery or chemical plant at `site=(x, y, direction)`; `find_machine_sites` lists sites.
 * `plan_oil_field(grid, data, gd, wells, entity, recipe, site=None, feeds=, sinks=, count=)`: pumpjacks, the machine, every port routed.
-* `validate_fluid_plan(grid, plan, data, gd, fluid_ids=, wells=, banned=, boilers_per_pump=)`: the independent validator (section 4).
+* `validate_fluid_plan(grid, plan, data, gd, fluid_ids=, wells=, banned=, boilers_per_pump=)`: the independent validator (section 4).  Since slice H3 it calls none of the planners' helpers (`FluidProtos.ports`, `_recipe_slots`, `tiles`, `size`, `reach`, `inserter_tiles`, `pump_rules`, `rule_offsets`, `type_of`, `rot_cell`, `rot_vec`, `rot_dims`, `rot_rect`, `bill_of`, `_opp`): it resolves ports, recipe slots, footprints and rotations itself from `GameData` with centre-based vectors and quarter-turn matrices (`_v_ports` and friends); a test breaks every planner helper and still validates a plan.
+* The default boiler, engine and pump (when `FluidParams` names none) are chosen by `_only`: among the machines of the prototype type (a boiler that takes heat is left out) one that can be obtained (a recipe is enabled or unlocked by a technology), then the cheapest to build (`costs.raw_values` of its item), then by name; it used to be the alphabetically first name (second review).
 * `FluidParams` holds the **[designed]** parameters: `boilers_per_pump` (None: derived), `max_run_tiles` (None: no rule), the fuel item and inserter, candidate counts,
   `allow_clearing`.
 

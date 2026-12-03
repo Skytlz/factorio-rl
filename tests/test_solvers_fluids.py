@@ -813,3 +813,57 @@ def test_validator_flags_a_pipe_to_ground_beside_a_pipe_of_another_fluid(data):
     net(g2, 4, 5, 5)
     other = FluidPlan("t", pair + (Placed("pipe", 5, 6),), {"pipe-to-ground": 2, "pipe": 1})      # a plain pipe there joins the underground's neighbour: same system is not foreign, but not a joining side either
     assert not any("stands beside" in m for m in validate_fluid_plan(g2, other, data))
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ review 2, slice H3
+def _raw_with(extra):
+    import copy
+    raw = copy.deepcopy(load_raw())
+    extra(raw)
+    return raw
+
+
+def test_the_default_boiler_and_engine_are_chosen_by_availability_and_price_not_by_name(gd):
+    """Second review: the default boiler and engine were the alphabetically first names (right only by luck).  Now: available from the start, then the
+    cheapest to build, then the name; a boiler that takes heat is no fuel-fired boiler."""
+    from factorio_rl.solvers.fluids import _only
+    assert (_only(gd, "boiler", None, ("heat",)), _only(gd, "generator", None)) == ("boiler", "steam-engine")
+
+    def add(raw):
+        raw["generator"]["aaa-turbine"] = dict(raw["generator"]["steam-engine"], name="aaa-turbine")           # first by name, but no recipe is enabled
+        raw["item"]["aaa-turbine"] = dict(raw["item"]["steam-engine"], name="aaa-turbine", place_result="aaa-turbine")
+        raw["recipe"]["aaa-turbine"] = dict(raw["recipe"]["steam-engine"], name="aaa-turbine", enabled=False, results=[{"type": "item", "name": "aaa-turbine", "amount": 1}])
+        raw["generator"]["aab-engine"] = dict(raw["generator"]["steam-engine"], name="aab-engine")             # enabled, but dearer than the steam engine
+        raw["item"]["aab-engine"] = dict(raw["item"]["steam-engine"], name="aab-engine", place_result="aab-engine")
+        raw["recipe"]["aab-engine"] = dict(raw["recipe"]["steam-engine"], name="aab-engine", enabled=True,
+                                           ingredients=[{"type": "item", "name": "iron-plate", "amount": 500}], results=[{"type": "item", "name": "aab-engine", "amount": 1}])
+        raw["boiler"]["aaa-exchanger"] = dict(raw["boiler"]["boiler"], name="aaa-exchanger", energy_source={"type": "heat", "max_temperature": 1000, "specific_heat": "10MJ",
+                                                                                                            "max_transfer": "2GW", "connections": []})
+        raw["item"]["aaa-exchanger"] = dict(raw["item"]["boiler"], name="aaa-exchanger", place_result="aaa-exchanger")
+        raw["recipe"]["aaa-exchanger"] = dict(raw["recipe"]["boiler"], name="aaa-exchanger", results=[{"type": "item", "name": "aaa-exchanger", "amount": 1}])
+    gd2 = GameData(_raw_with(add))
+    assert sorted(n for n, m in gd2.machines.items() if m.proto_type == "generator")[:2] == ["aaa-turbine", "aab-engine"]     # the old rule would pick the first
+    assert _only(gd2, "generator", None) == "steam-engine"
+    assert _only(gd2, "boiler", None, ("heat",)) == "boiler"
+    assert _only(gd2, "generator", "aab-engine") == "aab-engine"                                                           # a given name is taken as it is
+
+
+def test_the_fluid_validator_shares_no_helper_with_the_planners(gd, data, monkeypatch):
+    """Second review: ``validate_fluid_plan`` used the planners' ports, recipe slots and rotation helpers, so a bug in one passed both.  With every one of
+    them broken, a good plan still validates and a bad one still fails."""
+    import factorio_rl.solvers.fluids as F
+    g = sea(50, 40, "W")
+    plan = plan_power(g, data, gd, engines=4, near=(25, 20))
+    ok(g, plan, data, gd)
+
+    def boom(*a, **k):
+        raise AssertionError("a planner helper was called by the validator")
+    for name in ("ports", "_recipe_slots", "tiles", "size", "reach", "inserter_tiles", "pump_rules", "rule_offsets", "type_of", "boxes"):
+        monkeypatch.setattr(F.FluidProtos, name, boom)
+    for name in ("rot_cell", "rot_vec", "rot_dims", "rot_rect", "bill_of", "_opp"):
+        monkeypatch.setattr(F, name, boom)
+    assert validate_fluid_plan(g, plan, data, gd) == []
+    bad = dataclasses.replace(plan, placements=tuple(p for p in plan.placements if p.entity != "offshore-pump"))
+    assert any("no source" in e or "water" in e for e in validate_fluid_plan(g, bad, data, gd))
+    wrong_bill = dataclasses.replace(plan, bill={"boiler": 99})
+    assert any("bill" in e for e in validate_fluid_plan(g, wrong_bill, data, gd))

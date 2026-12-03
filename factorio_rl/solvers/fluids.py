@@ -29,7 +29,7 @@ from pathlib import Path
 import numpy as np
 
 from .. import paths
-from .costs import CostModel, Mover
+from .costs import CostModel, Mover, raw_values
 from ..gamedata.model import GameData
 from .grid import DIRV, Own, Terrain, WorldGrid
 from .router import Clearing, NoRoute, Piece, Route, _clearings, find_route, validate_route
@@ -400,13 +400,171 @@ def bill_of(placements, gd) -> dict:
     return bill
 
 
-def _only(gd, proto_type: str, given: str | None) -> str:
+def _only(gd, proto_type: str, given: str | None, exclude: tuple = ()) -> str:
+    """The entity of ``proto_type`` the planners use when the caller names none: ``given``, else among the machines of that prototype type (leaving out the
+    energy sources in ``exclude``) one that can be obtained (a recipe for its item is enabled or unlocked by a technology), then the cheapest to build
+    (the item's raw value, ``costs.raw_values``), then by name.  It used to be the alphabetically first name, which only happened to be right."""
     if given:
         return given
-    names = sorted(n for n, m in gd.machines.items() if m.proto_type == proto_type)
+    names = [n for n, m in gd.machines.items() if m.proto_type == proto_type and m.energy_source not in exclude]
     if not names:
         raise FluidError("layout", f"no {proto_type} in the data")
-    return names[0]
+    item_of = item_map(gd)
+    values = raw_values(gd)
+
+    def key(n):
+        it = item_of.get(n)
+        obtainable = it is not None and any(r.enabled or gd.unlocking_tech(r.name) for r in gd.recipes_producing(it))
+        return (not obtainable, values.get(it, math.inf) if it is not None else math.inf, n)
+    return min(names, key=key)
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ the validator's own geometry
+# Nothing in ``validate_fluid_plan`` calls ``FluidProtos.ports`` / ``_recipe_slots`` / ``tiles`` / ``size`` / ``reach`` / ``inserter_tiles`` /
+# ``pump_rules`` / ``rule_offsets``, ``rot_cell`` / ``rot_vec`` / ``rot_dims`` / ``rot_rect`` or ``bill_of`` (the planners' helpers: a bug in one of them
+# would pass both the planner and its check).  What follows reads ``GameData`` (the prototypes) and turns things with centre-based vectors and clockwise
+# quarter-turn matrices instead of the planners' index arithmetic.
+_V_ROT = (((1, 0), (0, 1)), ((0, -1), (1, 0)), ((-1, 0), (0, -1)), ((0, 1), (-1, 0)))     # clockwise turns, y pointing down
+_V_HEAD = {(0, -1): 0, (1, 0): 1, (0, 1): 2, (-1, 0): 3}
+
+
+def _v_turn(v, d: int) -> tuple:
+    (a, b), (c, e) = _V_ROT[d % 4]
+    return a * v[0] + b * v[1], c * v[0] + e * v[1]
+
+
+def _v_type(G, entity: str) -> str:
+    t = G.entity_types.get(entity)
+    if t not in _TYPES:
+        m = G.machines.get(entity)
+        t = m.proto_type if m is not None else ""
+    return t if t in _TYPES else ""
+
+
+def _v_dims(G, entity: str, d: int) -> tuple:
+    w, h = G.tile_sizes[entity]
+    return (h, w) if d % 2 else (w, h)
+
+
+def _v_tiles(G, entity: str, d: int, x: int, y: int) -> list:
+    w, h = _v_dims(G, entity, d)
+    return [(x + i, y + j) for i in range(w) for j in range(h)]
+
+
+def _v_reach(G, entity: str) -> int:
+    return max([c.max_underground_distance or 0 for b in G.fluid_boxes.get(entity, ()) for c in b.connections if c.connection_type == "underground"] or [0])
+
+
+def _v_inserter_tiles(G, entity: str, x: int, y: int, d: int) -> tuple:
+    proto = G.inserter_protos[entity]
+    out = []
+    for key in ("pickup", "drop"):
+        vx, vy = _v_turn(tuple(proto[key]), d)
+        out.append((math.floor(x + 0.5 + vx + 1e-9), math.floor(y + 0.5 + vy + 1e-9)))
+    return tuple(out)
+
+
+def _v_rule_offsets(rule, d: int) -> list:
+    """Tiles (offsets from the entity's tile) that a pump rule's area overlaps with positive area, facing ``d``."""
+    (x0, y0, x1, y1) = rule.area
+    ax, ay = _v_turn((x0, y0), d)
+    bx, by = _v_turn((x1, y1), d)
+    lo_x, hi_x, lo_y, hi_y = min(ax, bx), max(ax, bx), min(ay, by), max(ay, by)
+    return [(i, j) for j in range(-6, 7) for i in range(-6, 7) if lo_x + 1e-9 < i + 0.5 and i - 0.5 < hi_x - 1e-9 and lo_y + 1e-9 < j + 0.5 and j - 0.5 < hi_y - 1e-9]
+
+
+def _v_recipe_fluids(G, entity: str, recipe: str, boxes: list) -> dict:
+    """``{index in the entity's boxes: fluid}`` of a recipe: per side (ingredients into input boxes, products into output boxes) the fluid entries in order,
+    an entry with a ``fluidbox_index`` on that (1-based) box of its group, the others on the lowest box of the group that no entry claimed."""
+    rec = G.recipe_io.get(recipe)
+    if rec is None:
+        raise FluidError("recipe", f"no recipe {recipe!r} in the dump")
+    if rec["optional_fluidbox_indexes"] or any(e["optional_fluidbox_indexes"] for e in rec["ingredients"] + rec["products"]):
+        raise FluidError("recipe", f"{recipe} uses optional_fluidbox_indexes: not modelled, refused")
+    m = G.machines.get(entity)
+    if m is None or not set(G.recipes[recipe].categories) & set(m.crafting_categories):
+        raise FluidError("recipe", f"{entity} cannot craft {recipe}")
+    out = {}
+    for group, entries in (("input", rec["ingredients"]), ("output", rec["products"])):
+        slots = [bx["i"] for bx in boxes if bx["group"] == group]
+        fl = [e for e in entries if e["type"] == "fluid"]
+        taken = {int(e["fluidbox_index"]) - 1 for e in fl if e["fluidbox_index"]}
+        spare = [k for k in range(len(slots)) if k not in taken]
+        for e in fl:
+            if e["fluidbox_index"]:
+                k = int(e["fluidbox_index"]) - 1
+            elif spare:
+                k = spare.pop(0)
+            else:
+                raise FluidError("recipe", f"{recipe} has more fluid {group} entries than {entity} has {group} boxes")
+            if not 0 <= k < len(slots):
+                raise FluidError("recipe", f"{recipe}: fluid box {k + 1} does not exist on {entity}")
+            out[slots[k]] = e["name"]
+    return out
+
+
+@dataclass(frozen=True)
+class _VPort:
+    box: int
+    group: str
+    fluid: str | None
+    cell: tuple
+    side: int
+
+
+def _v_ports(G, entity: str, d: int, recipe: str | None) -> list:
+    """The connections of an entity facing ``d``: (box, group, fluid, cell in the rotated footprint, side), resolved from ``GameData.fluid_boxes``."""
+    t = _v_type(G, entity)
+    w, h = G.tile_sizes[entity]
+    w2, h2 = _v_dims(G, entity, d)
+    raw = [b for b in G.fluid_boxes.get(entity, ()) if b.source in ("fluid_boxes", "fluid_box", "output_fluid_box")]
+    boxes = []
+    for i, b in enumerate(raw):
+        conns = [c for c in b.connections if c.connection_type != "underground"]
+        flows = {c.flow_direction for c in conns}
+        kind = b.production_type or ("output" if flows == {"output"} else "input")
+        boxes.append({"i": i, "group": "pass" if (kind == "input" and flows == {"input-output"}) else kind, "box": b, "conns": conns})
+    slots = _v_recipe_fluids(G, entity, recipe, boxes) if (t == "assembling-machine" and recipe) else {}
+    out = []
+    for bx in boxes:
+        b = bx["box"]
+        if b.filter:
+            fl = b.filter
+        elif t == "offshore-pump":
+            fl = G.tile_fluids.get("water", "water")
+        elif t == "mining-drill":
+            m = G.machines.get(entity)
+            cats = set(m.resource_categories) if m is not None else set()
+            fl = next((n for _, r in sorted(G.resources.items()) if r.category in cats for n in r.products if G.items[n].is_fluid), None)
+        elif t == "assembling-machine":
+            fl = slots.get(bx["i"])
+        else:
+            fl = None
+        for c in bx["conns"]:
+            if c.positions is not None:
+                px, py = c.positions[d % 4]
+                cx, cy = px + (w2 - 1) / 2, py + (h2 - 1) / 2
+            else:
+                px, py = _v_turn(c.position, d)
+                cx, cy = px + (w2 - 1) / 2, py + (h2 - 1) / 2
+            if abs(cx - round(cx)) > 1e-6 or abs(cy - round(cy)) > 1e-6 or not (0 <= round(cx) < w2 and 0 <= round(cy) < h2):
+                raise ValueError(f"{entity}: connection position {c.position or c.positions} is not a cell of its {w}x{h} footprint")
+            side = _V_HEAD[_v_turn(((0, -1), (1, 0), (0, 1), (-1, 0))[c.direction], d)]
+            out.append(_VPort(bx["i"], bx["group"], fl, (int(round(cx)), int(round(cy))), side))
+    return out
+
+
+def _v_bill(P, G) -> dict:
+    """The items that place the entities, counted."""
+    item_of: dict = {}
+    for n, it in G.items.items():
+        if getattr(it, "place_result", None):
+            item_of[it.place_result] = n
+    bill: dict = {}
+    for q in P:
+        k = item_of.get(q.entity, q.entity)
+        bill[k] = bill.get(k, 0) + 1
+    return bill
 
 
 # ------------------------------------------------------------------------------------------------------------------------------ validator
@@ -424,6 +582,7 @@ def validate_fluid_plan(grid: WorldGrid, plan: FluidPlan, data: FluidProtos, gd=
     * the bill equals the entities counted (needs ``gd``).
     """
     errs: list = []
+    G = data.gd
     ids = dict(plan.fluids)
     ids.update(fluid_ids or {})
     inv: dict = {}
@@ -438,13 +597,13 @@ def validate_fluid_plan(grid: WorldGrid, plan: FluidPlan, data: FluidProtos, gd=
     ptiles: list = []
     for i, p in enumerate(P):
         try:
-            tiles = data.tiles(p.entity, p.direction, p.x, p.y)
+            tiles = _v_tiles(G, p.entity, p.direction, p.x, p.y)
         except KeyError:
             errs.append(f"placement {i}: no prototype {p.entity!r}")
             ptiles.append([])
             continue
         ptiles.append(tiles)
-        t = data.type_of(p.entity)
+        t = _v_type(G, p.entity)
         for (x, y) in tiles:
             if not grid.in_bounds(x, y):
                 errs.append(f"{p.entity} at {(p.x, p.y)}: tile {(x, y)} is outside the grid")
@@ -469,33 +628,33 @@ def validate_fluid_plan(grid: WorldGrid, plan: FluidPlan, data: FluidProtos, gd=
             if (x, y) in bannedset:
                 errs.append(f"{p.entity} at {(p.x, p.y)} stands on the banned tile {(x, y)}")
         if t == "offshore-pump":
-            for rule in data.pump_rules(p.entity):
-                for dx, dy in data.rule_offsets(rule, p.direction):
+            for rule in G.build_rules.get(p.entity, ()):
+                for dx, dy in _v_rule_offsets(rule, p.direction):
                     x, y = p.x + dx, p.y + dy
                     ter = Terrain(int(grid.terrain[y, x])) if grid.in_bounds(x, y) else None
                     is_w = ter == Terrain.WATER
                     is_g = ter is not None and ter not in (Terrain.WATER, Terrain.UNEXPLORED)
-                    if "water_tile" in rule.required and not is_w:
+                    if "water_tile" in rule.required_layers and not is_w:
                         errs.append(f"pump at {(p.x, p.y)} facing {p.direction}: the rule needs water at {(x, y)}")
-                    if "ground_tile" in rule.required and not is_g:
+                    if "ground_tile" in rule.required_layers and not is_g:
                         errs.append(f"pump at {(p.x, p.y)} facing {p.direction}: the rule needs land at {(x, y)}")
-                    if "water_tile" in rule.colliding and is_w:
+                    if "water_tile" in rule.colliding_layers and is_w:
                         errs.append(f"pump at {(p.x, p.y)} facing {p.direction}: water at {(x, y)} collides")
         if t == "mining-drill":
-            w2, h2 = rot_dims(*data.size(p.entity), p.direction)
+            w2, h2 = _v_dims(G, p.entity, p.direction)
             if (p.x + w2 // 2, p.y + h2 // 2) not in wellset:
                 errs.append(f"{p.entity} at {(p.x, p.y)} is not centred on a well tile")
 
     # ---- fuel feed of the boilers
     if plan.info.get("fuel"):
         for i, p in enumerate(P):
-            if data.type_of(p.entity) != "boiler":
+            if _v_type(G, p.entity) != "boiler":
                 continue
             fed = 0
             for q in P:
-                if data.type_of(q.entity) == "inserter":
-                    pick, drop = data.inserter_tiles(q.entity, q.x, q.y, q.direction)
-                    if drop in ptiles[i] and data.type_of(P[occ[pick]].entity) == "container" if pick in occ else False:
+                if _v_type(G, q.entity) == "inserter":
+                    pick, drop = _v_inserter_tiles(G, q.entity, q.x, q.y, q.direction)
+                    if drop in ptiles[i] and _v_type(G, P[occ[pick]].entity) == "container" if pick in occ else False:
                         fed += 1
             if fed == 0:
                 errs.append(f"boiler at {(p.x, p.y)} has no inserter that takes from a container and drops into it")
@@ -517,15 +676,15 @@ def validate_fluid_plan(grid: WorldGrid, plan: FluidPlan, data: FluidProtos, gd=
     pts: dict = {}
     info: dict = {}
     ug: dict = {}
-    ug_names = sorted(n for n, u in data.gd.undergrounds.items() if u["kind"] == "pipe")
-    grid_reach = data.reach(ug_names[0]) if ug_names else None
+    ug_names = sorted(n for n, u in G.undergrounds.items() if u["kind"] == "pipe")
+    grid_reach = _v_reach(G, ug_names[0]) if ug_names else None
     neutral = ("pipe", "pipe-to-ground")
     for i, p in enumerate(P):
-        t = data.type_of(p.entity)
+        t = _v_type(G, p.entity)
         if t in ("inserter", "container", ""):
             continue
         try:
-            ports = data.ports(p.entity, p.direction, p.recipe)
+            ports = _v_ports(G, p.entity, p.direction, p.recipe)
         except FluidError as e:
             errs.append(f"{p.entity} at {(p.x, p.y)}: {e.reason}")
             continue
@@ -536,7 +695,7 @@ def validate_fluid_plan(grid: WorldGrid, plan: FluidPlan, data: FluidProtos, gd=
             info.setdefault(key, {"fluid": None if t in neutral else port.fluid, "group": None if t in neutral else port.group,
                                   "label": f"{p.entity} at {(p.x, p.y)}", "ext": False})
         if t == "pipe-to-ground":
-            ug[(p.x, p.y)] = (p.direction, (i, 0), data.reach(p.entity), True)
+            ug[(p.x, p.y)] = (p.direction, (i, 0), _v_reach(G, p.entity), True)
     gp = np.argwhere((grid.own == int(Own.PIPE)) | (grid.own == int(Own.PIPE_UG)))
     for y, x in gp:
         y, x = int(y), int(x)
@@ -561,12 +720,12 @@ def validate_fluid_plan(grid: WorldGrid, plan: FluidPlan, data: FluidProtos, gd=
             pts.setdefault(((x, y), s), []).append(key)
     for (tile, side), keys in pts.items():
         nb = (tile[0] + DIRV[side][0], tile[1] + DIRV[side][1])
-        for k2 in pts.get((nb, _opp(side)), ()):
+        for k2 in pts.get((nb, ((lambda s_: (s_ + 2) % 4))(side)), ()):
             for k1 in keys:
                 union(k1, k2)
     matched: set = set()
     for tile, (o, key, reach, _) in ug.items():
-        u = _opp(o)
+        u = ((lambda s_: (s_ + 2) % 4))(o)
         for k in range(1, reach + 1):
             t2 = (tile[0] + k * DIRV[u][0], tile[1] + k * DIRV[u][1])
             if t2 in ug:
@@ -606,7 +765,7 @@ def validate_fluid_plan(grid: WorldGrid, plan: FluidPlan, data: FluidProtos, gd=
         for k in keys:
             comp_fluid[k] = fl[0] if len(fl) == 1 else None
     for i, p in enumerate(P):
-        if data.type_of(p.entity) != "pipe-to-ground" or comp_fluid.get((i, 0)) is None:
+        if _v_type(G, p.entity) != "pipe-to-ground" or comp_fluid.get((i, 0)) is None:
             continue
         mine_f = comp_fluid[(i, 0)]
         for (x, y) in ptiles[i]:
@@ -614,7 +773,7 @@ def validate_fluid_plan(grid: WorldGrid, plan: FluidPlan, data: FluidProtos, gd=
                 nx, ny = x + dx, y + dy
                 if (nx, ny) in occ and occ[(nx, ny)] != i:
                     j = occ[(nx, ny)]
-                    other = comp_fluid.get((j, 0)) if data.type_of(P[j].entity) in ("pipe", "pipe-to-ground") else None
+                    other = comp_fluid.get((j, 0)) if _v_type(G, P[j].entity) in ("pipe", "pipe-to-ground") else None
                     what = f"{P[j].entity} at {(nx, ny)}"
                 elif grid.in_bounds(nx, ny) and (nx, ny) not in occ and int(grid.own_fluid[ny, nx]) and int(grid.own[ny, nx]) in (int(Own.PIPE), int(Own.PIPE_UG), int(Own.OTHER)):
                     nid = int(grid.own_fluid[ny, nx])
@@ -626,13 +785,13 @@ def validate_fluid_plan(grid: WorldGrid, plan: FluidPlan, data: FluidProtos, gd=
                     errs.append(f"pipe-to-ground of {mine_f} at {(x, y)} stands beside {other}: {what} (the conservative rule keeps different fluids apart)")
 
     # ---- capacity and bill
-    nb = sum(1 for p in P if data.type_of(p.entity) == "boiler")
-    npump = sum(1 for p in P if data.type_of(p.entity) == "offshore-pump")
+    nb = sum(1 for p in P if _v_type(G, p.entity) == "boiler")
+    npump = sum(1 for p in P if _v_type(G, p.entity) == "offshore-pump")
     lim = boilers_per_pump if boilers_per_pump is not None else plan.info.get("boilers_per_pump")
     if lim is not None and npump and nb > lim * npump:
         errs.append(f"{nb} boilers on {npump} pump(s): more than the {lim} boilers per pump that are assumed")
-    if gd is not None and bill_of(P, gd) != dict(plan.bill):
-        errs.append(f"the bill {dict(plan.bill)} differs from the entities counted {bill_of(P, gd)}")
+    if gd is not None and _v_bill(P, G) != dict(plan.bill):
+        errs.append(f"the bill {dict(plan.bill)} differs from the entities counted {_v_bill(P, G)}")
     return errs
 
 
@@ -917,7 +1076,7 @@ def plan_power(grid: WorldGrid, data: FluidProtos, gd, *, demand_w: float | None
     params = params or FluidParams()
     costs = costs or CostModel.from_gamedata(gd)
     mover = Mover.pipe(gd)
-    pump_e, boiler_e, engine_e = _only(gd, "offshore-pump", params.pump), _only(gd, "boiler", params.boiler), _only(gd, "generator", params.engine)
+    pump_e, boiler_e, engine_e = _only(gd, "offshore-pump", params.pump), _only(gd, "boiler", params.boiler, ("heat",)), _only(gd, "generator", params.engine)
     rates = boiler_rates(data, gd, pump_e, boiler_e, engine_e)
     eng_w, boil_w = gd.machines[engine_e].energy_w, gd.machines[boiler_e].energy_w
     k = rates["engines_per_boiler"]
@@ -1034,7 +1193,7 @@ def plan_power(grid: WorldGrid, data: FluidProtos, gd, *, demand_w: float | None
 def blocks_for_demand(data: FluidProtos, gd, demand_w: float, params: FluidParams | None = None) -> list:
     """Engines per block when the demand needs more boilers than one pump is held to: ``[n_engines, ...]``, each fit for :func:`plan_power`."""
     params = params or FluidParams()
-    pump_e, boiler_e, engine_e = _only(gd, "offshore-pump", params.pump), _only(gd, "boiler", params.boiler), _only(gd, "generator", params.engine)
+    pump_e, boiler_e, engine_e = _only(gd, "offshore-pump", params.pump), _only(gd, "boiler", params.boiler, ("heat",)), _only(gd, "generator", params.engine)
     eng_w = gd.machines[engine_e].energy_w
     k = boiler_rates(data, gd, pump_e, boiler_e, engine_e)["engines_per_boiler"]
     limit = boilers_per_pump_limit(data, gd, pump_e, boiler_e, engine_e, params)
