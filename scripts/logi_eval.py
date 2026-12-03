@@ -48,8 +48,8 @@ from factorio_rl.spec import LOGISTICS_SELECTABLE, MINE_TARGETS, MacroSpec  # no
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
 from factorio_rl.trace import (ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
                                UnknownFingerprint, audit_counters, check_pieces, check_step, counters_state, describe_variant, executor_info,
-                               forced_flag, load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, scope_groups, sidecar_path,
-                               spec_for_trace)
+                               SIDECAR_SUFFIXES, load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, resolve_forced,
+                               scope_groups, sidecar_path, spec_for_trace)
 
 STANDARD_SEEDS = tuple(range(100, 900, 100))  # the eight maps of DESIGN.md section 7.2
 CAP_HOURS = 20.0  # owner decision of 2026-12-01
@@ -65,7 +65,7 @@ LOCK_NAME = ".factorio_game.lock"
 LOCK_STALE_MIN = 45
 WALL_LIMIT_MIN = 40.0  # below the lock's staleness limit
 KILL_GRACE_S = 10.0  # POSIX: how long play.py gets to close its instance after SIGTERM before everything left is SIGKILLed
-SIDECARS = (".logi.json", ".audit.txt", ".counters.jsonl", ".jobs.jsonl", ".counts.json", ".final_report_missing.json")  # next to a trace X.jsonl; deleted before a game
+SIDECARS = SIDECAR_SUFFIXES  # next to a trace X.jsonl; deleted before a game (here and in scripts/play.py)
 
 
 # ------------------------------------------------------------------------------------------------ one trace
@@ -376,7 +376,7 @@ def audit_status(spec: MacroSpec, tr: Trace, counters: list[dict] | None, counte
     ``problems``, the same verdict as ``audit_trace.py`` (exit 3)."""
     note = [marker_text(marker)] if marker else []
     if counters:
-        problems = audit_counters(spec, tr, counters, step, jobs=jobs, final_forced=final_forced, **kw)
+        problems = audit_counters(spec, tr, counters, step, jobs=jobs, final_forced=final_forced, final_marked=bool(marker), **kw)
         if problems:
             return {"status": "failed", "problems": problems + note}
         return {"status": "unaudited", "problems": note} if marker else {"status": "audited", "problems": []}
@@ -447,7 +447,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         enemies, enemies_src = "unknown", "not recorded: neither X.logi.json nor the trace says"
     ex = executor_info({**tr.meta, **settings})
     if final_forced is None:
-        final_forced = forced_flag({**tr.meta, **settings})  # a non-boolean is a ValueError (REFUSED), as in audit_trace.py
+        final_forced = resolve_forced(tr.meta, settings)  # a non-boolean, or a settings file that contradicts the trace's own stamp, is a ValueError (REFUSED), as in audit_trace.py
     caps_off = bool(getattr(spec, "caps_off", False))  # the setting is the SPEC's (slice N); no operator flag can say it
     step_note = (STEP_NOT_RECORDED if counters and spec.logistics and ex["executor_step"] is None else None)
     if counters:
@@ -929,7 +929,51 @@ def _kill_posix(proc: subprocess.Popen, grace_s: float) -> str:
     return "SIGTERM to play.py's session, then SIGKILL (killpg) of what was left: play.py's session and the groups of its descendants (the server's own session)"
 
 
-def kill_tree(proc: subprocess.Popen, grace_s: float = KILL_GRACE_S) -> str:
+def server_pids(instance_id: int, table: str | None = None) -> list[int]:
+    """The pids of the Factorio server of instance ``instance_id`` that are running now, found by the command line ``FactorioInstance.start`` gives it
+    (``--start-server ... --port <game port> ... --rcon-bind 127.0.0.1:<rcon port>``, ports from the instance id): the ports are the instance's own, so no other
+    agent's server (another id) can match.  ``table``: lines ``<pid> <command line>`` (for the tests); else ``ps -e -o pid=,args=`` (POSIX) or the CIM
+    process table (Windows)."""
+    import inspect
+    from factorio_rl.instance import FactorioInstance
+
+    params = inspect.signature(FactorioInstance.__init__).parameters
+    game_port = int(params["base_game_port"].default) + int(instance_id)
+    rcon_port = int(params["base_rcon_port"].default) + int(instance_id)
+    if table is None:
+        if os.name == "nt":
+            table = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                    "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"],
+                                   capture_output=True, text=True, timeout=90).stdout
+        else:
+            table = subprocess.run(["ps", "-e", "-o", "pid=,args="], capture_output=True, text=True, timeout=20).stdout
+    out = []
+    for line in table.splitlines():
+        f = line.strip().split(None, 1)
+        if len(f) == 2 and f[0].isdigit() and "--start-server" in f[1] and f"--port {game_port}" in f[1] and f"--rcon-bind 127.0.0.1:{rcon_port}" in f[1]:
+            out.append(int(f[0]))
+    return out
+
+
+def kill_leftover_servers(instance_id: int) -> list[int]:
+    """Stop the server(s) of ``instance_id`` that outlived ``play.py`` (it died, or was killed, before the wall limit: the parent is gone, so
+    ``taskkill /T`` from its pid has nothing to walk).  Only a process whose command line carries THIS instance's two ports and ``--start-server`` is
+    touched; the caller holds the game lock and started the game on this id.  Returns the pids it signalled."""
+    import signal
+
+    pids = server_pids(instance_id)
+    for pid in pids:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=60)
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    return pids
+
+
+def kill_tree(proc: subprocess.Popen, grace_s: float = KILL_GRACE_S, instance_id: int | None = None) -> str:
     """Stop the process ``proc`` (the Popen handle of ``play.py``) and everything below it, so that no ``factorio.exe`` it started
     outlives the game lock.  Returns the method used ("already exited" when there was nothing to do).
 
@@ -945,16 +989,21 @@ def kill_tree(proc: subprocess.Popen, grace_s: float = KILL_GRACE_S) -> str:
     (unused today: play.py has no SIGTERM handler, so the server is SIGKILLed), and what is still alive is then killed, each
     descendant's own process group included."""
     if proc.poll() is not None:
-        return "already exited"
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=60)
-        method = "taskkill /PID <play.py pid> /T /F (the live parent's tree)"
+        method = "already exited"
     else:
-        method = _kill_posix(proc, grace_s)
-    try:
-        proc.wait(timeout=15)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=60)
+            method = "taskkill /PID <play.py pid> /T /F (the live parent's tree)"
+        else:
+            method = _kill_posix(proc, grace_s)
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    if instance_id is not None:  # play.py may have died before the wall limit and left its server behind (its parent is gone: nothing to walk): look by the instance's ports
+        left = kill_leftover_servers(instance_id)
+        if left:
+            method += f"; stopped {len(left)} leftover server(s) of instance {instance_id} (pid {', '.join(map(str, left))}) that play.py left running"
     return method
 
 
@@ -1030,7 +1079,7 @@ def run_set(a: argparse.Namespace, missing: list[str] | None = None) -> list[Pat
                     code = "wall limit"
                 finally:
                     # whatever ended the wait (the wall limit, Ctrl-C, an error): the whole tree of play.py goes before the lock is released
-                    killed = kill_tree(proc)
+                    killed = kill_tree(proc, instance_id=a.instance)
             wall = time.time() - t0
         finally:
             if keeper:

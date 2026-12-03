@@ -108,13 +108,16 @@ def spec_for_fingerprint(fingerprint: str, gd=None, flags: dict | None = None) -
             raise UnknownFingerprint(f"trace fingerprint {fingerprint!r}: its header records the flags {sorted(set(flags) - allowed)}, which this code does not know")
         try:
             sp = MacroSpec(next(iter(variants.values())).gd, **flags)
-        except (TypeError, ValueError, KeyError, AssertionError) as e:  # a value of the wrong type or range: a malformed header, refused like an unknown flag
+        except (TypeError, ValueError, KeyError, AssertionError, OverflowError) as e:  # a value of the wrong type or range (``{"craft_ticks": Infinity}``: OverflowError): a malformed header, refused like an unknown flag
             raise UnknownFingerprint(f"trace fingerprint {fingerprint!r}: the header's spec_flags {flags} do not build a spec ({type(e).__name__}: {e})") from None
         if sp.fingerprint != fingerprint:
             raise UnknownFingerprint(f"trace fingerprint {fingerprint!r}: the flags of its header {flags} give the spec {sp.fingerprint!r} in this code "
                                      f"(another game version or layout): refused")
         return sp
     if fingerprint not in variants:
+        found = _craft_ticks_only(fingerprint, gd)  # a trace of before the spec flags were written: only the timing is not in the table
+        if found is not None:
+            return found
         sp0 = next(iter(variants.values()))
         known = ", ".join(f"{fp} ({describe_variant(sp)})" for fp, sp in variants.items())
         raise UnknownFingerprint(
@@ -122,6 +125,32 @@ def spec_for_fingerprint(fingerprint: str, gd=None, flags: dict | None = None) -
             f"logistics layout {LOGISTICS_LAYOUT}; a trace of another game version or layout, or of a variant of a later wave, has "
             f"another fingerprint); known: {known}")
     return variants[fingerprint]
+
+
+CRAFT_TICKS_SEARCH_MAX = 600  # the craft_ticks values a header without spec_flags is searched for (1 to this; a CRAFT decision of 10 s is far beyond any trained)
+
+
+def _craft_ticks_only(fingerprint: str, gd=None) -> MacroSpec | None:
+    """The spec of the table whose ONLY difference is a ``craft_ticks`` that the table does not list (``--craft-ticks 60``), when ``fingerprint`` is
+    exactly that spec's, else None.  Traces recorded before ``spec_flags`` existed carry no flags, so a timing outside the table (30 and 120) made
+    ``spec_for_fingerprint`` refuse them (docs/LEDGER.md, issue 15).  The search is the spec's own fingerprint code run on a copy of each variant
+    with the timing changed (no second copy of the hash; the whole search takes a fraction of a second), and the answer is checked by building the
+    spec for real.  Nothing is guessed: a fingerprint that no timing of any variant gives stays unknown and is refused."""
+    import copy
+    for base in spec_variants(gd).values():
+        if base.craft_ticks != DUR_CRAFT:
+            continue
+        probe = copy.copy(base)
+        for ticks in range(1, CRAFT_TICKS_SEARCH_MAX + 1):
+            if ticks == DUR_CRAFT:
+                continue
+            probe.__dict__.pop("fingerprint", None)
+            probe.craft_ticks = ticks
+            if probe.fingerprint == fingerprint:
+                sp = MacroSpec(base.gd, **{**spec_flags(base), "craft_ticks": ticks})
+                if sp.fingerprint == fingerprint:
+                    return sp
+    return None
 
 
 def describe_variant(spec: MacroSpec) -> str:
@@ -155,6 +184,16 @@ def _logistics_block(spec: MacroSpec, raw: RawObs, i: int) -> dict:
     return out
 
 
+# THE VERSION OF THE SNAPSHOT.  1: every trace recorded before slice P3 (no ``consumed``).  2: the snapshot also records ``consumed``, the game's
+# own cumulative consumption statistic per item (what machines, labs, turrets, the character's hand crafts and BURNT FUEL took, and for a fluid
+# its consumed flow), the twin of ``produced``; ``record_episode`` stamps it into the header's meta as ``snapshot_version``.  The audit reads
+# a trace under the rules of its own version (``audit_coverage``): a version-1 trace has no consumption statistic to hold the counters to and
+# keeps the recipe floor and the unbounded fluids and fuel; a version-2 trace is held to ``CONSUMED_STAT_LOWER`` of the statistic.  A stamp
+# of 2 with a snapshot that lacks ``consumed`` is a finding (a downgrade cannot be done by deleting keys).  Adding the key changes no
+# observation, mask, reward or fingerprint: it is read from ``RawObs`` after the step, like ``produced``.
+SNAPSHOT_VERSION = 2
+
+
 def snapshot(spec: MacroSpec, raw: RawObs, i: int = 0) -> dict:
     """Compact, JSON-serialisable view of env ``i``."""
     nz = lambda names, row, digits=2: {names[j]: round(float(row[j]), digits) for j in torch.nonzero(row).flatten().tolist()}
@@ -164,6 +203,7 @@ def snapshot(spec: MacroSpec, raw: RawObs, i: int = 0) -> dict:
         "t": round(float(raw.t[i]), 2),
         "stock": nz(spec.items, raw.stock[i]),
         "produced": nz(spec.items, raw.produced[i], 1),
+        "consumed": nz(spec.items, raw.consumed[i], 1),  # snapshot version 2
         "machines": nz(kinds, raw.machines[i], 0),
         "working": nz(kinds, raw.working[i]),
         "techs": [spec.techs[j] for j in torch.nonzero(raw.tech_done[i]).flatten().tolist()],
@@ -296,6 +336,7 @@ def record_episode(
     spec = env.spec
     obs, mask = env.reset()
     tr = Trace(spec.fingerprint, backend_name, dict(meta or {}), snapshot(spec, env.raw, env_index))
+    tr.meta["snapshot_version"] = SNAPSHOT_VERSION
     if any(getattr(spec, n) for n in JOB_SETTING_FLAGS) or spec.craft_ticks != DUR_CRAFT:  # a job setting, or any craft_ticks (30 and 120 are in the table, 90 is not): the flags go in the header
         tr.meta["spec_flags"] = spec_flags(spec)
     # MacroVecEnv resets a finished env inside ``step`` and calls ``on_episode_end`` first, while ``env.raw`` is still the final state:
@@ -916,7 +957,7 @@ def audit_skill_stub(counters: list[dict], jobs: list[dict] | None) -> list[str]
 
 
 def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str | None = None, *, jobs: list[dict] | None = None,
-                   final_forced: bool = False, **kw) -> list[str]:
+                   final_forced: bool = False, final_marked: bool = False, **kw) -> list[str]:
     """Every audit of a counters file, in one place (``scripts/audit_trace.py`` and LOGI-EVAL's audit status use it): moves in a scope
     declared real, the other keys against the declared abstractions, the minimum ``virtual_scope`` of the variant, the ``real_moves`` against the
     cells of the game (``audit_real_moves``), and the coverage of the game with the agreement against the trace's statistics, which includes the
@@ -924,13 +965,14 @@ def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str
     game ran at (``min_virtual_scope``; None: the old rule keyed on the spec); ``caps_off`` and ``no_repairs`` go to it.  ``jobs`` are the validated
     records of ``X.jobs.jsonl`` (None: there is no such file, so no cell is known to have stood).  ``final_forced``: the game is of a version whose
     backend always forces a counters report at the end (``final_report_is_forced``): the last report must then lie within ``FINAL_REPORT_GAP_S`` of
-    the end of the game."""
+    the end of the game.  ``final_marked``: the game's final-report marker exists (``load_final_report_marker``): the marker explains why the counters end
+    early, so no rule is made of how far before the end the last report lies (the verdict of such a game is UNAUDITED, never a pass: the callers say so)."""
     bad = cannot_occur(spec)
     # a class the variant cannot have is audited by its own rule, declared or not: take it out of the scope rule (no double report)
     declared_plus = [{**r, "virtual_scope": list(r["virtual_scope"]) + sorted(bad)} for r in counters]
     return (audit_scopes(declared_plus) + audit_cannot_occur(spec, counters) + audit_abstractions(counters)
             + audit_virtual_scope(spec, counters[-1]["virtual_scope"], step, **kw) + audit_skill_stub(counters, jobs) + audit_real_moves(spec, counters, jobs)
-            + audit_coverage(spec, tr, counters, jobs=jobs, final_forced=final_forced))
+            + audit_coverage(spec, tr, counters, jobs=jobs, final_forced=final_forced, final_marked=final_marked))
 
 
 # ------------------------------------------------------------------------------------------------ coverage of the game
@@ -942,9 +984,17 @@ REMOVED_MARGIN = 0.90     # path.daemon_removed of a machine-made item is at lea
 REMOVED_LOWER = 0.75      # the same share when the slots cannot be sized (a trace without machine counts): then of everything made that neither of them took out
 CONSUMED_LOWER = 0.9      # path.consumed of an ingredient is at least this share of what the machine production of the items made from it needs (recipes: the spec's kind_in / kind_out), allowing for productivity
 FINAL_REPORT_GAP_S = 1.0  # a game whose backend forces the last report (``final_report_is_forced``): that report lies at most this far before the end of the game
+CONSUMED_STAT_LOWER = PRODUCED_LOWER  # snapshot version 2: path.consumed is at least this share of the game's own consumption statistic (burnt fuel and fluids included), -100
+# Fluids (snapshot version 2).  The daemon moves fluids and the game's statistic counts their flow, but a fluid can also reach a machine through real pipes that no
+# counter sees, so the shares below are NOT the 1.10 and 0.90 of the solid items: on the 24 genuine games of slices O and E the daemon put in at least 0.49 and took out at
+# least 0.67 of what the statistic says (lubricant of e2b/e2c), and the rules demand 0.45 and 0.60.  Loose by the data's width, and the reason a mod that reports real fluid
+# moves (docs/LOGI_EVAL.md 5.1, "what only the mod can fix") would let them be tightened.
+FLUID_COUNTED_MIN = 0.45  # a fluid's path.consumed is at most daemon_inserted / this + the hand's use + 100
+FLUID_REMOVED_MIN = 0.60  # a fluid that machines make: daemon_removed is at least this share of path.produced less what the hand made, -100
 
 
-def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: list[dict] | None = None, final_forced: bool = False) -> list[str]:
+def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: list[dict] | None = None, final_forced: bool = False,
+                   final_marked: bool = False) -> list[str]:
     """Problems that make counters unfit as evidence about THIS game (empty list: fine).
 
     * every report lies inside the game (``0 <= t <= trace end``), the first is at most 600 s from the start, consecutive reports at
@@ -952,7 +1002,7 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
       ``final_forced`` (a game of a backend that always takes a last report when the game ends, ``final_report_is_forced``) the last report is
       at most ``FINAL_REPORT_GAP_S`` (1 s) before the end instead: a missing final report is caught whether or not the marker of
       ``RealBackend._close_game_records`` was written;
-    * **conservation, per report and non-fluid item** (``jobs``: the job records, for the cells' capacity): ``path.consumed`` is at most
+    * **conservation, per report and non-fluid item** (``jobs``: the job records, for the cells' capacity; fluids and fuel: see the last bullet): ``path.consumed`` is at most
       ``1.10 x (daemon_inserted + what real cells could have delivered) + the character's hand-crafted consumption + 100``.  A machine can only
       consume what something put into it, and the only movers are the daemon (counted), the real cells (``real_moves``, credited only up to what the
       cells of the job records could physically have moved: ``audit_real_moves``) and the character's hand crafts (the trace).  Counters that hide
@@ -972,7 +1022,16 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
       and it is not applied to items no machine kind produces (wood and other clearing yields).  A report with an empty ``path`` while
       the game made iron plates fails; ``path.consumed`` at most start inventory + the larger production +10 % (+100); and, for science packs,
       ``path.consumed`` at least 90 % (-100) of what the technologies finished by then needed (labs consume them), which fails
-      ``consumed = 0`` everywhere."""
+      ``consumed = 0`` everywhere;
+    * **snapshot version 2** (the trace records the game's consumption statistic, ``SNAPSHOT_VERSION``): ``path.consumed`` of EVERY item, fuel and fluids
+      included, is at least ``CONSUMED_STAT_LOWER`` (98 %, -100) of the statistic of the snapshots on both sides of the report and at most 10 % (+100) above the
+      larger (not in a blind report), which REPLACES the recipe floor; and a fluid's ``path.consumed`` is at most ``daemon_inserted / FLUID_COUNTED_MIN`` + the
+      hand's use + 100, its ``daemon_removed`` at least ``FLUID_REMOVED_MIN`` of what machines made;
+    * the cells' allowance (100 items per cell) is given only for the items the cells of the job log handle (``_RealCapacity.at_items``); ``cleared.rocks`` is
+      believed only up to the rocks the job log's ``clearing`` records show; and a BLIND report (inside the last decision of a trace whose final snapshot
+      was not recorded) is held to every rule that needs no statistic of its own time: the floors against the last known statistics (cumulative, so they
+      hold), the conservation and the removal rules (counter against counter, with the last decision's hand crafts, whose action is known, as allowance);
+      only the upper bounds against the statistics are skipped there, and over-reporting gains a forger nothing (it raises what must be inserted)."""
     stale = terminal_is_stale(tr)
     # the game ended at the last step's time even when its snapshot is stale; a stale snapshot is left out of every comparison below
     # (its counters are those of the step before: it would make an item that grew in the last step look overproduced by the counters)
@@ -982,6 +1041,12 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
     ts = [float(s["t"]) for s in snaps]
     last_known_t = ts[-1]  # after it (a report inside a stale terminal step) the game's statistics are not known: no upper bound is checked
     problems: list[str] = []
+    version = (tr.meta or {}).get("snapshot_version", 1)
+    if isinstance(version, bool) or not isinstance(version, int) or not 1 <= version <= SNAPSHOT_VERSION:
+        raise ValueError(f"the trace's meta snapshot_version must be a whole number from 1 to {SNAPSHOT_VERSION}, not {version!r}")
+    use_stat = all(isinstance(s.get("consumed"), dict) for s in snaps)  # every snapshot records the consumption statistic: the version-2 rules
+    if version >= 2 and not use_stat:
+        problems.append(f"the trace is stamped snapshot_version {version} but a snapshot has no consumed (the consumption statistic): the version-2 rules cannot be applied")
     prev = 0.0
     for rec in counters:
         t = float(rec["t"])
@@ -990,7 +1055,9 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
         if t - prev > COVER_GAP_S:
             problems.append(f"no report between t={prev:.0f}s and t={t:.0f}s (more than {COVER_GAP_S:.0f}s)")
         prev = t
-    if final_forced:
+    if final_marked:
+        pass  # the marker of the game says its last report could not be taken: nothing is made of the distance to the end (the verdict is UNAUDITED)
+    elif final_forced:
         if end_t - prev > FINAL_REPORT_GAP_S:
             problems.append(f"the last report is at t={prev:.0f}s, {end_t - prev:.0f}s before the end of the game ({end_t:.0f}s), but this game's backend always takes "
                             f"a report when the game ends (within {FINAL_REPORT_GAP_S:g} s of it): the final report is missing, so the counters do not cover the game")
@@ -1017,6 +1084,7 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
         return flows_of[n]
 
     caps = _RealCapacity(spec, jobs)
+    last_hp, last_hc = hand_flows(spec, [tr.steps[-1]]) if stale else ({}, {})  # the last decision's hand crafts (a blind report lies inside it)
     kind_names = [k.name for k in spec.kinds]
     makers = {ii: [k for k in range(len(kind_names)) if float(spec.kind_out[k, ii]) > 0] for ii in range(spec.n_items)}  # the machine kinds that make an item
     needs = _ingredient_needs(spec)
@@ -1053,9 +1121,14 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
             for it, v in hc.items():
                 hc_hi[it] = hc_hi.get(it, 0.0) + v
             next_hi += 1
-        n_cells, belts, cap_in, cap_out = caps.at(t)
+        n_cells, belts, cap_in, cap_out, n_in, n_out = caps.at_items(t)
         rmd = rec.get("real_moves", {})
+        rocks_ok = min(float((rec.get("cleared") or {}).get("rocks", 0.0)), caps.rocks_by(t))  # rocks the job log shows cleared by now: the claim is believed no further
         blind = stale and t > last_known_t + 1e-6  # the report lies in the last decision, whose final statistics were not recorded
+        hm_use, hc_use = hm_hi, hc_hi
+        if blind:  # the last decision's hand crafts happened before this report and are in no snapshot: its action is known, so they are an allowance
+            hm_use = {k: hm_hi.get(k, 0.0) + last_hp.get(k, 0.0) for k in {*hm_hi, *last_hp}}
+            hc_use = {k: hc_hi.get(k, 0.0) + last_hc.get(k, 0.0) for k in {*hc_hi, *last_hc}}
         done = set(lo_s.get("techs", []))
         need = {p: sum(float(spec.tech_packs[k, spec.item_index[p]] * spec.tech_cost[k]) for k in range(spec.n_techs) if spec.techs[k] in done)
                 for p in spec.science_packs}
@@ -1073,23 +1146,39 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
                            f"(minus {hm_total.get(it, 0.0):g} hand-crafted or mined)")
             if not blind and pc > START_ITEMS.get(it, 0) + phi * (1 + PRODUCED_UPPER) + COUNT_ABS:
                 bad.append(f"{it}: path.consumed {pc:g} exceeds start + produced")
+            if use_stat:  # the game's own consumption statistic (fuel burnt and fluids included): the same floor as production, which the recipes never gave
+                clo, chi = (float(lo_s["consumed"].get(it, 0.0)), float(hi_s["consumed"].get(it, 0.0)))
+                clo, chi = min(clo, chi), max(clo, chi)
+                if pc < CONSUMED_STAT_LOWER * clo - COUNT_ABS:
+                    bad.append(f"{it}: path.consumed {pc:g} is below {CONSUMED_STAT_LOWER:.0%} of the game's consumption statistics {clo:g} (burnt fuel and fluids are in them)")
+                elif not blind and pc > chi * (1 + PRODUCED_UPPER) + COUNT_ABS:
+                    bad.append(f"{it}: path.consumed {pc:g} exceeds the game's consumption statistics {chi:g}")
             # not circular with ``moved`` = ``path.daemon_*``: what the daemon took OUT of entities was made by them (the game's statistic) or
             # put in before; fluids are left out (their statistics are flows, not stocks)
             if not blind and not spec.is_fluid[spec.item_index[it]] and float(d.get("daemon_removed", 0.0)) > phi * (1 + PRODUCED_UPPER) + float(d.get("daemon_inserted", 0.0)) + COUNT_ABS:
                 bad.append(f"{it}: the daemon removed {float(d['daemon_removed']):g} from entities but the game produced {phi:g} and the daemon put in {float(d.get('daemon_inserted', 0.0)):g}")
-            if not blind and not spec.is_fluid[spec.item_index[it]]:
+            if spec.is_fluid[spec.item_index[it]]:
+                if use_stat:  # fluids (steam, water, the oil products) are bound from snapshot version 2 on, by shares (FLUID_*): see the constants
+                    di, dr = float(d.get("daemon_inserted", 0.0)), float(d.get("daemon_removed", 0.0))
+                    if pc > di / FLUID_COUNTED_MIN + hc_use.get(it, 0.0) + COUNT_ABS:
+                        cons_bad.append(f"{it}: path.consumed {pc:g} but the daemon put in only {di:g} (a fluid: at least {FLUID_COUNTED_MIN:.0%} of its consumption must be counted): "
+                                        f"machines consumed a fluid that no counted mover delivered (the daemon's moves are hidden)")
+                    if it in made_by_machines and dr < FLUID_REMOVED_MIN * (pp - hm_use.get(it, 0.0)) - COUNT_ABS:
+                        cons_bad.append(f"{it}: path.produced {pp:g} but the daemon removed only {dr:g} (a fluid: at least {FLUID_REMOVED_MIN:.0%} of what machines made must be counted)")
+            else:
                 ii = spec.item_index[it]
                 rmv = float(rmd.get(it, 0.0))
                 # what real cells could have delivered into / taken out of machines by now: the item's real_moves, at most the cells' capacity (belts of
                 # connect jobs have no capacity figure here: their real_moves are credited as reported, which the through-flow bound still limits)
-                cr_in = min(rmv, (1 + PRODUCED_UPPER) * float(cap_in[ii]) + COUNT_ABS * n_cells)
-                cr_out = min(rmv, (1 + PRODUCED_UPPER) * float(cap_out[ii]) + COUNT_ABS * n_cells)
+                # the 100 items of slack per cell go with the cells that HANDLE the item (an item no cell handles has no capacity and no slack: review 3, bug 8)
+                cr_in = min(rmv, (1 + PRODUCED_UPPER) * float(cap_in[ii]) + COUNT_ABS * int(n_in[ii]))
+                cr_out = min(rmv, (1 + PRODUCED_UPPER) * float(cap_out[ii]) + COUNT_ABS * int(n_out[ii]))
                 di, dr = float(d.get("daemon_inserted", 0.0)), float(d.get("daemon_removed", 0.0))
-                allowed = (1 + PRODUCED_UPPER) * (di + cr_in) + hc_hi.get(it, 0.0) + COUNT_ABS
+                allowed = (1 + PRODUCED_UPPER) * (di + cr_in) + hc_use.get(it, 0.0) + COUNT_ABS
                 if pc > allowed:
                     cons_bad.append(f"{it}: path.consumed {pc:g} but the daemon put in {di:g}, real cells could have delivered {cr_in:g} (real_moves {rmv:g}) and "
-                                    f"the character's hand crafts used {hc_hi.get(it, 0.0):g}: machines consumed what no counted mover delivered (the daemon's moves are hidden)")
-                left = pp - hm_hi.get(it, 0.0) - cr_out - float((rec.get("cleared") or {}).get("rocks", 0.0)) * rock_max.get(it, 0.0)
+                                    f"the character's hand crafts used {hc_use.get(it, 0.0):g}: machines consumed what no counted mover delivered (the daemon's moves are hidden)")
+                left = pp - hm_use.get(it, 0.0) - cr_out - rocks_ok * rock_max.get(it, 0.0)
                 if it in made_by_machines:
                     if have_machines:  # what stays in the machines' output slots has not been taken out yet: stack size x the machines that make the item
                         held = sum(mach_max.get(kind_names[k], 0.0) for k in makers[ii]) * float(spec.gd.items[it].stack_size)
@@ -1098,11 +1187,11 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
                         floor, why = REMOVED_LOWER * left - COUNT_ABS, " (the trace has no machine counts: a fraction of it is demanded)"
                     if dr < floor:
                         cons_bad.append(f"{it}: path.produced {pp:g} but the daemon removed only {dr:g} (real cells could have taken out {cr_out:g}, the character made "
-                                        f"{hm_hi.get(it, 0.0):g}{why}): machine output that no counted mover took out (the daemon's moves are hidden)")
+                                        f"{hm_use.get(it, 0.0):g}{why}): machine output that no counted mover took out (the daemon's moves are hidden)")
                 # the recipes: what machines made implies what they consumed (consumption is taken when a craft starts, the product appears when it ends)
-                want = sum(r * max(0.0, float(rec["path"].get(spec.items[x], {}).get("produced", 0.0)) - hm_hi.get(spec.items[x], 0.0)) for x, r in needs.get(ii, ()))
+                want = sum(r * max(0.0, float(rec["path"].get(spec.items[x], {}).get("produced", 0.0)) - hm_use.get(spec.items[x], 0.0)) for x, r in needs.get(ii, ()))
                 want /= 1 + PRODUCED_UPPER  # a productivity bonus makes more than the recipe: fewer crafts for the same products
-                if pc < CONSUMED_LOWER * want - COUNT_ABS:
+                if not use_stat and pc < CONSUMED_LOWER * want - COUNT_ABS:  # version 2: the statistic's floor above replaces the recipe floor
                     cons_bad.append(f"{it}: path.consumed {pc:g} but the machines made {want:g} {it} worth of products (path.produced less what the character made, "
                                     f"through the recipes): production that consumed nothing (the daemon's moves are hidden)")
             if it in need and pc < 0.9 * need[it] - COUNT_ABS:
@@ -1160,7 +1249,9 @@ class _RealCapacity:
         self.spec = spec
         self.cells: list[tuple[float, int]] = []
         self.belts: list[float] = []
+        self.rocks: list[tuple[float, float]] = []  # (t_start, rocks the job cleared) of every job of the log: what ``cleared.rocks`` can be believed up to
         for j in jobs or []:
+            self.rocks.append((float(j["t_start"]), float((j.get("clearing") or {}).get("rocks", 0.0))))
             if j["status"] == "failed" or not float(j["placements"]) > 0:
                 continue
             jt = j.get("job_type")
@@ -1171,9 +1262,13 @@ class _RealCapacity:
             elif jt == "connect":
                 self.belts.append(float(j["t_start"]))
 
-    def at(self, t: float):
+    def at_items(self, t: float):
+        """``(cells, belts, cap_in, cap_out, n_in, n_out)``: the cells that began by ``t``, whether a connect job began, per item the most the cells could have taken in and
+        put out, and per item HOW MANY of those cells handle it (the item is in the kind's ``kind_in`` or ``kind_out``): the cells' slack is per handling cell."""
         cap_in = np.zeros(self.spec.n_items)
         cap_out = np.zeros(self.spec.n_items)
+        n_in = np.zeros(self.spec.n_items, np.int64)
+        n_out = np.zeros(self.spec.n_items, np.int64)
         n = 0
         for t0, k in self.cells:
             if t0 <= t:
@@ -1181,14 +1276,24 @@ class _RealCapacity:
                 crafts = float(self.spec.kind_rate[k]) * (t - t0) + 1.0
                 cap_in += crafts * self.spec.kind_in[k]
                 cap_out += crafts * self.spec.kind_out[k]
-        return n, any(t0 <= t for t0 in self.belts), cap_in, cap_out
+                n_in += (self.spec.kind_in[k] > 0)
+                n_out += (self.spec.kind_out[k] > 0)
+        return n, any(t0 <= t for t0 in self.belts), cap_in, cap_out, n_in, n_out
+
+    def at(self, t: float):
+        n, belts, cap_in, cap_out, _, _ = self.at_items(t)
+        return n, belts, cap_in, cap_out
+
+    def rocks_by(self, t: float) -> float:
+        """The rocks the jobs of the log (every status: a failed job cleared its site too) had cleared by game time ``t`` (those that began by it)."""
+        return sum(r for t0, r in self.rocks if t0 <= t)
 
 
 def audit_real_moves(spec: MacroSpec, counters: list[dict], jobs: list[dict] | None) -> list[str]:
     """``real_moves`` against the cells of the game (docs/LOGI_EVAL.md section 5.1).  A positive ``real_moves`` count is the only positive evidence of
     real movement, so it must be backed by real entities the JOB RECORDS show: (1) some cell began by the report's ``t`` - a game
     without cells, a default game above all, has no real moves; (2) per item, ``real_moves`` is at most 1.10 x what those cells could physically have taken
-    in and put out by then (``_RealCapacity``) + 100 per cell; a ``connect`` job adds nothing to it (the belts carry what the cells make and take).  Without a jobs file (``jobs`` None) no cell is known, so any positive ``real_moves`` is a finding.
+    in and put out by then (``_RealCapacity``) + 100 per cell THAT HANDLES THE ITEM (an item no cell's recipe has: nothing); a ``connect`` job adds nothing to it (the belts carry what the cells make and take).  Without a jobs file (``jobs`` None) no cell is known, so any positive ``real_moves`` is a finding.
     Reports one problem (the first report that fails)."""
     caps = None
     for rec in counters:
@@ -1202,13 +1307,13 @@ def audit_real_moves(spec: MacroSpec, counters: list[dict], jobs: list[dict] | N
         if jobs is None:
             return [f"{who}, but there is no job log (X.jobs.jsonl) to show a cell or a connection that could have moved them"]
         caps = caps or _RealCapacity(spec, jobs)
-        n, belts, cin, cout = caps.at(t)
+        n, belts, cin, cout, n_in, n_out = caps.at_items(t)
         if n == 0:  # belts and pipes carry what cells make and take: a connect job alone is no mover and sizes nothing
             return [f"{who}, but no cell had been built by then" + (" (a connect job carries what cells make or take: without a cell there is nothing to carry)" if belts else "")]
         over = []
         for it, v in rm.items():
             ii = spec.item_index.get(it)
-            cap = (1 + PRODUCED_UPPER) * (float(cin[ii]) + float(cout[ii])) + COUNT_ABS * n if ii is not None else 0.0
+            cap = (1 + PRODUCED_UPPER) * (float(cin[ii]) + float(cout[ii])) + COUNT_ABS * max(int(n_in[ii]), int(n_out[ii])) if ii is not None else 0.0  # slack per cell that handles the item
             if v > cap:
                 over.append(f"{it}: real_moves {v:g} exceeds the {cap:g} that the {n} cell(s) of the job log could have moved")
         if over:
@@ -1223,6 +1328,9 @@ def audit_real_moves(spec: MacroSpec, counters: list[dict], jobs: list[dict] | N
 # meta (``scripts/play.py``): for such a game the last report lies at the end of the game, marker or none (``audit_coverage``, ``FINAL_REPORT_GAP_S``).
 FINAL_REPORT_SUFFIX = ".final_report_missing.json"
 MARKER_KEYS = ("what", "error", "last_report_t", "game_t")
+# every file that sits next to a trace X.jsonl and belongs to ONE game of it: ``scripts/play.py`` and ``scripts/logi_eval.py`` delete them before a game
+# of the same name, so that nothing of an earlier game is read with the new trace (a leftover X.jobs.jsonl: issue 13)
+SIDECAR_SUFFIXES = (".logi.json", ".audit.txt", ".counters.jsonl", ".jobs.jsonl", ".counts.json", FINAL_REPORT_SUFFIX)
 
 
 def _check_marker(raw, name: str) -> dict:
@@ -1277,13 +1385,14 @@ def marker_hides_jobs(marker: dict | None) -> bool:
 
 
 def final_report_is_forced(trace_path: str | Path, tr: "Trace") -> bool:
-    """True when the game's meta (or settings file ``X.logi.json``, which wins) says its backend always takes a report when the game ends
-    (``final_report_forced``, stamped by ``scripts/play.py`` for the real backend of this version).  Older traces lack it and keep the 600 s rule."""
-    src: dict = dict(tr.meta or {})
+    """True when the game's meta (or settings file ``X.logi.json``) says its backend always takes a report when the game ends
+    (``final_report_forced``, stamped by ``scripts/play.py`` for the real backend of this version).  Older traces lack it and keep the 600 s rule.  The trace's
+    own stamp and the settings file must AGREE (``resolve_forced``): a settings file that says false for a trace stamped true switched the one-second rule off."""
+    settings: dict = {}
     lp = sidecar_path(trace_path, ".logi.json")
     if lp.exists():
-        src.update(json.loads(lp.read_text(encoding="utf-8")))
-    return forced_flag(src)
+        settings = json.loads(lp.read_text(encoding="utf-8"))
+    return resolve_forced(tr.meta or {}, settings)
 
 
 def forced_flag(src: dict) -> bool:
@@ -1292,6 +1401,19 @@ def forced_flag(src: dict) -> bool:
     if not isinstance(v, bool):
         raise ValueError(f"final_report_forced must be true or false, not {v!r}")
     return v
+
+
+def resolve_forced(meta: dict, settings: dict | None = None) -> bool:
+    """``final_report_forced`` from the trace's meta and the settings file (``X.logi.json``) together: either alone decides, and when BOTH say it they must agree
+    (a ValueError, so the trace is REFUSED, otherwise: a settings file ``false`` over the trace's own stamp ``true`` switched the one-second rule off).
+    A value that is not a boolean is a ValueError in either."""
+    settings = settings or {}
+    in_meta, in_settings = "final_report_forced" in meta, "final_report_forced" in settings
+    m = forced_flag(meta) if in_meta else None
+    s = forced_flag(settings) if in_settings else None
+    if m is not None and s is not None and m != s:
+        raise ValueError(f"final_report_forced is {m} in the trace's meta (the backend stamped it) and {s} in the settings file: the trace's own stamp cannot be overridden")
+    return bool(m if m is not None else s)
 
 
 def scripted_pieces(jobs: list[dict] | None = None) -> dict[str, str]:

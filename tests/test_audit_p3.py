@@ -1,0 +1,492 @@
+"""Slice P3: the consumption statistic in the trace, the three holes of issue 8, and the final-report outcomes of issue 13.
+
+Every forged trace below is one that the audit of master before this slice (``b4f37a4``/``520008f``) accepted and that is refused now.  ``tests/forger_p3.py`` is the
+attacker of issue 8 (every count at the smallest value each rule allows); a forgery "of the old rules" is one built for them.  The old behaviour of a rule is
+re-created by patching the one function that changed, so that each test fails when its fix is taken out.  Pure: no Factorio.
+"""
+import copy
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from factorio_rl.envs.real_backend import RealBackend
+from factorio_rl.spec import MacroSpec
+from factorio_rl.trace import (SIDECAR_SUFFIXES, SNAPSHOT_VERSION, Trace, UnknownFingerprint, _craft_ticks_only, _RealCapacity, audit_coverage, audit_counters,
+                               audit_real_moves, final_report_is_forced, resolve_forced, sidecar_path, snapshot, spec_for_fingerprint)
+
+from forger_p3 import forge, hidden_share
+from test_audit_p2 import MARKER, _cell, _game, _logi
+from test_trace import _audit_main, _honest, _short_trace, _v1, _write
+
+ROOT = Path(__file__).resolve().parent.parent
+_spec = importlib.util.spec_from_file_location("logi_eval_p3", ROOT / "scripts" / "logi_eval.py")
+le = importlib.util.module_from_spec(_spec)
+sys.modules["logi_eval_p3"] = le
+_spec.loader.exec_module(le)
+
+
+@pytest.fixture(scope="module")
+def dflt():
+    import tempfile
+    spec = MacroSpec()
+    tr, _ = _short_trace(Path(tempfile.mkdtemp()), spec, hours=0.6)
+    return spec, tr
+
+
+@pytest.fixture(scope="module")
+def logi():
+    import tempfile
+    spec = _logi()
+    tr, _ = _short_trace(Path(tempfile.mkdtemp()), spec, hours=0.6)
+    return spec, tr
+
+
+def _zero(recs, item, field):
+    """``recs`` with the daemon's ``field`` ("daemon_inserted" or "daemon_removed") of ``item`` hidden everywhere, in ``path`` and in the moved tables (a file the loader accepts)."""
+    out = copy.deepcopy(recs)
+    for r in out:
+        r["path"][item][field] = 0.0
+        for sc in r["moved"].values():
+            sc["inserted" if field == "daemon_inserted" else "removed"].pop(item, None)
+    return out
+
+
+def _cells8():
+    """Eight furnace cells of iron plates, each of the kind ``stone-furnace:iron-plate`` (the cells of the review's table)."""
+    return [_cell(120.0 + 5.0 * k, job=k + 1) for k in range(8)]
+
+
+# ------------------------------------------------------------------------------------------------ the trace records consumption
+def test_the_snapshot_records_the_consumption_statistic_and_the_trace_says_so(dflt):
+    spec, tr = dflt
+    assert SNAPSHOT_VERSION == 2 and tr.meta["snapshot_version"] == 2
+    last = tr.steps[-1]["after"]
+    assert isinstance(last["consumed"], dict) and last["consumed"].get("iron-plate", 0.0) > 0
+    assert all("consumed" in s for s in [tr.start] + [x["after"] for x in tr.steps])
+    # the consumption of fuel is in it (the boilers burn coal): a thing no recipe implies (the simulator has no consumed flow of water; the real game has)
+    assert last["consumed"].get("coal", 0.0) > 0
+    # nothing else of the snapshot changed: the key is read from RawObs like ``produced``
+    raw = copy.deepcopy(__import__("factorio_rl.spec", fromlist=["MacroCodec"]).MacroCodec(spec).blank_raw(1))
+    before = snapshot(spec, raw)
+    raw.consumed[0, spec.item_index["coal"]] = 12.34
+    after = snapshot(spec, raw)
+    assert after["consumed"] == {"coal": 12.3} and {k: v for k, v in after.items() if k != "consumed"} == {k: v for k, v in before.items() if k != "consumed"}
+
+
+def test_a_trace_of_version_1_loads_and_audits_under_its_old_rules(dflt, tmp_path, capsys):
+    spec, tr = dflt
+    old = _v1(tr)
+    good = _honest(old, spec)  # an old executor's counters: consumption as the recipes imply it
+    assert audit_counters(spec, old, good) == []
+    tr2, path = _game(tmp_path, old, good)
+    assert "consumed" not in json.dumps(tr2.start) and _audit_main(path) == 0
+    capsys.readouterr()
+    assert Trace.load(path).meta.get("snapshot_version") is None
+    # a stamp of 2 whose snapshots lack consumed is a finding, not a downgrade; a stamp that is not 1 or 2 is refused
+    cut = copy.deepcopy(tr)
+    cut.steps[3]["after"].pop("consumed")
+    assert any("snapshot_version 2" in p and "no consumed" in p for p in audit_coverage(spec, cut, _honest(old, spec)))
+    for bad in (3, 0, "2", True, None, 2.0):
+        broken = copy.deepcopy(tr)
+        broken.meta["snapshot_version"] = bad
+        with pytest.raises(ValueError, match="snapshot_version"):
+            audit_coverage(spec, broken, good)
+    tr2.meta["snapshot_version"] = 7
+    tr2.save(path)
+    assert _audit_main(path) == 2 and "snapshot_version" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------------------------------------ hole 3: fuel and fluids, and the floor on consumption
+def test_a_forger_that_sets_every_count_to_the_old_minimum_is_refused_by_the_consumption_floor(dflt):
+    """The review's forger on a default 0.6 h game: the old audit accepts it (the trace without ``consumed`` is audited under the old rules), the new one does not."""
+    spec, tr = dflt
+    old = _v1(tr)
+    honest = _honest(old, spec)
+    forged = forge(spec, old, honest, None, rules="old")
+    assert audit_counters(spec, old, forged) == []  # the old audit: nothing contradicts it
+    honest2 = _honest(tr, spec)
+    forged2 = forge(spec, tr, honest2, None, rules="old")
+    probs = audit_counters(spec, tr, forged2)
+    assert any("consumption statistics" in p and "burnt fuel and fluids" in p for p in probs), probs
+    # the consumption of fuel: burnt coal reported as 0 (the review: 86 871 burnt coal)
+    for item in ("coal",):
+        lie = copy.deepcopy(honest2)
+        for r in lie:
+            r["path"][item].update(consumed=0.0, daemon_inserted=0.0)
+            for sc in r["moved"].values():
+                sc["inserted"].pop(item, None)
+        assert any(f"{item}: path.consumed" in p and "consumption statistics" in p for p in audit_counters(spec, tr, lie)), item
+        assert audit_counters(spec, _v1(tr), lie) == []  # the old rules never looked at the fuel, and a fluid was unbounded
+    # more than the game consumed is refused too
+    inflated = copy.deepcopy(honest2)
+    inflated[-1]["path"]["iron-plate"]["consumed"] *= 3
+    inflated[-1]["path"]["iron-plate"]["daemon_inserted"] *= 3
+    assert any("exceeds the game's consumption statistics" in p for p in audit_counters(spec, tr, inflated))
+
+
+def test_the_new_forgery_passes_and_each_axis_one_step_further_is_refused(dflt):
+    """The documented residual of the new rules (docs/LOGI_EVAL.md 5.1): the strongest forgery that still passes, and that every count a little lower is refused."""
+    spec, tr = dflt
+    honest = _honest(tr, spec)
+    best = forge(spec, tr, honest, None, rules="new")
+    assert audit_counters(spec, tr, best) == []
+    for key, factor in (("consumed", 0.9), ("produced", 0.9), ("daemon_inserted", 0.6), ("daemon_removed", 0.3)):
+        worse = copy.deepcopy(best)
+        for r in worse:
+            for it, d in r["path"].items():
+                if it in spec.science_packs:
+                    continue
+                d[key] *= factor
+        assert audit_counters(spec, tr, worse), key
+    old = forge(spec, tr, honest, None, rules="old")
+    new_hidden, old_hidden = hidden_share(spec, tr, best, honest), hidden_share(spec, tr, old, honest)
+    assert new_hidden["inserts_hidden"] < old_hidden["inserts_hidden"] - 0.1  # the consumption floor takes more than a tenth of the value of the inserts back
+
+
+def _with_water_use(tr):
+    """The trace with a consumption statistic of water (the real game's boilers and pumps have one; the simulator's water is a production-only stock): 90 % of
+    what was produced, cumulative like the statistic."""
+    out = copy.deepcopy(tr)
+    for s in [out.start] + [x["after"] for x in out.steps]:
+        s["consumed"]["water"] = round(0.9 * float(s["produced"].get("water", 0.0)), 1)
+    return out
+
+
+def test_fluids_are_bound_from_snapshot_version_2_on(dflt):
+    spec, tr = dflt
+    tr = _with_water_use(tr)
+    assert tr.steps[-1]["after"]["consumed"]["water"] > 0
+    honest = _honest(tr, spec)
+    assert audit_counters(spec, tr, honest) == []
+    for key, what in (("daemon_inserted", "put in only"), ("daemon_removed", "removed only")):
+        lie = copy.deepcopy(honest)
+        for r in lie:
+            r["path"]["water"][key] = 0.0
+            for sc in r["moved"].values():
+                sc["inserted" if key == "daemon_inserted" else "removed"].pop("water", None)
+        assert any(what in p and "a fluid" in p and "water" in p for p in audit_counters(spec, tr, lie)), key
+        assert audit_counters(spec, _v1(tr), lie) == []  # the old rules: fluids unbounded
+    # (the consumption floor reaches fluids too: the statistic's water cannot be reported as 0)
+    zero = copy.deepcopy(honest)
+    for r in zero:
+        r["path"]["water"]["consumed"] = 0.0
+    assert any("water: path.consumed" in p and "consumption statistics" in p for p in audit_counters(spec, tr, zero))
+    # the width of the rule: 45 % counted is fine, 40 % is not (the genuine games show at least 49 %, docs/LOGI_EVAL.md 5.1)
+    part = copy.deepcopy(honest)
+    for r in part:
+        d = r["path"]["water"]
+        d["daemon_inserted"] = 0.47 * d["consumed"]
+    assert audit_counters(spec, tr, part) == []
+    for r in part:
+        r["path"]["water"]["daemon_inserted"] = 0.30 * r["path"]["water"]["consumed"]
+    assert any("water" in p and "put in only" in p for p in audit_counters(spec, tr, part))
+
+
+# ------------------------------------------------------------------------------------------------ hole 1: the allowance goes with the items the cells handle
+def test_real_moves_of_an_item_no_cell_handles_are_refused_and_were_not_before(logi, monkeypatch):
+    spec, tr = logi
+    cells = _cells8()
+    rec = lambda t, **rm: {"t": t, "real_moves": rm}
+    # the review: with 8 iron-plate furnace cells a real_moves of 792 for circuits, gears, cable and both science packs passed (1.10 x 0 + 100 x 8 = 800)
+    odd = {it: 792.0 for it in ("electronic-circuit", "iron-gear-wheel", "copper-cable", "automation-science-pack", "logistic-science-pack")}
+    assert any("electronic-circuit" in p and "could have moved" in p for p in audit_real_moves(spec, [rec(1000.0, **odd)], cells))
+    # what a cell does handle keeps its allowance: one furnace by t = 1000 s makes at most 1.10 x 282.5 + 100 (per cell that handles the item)
+    assert audit_real_moves(spec, [rec(1000.0, **{"iron-ore": 400.0})], [_cell(100.0)]) == []
+    assert any("exceeds the 410" in p for p in audit_real_moves(spec, [rec(1000.0, **{"iron-ore": 500.0})], [_cell(100.0)]))
+    # the old allowance, re-created: the slack of every cell for every item
+    real_at = _RealCapacity.at_items
+
+    def old_at(self, t):
+        n, belts, cin, cout, n_in, n_out = real_at(self, t)
+        return n, belts, cin, cout, n_in * 0 + n, n_out * 0 + n
+
+    monkeypatch.setattr(_RealCapacity, "at_items", old_at)
+    assert audit_real_moves(spec, [rec(1000.0, **odd)], cells) == []
+    monkeypatch.undo()
+    # the whole forger: the old forgery of an `inserters` game with 8 cells is refused for what it credits to cells that do not handle it
+    old = _v1(tr)
+    honest = _honest(old, spec)
+    forged = forge(spec, old, honest, cells, rules="old")
+    assert any(r.get("real_moves", {}).get("iron-gear-wheel", 0.0) > 0 for r in forged)
+    probs = audit_counters(spec, old, forged, jobs=cells)
+    assert any("could have moved" in p for p in probs), probs
+    monkeypatch.setattr(_RealCapacity, "at_items", old_at)
+    assert audit_counters(spec, old, forged, jobs=cells) == []  # with the old allowance the same file passes
+    monkeypatch.undo()
+
+
+def test_the_conservation_credit_of_real_moves_is_per_item_too(logi):
+    """The credit side: a cell that makes plates is no credit for the plates that gear assemblers consume."""
+    spec, tr = logi
+    cells = _cells8()
+    honest = _honest(tr, spec)
+    item = max((it for it in honest[-1]["path"] if all(it in r["path"] for r in honest) and it not in ("iron-plate", "iron-ore", "copper-ore", "copper-plate", "steel-plate", "stone", "stone-brick", "coal")),
+               key=lambda it: honest[-1]["path"][it]["consumed"])
+    assert honest[-1]["path"][item]["consumed"] > 50
+    forged = copy.deepcopy(honest)
+    for r in forged:  # the item was "moved by real entities": real_moves at what the old rule credited (100 per cell), the daemon's inserts of it removed
+        d = r["path"][item]
+        hide = min(d["consumed"], 790.0)
+        d["daemon_inserted"] = max(0.0, d["daemon_inserted"] - hide)
+        for sc in r["moved"].values():
+            if item in sc["inserted"]:
+                sc["inserted"][item] = d["daemon_inserted"]
+        r["real_moves"] = {item: hide}
+    probs = audit_counters(spec, tr, forged, jobs=cells)
+    assert any(item in p for p in probs), probs
+
+
+# ------------------------------------------------------------------------------------------------ hole 2: cleared.rocks
+def test_cleared_rocks_are_believed_only_up_to_the_rocks_the_job_log_shows(dflt, monkeypatch):
+    spec, tr = dflt
+    honest = _honest(tr, spec)
+    rock = max(c["yields"].get("coal", 0.0) for c in spec.gd.clearables.values() if c["kind"] == "rock")
+    assert rock > 0
+    lie = copy.deepcopy(honest)
+    for r in lie:  # the daemon "took out" none of the coal and stone: the rocks of a 100 000 rock claim gave it
+        r["cleared"] = {"trees": 0.0, "rocks": 100_000.0}
+        for it in ("coal", "stone"):
+            if it in r["path"]:
+                for sc in r["moved"].values():
+                    sc["removed"].pop(it, None)
+                r["path"][it]["daemon_removed"] = 0.0
+    assert any("coal" in p and "daemon removed only" in p for p in audit_counters(spec, tr, lie)), audit_counters(spec, tr, lie)
+    # the old rule: the claim lowers the floor of every item by the best rock
+    monkeypatch.setattr(_RealCapacity, "rocks_by", lambda self, t: 1e18)
+    assert audit_counters(spec, tr, lie) == []
+    monkeypatch.undo()
+    # rocks that the job log shows are believed, exactly that many: a job with clearing.rocks = 3 lowers the floor by 3 x the best rock
+    spec2 = _logi()
+    cell = _cell(100.0, clearing={"trees": 0, "rocks": 3})
+    assert _RealCapacity(spec2, [cell]).rocks_by(50.0) == 0.0 and _RealCapacity(spec2, [cell]).rocks_by(100.0) == 3.0
+    assert _RealCapacity(spec2, [cell, _cell(900.0, clearing={"trees": 2, "rocks": 4}, status="failed")]).rocks_by(1000.0) == 7.0  # a failed job cleared its site too
+
+
+# ------------------------------------------------------------------------------------------------ the last report is checked even when blind
+def test_a_blind_last_report_is_held_to_the_conservation_and_the_floors(dflt, tmp_path):
+    spec, tr = dflt
+    stale = copy.deepcopy(tr)
+    stale.steps[-1].pop("final", None)  # recorded before the final snapshot was taken: the last decision's statistics are unknown
+    stale.episode = stale.episode or {"steps": len(stale.steps)}
+    honest = _honest(stale, spec)
+    assert audit_coverage(spec, stale, honest) == []
+    last_known = max(s["after"]["t"] for s in stale.steps[:-1])
+    blind = [r for r in honest if r["t"] > last_known + 1e-6]
+    assert blind, "the last report must lie inside the last decision"
+    for key, why in (("daemon_inserted", "hidden"), ("daemon_removed", "daemon removed only")):
+        lie = copy.deepcopy(honest)
+        d = lie[-1]["path"]["iron-plate"]
+        d[key] = 0.0
+        probs = audit_coverage(spec, stale, lie)
+        assert any(why in p for p in probs), (key, probs)  # a blind report skipped every conservation rule before
+        assert lie[-1]["t"] > last_known
+    # the floor against the statistics known so far (cumulative, so it holds): consumption lowered to nothing in the last report
+    low = copy.deepcopy(honest)
+    for it, d in low[-1]["path"].items():
+        if it not in spec.science_packs:
+            d["consumed"] = 0.0
+    assert any("consumption statistics" in p for p in audit_coverage(spec, stale, low))
+    # no false alarm: the hand crafts of the last decision are an allowance (its action is known)
+    assert audit_coverage(spec, stale, honest) == []
+
+
+# ------------------------------------------------------------------------------------------------ issue 13: the outcomes of the final report
+def test_a_game_with_a_marker_is_unaudited_even_when_play_py_forced_the_report(dflt, tmp_path, capsys):
+    spec, tr = dflt
+    good = _honest(tr, spec)
+    cut = good[:-1]  # the final report is gone
+    tr2, path = _game(tmp_path, tr, cut)
+    tr2.meta["final_report_forced"] = True
+    tr2.save(path)
+    assert _audit_main(path) == 1 and "final report is missing" in capsys.readouterr().out  # no marker: the forced rule fails it
+    sidecar_path(path, ".final_report_missing.json").write_text(json.dumps(MARKER))
+    assert _audit_main(path) == 3  # the marker explains it: UNAUDITED, nothing is claimed wrong
+    out = capsys.readouterr().out
+    assert "UNAUDITED" in out and "FINAL REPORT MISSING" in out and "daemon scopes: UNAUDITED" in out
+    # a marker in the trace's meta alone does the same; and a finding still wins
+    sidecar_path(path, ".final_report_missing.json").unlink()
+    tr2.meta["job_stats"] = {"final_report_missing": "RuntimeError: the server is gone"}
+    tr2.save(path)
+    assert _audit_main(path) == 3
+    capsys.readouterr()
+    lie = _zero(cut, "iron-plate", "daemon_inserted")
+    _write(sidecar_path(path, ".counters.jsonl"), lie)
+    assert _audit_main(path) == 1
+    capsys.readouterr()
+    # logi_eval says the same
+    marker = {**MARKER, "sources": ["x"]}
+    assert le.audit_status(spec, tr2, cut, "present", final_forced=True, marker=marker)["status"] == "unaudited"
+    assert le.audit_status(spec, tr2, cut, "present", final_forced=True)["status"] == "failed"
+    assert le.audit_status(spec, tr2, lie, "present", final_forced=True, marker=marker)["status"] == "failed"
+    # the rules that do not depend on the end of the game still apply to a marked game: a gap in the middle is a finding
+    gap = [good[0]] + good[3:-1]
+    assert any("no report between" in p for p in audit_coverage(spec, tr, gap, final_forced=True, final_marked=True))
+
+
+def test_the_trace_stamp_of_the_forced_report_cannot_be_switched_off_by_a_settings_file(dflt, tmp_path, capsys):
+    spec, tr = dflt
+    good = _honest(tr, spec)
+    cut = good[:-1]
+    tr2, path = _game(tmp_path, tr, cut)
+    tr2.meta["final_report_forced"] = True
+    tr2.save(path)
+    sidecar_path(path, ".logi.json").write_text(json.dumps({"final_report_forced": False}))
+    assert _audit_main(path) == 2  # the conflict is refused (it used to switch the one-second rule off and pass)
+    assert "final_report_forced" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="stamped it"):
+        final_report_is_forced(path, tr2)
+    with pytest.raises(ValueError, match="stamped it"):
+        le.evaluate_trace(tr2, spec, settings={"final_report_forced": False}, counters=cut, counters_file="present", with_eta=False)
+    sidecar_path(path, ".logi.json").write_text(json.dumps({"final_report_forced": True}))  # the same value is no conflict
+    assert _audit_main(path) == 1
+    capsys.readouterr()
+    # either alone decides; a non-boolean is refused in both
+    assert resolve_forced({}, {}) is False and resolve_forced({"final_report_forced": True}, {}) is True and resolve_forced({}, {"final_report_forced": True}) is True
+    with pytest.raises(ValueError):
+        resolve_forced({"final_report_forced": "yes"}, {})
+    with pytest.raises(ValueError):
+        resolve_forced({}, {"final_report_forced": 1})
+
+
+def _fake_backend(spec, recs):
+    be = RealBackend.__new__(RealBackend)
+    be.spec = spec
+    be.num_envs = 1
+    be._job_running = [True]
+    be.counter_archive = [[]]
+    be._counters = [list(recs)]
+    be.job_records = [[]]
+    be.job_archive = [[]]
+    be.final_report_archive = [[]]
+    be.job_stats = [{"started": 2}]
+    be._obs = [{"t": 1234.0}]
+    return be
+
+
+def test_write_sidecars_of_a_running_game_whose_report_fails_writes_the_marker_and_returns(dflt, tmp_path):
+    spec, tr = dflt
+    spec = _logi()
+    good = _honest(tr, MacroSpec())
+    recs = good[:3]
+    be = _fake_backend(spec, recs)
+
+    def boom(*a, **k):
+        raise RuntimeError("the server is gone")
+
+    be._poll_jobs = boom
+    be.counters_report = boom
+    out = be.write_sidecars(tmp_path / "g.jsonl")
+    assert out["counters"] is not None and len(Path(out["counters"]).read_text().splitlines()) == 3  # the lines already taken are written
+    marker = json.loads(Path(out["final_report_missing"]).read_text())
+    assert marker["what"] == "job abort, final counters report" and "the server is gone" in marker["error"]
+    assert marker["last_report_t"] == recs[-1]["t"] and marker["game_t"] == 1234.0
+    assert "the server is gone" in be.job_stats[0]["final_report_missing"]  # play.py copies job_stats into the trace's meta
+    # and the audit reads that marker: UNAUDITED
+    path = tmp_path / "g.jsonl"
+    tr2 = copy.deepcopy(tr)
+    tr2.save(path)
+    assert load_marker(path, tr2)["what"] == marker["what"]
+    # a game whose report works writes no marker; a finished game's failure is not swallowed (a bad episode is a bug, not a marker)
+    ok = _fake_backend(spec, recs)
+    ok._poll_jobs = lambda env, abort=False: None
+    ok.counters_report = lambda env, force=False: None
+    out = ok.write_sidecars(tmp_path / "h.jsonl")
+    assert "final_report_missing" not in out and not sidecar_path(tmp_path / "h.jsonl", ".final_report_missing.json").exists()
+    with pytest.raises(IndexError):
+        ok.write_sidecars(tmp_path / "i.jsonl", episode=3)
+
+
+def load_marker(path, tr):
+    from factorio_rl.trace import load_final_report_marker
+    return load_final_report_marker(path, tr)
+
+
+def test_play_py_deletes_the_sidecars_of_an_earlier_game_of_the_same_name_and_stamps_pieces_only_for_the_real_backend(tmp_path):
+    runs = tmp_path / "runs" / "play"
+    runs.mkdir(parents=True)
+    for suf in SIDECAR_SUFFIXES:
+        (runs / f"p3x{suf}").write_text("{}\n")
+    env = {**__import__("os").environ, "PYTHONPATH": str(ROOT)}
+    r = subprocess.run([sys.executable, str(ROOT / "scripts" / "play.py"), "--backend", "sim", "--policy", "scripted", "--logistics", "inserters", "--max-hours", "0.05",
+                        "--max-steps", "60", "--name", "p3x", "--quiet"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "removed the files of an earlier game of this name" in r.stdout
+    assert (runs / "p3x.jsonl").exists()
+    assert [p.name for p in runs.iterdir() if p.name != "p3x.jsonl"] == []  # every sidecar of the earlier game is gone (a simulator game writes none)
+    tr = Trace.load(runs / "p3x.jsonl")
+    assert "pieces" not in tr.meta and "executor_step" not in tr.meta and tr.meta["snapshot_version"] == 2 and "final_report_forced" not in tr.meta
+
+
+def test_kill_tree_looks_for_a_leftover_server_when_play_py_is_already_gone(monkeypatch):
+    table = "\n".join([
+        "  101 /usr/bin/factorio --start-server /x/inst94/saves/s.zip --server-settings s.json --bind 127.0.0.1 --port 34394 --rcon-bind 127.0.0.1:27394 --rcon-password p",
+        "  102 /usr/bin/factorio --start-server /x/inst95/saves/s.zip --bind 127.0.0.1 --port 34395 --rcon-bind 127.0.0.1:27395 --rcon-password p",
+        "  103 python scripts/play.py --instance 94 --backend real",
+        "  104 /usr/bin/factorio --map-gen-settings x --port 34394",
+        "  junk",
+    ])
+    assert le.server_pids(94, table) == [101] and le.server_pids(95, table) == [102] and le.server_pids(96, table) == []
+    calls = []
+    monkeypatch.setattr(le, "kill_leftover_servers", lambda i: calls.append(i) or [101])
+    done = subprocess.Popen([sys.executable, "-c", "pass"])
+    done.wait()
+    method = le.kill_tree(done, instance_id=94)  # play.py died before the wall limit
+    assert calls == [94] and method.startswith("already exited") and "leftover server" in method and "101" in method
+    assert le.kill_tree(done) == "already exited" and calls == [94]  # no instance given: as before
+    monkeypatch.setattr(le, "kill_leftover_servers", lambda i: [])
+    assert le.kill_tree(done, instance_id=94) == "already exited"
+
+
+# ------------------------------------------------------------------------------------------------ issue 15: the smaller items of the traces and scripts
+def test_a_header_without_spec_flags_of_a_craft_ticks_outside_the_table_is_audited(tmp_path, capsys):
+    spec = MacroSpec(craft_ticks=60)
+    tr, path = _short_trace(tmp_path, spec, hours=0.1)
+    assert tr.meta["spec_flags"] == {"craft_ticks": 60}
+    with pytest.raises(UnknownFingerprint):  # the flags are checked against the fingerprint, as before
+        spec_for_fingerprint(spec.fingerprint, None, {"craft_ticks": 61})
+    lines = path.read_text().splitlines()
+    head = json.loads(lines[0])
+    del head["meta"]["spec_flags"]  # a trace of before the merge: no flags in the header
+    path.write_text("\n".join([json.dumps(head), *lines[1:]]) + "\n")
+    got = spec_for_fingerprint(spec.fingerprint)
+    assert got.craft_ticks == 60 and got.fingerprint == spec.fingerprint and _craft_ticks_only(spec.fingerprint).craft_ticks == 60
+    assert _audit_main(path) == 0
+    out = capsys.readouterr().out
+    assert "craft_ticks=60" in out and "found by search" in out
+    # the same with a flag besides (defence) and a fingerprint that no timing gives
+    both = MacroSpec(craft_ticks=45, defence=True)
+    assert spec_for_fingerprint(both.fingerprint).craft_ticks == 45 and spec_for_fingerprint(both.fingerprint).defence
+    with pytest.raises(UnknownFingerprint):
+        spec_for_fingerprint("deadbeef0000")
+    assert _craft_ticks_only("deadbeef0000") is None
+
+
+def test_an_infinite_craft_ticks_in_a_header_is_refused_not_a_traceback(tmp_path, capsys):
+    tr, path = _short_trace(tmp_path, MacroSpec(), hours=0.05)
+    for bad in ("Infinity", "-Infinity", "NaN"):
+        lines = path.read_text().splitlines()
+        head = json.loads(lines[0])
+        head["meta"]["spec_flags"] = {"craft_ticks": float(bad.lower().replace("infinity", "inf"))}
+        path.write_text("\n".join([json.dumps(head), *lines[1:]]) + "\n")  # json.dumps writes Infinity / NaN, which json.loads reads back
+        with pytest.raises(UnknownFingerprint):
+            spec_for_fingerprint(tr.spec_fingerprint, None, {"craft_ticks": float(bad.lower().replace("infinity", "inf"))})
+        assert _audit_main(path) == 2
+        assert "REFUSED" in capsys.readouterr().err
+
+
+def test_craft_ticks_zero_means_the_default_in_train_macro_as_in_play_and_eval_real(tmp_path):
+    from factorio_rl import train_macro
+    from factorio_rl.agent.model import Policy
+
+    common = ["--runs-dir", str(tmp_path), "--device", "cpu", "--no-tensorboard"]
+    tiny = ["--backend", "sim", "--num-envs", "8", "--rollout-len", "8", "--hidden-size", "32", "--num-layers", "1", "--minibatch-size", "32", "--max-steps", "50", "--seed", "1"]
+    res = train_macro.main([*tiny, "--craft-ticks", "0", "--total-steps", "64", "--run-name", "ct0", *common])
+    assert res["global_step"] == 64
+    assert Policy.load(tmp_path / "ct0" / "ckpt_latest.pt", "cpu", spec=MacroSpec()).spec_fingerprint == MacroSpec().fingerprint
+    res = train_macro.main([*tiny, "--craft-ticks", "120", "--total-steps", "64", "--run-name", "ct120", *common])
+    assert Policy.load(tmp_path / "ct120" / "ckpt_latest.pt", "cpu", spec=MacroSpec(craft_ticks=120)).spec_fingerprint == MacroSpec(craft_ticks=120).fingerprint

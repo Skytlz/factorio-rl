@@ -27,7 +27,7 @@ def test_record_save_load_compare(tmp_path):
     p = tmp_path / "t.jsonl"
     tr.save(p)
     back = Trace.load(p)
-    assert back.actions == tr.actions and back.episode == tr.episode and back.meta == {"seed": 1}
+    assert back.actions == tr.actions and back.episode == tr.episode and back.meta == {"seed": 1, "snapshot_version": 2}
     c = compare(tr, back)
     assert c["launched"] == (True, True) and c["end_t"] == (121.0, 121.0) and c["techs"] == []
     ts, vs = back.series("stock", "iron-plate")
@@ -204,6 +204,7 @@ def _honest(tr, spec, virtual_scope=VIRTUAL_SCOPE_ALL, moved=None, step=300.0):
     end = max(s["t"] for s in snaps)
     recs, t = [], step
     made = {spec.items[i] for i in range(spec.n_items) if (spec.kind_out[:, i] > 0).any()}  # items some machine kind makes
+    seen_c: dict[str, float] = {}  # the same for the consumption statistic
     seen: dict[str, float] = {}  # counters are cumulative: hand_and_mined counts the intermediates as if no stock held any (an upper bound), so the
     #                              difference can dip where the real game crafted fewer; an honest executor's counters never fall
     while True:
@@ -253,6 +254,24 @@ def _honest(tr, spec, virtual_scope=VIRTUAL_SCOPE_ALL, moved=None, step=300.0):
                     d["daemon_inserted"] += extra
                     tab = r["moved"].setdefault(feed2, {"inserted": {}, "removed": {}})["inserted"]
                     tab[spec.items[y]] = tab.get(spec.items[y], 0.0) + extra
+        # snapshot version 2 (slice P3): an honest executor reports the game's OWN consumption statistic for every item (burnt fuel, the hand's crafts and the
+        # fluids' flow included: what the real counters are, the same lines of the mod) and counted what it moved: the daemon put in what machines took (the
+        # hand's own use is more than that: the audit takes it out as an allowance, and an over-count is never refused), and took the fluids out
+        for it, v in (s.get("consumed") or {}).items():
+            d = path.setdefault(it, {"consumed": 0.0, "daemon_inserted": 0.0, "produced": 0.0, "daemon_removed": 0.0})
+            d["consumed"] = seen_c[it] = max(d["consumed"], float(v), seen_c.get(it, 0.0))
+            extra = d["consumed"] - d["daemon_inserted"]
+            where = feed if (it in spec.science_packs and feed) else feed2  # a pack's inserts stay in the scope that carries them (cumulative per scope)
+            if where and extra > 0:
+                d["daemon_inserted"] += extra
+                tab = r["moved"].setdefault(where, {"inserted": {}, "removed": {}})["inserted"]
+                tab[it] = tab.get(it, 0.0) + extra
+        for it, d in path.items():
+            if spec.is_fluid[spec.item_index[it]] and sink and d["produced"] > d["daemon_removed"]:
+                extra = d["produced"] - d["daemon_removed"]
+                d["daemon_removed"] += extra
+                tab = r["moved"].setdefault(sink, {"inserted": {}, "removed": {}})["removed"]
+                tab[it] = tab.get(it, 0.0) + extra
         r["path"] = path
         recs.append(r)
         if tt >= end:
@@ -262,6 +281,16 @@ def _honest(tr, spec, virtual_scope=VIRTUAL_SCOPE_ALL, moved=None, step=300.0):
 
 def _write(path, recs):
     path.write_text("\n".join(json.dumps(r) for r in recs) + "\n")
+
+
+def _v1(tr):
+    """The trace as it was recorded before slice P3: no ``consumed`` in any snapshot, no ``snapshot_version`` (audited under the old rules)."""
+    import copy
+    out = copy.deepcopy(tr)
+    out.meta.pop("snapshot_version", None)
+    for s in [out.start] + [x["after"] for x in out.steps]:
+        s.pop("consumed", None)
+    return out
 
 
 ITEMS = MacroSpec().gd.items  # the game's items AND fluids: steam is a name
@@ -393,7 +422,7 @@ def test_counters_must_cover_the_game_and_agree_with_its_production_statistics(t
     for s in (tr.steps[-1]["after"], tr.steps[-2]["after"]):
         s["techs"] = list(spec.techs[:8])  # research finished by the end: the labs must have consumed its packs
     consumed0 = [{**r, "path": {it: {**d, "consumed": 0.0} if it in spec.science_packs else d for it, d in r["path"].items()}} for r in good]
-    assert any("finished research needed" in p for p in audit_coverage(spec, tr, consumed0))  # the packs consumed = 0 everywhere
+    assert any("finished research needed" in p or "consumption statistics" in p for p in audit_coverage(spec, tr, consumed0))  # the packs consumed = 0 everywhere
     consumed_none = [{**r, "path": {it: {**d, "consumed": 0.0} for it, d in r["path"].items()}} for r in good]
     assert audit_coverage(spec, tr, consumed_none)  # nothing consumed at all: refused (first by the recipes' lower bound: production that consumed nothing)
     empty = [{**r, "path": {}} for r in good]
@@ -935,8 +964,8 @@ def test_the_audit_tools_recognise_a_trace_of_a_job_setting_and_refuse_wrong_fla
             assert _eval_dry(tmp_path, path) == 2
             with pytest.raises(UnknownFingerprint):
                 lc.load_for_compare(path)
-        else:  # no flags recorded: the fingerprint is not in the table of variants
-            assert _audit_main(path) == 2
+        else:  # no flags recorded: the fingerprint is not in the table of variants; a timing outside the table is found by its fingerprint alone (slice P3)
+            assert _audit_main(path) == (0 if kw == dict(craft_ticks=90) else 2)
 
 
 def test_logi_compare_requires_the_two_sets_to_share_spec_flags():
