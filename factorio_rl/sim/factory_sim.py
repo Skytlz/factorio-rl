@@ -1101,8 +1101,9 @@ class FactorySim:
 
     def _job_resolve(self, done: torch.Tensor):
         """What the jobs of ``done`` [B] do when they finish, read from the state fixed at the start of the step (the pending slot, the
-        machine counts, the map): -> (build ok, connect ok, remove ok, BUILD action of the kind, bill goes back, ore of one slot that a
-        drill brings or takes).  A remove of a machine that no longer stands (the enemy model destroys it) pays nothing."""
+        machine counts, the map): -> (build ok, connect ok, remove ok, BUILD action of the kind, bill goes back, the ore that a drill
+        changes: the ore of one slot that a new drill BRINGS into its kind's reach, or the SHARE (1 / the drills of the kind) of the reach
+        that a removed one TAKES, see below).  A remove of a machine that no longer stands (the enemy model destroys it) pays nothing."""
         ok = done & self.pend_ok
         standing = self.machines.gather(1, self.pend_k.unsqueeze(1))[:, 0] >= 1.0 - _WHOLE
         b_ok, c_ok, r_ok = ok & (self.pend_cls == 0), ok & (self.pend_cls == 1), ok & (self.pend_cls == 2) & standing

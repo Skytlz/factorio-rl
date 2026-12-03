@@ -18,6 +18,7 @@ import importlib.util
 import inspect
 import json
 import math
+import sys
 import time
 import warnings
 from pathlib import Path
@@ -76,19 +77,21 @@ def bspec(spec):
 # What these tests protect: the default simulator (and the variants that existed before the job settings) plays a seeded game exactly
 # as the code before slice M did, whatever the opt-in settings add.  The reference is a game recorded from the ORIGIN checkouts
 # (6026e5f for the default, the defence and the inserters variants, 12e48ca for the settings of slice N) and kept in
-# tests/data/sim_durations_reference.json.  Nothing in it depends on the machine:
+# tests/data/sim_durations_reference.json.  Two layers:
 #
-# * the actions are chosen from the mask by numpy's PCG64 (``torch.multinomial`` is not the same stream on every platform or version);
-# * everything that is an integer or a flag (the mask of every step, the done flags, the actions, the integer fields of RawObs) is
-#   hashed byte for byte: these agree exactly across Windows / Linux and torch 2.11 / 2.15 (the game is played by float32 adds and
-#   compares, whose results do not depend on the BLAS or the summation order, and an action is picked from the mask, so one different
-#   flag would send the game elsewhere);
-# * every float (observations, rewards, the float fields of RawObs) is kept as the sum over the batch at every 15th step plus the sum
-#   over all steps, and compared to rtol 1e-5: the platforms differ there by ~1e-8 (matmul and sum order), a change of the model by
-#   far more.
+# 1. Platform-independent (always runs).
+#    * the actions are chosen from the mask by numpy's PCG64 (``torch.multinomial`` is not the same stream on every platform or version);
+#    * everything that is an integer or a flag (the mask of every step, the done flags, the actions, the integer fields of RawObs) is
+#      hashed byte for byte: these agree exactly across Windows / Linux and torch 2.11 / 2.15 (the game is played by float32 adds and
+#      compares, and an action is picked from the mask, so one different flag would send the game elsewhere);
+#    * every float (observations, rewards, the float fields of RawObs) is kept as the sum over the batch AT EVERY STEP and compared
+#      to rtol 3e-7 (and 3e-8 of the series' scale): the platforms differ by at most 1.7e-7 of a value and 1e-8 of the scale
+#      (matmul and sum order), a rate that is off by 1e-4 or a clamp by 1.4e-6 moves the sums by more.
+# 2. Byte for byte (runs only on the platform that recorded it): the digest of every float byte of the game of the previous version of
+#    this file (actions from ``torch.multinomial``), recorded on Windows with torch 2.11; skipped, with the reason, elsewhere.
 ORIGIN_RAW_SKIPPED = ("pending_job", "connect_ok", "connect_need")
 REF_FILE = Path(__file__).with_name("data") / "sim_durations_reference.json"
-SUM_RTOL = 1e-5
+SUM_RTOL, SUM_ATOL = 3e-7, 3e-8  # atol is a share of the scale (1 + the largest |sum|) of the series
 
 
 def trace(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, **sim_kw):
@@ -134,15 +137,13 @@ def trace(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, **sim_kw):
 
 
 def assert_trace_matches(got, ref, what):
-    """``got`` (a full ``trace``) against a recorded reference: the integer state exactly, the float sums to SUM_RTOL."""
+    """``got`` (a full ``trace``) against a recorded reference: the integer state exactly, the float sums at every step to SUM_RTOL."""
     assert got["exact"] == ref["exact"], f"{what}: the masks, flags and actions of the game differ from the recorded one"
     assert set(got["sums"]) == set(ref["sums"]), f"{what}: another set of fields"
     for name, r in sorted(ref["sums"].items()):
         s = np.asarray(got["sums"][name], np.float64)
-        idx = sorted(set(range(0, len(s), 15)) | {len(s) - 1})
-        scale = 1.0 + float(np.abs(s).max())
-        np.testing.assert_allclose(s[idx], r["at"], rtol=SUM_RTOL, atol=SUM_RTOL * scale, err_msg=f"{what}: {name}")
-        np.testing.assert_allclose(s.sum(), r["total"], rtol=SUM_RTOL, atol=SUM_RTOL * scale * len(s) ** 0.5, err_msg=f"{what}: {name} (total)")
+        assert s.shape == np.shape(r), f"{what}: {name} has another number of steps"
+        np.testing.assert_allclose(s, r, rtol=SUM_RTOL, atol=SUM_ATOL * (1.0 + float(np.abs(s).max())), err_msg=f"{what}: {name}")
 
 
 def assert_same_run(a, b, what):
@@ -151,8 +152,13 @@ def assert_same_run(a, b, what):
 
 
 @pytest.fixture(scope="module")
-def reference():
+def reference_file():
     return json.loads(REF_FILE.read_text(encoding="utf-8"))
+
+
+@pytest.fixture(scope="module")
+def reference(reference_file):
+    return reference_file["cases"]
 
 
 def origin_case(spec, name):
@@ -215,9 +221,72 @@ def test_the_trace_sees_a_change(spec, reference):
     """The guard above is not blind: another seed gives another game, and a perturbed float breaks the sums but not the flags."""
     assert trace(spec, seed=32)["exact"] != reference["default"]["exact"]
     got = trace(spec)
-    got["sums"]["obs"] = [x * (1.0 + 1e-3) for x in got["sums"]["obs"]]  # a model that is off by a thousandth
-    with pytest.raises(AssertionError, match="obs"):
-        assert_trace_matches(got, reference["default"], "perturbed")
+    assert_trace_matches(got, reference["default"], "unperturbed")
+    for eps in (1e-3, 1e-5, 2e-6):  # a model that is off by a thousandth, a hundred-thousandth, two millionths
+        bad = {"exact": got["exact"], "sums": {**got["sums"], "obs": [x * (1.0 + eps) for x in got["sums"]["obs"]]}}
+        with pytest.raises(AssertionError, match="obs"):
+            assert_trace_matches(bad, reference["default"], "perturbed")
+    one = list(got["sums"]["raw.working"])
+    one[10] *= 1.0 + 2e-6  # ... and one step of one field (the sums are compared at every step, not every 15th; at step 10 some labs and furnaces work)
+    assert one[10] > 100
+    with pytest.raises(AssertionError, match="working"):
+        assert_trace_matches({"exact": got["exact"], "sums": {**got["sums"], "raw.working": one}}, reference["default"], "one step")
+
+
+def byte_digest(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, **sim_kw):
+    """The digest of the previous version of this file: sha256 over every byte of every observation, mask, reward, done flag and RawObs
+    field of a seeded game, the actions drawn by ``torch.multinomial``.  Exact only on the platform and torch version that recorded it."""
+    sim = FactorySim(sp, n, "cpu", SimConfig(), seed=seed, **sim_kw)
+    g = np.random.default_rng(seed)
+    for e in range(n):
+        techs = [t for t in sp.techs if g.random() < 0.9]
+        sim.set_state(e, stock={k: float(g.integers(0, 80)) for k in sp.items}, techs=techs,
+                      machines={k.name: int(g.integers(0, 3)) for k in sp.kinds if k.role != "silo"})
+    sim.set_state(stock={"coal": 300.0})
+    codec = MacroCodec(sp, reward=rw)
+    env = MacroVecEnv(sim, codec, EnvConfig(max_steps=40, max_game_seconds=1e12))
+    env._raw = sim.raw()
+    env._state = codec.init_state(env._raw)
+    obs, mask = env._observe()
+    h = hashlib.sha256()
+
+    def put(x):
+        h.update(str((tuple(x.shape), str(x.dtype))).encode())
+        h.update(x.detach().cpu().contiguous().numpy().tobytes())
+
+    gen = torch.Generator().manual_seed(seed)
+    put(obs), put(mask)
+    for _ in range(steps):
+        a = torch.multinomial(mask.float().cpu(), 1, generator=gen)[:, 0]
+        obs, mask, reward, done, info = env.step(a)
+        put(obs), put(mask), put(reward), put(done)
+        for f in sorted(vars(env.raw)):
+            if all_fields or f not in ORIGIN_RAW_SKIPPED:
+                put(getattr(env.raw, f))
+    return h.hexdigest()[:16]
+
+
+BYTE_CASES = ("default", "defence", "inserters", "research_switch", "defence+research_switch", "force", "belts",
+              "inserters+remove+bill+jobs", "belts+remove+bill+jobs")
+
+
+@pytest.mark.parametrize("name", BYTE_CASES)
+def test_the_full_byte_digest_of_the_game_holds_on_the_platform_that_recorded_it(spec, reference_file, name):
+    """The strictest check, the one the file had before it was made portable: every float byte of the game.  It can only hold where the
+    float sums come out bit for bit as they did when it was recorded (the platform and torch version in the reference file), so on
+    any other it is skipped with the reason, and the portable layer above carries the guard."""
+    rec = reference_file["bytes"]
+    here = {"platform": sys.platform, "torch": torch.__version__}
+    if {"platform": rec["platform"], "torch": rec["torch"]} != here:
+        pytest.skip(f"the byte digests were recorded on {rec['platform']} with torch {rec['torch']}, this is {here['platform']} with torch {here['torch']}"
+                    " (the portable layer of this file checks the same games)")
+    if name in ("inserters+remove+bill+jobs", "belts+remove+bill+jobs"):
+        sp = MacroSpec(spec.gd, logistics=name.split("+")[0], remove=True, bill=True, builder_jobs=True)
+        got = byte_digest(sp, duration_table=DurationTable.load(), all_fields=True)
+    else:
+        sp, rw = origin_case(spec, name)
+        got = byte_digest(sp, rw=rw)
+    assert got == rec["digests"][name]
 
 
 # ============================================================================= the table is data
@@ -871,16 +940,16 @@ def test_the_game_of_every_job_setting_is_pinned(bspec, fullspec, reference):
 
 
 def record_reference(path=REF_FILE):
-    """Regenerate the job-setting half of the reference of this file (``python tests/test_sim_durations.py --record-jobs``); the origin
-    half was recorded from the origin checkouts with this very ``trace`` and is only carried over."""
+    """Regenerate the job-setting half of the reference of this file (``python tests/test_sim_durations.py --record-jobs``) on THIS
+    platform and say so in the file; the origin half was recorded from the origin checkouts with this very ``trace`` and is carried over."""
     spec_ = MacroSpec()
     ref = json.loads(Path(path).read_text(encoding="utf-8"))
     table = DurationTable.load()
     for name, sp in (("inserters+remove+bill+jobs", MacroSpec(spec_.gd, logistics="inserters", remove=True, bill=True, builder_jobs=True)),
                      ("belts+remove+bill+jobs", MacroSpec(spec_.gd, logistics="belts", remove=True, bill=True, builder_jobs=True))):
         got = trace(sp, duration_table=table, all_fields=True)
-        ref[name] = {"exact": got["exact"], "sums": {k: {"total": float(np.sum(v)), "at": [float(v[i]) for i in sorted(set(range(0, len(v), 15)) | {len(v) - 1})]}
-                                                     for k, v in got["sums"].items()}}
+        ref["cases"][name] = {"exact": got["exact"], "sums": {k: [float(f"{x:.10g}") for x in v] for k, v in got["sums"].items()}}
+    ref["meta"]["job_cases_recorded_on"] = {"platform": sys.platform, "torch": torch.__version__}
     Path(path).write_text(json.dumps(ref, sort_keys=True), encoding="utf-8", newline="\n")
 
 

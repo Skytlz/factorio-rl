@@ -182,7 +182,8 @@ state small and everything vectorised:
   ground is `slots[r] x slot_ore[r]`.
 * **A drill takes a slot.**  `spots_free[r] = slots[r] -` all drills on `r`, burner and electric
   together; `site_ok` of every miner kind of `r` needs `spots_free[r] >= 1` (and ore in the
-  ground).  Drills are never removed, so a slot is spent for good.
+  ground).  Without `remove` drills are never removed, so a slot is spent for good; with `remove` (14.4) a removed drill gives its slot
+  back (`spots_free` follows `machines`), and the ore in the reach of its kind falls by its share, 1 / the drills of the kind.
 * **A drill brings the ore of its slot.**  BUILD adds `slot_ore[r]` to the *reach* of the kind for
   an electric drill and `burner_share x slot_ore[r]` for a burner drill (its 2x2 tiles cover about
   a third of the slot; in general: every drill type with a smaller mining area than the largest
@@ -989,32 +990,49 @@ Verified, not assumed, and on every platform: `tests/test_sim_durations.py` play
 valid actions picked from the mask by numpy's PCG64, not `torch.multinomial`, whose stream is not the same on every platform and torch
 version) through `MacroVecEnv` for the default spec, `defence`, `logistics="inserters"` (reference recorded on a separate checkout of the
 origin commit `6026e5f`, before slice M) and for `research_switch`, `defence+research_switch`, `force_research+force_launch+action_cost
-0.002` and `belts` (reference recorded on `12e48ca`, the start of slice M2).  The reference is `tests/data/sim_durations_reference.json`.
-Two kinds of number in it, because the machine does not change one of them:
+0.002` and `belts` (reference recorded on `12e48ca`, the start of slice M2).  The reference is `tests/data/sim_durations_reference.json`
+(its `meta` says where each half was recorded).  Two layers:
 
-* **Integer state, exact.**  One sha256 over the mask of every step, the done flags, the chosen actions and every integer or boolean field
-  of `RawObs`.  This agrees byte for byte between Windows (torch 2.11) and Linux (torch 2.15) and with both origin checkouts: the game is
-  float32 adds and compares, and since an action is drawn from the mask a different flag sends the game elsewhere.
-* **Floats, to 1e-5.**  The observations, rewards and float `RawObs` fields as their sum over the batch at every 15th step and over all
-  steps, at `rtol = 1e-5`.  The platforms differ there by about 1e-8 (the order of a matmul or a sum), a change of the model by far more.
+1. **Portable (always runs).**
+   * *Integer state, exact.*  One sha256 over the mask of every step, the done flags, the chosen actions and every integer or boolean
+     field of `RawObs`.  It agrees byte for byte between Windows (torch 2.11) and Linux (torch 2.15) and with both origin checkouts: the
+     game is float32 adds and compares, and since an action is drawn from the mask a different flag sends the game elsewhere.
+   * *Floats, at every step, to `rtol` 3e-7.*  The observations, rewards and float `RawObs` fields as their sum over the batch at EVERY
+     step (10 significant digits in the file), compared at `rtol = 3e-7` plus 3e-8 of the series' scale.  Measured between the two
+     platforms: at most 1.7e-7 of a value and 1.0e-8 of the scale.  Mutations of the default path were run by hand and fail every case that
+     exercises them: one recipe rate x 1.0001 (the iron-plate furnace), the `working` clamp of boilers and generators 1.0 -> 0.9999, a
+     counter 0.1 % high, a threshold of the build clause; and of the job path: the refund's floor, one tick on every draw.  (An earlier
+     version of this section compared every 15th step at 1e-5 and let the first two through.)
+2. **Byte for byte (only where it was recorded).**  The digest of every float byte of the game of the previous version of the test
+   (actions by `torch.multinomial`; `b79682e9de793083` for the default, `2d09260075d72868` defence, `244051d961915117` inserters,
+   `91fb41bbf1abb9af` research_switch, `ae63402af19c2fae` defence+research_switch, `02df35782990ff23` force, `76368b3772acbcdd` belts,
+   `cb249917bb72ff22` and `0dd6c42514e86266` for the two job settings) is asserted when `sys.platform` and the torch version are those
+   recorded in the file (Windows, 2.11.0+cu128) and skipped, with that reason, anywhere else.  Those digests hash the observations
+   with all but the three fields of slice N for the origin cases (`all_fields` off) and with every field for the job cases; a digest that
+   one reads off the same function with `all_fields` on is another number (`bea91c4297841bde` for the default).
 
-The digests of an earlier version of this section (`b79682e9de793083`, `2d09260075d72868`, `244051d961915117`, `ORIGIN_12E48CA_DIGESTS`,
-`JOB_DIGESTS`) hashed every float byte of the game, so they were exact on the machine that recorded them and failed on Linux (the second
-review of the branch, finding 9).  They were replaced, not loosened: the same games, the same origin checkouts, the integer part still
-exact.  Same-process references need no recorded number and are in the file too: the simulator built with `duration_table=None` plays the
-same bits as the default, and the default spec written with every opt-in set to `False` is the same spec and plays the same bits.  The
-spec fingerprints are the origin's (`55897a13be6c`, `b6eec2a0d3cf`, `cf2b31eaa26b`; the other six of `docs/MACRO_SPEC.md` are untouched
-because `spec.py` is untouched).  The tests also show that the reference sees a change (another seed, a float perturbed by a thousandth),
-and mutations of the default path (a threshold of the build clause, a counter 0.1 % high) and of the job path (the refund's floor, one
-tick on every draw) were run by hand: each fails the tests named above.  What a seeded game cannot see is a path it does not play (the
-completion of a research is one: a threshold change there did not move any of the games).
+Where each half of the reference was recorded: the origin cases on Windows (torch 2.11.0+cu128) from archives of `6026e5f` and `12e48ca`
+(checked: the series of the current tree are bit for bit those of the origin archives on that machine), the two job cases on Linux
+(torch 2.15.0+cu132) from this implementation (`python tests/test_sim_durations.py --record-jobs`, which records on the platform it
+runs on and says so in `meta`).  The job cases are equal to Windows to 1e-8 of the scale.
+
+The digests of the first version of this section hashed every float byte and a game picked by `torch.multinomial`, so they held on the
+machine that recorded them and failed on Linux (finding 9 of the second review of the branch); they were replaced, not dropped: the
+same games, the same origin checkouts, a portable layer that is as strict as the noise allows, and the byte layer where it can hold.
+Same-process references need no recorded number and are in the file too: the simulator built with `duration_table=None` plays the same
+bits as the default, and the default spec written with every opt-in set to `False` is the same spec and plays the same bits.  The spec
+fingerprints are the origin's (`55897a13be6c`, `b6eec2a0d3cf`, `cf2b31eaa26b`; the other six of `docs/MACRO_SPEC.md` are untouched because
+`spec.py` is untouched).
 
 **Slice M2 (settings off, against `12e48ca`)**: the same function (90 steps, `all_fields` for the job settings) was run on an archive of
 `12e48ca` and on this tree; the games are equal and asserted for `research_switch`, `defence+research_switch`,
 `force_research+force_launch+action_cost` and `belts`.  The settings that play the job path have no origin to compare with; their games
-pin this implementation (`inserters+remove+bill+jobs`, `belts+remove+bill+jobs`, stub prior `812b17de7b3c`) with the same two kinds of
-number, and `python tests/test_sim_durations.py --record-jobs` records them again on purpose when the job path changes.  The slice D2
-fixes (MINE while busy, REMOVE of a drill, `working`, the table's rows) do not move them: those paths are not in the seeded games.
+pin this implementation (`inserters+remove+bill+jobs`, `belts+remove+bill+jobs`, stub prior `812b17de7b3c`) with the same layers.  The
+slice D2 fixes (MINE while busy, REMOVE of a drill, `working`, the table's rows) do not move them: those paths are not in the seeded games.
+
+**Known limit of these tests**: no seeded game of the reference completes a research, so a change of the completion threshold of a
+technology (`fin` in `_finish`) moves nothing in them; the same holds for any path the 16 random envs do not reach in 90 steps.  The
+default simulator's research completion is covered by `tests/test_sim.py`, not by the reference.
 
 ### 14.7 The seam to slice N (closed by slice M2)
 
