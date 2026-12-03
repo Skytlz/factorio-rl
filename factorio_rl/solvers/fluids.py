@@ -378,7 +378,7 @@ def _with_budget(params: "FluidParams") -> "FluidParams":
     return replace(params, _budget=[SEARCH_BUDGET if params.search_budget is None else int(params.search_budget)], _unproven=[])
 
 
-_FAIR_FLOOR = 100     # work units: the least a candidate's first search gets (a run of a plan is short; a hard one is cut and waits for a later round)
+_FAIR_FLOOR = 100     # work units: the least a candidate's first search is guaranteed (the guarantee is budget / (2 x candidates); a hard one is cut and waits for a later round)
 
 
 def _lb_per_tile(costs, mover) -> float:
@@ -391,8 +391,9 @@ def _lb_per_tile(costs, mover) -> float:
 
 def _fair(params, items, run, cost_of=None, lb_of=None, first: bool = False) -> tuple:
     """Search the candidates ``items`` (in the order given) with ``run(item, params2)`` so that no candidate can starve another of the plan's work budget (issue 11
-    in the fluid planners).  The first pass gives each candidate a QUARTER of the budget left (at least ``_FAIR_FLOOR``), so a hard candidate takes a quarter at
-    most; the candidates that ran out wait for later rounds, which give each at least twice its last share.  ``params2`` carries the candidate's own budget list.
+    in the fluid planners).  The first pass gives each candidate about a quarter of the budget left, but at least ``budget / (2 x candidates)`` (the guarantee of every later candidate is set aside
+    first), so no number of hard candidates can starve an easy one; the candidates that ran out wait for later rounds, which give each an equal share of what is left (and only
+    run those that get at least twice their last share).  ``params2`` carries the candidate's own budget list.
     ``cost_of(item, result)`` and ``lb_of(item)`` (a lower bound of the cost) let a candidate that surely cannot beat the best result be skipped; ``first`` means that
     the first candidate in the order that works is the answer (later ones are not needed).  Returns ``(results, errors, cut)``: dicts by index; ``cut`` has a
     ``search_cap`` for every candidate that ran out of budget or was never searched.  When a result exists but a candidate that could still beat it (or, with
@@ -400,11 +401,12 @@ def _fair(params, items, run, cost_of=None, lb_of=None, first: bool = False) -> 
     total = params._budget
     res, errs, cut, gave = {}, {}, {}, {}
     queue, rnd = list(range(len(items))), 0
+    guar = max(_FAIR_FLOOR, total[0] // (2 * max(1, len(items))))      # every candidate's first search is guaranteed this many units
 
     def best():
         return min((cost_of(items[i], r) for i, r in res.items()), default=None) if cost_of is not None else None
     while queue and total[0] > 0:
-        wait = []
+        wait, ran = [], False
         for pos, i in enumerate(queue):
             if total[0] <= 0:
                 wait.extend(queue[pos:])
@@ -414,12 +416,14 @@ def _fair(params, items, run, cost_of=None, lb_of=None, first: bool = False) -> 
             bc = best()
             if bc is not None and lb_of is not None and lb_of(items[i]) > bc + 1e-9:
                 continue
-            if rnd == 0:
-                a = min(total[0], max(_FAIR_FLOOR, total[0] // 4))
-            else:
-                a = min(total[0], max(2 * gave[i], total[0] // max(1, len(queue))))
-                if a <= gave[i]:
+            if rnd == 0:     # a quarter of what is left once the guarantee of every later candidate is set aside, never less than the guarantee
+                a = min(total[0], max(guar, (total[0] - guar * (len(queue) - pos - 1)) // 4))
+            else:            # an equal share of what is left; a search starts again, so it must get at least twice its last share to be worth running
+                a = total[0] // max(1, len(queue))
+                if a < 2 * gave[i] or a <= 0:
+                    wait.append(i)
                     continue
+            ran = True
             gave[i] = a
             sub = [a]
             try:
@@ -437,6 +441,8 @@ def _fair(params, items, run, cost_of=None, lb_of=None, first: bool = False) -> 
             cut.pop(i, None)
             res[i] = r
         queue, rnd = wait, rnd + 1
+        if rnd >= 2 and not ran:
+            break
     for i in queue:
         if i not in res and i not in errs and i not in cut:
             cut[i] = NoRoute("search_cap", "the plan's work budget ran out before this candidate was searched")

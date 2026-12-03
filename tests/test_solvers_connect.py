@@ -771,3 +771,43 @@ def test_the_mask_plan_is_the_execution_plan_by_construction(kit):
     other = plan_connect(w, "iron-plate", stock={UG: 2}, masks=m)
     assert other is not m.plans["iron-plate"] and other.cost == m.plans["iron-plate"].cost
     assert C.world_key(w) == C.world_key(build(kit, blank(64, 20), [(FURNACE, (2, 4)), (GEAR, (30, 4))])) != C.world_key(w2)
+
+
+def many_wall_world(kit, nh):
+    """``wall_world`` with ``nh`` hard producers behind the wall (nearer by lower bound than the easy one), after the re-review's ``starve2.py``."""
+    specs = [(GEAR, (80, 10), {"utilisation": 0.2}), (FURNACE, (110, 150))]
+    spots = sorted([(x, y) for y in range(2, 190, 8) for x in (2, 10, 18, 26) if abs(x - 80) + abs(y - 10) < 165], key=lambda s: abs(s[0] - 80) + abs(s[1] - 10))
+    placed = 0
+    for s in spots:
+        if placed >= nh:
+            break
+        try:
+            build(kit, (lambda g: (water(g, 38, 46, 0, 196), g)[1])(blank(130, 200)), specs + [(FURNACE, s)])
+            specs.append((FURNACE, s))
+            placed += 1
+        except Exception:
+            continue
+    return build(kit, (lambda g: (water(g, 38, 46, 0, 196), g)[1])(blank(130, 200)), specs), placed
+
+
+@pytest.mark.parametrize("nh", [5, 12, 20])
+def test_many_hard_producers_do_not_starve_the_easy_one_of_the_mask_budget(kit, nh):
+    """Re-review of slice H4: with the quarter rule 12 or 20 hard producers before the easy one used up the 50 000 mask units (``search_cap`` while the execution plans the target).
+    Every candidate has a guaranteed first share now: the mask is ok, deterministic, and its plan is the execution plan."""
+    w, placed = many_wall_world(kit, nh)
+    assert placed == nh
+    m = connect_masks(w, ["iron-plate"])
+    assert m.ok[0], m.codes
+    again = connect_masks(w, ["iron-plate"])
+    assert again.ok[0] and again.plans["iron-plate"].cost == m.plans["iron-plate"].cost
+    pl = plan_connect(w, "iron-plate")
+    assert validate_connect(w, pl) == [] and pl.cost <= m.plans["iron-plate"].cost + 1e-9
+
+
+def test_a_candidate_skipped_past_the_route_limit_makes_the_plan_unproven(kit, monkeypatch):
+    """A candidate beyond ``_MAX_ROUTES`` is never searched; if its lower bound is at or below the chosen cost the plan says so (``proven`` False)."""
+    w, _ = many_wall_world(kit, 5)
+    assert plan_connect(w, "iron-plate").proven
+    monkeypatch.setattr(C, "_MAX_ROUTES", 1)
+    pl = plan_connect(w, "iron-plate")
+    assert not pl.proven

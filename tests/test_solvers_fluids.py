@@ -882,10 +882,10 @@ def test_every_pipe_run_of_a_plan_draws_on_one_router_budget(gd, data, monkeypat
     monkeypatch.setattr(F, "find_route", spy)
     g = sea(70, 50, "W")
     plan_power(g, data, gd, engines=2, near=(35, 25))
-    assert len(seen) >= 6 and seen[0] == F.SEARCH_BUDGET // 4 and all(0 < x <= seen[0] for x in seen)
+    assert len(seen) >= 6 and all(0 < x <= F.SEARCH_BUDGET // 4 for x in seen)
     seen.clear()
     plan_power(g, data, gd, engines=2, near=(35, 25), params=FluidParams(search_budget=40_000))
-    assert len(seen) >= 6 and seen[0] == 10_000 and all(0 < x <= 10_000 for x in seen)
+    assert len(seen) >= 6 and all(0 < x <= 10_000 for x in seen)
     assert dataclasses.replace(FluidParams(), search_budget=5) == FluidParams(search_budget=5)
 
 
@@ -928,3 +928,33 @@ def test_a_plan_that_finds_all_its_candidates_is_proven_and_independent_of_the_b
     a = plan_power(g, data, gd, engines=2, near=(35, 25))
     b = plan_power(g, data, gd, engines=2, near=(35, 25), params=FluidParams(search_budget=40_000))
     assert a.proven and b.proven and a.placements == b.placements and a.cost == b.cost
+
+
+@pytest.mark.parametrize("n", [5, 15, 40])
+def test_an_easy_candidate_behind_any_number_of_hard_ones_is_found_and_the_result_grows_with_the_budget(n):
+    """Re-review of slice H4: the quarter rule gave candidate k about B x (3/4)^k / 4, so after about 15 hard candidates an easy one got nothing.  Every candidate now has a
+    guaranteed first share of budget / (2 x candidates).  N hard candidates (a search that eats whatever it is given) before one easy route that needs 11 909 units, as in the
+    reviewer's case: found with a budget of 2.2 x (N + 1) x that, the same on a second call, and a larger budget finds at least what a smaller one did."""
+    import factorio_rl.solvers.fluids as F
+    from factorio_rl.solvers.router import NoRoute
+    need = 11_909
+
+    class Route:
+        cost = 1.0
+
+    def run(item, p2):
+        b = p2._budget
+        if item == "easy" and b[0] >= need:
+            b[0] -= need
+            return Route()
+        b[0] = 0
+        raise NoRoute("search_cap", "cut")
+
+    def go(budget):
+        params = F._with_budget(FluidParams(search_budget=budget))
+        res, errs, cut = F._fair(params, ["hard"] * n + ["easy"], run, cost_of=lambda it, r: r.cost, lb_of=lambda it: 0.0)
+        return sorted(res), sorted(cut), params._budget[0]
+    budget = int(2.2 * (n + 1) * need)
+    got = go(budget)
+    assert got[0] == [n] and go(budget) == got
+    assert set(go(budget // 4)[0]) <= set(got[0]) <= set(go(budget * 4)[0])

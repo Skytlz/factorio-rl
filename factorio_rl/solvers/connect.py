@@ -444,7 +444,7 @@ def _unpowered(world: ConnectWorld, net: list) -> dict:
 # ------------------------------------------------------------------------------------------------------------ belts
 MASK_BUDGET = 50_000   # router work units per target while the masks are built (``connect_masks``); execution-time ``plan_connect`` uses the router's 1 000 000
 _MAX_ROUTES = 80   # candidates searched per call; they are searched in order of their lower bound and the loop stops when no later one can win
-_SLICE0 = 2_000    # work units of a candidate's first search of a plan; every round of searches doubles the slice (see ``_plan_belt``)
+_SLICE0 = 250      # work units: the least a candidate's first search is guaranteed (the guarantee is budget / (2 x candidates), see ``_plan_belt``)
 
 
 @dataclass
@@ -535,8 +535,8 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
     # failure says something about one pair of ends, and a consumer that two pocketed producers cannot reach may be reached from a third.  The
     # bound is ``_MAX_ROUTES`` candidates that share ONE router work budget (``default_search_cap``, or ``MASK_BUDGET`` at mask time): a plan costs the time of one search at most.
     # The budget is shared FAIRLY (issue 11) without a restart in the common case: the first pass goes through the candidates in order of the lower bound and gives
-    # each search a QUARTER of what is left (at least ``_SLICE0``), so a hard candidate (a wall to walk round) takes at most a quarter and an easy one behind
-    # five hard ones still has 24 % of the budget; a search that finds its run does not run again.  Only the searches that ran out of their share wait for a
+    # each search about a quarter of what is left, but never less than the guarantee ``budget / (2 x candidates)`` (and the guarantee of every candidate still to come is set
+    # aside first), so an easy candidate behind any number of hard ones still gets its guarantee; a search that finds its run does not run again.  Only the searches that ran out of their share wait for a
     # later round, which gives each at least twice its last share.  A plan that finds a run while other candidates could still be cheaper but were cut says so
     # (``ConnectPlan.proven`` False).
     banned_all = idx.slot_tiles
@@ -544,10 +544,11 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
     reach = kit.belt_mover.hop_reach if kit.belt_mover.hop_entity else 1
     comp = _components(world, Stock.of(stock, kit.costs.explosive)[kit.costs.explosive] >= 1)
     prepared, cut = {}, {}        # candidate -> (chests to lift, source tile, sink tile); candidate -> the ``search_cap`` of its last search
-    queue, rnd, gave, cut_lb = cands_left, 0, {}, {}
+    queue, rnd, gave, cut_lb, skipped_lb = cands_left, 0, {}, {}, []
+    guar = max(_SLICE0, budget[0] // (2 * max(1, min(len(queue), _MAX_ROUTES))))     # every candidate's first search is guaranteed this many units
     while queue and budget[0] > 0:
-        waiting = []
-        for entry in queue:
+        waiting, ran = [], False
+        for pos, entry in enumerate(queue):
             lb, key, ci = entry
             if best is not None and lb > best[0][0] + 1e-9:
                 break             # the queue is in order of the lower bound: no later candidate can win
@@ -556,6 +557,7 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
                 continue
             if ci not in prepared:
                 if n >= _MAX_ROUTES:
+                    skipped_lb.append(lb)       # never searched: it counts against ``proven``
                     continue
                 pch, perr = _end_ok(world, cd.p)
                 cch, cerr = _end_ok(world, cd.c) if cd.kind == "run" else (None, None)
@@ -574,12 +576,14 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
             if budget[0] <= 0:
                 waiting.append(entry)
                 continue
-            if rnd == 0:     # the first pass is in order of the lower bound, each search gets a QUARTER of what is left (an easy candidate behind hard ones still gets a share)
-                a = min(budget[0], max(_SLICE0, budget[0] // 4))
-            else:            # later rounds: only a search that can be given more than last time is run again (it starts again, so it must be at least twice as long)
-                a = min(budget[0], max(2 * gave.get(ci, 0), budget[0] // max(1, len(queue))))
-                if a <= gave.get(ci, 0):
+            if rnd == 0:     # first pass, in order of the lower bound: a quarter of what is left once the guarantee of every later candidate is set aside (never less than the guarantee)
+                a = min(budget[0], max(guar, (budget[0] - guar * max(0, min(len(queue) - pos - 1, _MAX_ROUTES - n))) // 4))
+            else:            # later rounds: an equal share of what is left; a search starts again, so it must get at least twice its last share to be worth running
+                a = budget[0] // max(1, len(queue))
+                if a < 2 * gave.get(ci, 0) or a <= 0:
+                    waiting.append(entry)
                     continue
+            ran = True
             gave[ci] = a
             sub = [a]
             used0 = a
@@ -609,10 +613,12 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
             if best is None or k < best[0]:
                 best = (k, cd, route, pch, cch)
         queue, rnd = waiting, rnd + 1
+        if rnd >= 2 and not ran:
+            break
     errors.extend(cut[ci] for ci in sorted(cut))     # a candidate that is still waiting when the budget is gone: no verdict (search_cap)
     if best is None:
         raise _pick_error(errors, f"a {item} run")
-    proven = not any(lb <= best[0][0] + 1e-9 for lb in [e[0] for e in queue] + [cut_lb[ci] for ci in cut])     # nothing that could still be cheaper was cut or left unsearched
+    proven = not any(lb <= best[0][0] + 1e-9 for lb in [e[0] for e in queue] + [cut_lb[ci] for ci in cut] + skipped_lb)     # nothing that could still be cheaper was cut, left unsearched or skipped past _MAX_ROUTES
     _, cd, route, pch, cch = best
     ps = world.slot(cd.p)
     last = route.pieces[-1]
