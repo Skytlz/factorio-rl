@@ -626,6 +626,8 @@ launch.
 
 ## 12. The training collapse: diagnosis and fix
 
+**Note, 2026-12-02 (merge into `Yunushans_Branch`).**  `docs/STABILITY_NOTES.md` was written in parallel on another branch and finds that no recipe it tried is stable, with a decision cost of 0.01.  The two were measured independently: different recipes, seeds and machines.  The recipe of this section has not yet been run on the seeds of that study, so the two accounts are not reconciled and neither refutes the other.
+
 **Symptom.**  Three of the four runs of the recipe of section 9 (`--stall-minutes 45`, 5 000
 decisions per episode, `gamma` 0.999 per 10 game seconds) lost their launches.  With seed 2 the
 default MDP learned to launch at 57 M decisions, peaked at 52 % of the training games at 68 M
@@ -671,7 +673,7 @@ same arithmetic erodes LAUNCH: a launch ends the game, its advantage is the rewa
 critic's value of the ready rocket, and that value is slightly too high (-1.31 standard
 deviations at a checkpoint that launches in 94 % of its training games), so a finished rocket
 waits.  **Fix:** `--force-research` (`MacroSpec(force_research=True)`, `docs/MACRO_SPEC.md`
-section 10): while no research runs and a technology has all its packs in stock, only RESEARCH
+section 11): while no research runs and a technology has all its packs in stock, only RESEARCH
 actions are valid.  Continued with it, the three checkpoints launch in 91.8 %, 73.8 % and
 56.6 % of 256 games given 20 000 decisions (`scr_hc_force`, `scr_ds2_force`, `scr_rs2_force`;
 their controls 0 %).  `lambda_tau` 10 (lambda per game time) also kept the seed-2 checkpoint
@@ -742,7 +744,7 @@ the stockpile already holds at or above the cap: in one simulated game of the se
 (thirds of the game) the median stock before a craft was 741 and later 1 534 stone furnaces, 764
 wooden chests, 895 poles, 1 438 iron sticks, 2 912 electronic circuits - machines stop at the
 stock cap (50 for a placeable item), hand crafts do not.  Blocking them together with forced
-launch (`craft_cap` + `force_launch`, `runs/scr_*_cap_launch`, `docs/MACRO_SPEC.md` section 10)
+launch (`craft_cap` + `force_launch`, `runs/scr_*_cap_launch`, `docs/MACRO_SPEC.md` section 11)
 made the policy busier elsewhere: seed 3 2.3 % at 19 550 decisions per game, research back at
 39 technologies; seed 1 33.2 % against 36.7 % for the control.  The pressure has no counterweight: a
 cost that every decision pays (`decision`) is the same for crafting and for waiting at the
@@ -757,7 +759,7 @@ separates the two at every step:
 
 **Changes:** `--reward-cfg action_cost=0.002`, and `--force-launch` (while a rocket is ready,
 LAUNCH is the only valid action, so the eroded LAUNCH of finding 1 cannot keep a rocket waiting;
-`docs/MACRO_SPEC.md` section 10).
+`docs/MACRO_SPEC.md` section 11).
 
 Without forced research, from the first seed-2 checkpoint, these collapsed as the control did
 (0 launches at 120 M, 35 - 38 technologies): no stall rule; a cost per decision of 0.003, 0.01
@@ -884,7 +886,7 @@ What makes this one fatal is the arithmetic of durations: when a share q of the 
 half a second and the rest ten, a game takes about 1 / (1 - q) decisions per ten seconds - 5 at
 q = 0.8, 14 at q = 0.93 - so a modest shift of the policy multiplies the decisions per game.
 
-`MacroSpec(craft_ticks=120)` (`--craft-ticks 120`, `docs/MACRO_SPEC.md` section 10) makes a
+`MacroSpec(craft_ticks=120)` (`--craft-ticks 120`, `docs/MACRO_SPEC.md` section 11) makes a
 CRAFT decision last two seconds, as long as a BUILD; the craft runs in the queue as before.  No
 decision but the few RESEARCH starts is then shorter than two seconds, and 20 000 decisions
 cannot be spent in less than 11.1 game hours.  The recipe with it, and with `--craft-cap` as

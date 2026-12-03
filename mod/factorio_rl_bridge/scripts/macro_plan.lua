@@ -109,6 +109,9 @@ function plan.new(surface, force, origin)
     hold_slot = {}, -- [class key][block key * 16 + slot] = tick until which the slot is left alone
     hold_spot = {}, -- [x * 65536 + y] = the same for turret spots
     version = 0, -- bumped on every change that can alter a site or a pole plan
+    cleared = { trees = 0, rocks = 0 }, -- trees and rocks removed for sites so far (counted per job; still free: docs/EXECUTOR.md)
+    clear_cost = false, -- true once clearing is charged (game time or items); read by the executor's virtual_scope
+    lattice = true, -- the pole lattice is the only wiring (pole_lattice_wiring)
     stats = { searches = 0, expanded = 0, failed = 0 },
   }
   return P
@@ -370,6 +373,19 @@ function plan.class(P, w, h)
   return c
 end
 
+--- The footprint class of a job skill's cell (docs/EXECUTOR.md section 14): one slot per block, the whole block but the node column
+--- (PITCH - 1 tiles wide, PITCH tall, right of the pole node), so that the pole node's supply area reaches the left columns.
+function plan.cell_class(P)
+  local key = "cell"
+  local c = P.cls[key]
+  if c then return c end
+  c = { key = key, w = PITCH - 1, h = PITCH, ptr = 1, n = 1, slots = { { 1, 0 } } }
+  P.cls[key] = c
+  P.bad[key] = {}
+  P.hold_slot[key] = {}
+  return c
+end
+
 local function block_available(P, c, i, j)
   for a = i, i + c.n - 1 do
     for b = j, j + c.n - 1 do
@@ -594,6 +610,21 @@ function plan.site_plan(P, fp, base_overlay)
   return nil
 end
 
+--- Poles that the cell of block (i, j) needs on top of the base plan: its OWN node, which supplies the cell's left columns (a neighbouring
+--- pole that merely touches the footprint would leave the inserters unpowered).  -> list (possibly empty) or nil.
+function plan.node_plan(P, i, j, base_overlay)
+  local overlay = { nodes = setmetatable({}, { __index = base_overlay.nodes }), list = {}, extra = {}, n = base_overlay.n }
+  for k, n in ipairs(base_overlay.list) do overlay.list[k] = n end
+  for k, ex in ipairs(base_overlay.extra) do overlay.extra[k] = ex end
+  local out = {}
+  local key = nkey(i, j)
+  if P.poles[key] or overlay.nodes[key] then return out end
+  local chain = find_path(P, { { i, j } }, overlay)
+  if not chain then return nil end
+  overlay_add(overlay, chain, out)
+  return out
+end
+
 -- ------------------------------------------------------------------ building
 --- Could a free-standing entity (a turret) go on footprint `fp`?  Not on water, on ore, on a
 --- pole node, or where the game refused before.
@@ -609,10 +640,16 @@ function plan.spot_ok(P, name, fp, pos, dir)
   return ghost_ok(P, name, pos, dir) and no_water(P, fp[1], fp[2], fp[3], fp[4]) and no_resource(P, fp[1], fp[2], fp[3], fp[4])
 end
 
+--- Count one tree or rock that is about to be removed for a site.
+function plan.count_cleared(P, e)
+  if e.type == "tree" then P.cleared.trees = P.cleared.trees + 1 else P.cleared.rocks = P.cleared.rocks + 1 end
+end
+
 --- Remove what a player would clear by hand before building: trees and rocks.
 local function clear_area(P, x0, y0, x1, y1)
   for _, e in ipairs(P.surface.find_entities_filtered{
     area = { { x0 + 0.05, y0 + 0.05 }, { x1 + 0.95, y1 + 0.95 } }, type = { "tree", "simple-entity" } }) do
+    plan.count_cleared(P, e)
     e.destroy()
   end
 end

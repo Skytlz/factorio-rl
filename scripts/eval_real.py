@@ -21,6 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from factorio_rl.spec import LOGISTICS_SELECTABLE  # noqa: E402
 from factorio_rl.trace import Trace  # noqa: E402
 
 
@@ -39,11 +40,16 @@ def main() -> int:
     ap.add_argument("--defence", action="store_true", help="the defence MDP (policies trained with --defence)")
     ap.add_argument("--research-switch", action="store_true",
                     help="the MDP with research switching (policies trained with --research-switch; not for --policy scripted)")
+    ap.add_argument("--logistics", choices=LOGISTICS_SELECTABLE, default=None,
+                    help="the logistics MDP (policies trained with --logistics); the abstraction header of the result is "
+                         "still 'virtual logistics' until the executor of slice E reports real movement")
     ap.add_argument("--force-research", action="store_true",
                     help="the MDP in which idle laboratories must start a research that can run (policies trained with "
                          "--force-research)")
     ap.add_argument("--craft-cap", action="store_true", help="MacroSpec(craft_cap=True) (policies trained with --craft-cap)")
     ap.add_argument("--force-launch", action="store_true", help="MacroSpec(force_launch=True) (policies trained with --force-launch)")
+    ap.add_argument("--job-materials", action="store_true",
+                    help="--policy scripted with --logistics inserters: the strategist crafts a furnace cell's bill so that furnace BUILDs run as jobs (opt-in; docs/EXECUTOR.md 14.4)")
     ap.add_argument("--craft-ticks", type=int, default=None, metavar="TICKS",
                     help="MacroSpec(craft_ticks=TICKS) (policies trained with --craft-ticks)")
     ap.add_argument("--step-limit-terminal", action="store_true",
@@ -51,12 +57,14 @@ def main() -> int:
                          "give the --max-steps of their training)")
     ap.add_argument("--no-render", action="store_true")
     a = ap.parse_args()
+    if a.job_materials and not (a.logistics == "inserters" and a.policy == "scripted"):
+        ap.error("--job-materials needs --logistics inserters and --policy scripted")
     if a.research_switch and a.policy == "scripted":  # play.py refuses it (see there); say so before a game is started
         ap.error("--policy scripted cannot be evaluated with --research-switch: the scripted strategist would replace the "
                  "running research at almost every decision.  Its baseline is the evaluation without --research-switch.")
 
     seeds = a.seeds if a.seeds else [a.first_seed + 2 * i for i in range(a.n)]  # seeds 2n and 2n+1 are the same map
-    py = str(ROOT / ".venv" / "bin" / "python")
+    py = sys.executable  # the interpreter that runs this script (not a hardcoded .venv/bin/python, which does not exist on Windows)
     pending = list(seeds)
     running: dict[int, tuple[subprocess.Popen, int, float]] = {}
     free = list(range(a.instance_base, a.instance_base + a.parallel))
@@ -76,12 +84,16 @@ def main() -> int:
                 cmd.append("--defence")
             if a.research_switch:
                 cmd.append("--research-switch")
+            if a.logistics:
+                cmd.extend(["--logistics", a.logistics])
             if a.force_research:
                 cmd.append("--force-research")
             if a.craft_cap:
                 cmd.append("--craft-cap")
             if a.force_launch:
                 cmd.append("--force-launch")
+            if a.job_materials:
+                cmd.append("--job-materials")
             if a.step_limit_terminal:
                 cmd.append("--step-limit-terminal")
             if a.craft_ticks:
@@ -118,8 +130,8 @@ def main() -> int:
         })
     out = ROOT / "runs" / f"eval_real_{a.tag}.json"
     out.write_text(json.dumps({"policy": a.policy, "enemies": a.enemies, "max_hours": a.max_hours, "max_steps": a.max_steps,
-                                **{k: getattr(a, k) for k in ("defence", "research_switch", "force_research", "craft_cap", "force_launch",
-                                                                   "step_limit_terminal", "craft_ticks")},
+                                **{k: getattr(a, k) for k in ("defence", "research_switch", "logistics", "force_research", "craft_cap", "force_launch",
+                                                       "step_limit_terminal", "craft_ticks")},
                                 "episodes": rows}, indent=1))
 
     print(f"\n{a.policy} on {len(seeds)} real maps  ({time.time() - t0:.0f}s wall, {a.parallel} servers in parallel)")

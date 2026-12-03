@@ -31,6 +31,10 @@ Nothing about the tech tree is written down here; every decision is derived from
   intermediates); science packs are hand-crafted while no machine can make them; whenever the
   next step waits for a raw material whose drills are still weak, the strategist mines it by
   hand instead of waiting; fuel is hand-mined before the burners run dry.
+* **Jobs** (slice O; only under ``MacroSpec(builder_jobs=True)`` or ``MacroSpec(logistics=...)``, the default game never reads them) - the bill of a cell is
+  crafted before its BUILD (``spec.kind_bill``; in the real game, whose job takes less, the spec's bill is a superset), no BUILD or REMOVE starts while
+  ``RawObs.builder_busy`` / ``pending_job`` say the builder works, a kind whose ``skill_record`` keeps failing is tried once per cooldown, and the stock caps are
+  ``MacroCodec.caps``.  See docs/SCRIPTED_EXECUTOR.md section 8, O.
 
 Per-env memory is tiny (which hand crafts are in flight, what the last plan wanted to build)
 and is reset automatically when an env starts a new episode.
@@ -43,7 +47,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 
-from ..spec import CRAFT_QUEUE_MAX, MINE_TARGETS, RESOURCES, MacroSpec, RawObs
+from ..spec import CRAFT_QUEUE_MAX, MINE_TARGETS, PENDING_NONE, RESOURCES, MacroCodec, MacroSpec, RawObs
 
 
 @dataclass
@@ -92,6 +96,17 @@ class ScriptedConfig:
     upgrade2_evolution: float = 0.10  # ... and the second ones
     piercing_evolution: float = 0.12  # evolution from which piercing rounds are made instead of firearm magazines
     attack_tau: float = 600.0  # s: memory of the observed attack rate
+    # ---- jobs (docs/SCRIPTED_EXECUTOR.md section 8, slice O).  Under MacroSpec(builder_jobs=True) (simulator) every BUILD is a job of the one builder;
+    # under MacroSpec(logistics=...) without it (the real game, step R1) a furnace BUILD is one when its materials are in stock.  Neither is read
+    # by the default game, whose decisions this block does not touch.
+    job_materials: bool = False  # real game only (scripts/play.py --job-materials): craft a furnace cell's bill before its BUILD.  Under spec.bill (simulator) the bill is always crafted
+    bill_patience: float = 90.0  # real game: seconds a BUILD waits for bill items that hand crafting is still to deliver, then it is built flat
+    fail_jobs: int = 3  # a kind with at least this many jobs on its record (RawObs.skill_record) ...
+    fail_success: float = 0.5  # ... and a success share below this is tried again at most once per
+    fail_cooldown: float = 900.0  # seconds
+    remove_reach: float = 0.5  # REMOVE a drill when every slot of its resource is taken, ore is left and the drills reach less than this many slots' worth
+    bill_skip: float = 300.0  # under bill: a candidate whose bill stayed incomplete for bill_patience is left alone this long, so that other work goes on
+    wait_long_busy: float = 90.0  # a long wait (60 s) only while the builder will be busy at least this long (else look again after 10 s)
 
 
 # ----------------------------------------------------------------------------- static tables
@@ -131,8 +146,17 @@ class _Tables:
         solid = [k for r in range(nres) if self.res_solid[r] for k in self.miners[r]]
         radius = {k: float(s.gd.machines[s.kinds[k].machine].extra.get("radius") or 0.0) for k in solid}
         self.full_slot = {k: radius[k] >= max(radius.values()) - 1e-9 for k in solid}
-        self.cap_seconds = 120.0  # spec.CAP_SECONDS: the stock cap is this many seconds of consumption
-        self.cons_rate = s.kind_cons_rate.astype(float)
+        # (the stock cap is the codec's: MacroCodec.caps, read through ScriptedStrategist._cap; no copy of CAP_SECONDS here)
+        # the kinds whose BUILD the real backend runs as a job (macro_skill.lua: a furnace whose recipe takes solid ingredients), from GameData
+        # (and only the entry tier: the job's bill names one machine, the level's stone furnace; a steel or electric furnace is always a flat build.
+        #  The entry tier is the furnace machine of the lowest item value, read from the spec.)
+        furn = [k for k in s.kinds if k.role == "crafter" and s.gd.machines[k.machine].proto_type == "furnace"
+                and not any(s.gd.items[s.items[int(i)]].is_fluid for i in np.nonzero(s.kind_in[k.index] > 0)[0])]
+        self.job_kind = np.zeros(K, bool)
+        if furn:
+            entry = min({k.machine for k in furn}, key=lambda m: float(s.item_value[s.item_index[m]]))
+            for k in furn:
+                self.job_kind[k.index] = k.machine == entry
         # raw items and their base value (the convention of MacroSpec._item_values)
         self.raw = np.zeros(I, bool)
         self.raw_value = np.full(I, np.inf)
@@ -230,6 +254,9 @@ class _Memory:
     threat_t: float = 0.0  # defence: when the attack rate was last updated, the counters then, the rate
     threat_n: float = 0.0
     attack_rate: float = 0.0  # enemies killed + machines lost per minute, recently
+    bill_t0: dict = field(default_factory=dict)  # jobs: kind -> time since which its BUILD waits for the bill
+    next_try: dict = field(default_factory=dict)  # jobs: kind -> time before which a kind with a failing record is not tried again
+    bill_skip: dict = field(default_factory=dict)  # bill: kind -> time before which a candidate whose bill stayed incomplete is left alone
 
 
 class _View:
@@ -237,14 +264,19 @@ class _View:
 
     __slots__ = ("t", "stock", "produced", "consumed", "machines", "working", "tech_done", "research_cur", "research_frac",
                  "queue_len", "queue_time", "power_cap", "power_demand", "power_sat", "ore", "spots_free", "mine_ok",
-                 "site_ok", "pole_need", "rocket_parts", "rocket_ready", "launched", "evolution", "kills", "losses")
+                 "site_ok", "pole_need", "rocket_parts", "rocket_ready", "launched", "evolution", "kills", "losses",
+                 "builder_busy", "pending_job", "skill_record", "caps")
 
 
 # ----------------------------------------------------------------------------- the strategist
 class ScriptedStrategist:
-    def __init__(self, spec: MacroSpec, cfg: ScriptedConfig | None = None):
+    def __init__(self, spec: MacroSpec, cfg: ScriptedConfig | None = None, codec: MacroCodec | None = None):
         self.spec, self.cfg = spec, cfg or ScriptedConfig()
         self.tb = _Tables(spec)
+        self.codec = codec or MacroCodec(spec)  # the stock caps and the bill's pole item are the codec's knowledge, read, not repeated
+        self.jobs = bool(spec.builder_jobs)  # simulator (or a backend that reports the builder): every BUILD is a job of the one builder
+        self.real_jobs = bool(spec.logistics) and not spec.builder_jobs and self.cfg.job_materials  # real game step R1: furnace BUILDs run as jobs
+        self.job_aware = self.jobs or self.real_jobs
         self.defend = bool(getattr(spec, "defence", False)) and self.cfg.defend and self.tb.gun_kind >= 0
         self._tech_cache: dict[bytes, _TechState] = {}
         self._mem: dict[int, _Memory] = {}
@@ -273,7 +305,7 @@ class ScriptedStrategist:
 
     @staticmethod
     def _views(raw: RawObs) -> list[_View]:
-        arrays = {name: getattr(raw, name).detach().cpu().numpy() for name in _View.__slots__}
+        arrays = {name: getattr(raw, name).detach().cpu().numpy() for name in _View.__slots__ if name != "caps"}
         views = []
         for e in range(raw.batch):
             v = _View()
@@ -822,12 +854,66 @@ class ScriptedStrategist:
         given = float(sum(v.machines[k] * (1.0 if tb.full_slot.get(k, True) else cfg.burner_share) for k in kinds)) * per_slot
         left = max(0.0, given - max(0.0, float(v.produced[item]) - mem.hand[r]))
         rate = min(nominal, left / cfg.ore_horizon)
-        cap = max(float(s.cap_base[item]), tb.cap_seconds * float(v.machines @ tb.cons_rate[:, item]))
+        cap = float(self._cap(v)[item])
         if v.stock[item] < 0.5 * cap and v.power_sat > 0.9:  # the ore is wanted and there is power: what do the drills do?
             seen = float(sum(v.working[k] * tb.rate[k] * s.kind_out[k, item] for k in kinds))
             if seen < 0.5 * nominal:
                 rate, left = min(rate, seen), min(left, seen * cfg.ore_horizon)
         return nominal, rate, left
+
+    def _cap(self, v: _View) -> np.ndarray:
+        """[I] the stock level above which machine output stays in the machine: ``MacroCodec.caps`` of this env's machines (so ``caps_off`` is honoured)."""
+        c = getattr(v, "caps", None)
+        if c is None:
+            c = v.caps = self.codec.caps(torch.as_tensor(np.asarray(v.machines, np.float32)).unsqueeze(0))[0].numpy().astype(float)
+        return c
+
+    def _busy(self, v: _View) -> float:
+        """Seconds until the builder is free, when this strategist plays jobs and the backend reports it (else 0): a job on the builder ends the
+        issue of BUILD, REMOVE and CONNECT, and a job that is pending (``pending_job``, -2 for housekeeping) is never issued again."""
+        if not self.job_aware:
+            return 0.0
+        busy = float(v.builder_busy)
+        if busy <= 0 and int(v.pending_job) != PENDING_NONE:
+            busy = 1.0
+        return max(busy, 0.0)
+
+    def _bill_list(self, kind: int) -> list[tuple[int, float]]:
+        """The items besides the machine and the poles that a BUILD of ``kind`` takes from the stock as a job: the codec's bill (``spec.kind_bill``) under
+        ``bill``, and in the real game for the kinds its backend runs as jobs (a superset of what that job takes, see docs/SCRIPTED_EXECUTOR.md O)."""
+        if not (self.spec.bill or (self.real_jobs and self.tb.job_kind[kind])):
+            return []
+        row, item = self.spec.kind_bill[kind], int(self.spec.kind_item[kind])
+        return [(int(i), float(row[i])) for i in np.nonzero(row > 0)[0] if i != item and i != self.codec.bill_pole]
+
+    def _failing(self, v: _View, mem: _Memory, kind: int) -> bool:
+        """Is this kind's job record bad (``skill_record``: success share, jobs) and was it tried within the cooldown?  A failing kind is retried once per
+        cooldown, not at every decision.  True: do not issue it now."""
+        rec = np.asarray(v.skill_record)
+        if rec.ndim != 2 or float(rec[kind, 4]) < self.cfg.fail_jobs or float(rec[kind, 0]) >= self.cfg.fail_success:
+            return False
+        if float(v.t) < mem.next_try.get(kind, -math.inf):
+            return True
+        mem.next_try[kind] = float(v.t) + self.cfg.fail_cooldown
+        return False
+
+    def _remove(self, v: _View, ts: _TechState, mask: np.ndarray, mem: _Memory):
+        """REMOVE the weakest drill of a resource whose every slot is taken while ore is left and the standing drills can reach little of it (a burner
+        drill reaches a third of its slot): its slot is then free for a drill that reaches all of it.  Only for kinds the spec says are removable."""
+        s, tb, cfg = self.spec, self.tb, self.cfg
+        if not s.remove or self._busy(v) > 0:
+            return None
+        for r in range(len(RESOURCES)):
+            if not tb.res_solid[r] or v.spots_free[r] >= 1 or v.ore[r] <= 0:
+                continue
+            kinds = [k for k in tb.miners[r] if v.machines[k] >= 1 and s.kind_removable[k] and mask[s.remove_slice.start + k]]
+            if not kinds:
+                continue
+            per_slot = float(mem.ore0[r]) / max(float(mem.slots0[r]), 1.0)
+            if self._ore_state(v, mem, r)[2] >= cfg.remove_reach * per_slot:
+                continue
+            return s.remove_slice.start + min(kinds, key=lambda k: tb.rate[k])
+        return None
 
     def _sustained(self, v: _View, mem: _Memory, r: int) -> float:
         return self._ore_state(v, mem, r)[1]
@@ -875,7 +961,10 @@ class ScriptedStrategist:
         a = self._hand_science(v, ts, mask, pending, queue_ok)
         if a is not None:
             return a, "science by hand"
-        a, why, shortage = self._build(v, ts, mask, cands, pending, queue_ok)
+        a = self._remove(v, ts, mask, mem)
+        if a is not None:
+            return a, "remove"
+        a, why, shortage = self._build(v, ts, mask, cands, pending, queue_ok, mem)
         if a is not None:
             return a, why
         a = self._hand_mine(v, ts, mask, shortage, mem)
@@ -884,6 +973,9 @@ class ScriptedStrategist:
         a = self._fuel(v, ts, mask, last_resort=True)
         if a is not None:
             return a, "fuel"
+        busy = self._busy(v)
+        if busy > 0 and busy < cfg.wait_long_busy:  # a job on the builder ends soon: look again after 10 s, not after a minute
+            return s.A_WAIT, "wait for the builder"
         if mem.idle >= cfg.idle_before_long and int(v.queue_len) == 0:
             return s.A_WAIT_LONG, "wait"
         return s.A_WAIT, "wait"
@@ -1001,9 +1093,11 @@ class ScriptedStrategist:
             return tb.pump_kind
         return tb.boiler_kind if boilers <= engines else tb.gen_kind
 
-    def _build(self, v: _View, ts: _TechState, mask: np.ndarray, cands: list[_Cand], pending: dict, queue_ok: bool):
+    def _build(self, v: _View, ts: _TechState, mask: np.ndarray, cands: list[_Cand], pending: dict, queue_ok: bool, mem: _Memory | None = None):
         """Work through the candidates in priority order.  -> (action | None, reason, shortage of the first blocked one)."""
         s, tb, cfg = self.spec, self.tb, self.cfg
+        mem = mem if mem is not None else _Memory()
+        busy = self._busy(v)
         avail = v.stock.astype(float).copy()  # what earlier (more important) candidates have not claimed
         pend = dict(pending)  # hand crafts in flight, likewise
         reserved = np.zeros(s.n_items, bool)
@@ -1036,6 +1130,49 @@ class ScriptedStrategist:
                 return None
             return None
 
+        def claim_bill(kind: int, bill: list[tuple[int, float]]):
+            """Take the bill of the cell from what is in stock, hand-craft what is missing.  -> (state, action): ``"ready"`` (all of it claimed),
+            ``"wait"`` (a craft is on its way, or the action is one), ``"flat"`` (real game: something cannot be hand-made yet, or the patience is
+            used up: the backend then builds the machine flat, as it does without a bill)."""
+            if s.bill:  # bill v2 (MacroCodec.bill_need): a part that nothing can make yet is claimed only as far as the stock holds it.  ``avail`` is the stock less what
+                # earlier candidates of this decision claimed, the codec clips by the whole stock: the strategist is the stricter of the two on purpose (it reserves per
+                # candidate) and it cannot matter for validity, since the BUILD it issues is still checked by the mask
+                bill = [(it, min(n, math.floor(float(avail[it]) + 1e-9)) if s.bill_waivable[it] and not ts.obtain[it] else n) for it, n in bill]
+                bill = [(it, n) for it, n in bill if n > 0]
+            waiting = False
+            claimed: list[tuple[int, float]] = []
+            if any(avail[it] < n - 1e-9 for it, n in bill):
+                if float(v.t) - mem.bill_t0.setdefault(kind, float(v.t)) > cfg.bill_patience:
+                    if not s.bill:  # the real backend never refuses a BUILD for a bill: it waits a while, then builds flat
+                        return "flat", None
+                    # under bill the mask would refuse the BUILD for ever (an item that hand crafting cannot make): leave the candidate, other work goes on
+                    mem.bill_t0.pop(kind, None)
+                    mem.bill_skip[kind] = float(v.t) + cfg.bill_skip
+                    return "skip", None
+            else:
+                mem.bill_t0.pop(kind, None)
+            for it, n in bill:
+                have = float(avail[it])
+                if have >= n - 1e-9:
+                    avail[it] -= n
+                    claimed.append((it, n))
+                    continue
+                if not s.bill:  # the real backend never refuses a BUILD for a bill: only what hand crafting can deliver is waited for
+                    h = int(s.item_hand[it])
+                    if h < 0 or not ts.hand_ok[h]:
+                        return "flat", None
+                deficit = n - have
+                if pend.get(it, 0.0) >= deficit - 1e-9:
+                    pend[it] -= deficit
+                    avail[it] = 0.0
+                    waiting = True
+                    continue
+                a = obtain([it], n, queue_ok)
+                if a is not None:
+                    return "wait", a
+                waiting = True
+            return ("wait", None) if waiting else ("ready", None)
+
         def place(kind: int):
             """-> (action | None, is it the BUILD itself?) for one machine of ``kind``."""
             nonlocal poles_claimed
@@ -1046,7 +1183,7 @@ class ScriptedStrategist:
                     return None, False
                 return obtain([item], 1.0, queue_ok), False
             avail[item] -= 1
-            if s.kind_needs_chest[kind]:
+            if s.kind_needs_chest[kind] and not s.bill:  # (under the bill the chest is one of its items)
                 chest = next((c for c in chest_items if avail[c] >= 1), None)
                 if chest is None:
                     waiting = next((c for c in chest_items if pend.get(c, 0.0) >= 1), None)
@@ -1061,13 +1198,34 @@ class ScriptedStrategist:
                 poles_claimed = total
                 if not any(avail[p] >= total for p in pole_items):
                     return obtain(pole_items, total, pole_queue_ok), False
+            # every BUILD is a job of the builder (simulator); in the real game a furnace BUILD may be one whenever its backend finds the bill in stock,
+            # which this strategist cannot see exactly (its bill is the spec's superset), so a job kind never starts while the builder is busy
+            as_job = self.jobs or bool(self.real_jobs and tb.job_kind[kind])
+            bill = self._bill_list(kind)
+            if bill:
+                state, a = claim_bill(kind, bill)
+                if a is not None:
+                    return a, False
+                if state == "skip":
+                    avail[item] += 1  # the machine item goes back to the later candidates
+                    return None, False
+                if state == "wait":
+                    return None, False
+            if as_job:
+                if busy > 0 or self._failing(v, mem, kind):  # one builder: not while it works; and not a kind that keeps failing
+                    return None, False
             a = s.build_slice.start + kind
-            return (a, True) if mask[a] else (None, False)
+            if mask[a]:
+                mem.bill_t0.pop(kind, None)
+                return a, True
+            return None, False
 
         urgent = False
         for c in cands:
             k = c.kind
             if not v.site_ok[k] or not ts.kind_ok[k]:
+                continue
+            if s.bill and mem.bill_skip.get(k, -math.inf) > float(v.t):  # its bill has been out of reach for a while: other work first
                 continue
             urgent = c.fulfil < 0  # a drill for a patch whose standing drills are about to run dry
             if tb.draw_w[k] > 0 and avail[s.kind_item[k]] >= 1:  # electricity first

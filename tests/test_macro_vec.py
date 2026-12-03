@@ -214,6 +214,27 @@ def test_a_backend_of_another_spec_is_refused(codec):
     assert MacroVecEnv(FakeBackend(codec, 2), codec).spec is spec  # (a backend that names no spec is taken on trust)
 
 
+def _with_spec(be, spec):
+    be.spec = spec
+    return be
+
+
+def test_a_backend_of_another_logistics_stage_is_refused(codec):
+    """The variant adds items and kinds, so the tensor shapes differ; a backend that names a spec is still checked."""
+    spec = codec.spec
+    be = FakeBackend(codec, 2)
+    for other in (MacroSpec(spec.gd, logistics="inserters"), MacroSpec(spec.gd, defence=True, logistics="inserters")):
+        be.spec = other
+        with pytest.raises(ValueError, match="different specs"):
+            MacroVecEnv(be, codec)
+    lcodec = MacroCodec(MacroSpec(spec.gd, logistics="inserters"))
+    be.spec = MacroSpec(spec.gd, logistics="belts", _unlanded=True)
+    with pytest.raises(ValueError, match="different specs"):
+        MacroVecEnv(be, lcodec)
+    be.spec = MacroSpec(spec.gd, logistics="inserters")  # the same MDP, built a second time
+    assert MacroVecEnv(_with_spec(FakeBackend(lcodec, 2), be.spec), lcodec).spec is lcodec.spec
+
+
 def test_step_limit_as_a_real_end_with_the_budget_in_the_observation(codec):
     """EnvConfig.step_limit_terminal: the decision limit terminates (no bootstrap), and the share of the budget used
     is the last feature of the observation - of the final observation too; the default layout is its prefix."""

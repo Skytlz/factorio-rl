@@ -24,6 +24,7 @@ from pathlib import Path
 import torch
 
 from . import paths
+from .spec import LOGISTICS_SELECTABLE
 from .agent import PPO, Policy, PPOConfig, evaluate, summarize_episodes
 
 TOY_BACKENDS = ("toy-techtree", "toy-sometimes", "toy-rate", "dummy")
@@ -80,6 +81,11 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--research-switch", action=argparse.BooleanOptionalAction, default=S,
                    help="train the MDP with research switching (MacroSpec(research_switch=True): RESEARCH may replace a running "
                         "research, which keeps its progress)")
+    g.add_argument("--logistics", choices=("none",) + LOGISTICS_SELECTABLE, default=S,
+                   help="train the logistics MDP (MacroSpec(logistics=...), docs/MACRO_SPEC.md section 10): the vocabulary of the "
+                        "stage and the measured features; the simulator does not model them yet (wave 1: all zero).  'none' "
+                        "is the default MDP; it does NOT turn a resumed logistics run into a default one (the observation size and the "
+                        "fingerprint differ, so that checkpoint is refused)")
     g.add_argument("--force-research", action=argparse.BooleanOptionalAction, default=S,
                    help="train the MDP in which idle laboratories must start a research when one can run (MacroSpec("
                         "force_research=True): while no research runs and a technology has all its packs in stock, only "
@@ -154,10 +160,12 @@ def build_env(settings: dict, num_envs: int, device: torch.device, seed: int, *,
         if cfg_cls is None:
             raise SystemExit("--sim-cfg given, but factory_sim defines no config dataclass")
         sim_cfg = _dataclass_from(cfg_cls, sim_kw, cfg_cls.__name__)
+    logistics = settings.get("logistics")
     spec = MacroSpec(defence=bool(settings.get("defence", False)), research_switch=bool(settings.get("research_switch", False)),
+                     logistics=None if logistics in (None, "none") else logistics,
                      force_research=bool(settings.get("force_research", False)), craft_cap=bool(settings.get("craft_cap", False)),
                      force_launch=bool(settings.get("force_launch", False)),
-                     **({"craft_ticks": int(settings["craft_ticks"])} if settings.get("craft_ticks") else {}))
+                     **({"craft_ticks": int(settings["craft_ticks"])} if settings.get("craft_ticks") is not None else {}))
     reward_kw = dict(settings.get("reward_cfg") or {})
     if evaluation:
         reward_kw.pop("decision", None)  # evaluation returns stay comparable between runs: the documented reward
@@ -183,7 +191,7 @@ def _base_of_forced(env, ckpt_path: Path) -> bool:
         return False
     import itertools
 
-    from .spec import MacroSpec
+    from .spec import JOB_SETTINGS, MacroSpec
 
     fp = torch.load(ckpt_path, map_location="cpu", weights_only=True).get("spec_fingerprint")
     for keep in itertools.product((False, True), repeat=len(on)):
@@ -191,7 +199,7 @@ def _base_of_forced(env, ckpt_path: Path) -> bool:
             continue  # that is the env's own spec
         kw = {f: k for f, k in zip(on, keep)}
         base = MacroSpec(spec.gd, defence=spec.defence, research_switch=spec.research_switch,
-                         craft_ticks=spec.craft_ticks, **kw)
+                         logistics=spec.logistics, craft_ticks=spec.craft_ticks, **kw, **{n: getattr(spec, n) for n in JOB_SETTINGS})  # logistics changes the observation: never mask-only; the job settings change the MDP
         if fp == base.fingerprint:
             print(f"note: {ckpt_path} was trained without {', '.join(f for f in on if not kw[f])} (spec {fp}); training on "
                   f"in {spec.fingerprint}", flush=True)
@@ -249,7 +257,7 @@ def main(argv: list[str] | None = None) -> dict:
     """Entry point; returns a summary dict (also usable from Python: ``main(["--backend", "toy-techtree", ...])``)."""
     given = vars(build_parser().parse_args(argv))
     ppo_fields = {f.name for f in dataclasses.fields(PPOConfig)}
-    run_keys = ("backend", "num_envs", "max_game_hours", "max_steps", "stall_minutes", "defence", "research_switch",
+    run_keys = ("backend", "num_envs", "max_game_hours", "max_steps", "stall_minutes", "defence", "research_switch", "logistics",
                 "force_research", "craft_cap", "force_launch", "craft_ticks")
 
     ckpt_path, saved = None, {}

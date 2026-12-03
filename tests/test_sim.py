@@ -1825,3 +1825,58 @@ def test_research_switching_on_cuda(sspec):
         x, y = getattr(ra, f), getattr(rb, f)
         assert x.dtype == y.dtype and torch.allclose(x.double(), y.double(), rtol=2e-4, atol=2e-3), f
     assert float(cpu.research_left.sum()) > 0 and torch.allclose(cpu.research_left, gpu.research_left.cpu(), rtol=2e-4, atol=2e-3)
+
+
+# ============================================================================= logistics (MacroSpec(logistics=...))
+@pytest.mark.parametrize("defence", [False, True])
+@pytest.mark.parametrize("stage", ["inserters", "belts", "robots"])
+def test_fuzz_with_the_logistics_variants(spec, stage, defence):
+    """Wave 1 gives the simulator the variant's vocabulary and fields, no new dynamics: random valid actions under the
+    variant's mask are all accepted (mask => precondition), the new items are crafted and made by assemblers like any
+    other, and the measured features read zero ("not measured") throughout."""
+    sp = MacroSpec(spec.gd, defence=defence, logistics=stage, _unlanded=True)  # (the later stages stay under test, built privately)
+    codec = MacroCodec(sp)
+    sim = make(sp, 32, seed=21, cfg=SimConfig())
+    rich_state(sim, sp, seed=7)
+    env = MacroVecEnv(sim, codec, EnvConfig(max_steps=10**9, max_game_seconds=1e12))
+    env._raw = sim.raw()
+    env._state = codec.init_state(env._raw)
+    assert env.obs_dim == codec.obs_dim + sp.n_actions and codec.logistics_dim > 0
+
+    def check(i, a, done):
+        raw = env.raw
+        for f in ("idle_cause", "flow_eta", "site_dist", "ore_dist", "water_dist", "base_extent", "skill_record", "builder_busy",
+                  "link_tiles", "entities_per_pack"):
+            x = getattr(raw, f)
+            assert x.shape[0] == 32 and not bool(x.any()), (i, f)
+
+    types = fuzz(env, sim, sp, 250, seed=3, per_step=check)
+    assert bool((types[:5] > 0).all()) and int(sim.invalid_count.sum()) == 0
+    made = [sp.item_index[i] for i in sp.logistics_items]
+    assert float(sim.produced[:, made].sum()) > 0  # the new items are made, by hand and by assemblers, like any other
+
+
+def test_the_simulator_of_one_logistics_stage_refuses_the_codec_of_another(spec):
+    lspec, bspec = MacroSpec(spec.gd, logistics="inserters"), MacroSpec(spec.gd, logistics="belts", _unlanded=True)
+    with pytest.raises(ValueError, match="another spec"):
+        FactorySim(spec, 1, "cpu", SimConfig.deterministic(), codec=MacroCodec(lspec))
+    with pytest.raises(ValueError, match="another spec"):
+        FactorySim(lspec, 1, "cpu", SimConfig.deterministic(), codec=MacroCodec(bspec))
+    with pytest.raises(ValueError, match="different specs"):
+        MacroVecEnv(make(lspec), MacroCodec(bspec))
+    with pytest.raises(ValueError, match="different specs"):
+        MacroVecEnv(make(spec), MacroCodec(lspec))
+    again = MacroSpec(spec.gd, logistics="inserters")
+    assert again is not lspec and MacroVecEnv(make(again), MacroCodec(lspec)).spec is lspec
+
+
+def test_the_default_simulator_reports_the_new_fields_as_zeros(spec):
+    """The default spec's RawObs has the new fields too, with their shapes and all zero.  (That the default game itself is
+    unchanged is PEACEFUL_FINGERPRINT above and the stored-batch check in tests/test_spec.py.)"""
+    sim = make(spec, 4, seed=1, cfg=SimConfig())
+    raw = sim.raw()
+    assert raw.idle_cause.shape == (4, spec.n_kinds, 4) and raw.flow_eta.shape == (4, spec.n_items)
+    assert raw.ore_dist.shape == (4, len(RESOURCES)) and raw.base_extent.shape == (4, 2) and raw.builder_busy.shape == (4,)
+    for f in ("idle_cause", "flow_eta", "site_dist", "ore_dist", "water_dist", "base_extent", "skill_record", "builder_busy",
+              "link_tiles", "entities_per_pack"):
+        assert not bool(getattr(raw, f).any()), f

@@ -103,6 +103,7 @@ Game time is `t = ticks since episode start / 60`.
 | `site_ok[K]` | a valid position exists for the next machine of this kind | planner |
 | `pole_need[K]` | electric poles the next placement of this kind will consume (0 for non-electric kinds) | planner |
 | `rocket_parts`, `rocket_ready`, `launched` | silo progress / rocket waiting / victory | silo entity, `on_rocket_launched` |
+| `idle_cause`, `flow_eta`, `site_dist`, `ore_dist`, `water_dist`, `base_extent`, `skill_record`, `builder_busy`, `link_tiles`, `entities_per_pack` | measured features of the logistics variants (section 10); (`skill_record` is `[K, 5]`); both backends carry them in every variant, all zero ("not measured") in wave 1 | none yet (slice E) |
 
 ## 5. Episodes
 
@@ -237,12 +238,312 @@ the same; what differs:
 * How the backends switch: `docs/SIM.md` (sections 1, 2) and `docs/EXECUTOR.md` (section 4a).
   The scripted strategist does not know the variant (`docs/SIM.md` section 10).
 
-## 10. Mask-only variants: `force_research`, `force_launch`, `craft_cap`; the timing variant `craft_ticks`
+## 10. The logistics variant: `MacroSpec(logistics="inserters")`
+
+Opt-in, combinable with `defence` and `research_switch`.  The default (`None`) is the MDP of
+sections 1-9, unchanged in fingerprint, vocabulary, mask, observation, reward and backend
+behaviour.  This is **wave 1 of `docs/LEARNED_LOGISTICS.md`: the variant's plumbing, not its
+dynamics.**  What the variant is for - items that move between machines only by inserters,
+belts, pipes or robots that the agent placed itself - does not exist yet in either backend.
+
+**Everything that is still virtual stays virtual.**  In a game played under `--logistics` in
+wave 1, *all* item and fluid movement is still done by the executor's daemon
+(`macro_logistics.lua`), a BUILD still takes a flat 120 ticks and places a machine from the
+stockpile, exhausted drills still move for free, trees and rocks are still cleared for free,
+and the character is still the indestructible, never-walking stockpile.  The measured features
+of this section are zero in both backends, so the variant's observation carries no information
+beyond the default's.  Such a game is a launch under virtual logistics and must be reported as
+one (CLAUDE.md); the flag changes the vocabulary, the observation and the reward bonuses, not
+what is simulated.
+
+* **Stages.**  `LOGISTICS_STAGES` = inserters, belts, robots, each including the earlier ones.
+  **`"inserters"` and, since slice N, `"belts"` can be selected** (`LOGISTICS_SELECTABLE`; the CLIs
+  take their choices from it): the constructor refuses `"robots"` with "not available yet", because its wave has not
+  landed.  Its vocabulary code stays and is covered by tests through the private
+  `MacroSpec(..., _unlanded=True)`.  `"belts"` brought its `CONNECT` actions with it (section 10.5), so its fingerprint
+  is not the one the stage had while it was unlanded.  The vocabulary adds only what the rocket's closure does not
+  reach, as a short list of item *names* (`LOGISTICS_ITEMS`, the way `DEFENCE_ITEMS` is);
+  everything else comes from `GameData`: recipes, ingredients, assembler kinds, hand recipes,
+  and the technologies, which are *derived* - those of the game's data that unlock a stage's
+  items (any already in the default list add nothing; prerequisites follow from the closure).
+  Construction raises `ValueError` when a listed item cannot be made in the installed game.
+
+  | `logistics` | adds items (and what they pull in) | adds technologies | items | kinds | techs | hand | actions | obs |
+  |---|---|---|---|---|---|---|---|---|
+  | `None` | - | - | 61 | 116 | 47 | 36 | 203 | 810 |
+  | `"inserters"` | burner-, long-handed, fast inserter | `fast-inserter` | 64 | 122 | 48 | 39 | 213 | 2141 |
+  | `"belts"` | + underground belt, splitter, pipe-to-ground (selectable since slice N; 46 `CONNECT` actions, section 10.5) | none new | 67 | 128 | 48 | 42 | 268 | 2237 |
+  | `"robots"` | (not selectable) + roboport, construction and logistic robot, five chests (and `steel-chest`, an ingredient); 47 `CONNECT` actions | `construction-robotics`, `logistic-robotics`, `logistic-system` | 76 | 146 | 51 | 51 | 299 | 2534 |
+
+  The inserter, belt, pipe, chests, small pole, robot frame and `robotics` are in the default
+  vocabulary already, with assembler kinds on assembling machines 1 and 2 (checked by
+  constructing `MacroSpec()`: 61 items, 116 kinds, 47 technologies, 203 actions).  The new items
+  get assembler kinds and hand recipes the same way, so every entity the agent places can be
+  its own product (the rule of the variants, section 6 of the design document).  **The new
+  assembler kinds make items that nothing places or consumes yet**: nothing in wave 1 can place
+  an inserter of the new kinds, a belt, a pipe or a robot, and the robot items have no BUILD
+  kind.  With `defence` the numbers add (`"inserters"` + defence: 72 / 140 / 62 / 253, obs 2471).
+* **Actions.**  No new verb: the action set is WAIT, WAIT_LONG, MINE, CRAFT, BUILD, RESEARCH,
+  LAUNCH over the larger vocabulary.  `REMOVE(kind)` and `CONNECT(item)` of design document
+  section 3.4 are **not** in this commit: `CONNECT` is wave 2 (`docs/LEARNED_LOGISTICS.md`); `REMOVE` and
+  the bill-of-materials clause of the BUILD mask are assigned by the project manager to a follow-up
+  change of slice F's files that goes with the executor slice (slice E), recorded in `docs/LEDGER.md`.  **Without
+  the settings of section 10.1 the masks are the default rules**: BUILD does not ask for a bill of connection items, and a busy
+  builder masks nothing.  Slice N added `REMOVE`, `CONNECT`, the bill clause and the builder-busy clause as opt-in settings
+  (sections 10.1 to 10.7).
+* **Reward.**  The reward function is the default's, but the vocabulary is larger, so the
+  variant's new items, recipe groups and technologies earn the `first_item` (0.2),
+  `first_recipe_built` (0.3) and `tech` (1.0) bonuses.  For `"inserters"`: 3 items, 3 recipe
+  groups (an assembler built on the recipe) and 1 technology, at most 2.5 per game.  The
+  research term is `research_total x tech_value / total_research_value`, so every added
+  technology raises `total_research_value` and scales the research term of every default
+  technology down: 466 637.53 (default) -> 466 750.19 (`"inserters"`, +0.02 %) -> 558 828.25
+  (`"robots"`, +19.8 %).  **Returns under `--logistics` are not comparable with default
+  returns.**  Because the new kinds make items that nothing places or consumes yet, their only
+  effect today is these bonuses.  No reward exclusion for the new items is added.
+* **New `RawObs` fields** (`LOGISTICS_FIELDS`; shapes with `K` kinds, `I` items; **all zero =
+  "not measured"** in every spec, the default included, in both backends; none is read by a
+  mask, a reward or the default observation):
+
+  | field | meaning | real game source (when slice E reports it) | simulator |
+  |---|---|---|---|
+  | `idle_cause[K, 4]` | share of the kind's machines idle for each of `IDLE_CAUSES` = no ingredients, output full, no power, no fuel | `LuaEntity.status` per machine | zero until the wave 2 overlay |
+  | `flow_eta[I]` | measured flow of the item / what the machine counts could make | production statistics against the flow model | zero |
+  | `site_dist[K]` | tiles from the centre of the factory to the nearest free window for the kind | planner survey | zero |
+  | `ore_dist[5]`, `water_dist`, `base_extent[2]` | tiles to the nearest ore of each `RESOURCES` entry and to water; bounding box (x, y) of the factory | planner survey, entity registry | zero |
+  | `skill_record[K, 5]` | per kind over its last jobs (`SKILL_RECORD`): success share, mean placements, mean items spent, mean ticks, **job count** (so a success share of 0 differs from "no jobs yet") | job log | zero |
+  | `builder_busy` | seconds until the builder (the character) is free | job runner | zero |
+  | `link_tiles`, `entities_per_pack` | belt and pipe tiles per machine; entities placed per science pack so far | registry | zero |
+
+  The feature "item stocks in depots" of design section 3.4 is stage 2 and has no field yet.
+  Zero is also a legitimate measurement of some of these (no machine idle); the field says
+  "not measured" only while no backend reports it - which is the whole of wave 1.
+* **Observation.**  `MacroCodec.encode` appends `logistics_dim` features after everything else
+  (after the threat block with `defence` and `tech_progress` with `research_switch`), so the
+  first features keep the layout of the other variants.  Layout: idle shares by cause (4K,
+  clamped to 0..1) | flow eta (I, clamped to 0..2) | free-window distance (K) | ore distances (5)
+  | water distance | base extent (2) | skill record (5K; the success share clamped to 0..1) |
+  builder busy, link tiles, entities per pack.  Distances and counts enter as `log1p(x) / c`.
+  `logistics_dim` = 1295 for `"inserters"` (obs 2141); 0 for the default.
+* **Fingerprint and layout version.**  The hashed blob also contains `"logistics":
+  "<stage>/<LOGISTICS_LAYOUT>"` - only when the flag is set, so a spec without it hashes exactly
+  as before: `55897a13be6c` peaceful, `b6eec2a0d3cf` defence, `bd71220efd8c` research switching,
+  `e87ffc8938e4` both, all unchanged.  `LOGISTICS_LAYOUT` (now 1) **must be bumped whenever the
+  field set, an entry of `IDLE_CAUSES` / `SKILL_RECORD`, or the encoding of a feature changes**,
+  also when the feature count stays the same: a checkpoint trained on the old meaning would load
+  silently otherwise.  `tests/test_spec.py` pins the version together with the field lists.
+  `"inserters"` alone: `cf2b31eaa26b`; with defence `5603e85e514b`; with research switching
+  `9b1b2196068d`; with both `41ddec34a675`.  `to_json()` passes the stage name as `logistics`
+  to the bridge mod (`null` by default); `summary()` shows `+logistics-inserters`.
+* **Guards.**  `MacroVecEnv` and `FactorySim` refuse a backend or codec built from a spec with
+  another fingerprint (the guards of section 9, unchanged: they compare fingerprints, so they
+  know the new flag without a line of change).  A checkpoint of one variant cannot load under
+  another (the policy checks the fingerprint).
+* **Backends.**  `FactorySim.raw()` returns the fields as zeros (the skill-outcome overlay of
+  `docs/LEARNED_LOGISTICS.md` section 5 is fitted from job logs in wave 2; wave 1 adds no
+  dynamics).  `RealBackend.raw()` takes any key named like a field from `self._obs[i]`; slice E
+  fills those keys from its own job and counter parsing.  **Of them `_parse` produces `builder_busy` and `skill_record` (`RealBackend._builder_fields`, executor step R1); the others
+  read zero in the real backend.**  A value of the
+  wrong size raises `BridgeError` naming the field and both sizes.  If the observation string
+  itself must grow, `_SCALARS` / `_parse` need an owner-assigned change, since slice F owns them;
+  they are unchanged here (vector fields such as `[K, 5]` cannot go into `_SCALARS` anyway).  A
+  game test (`test_the_logistics_variant_plays_in_the_real_game_with_unmeasured_features`) pins
+  that the fields are zeros there and that the mod accepts the variant's vocabulary.
+* **CLI.**  `--logistics {inserters,belts}` in `scripts/play.py` and `scripts/eval_real.py`,
+  `--logistics {none,inserters,belts}` in `train_macro` (`none` is the default MDP: it does NOT turn a resumed logistics run into a default one, the
+  checkpoint's fingerprint differs and the load is refused; the choices are `LOGISTICS_SELECTABLE`, so `belts` appeared with slice N: the simulator
+  charges and completes a `CONNECT`, the real backend reports no route, so none is ever legal there).  The other settings of section 10.1 have no flag yet (a later part of slice N).
+  The scripted strategist plays the variant (it ignores the new items and features).  `trace.spec_variants` knows every selectable variant (192, with the
+  mask-only flags and the timing of section 11), `trace.spec_for_trace` rebuilds a spec with job settings from the header's `spec_flags` (section 10.8), and
+  `scripts/audit_trace.py` goes through it.
+
+**Design choices of this slice**, with the rulings recorded:
+
+1. *No `REMOVE` or `CONNECT`, and no mask clauses, in this slice* (accepted; they came later as the opt-in settings of section 10.1: `REMOVE`,
+   the bill-of-materials mask and `CONNECT` with `"belts"`).
+2. *Only `"inserters"` was selectable in this slice* (ruling of the project manager, then): `"belts"` became selectable with slice N (10.5); `"robots"`
+   is not.
+3. *Field set and normalisation* are this slice's reading of design section 3.4.
+4. *`fast-inserter` is researchable in stage 1* (accepted).
+5. *`_SCALARS` and `_parse` are left alone* (accepted): the executor sends none of the fields.
+6. *The technologies of a stage are derived from the game's data* (no hand-written list).
+
+### 10.1 The job settings of slice N (docs/SCRIPTED_EXECUTOR.md section 8)
+
+Slice N adds five opt-in keywords of `MacroSpec` and gives the stage `"belts"` its `CONNECT` actions.  They are the spec side of
+the scripted executor: the semantics the simulator (slice M) and the real backend (slice E3 onwards) are written against.  **All
+are off by default, and a spec without them is the MDP of sections 1 to 10 bit for bit.**  Each enters the fingerprint only when
+set, under its own key `"<name>": "v<version>"` (`JOB_SETTINGS`; `"belts"` as `"+connect/<CONNECT_LAYOUT>"` after the stage in the
+`"logistics"` key), so BUMP THE VERSION when the meaning of a setting changes (a mask clause, an encoding, a duration, the bill table), also
+when no shape changes.  `tests/test_spec.py` pins the versions, the fingerprints and the sizes.
+
+| setting | keyword | fingerprint | what it changes | observation |
+|---|---|---|---|---|
+| REMOVE (10.2) | `remove=True` (needs `builder_jobs`) | `remove: v1` | adds `REMOVE(kind)` actions | none |
+| bill of materials (10.3) | `bill=True` (needs `builder_jobs`) | `bill: v2` | BUILD is legal only when the bill of the cell is in stock or hand-craftable; a part that cannot be obtained yet is not required | none |
+| builder busy (10.4) | `builder_jobs=True` | `builder_jobs: v1` | BUILD, REMOVE and CONNECT return at issue (30 ticks); while the builder is busy BUILD, REMOVE, CONNECT and MINE are masked | + `jobs_dim` (K + K or 0 + C or 0 + 3) |
+| belts and CONNECT (10.5) | `logistics="belts"` | `logistics: belts/1+connect/1` | adds `CONNECT(target)` actions and the belt vocabulary | none (the logistics block is the stage's) |
+| cliffs (10.6) | `cliffs=True` | `cliffs: v1` | adds the cliff capsule and what it needs | none |
+| caps off (10.7) | `caps_off=True` | `caps_off: v1` | `MacroCodec.caps` returns no cap | none |
+
+**The rule of combination (slice O, part 1).**  `MacroSpec(remove=True)` and `MacroSpec(bill=True)` without `builder_jobs=True` raise `ValueError` at
+construction: REMOVE and the bill of a BUILD are jobs of the builder, and the simulator already refused them without it, so now both backends see
+the same specs.  Nothing else is refused: `logistics="belts"` without `builder_jobs` stays the selectable variant of 10.5 (its CONNECT is never legal
+while no route is reported), and `builder_jobs`, `cliffs`, `caps_off` stand alone.  Of the 32 combinations of the five settings, 12 are refused
+(`remove` or `bill` without `builder_jobs`), 20 are valid.  The fingerprints of the valid ones are unchanged; the two old pins `remove` alone
+(`43d52d3b0f79`, 810) and `bill` alone (`0117318ec593`, 810) were of refused specs and are now pinned with the builder.
+
+Each alone on the default MDP (peaceful; Factorio 2.1.25), all pinned in `tests/test_spec.py` (`remove` and `bill` with `builder_jobs`, which they need):
+
+| spec | fingerprint | items | kinds | techs | hand | actions | observation |
+|---|---|---|---|---|---|---|---|
+| default | `55897a13be6c` | 61 | 116 | 47 | 36 | 203 | 810 |
+| `remove` + `builder_jobs` | `c44ad37ce7cb` | 61 | 116 | 47 | 36 | 319 | 1045 |
+| `bill` + `builder_jobs` (bill v2) | `9d267b85af4b` | 61 | 116 | 47 | 36 | 203 | 929 |
+| `builder_jobs` | `ef49674aaae2` | 61 | 116 | 47 | 36 | 203 | 929 |
+| `cliffs` | `3cd3ff0eaa05` | 65 | 123 | 51 | 39 | 217 | 862 |
+| `caps_off` | `28213734cd7e` | 61 | 116 | 47 | 36 | 203 | 810 |
+| `logistics="belts"` | `b2491f05333d` | 67 | 128 | 48 | 42 | 268 | 2237 |
+
+Bill v1 (fingerprint `8821ecb15967` with `builder_jobs`) is retired: it could not be played from the start inventory (10.3, 10.9 item 6) and nothing was trained on it.  The other six rows are unchanged.
+
+The eight fingerprints that existed before (default 55897a13be6c, defence b6eec2a0d3cf, research switch bd71220efd8c, both
+e87ffc8938e4; "inserters" cf2b31eaa26b, with defence 5603e85e514b, with research switch 9b1b2196068d, with both 41ddec34a675), their
+observation sizes (810, 952, 857, 1013, 2141, 2471, 2189, 2533) and action counts are unchanged and pinned
+(`test_the_eight_existing_fingerprints_and_sizes_are_what_they_were`).  Verification of "the default is unchanged", the checks of
+`docs/LEARNED_LOGISTICS.md` section 6: (1) the fingerprints above; (2) `encode` and `action_mask` on the stored batches of
+`test_the_default_mdp_is_unchanged_bit_for_bit` with the settings off (digests recorded before the change); (3) `PEACEFUL_FINGERPRINT` of
+`tests/test_sim.py`; (4) the new `RawObs` fields default to "not reported" and no old constructor call changes (`test_the_new_raw_fields_default_to_not_reported`);
+(5) the action ids of the default table are the same in every variant, because the extra actions come after `LAUNCH`.
+
+**Action layout.**  The default table is unchanged: WAIT, WAIT_LONG, MINE (5), CRAFT (`n_hand`), BUILD (`n_kinds`), RESEARCH, LAUNCH
+(`A_LAUNCH`).  After it, in this order: `remove_slice` (`n_kinds` ids when `remove`, else empty), `connect_slice`
+(`len(connect_items)` ids with `"belts"`, else empty).  Both slices always exist as attributes (empty when off).  `decode_action(a)`
+gives `("remove", kind name)` or `("connect", target)`; `encode_action` is its inverse; `describe_action` writes `remove(lab)`.  With
+`remove` and `"belts"`, `A_LAUNCH` is unchanged, `remove_slice = [A_LAUNCH + 1, A_LAUNCH + 1 + K)`, `connect_slice` follows it.
+`train_macro.macro_action_groups` knows only the default slices; the new ids fall outside its groups (a later part of slice N).
+
+### 10.2 REMOVE(kind): `MacroSpec(remove=True)`
+
+`REMOVE(kind)` picks up the least used idle machine of the kind and takes it apart: the free relocation of exhausted drills is deleted
+at stage 1 (`docs/LEARNED_LOGISTICS.md` section 3.4), and a base that can only grow cannot play a long game.  **Mask:** `machines[kind] >= 1`, for
+every kind but the rocket silo (a silo is never offered), and, with `builder_jobs`, only while the builder is idle.  The mask reads nothing
+that the default `RawObs` lacks.  **Duration:** 120 ticks (the flat BUILD time), or the issue time 30 ticks with `builder_jobs`.  **Effect, for the backends:** the machine
+leaves `machines[kind]`, and a share of its bill returns to the stock (`MacroSpec.kind_bill`, section 10.3, which is built in every spec); the
+share is a parameter of the backend that measures it (the executor logs `removed` and `items_spent`, `logi-job/2`), not of the spec.  The simulator's
+effect is slice M's (`docs/SCRIPTED_EXECUTOR.md` section 6).
+
+### 10.3 The bill of materials: `MacroSpec(bill=True)`
+
+Under `bill`, BUILD(kind) is legal only when the bill of the cell is in stock or can be hand-crafted from the stock, planned by
+the codec's hand planner (`MacroCodec.hand_plan`, the planner of CRAFT, called with one more level so that items which no hand recipe
+uses, such as a drill, are planned too).  It **replaces** the three stock clauses of the default (the machine item in stock, the
+electric poles in stock, a chest in stock for a drill); `site_ok`, the unlock and the one-silo rule stay.  The bill is `MacroSpec.kind_bill [K, I]`,
+derived from `GameData` (table built in every spec, so a backend can read it), plus `RawObs.pole_need` small poles (`BILL_ITEMS`
+names the four roles: inserter, wooden chest, small electric pole and, for CONNECT, transport belt and pipe).  **A minimum bill, one piece per port, [designed]:**
+
+* the machine item, once;
+* crafter and silo kinds: one inserter per solid ingredient and one per solid product (an item of the vocabulary); one depot chest for the ingredients and one for the products, when there are any.  The fuel of a burner crafter has no inserter of its own: it rides in the ingredient chest and on the ingredient inserter (a mixed chest, bill v2; bill v1 added a third inserter);
+* lab and turret kinds: one inserter and one chest;
+* miner kinds: the chest the drill drops into, no inserter;
+* pumpjack, offshore pump, boiler, generator: the machine alone (their fluids go by pipe, the fluid solvers' business, slice Q).
+
+Hand-worked, pinned: `stone-furnace:iron-plate` = 1 stone furnace + 2 inserters + 2 wooden chests; `electric-mining-drill:iron-ore` = the
+drill + 1 chest; `lab` = lab + 1 inserter + 1 chest; `offshore-pump` = the pump.  A cell solver may use more inserters than the minimum (a
+throughput question, slice J); the mask is the floor.  Only the named items count: an iron chest or a medium pole in stock does not make
+a bill complete (open question 1 below).  Construction raises `ValueError` if a bill or CONNECT item is outside the hand planner's levels, or if the game's data does not hold it with the expected prototype type (the inserter, belt and pipe by their own types, the chest a container, the pole an electric pole, `"water"` a fluid), but only for a spec that uses the table (`bill`, `remove`, `"belts"`): the default spec does not depend on these items (it then holds the machine items alone in `kind_bill`).
+
+**What cannot be obtained yet does not count (bill v2).**  A bill that asks for what the player cannot have yet is a deadlock: an inserter needs the technology `electronics`, whose trigger is 10 copper plates produced, which only a furnace makes, so under v1 the first furnace cell could never be built from the start inventory (8 iron plates, 1 wood, a burner drill, a stone furnace) and a game stayed at one drill for ever.  In v2 `MacroCodec.bill_need(stock, tech_done, pole_need)` clips the two parts the design names for a cell's ports, the inserter and the wooden chest (`MacroSpec.bill_waivable`), to what the stock holds while no unlocked hand recipe makes them (`MacroCodec.bill_unobtainable(tech_done) [B, I]`): the requirement is `min(bill, floor(stock))`.  The machine item and the poles are never clipped (the kind's unlock and the site decide those).  From the start stock the first furnace cell therefore asks for the furnace and two wooden chests (4 wood: the player mines it), and is hand-fed until `electronics`; from then on the inserters count in full again and are planned like any hand-craftable part.  Mask (`bill_feasible`), execution (`build_execute`: a waived part that is in stock is taken, one that is not is not charged) and the simulator's REMOVE (which returns none of a part that was unobtainable, `FactorySim._start_jobs`) all read this one function, with ONE exception, a leak of the refund: a cell built before `electronics` was charged no inserters, and if it is removed after `electronics` the REMOVE returns its share of them (floor(return_share x 2)) although none was charged.  Measured bound: 2 inserters per stone-furnace cell built before `electronics` and removed after it (30 such cells returned 60 uncharged inserters); no other cell with inserters can be built before `electronics`.  The number of such cells is not bounded, because a policy can postpone `electronics`, and the reward does not pay for stock, so a policy gains nothing by it directly.  **Open item for the simulator's owner, not implemented:** a `[B, K]` counter of the inserters a BUILD did not charge, returned by `build_execute` and subtracted from the REMOVE refund of that kind.  The real executor does not read the spec's bill yet (10.9 item 7); a game in which it builds a cell without inserters is the same game.  The bill stays a floor: the cell solvers' counts (`docs/SOLVER_CELLS.md` section 6) are the next change, `bill: v3`.
+
+**Status of the bill: `bill: v2`, a floor.**  Burner drills and boilers get no fuel inserter yet; slice J's counts will make the next version (`bill: v3`) with re-pinned tests; v1 is retired (it could not be played from the start inventory, nothing was trained on it).  The clause is (the figures are of v1, before the waiver and the mixed chest) **much stricter** than the default clauses: on 256 envs x 150 steps the reviewer counted 116,808 BUILDs legal under the default only and 10,128 under the bill only.  **The simulator executes `build_execute`** (slice M2, `docs/SIM.md` 14.13): the bill is taken at the start of the job, the hand-craft seconds are added to the job's ticks, and the machine appears at the first sub-step boundary (300 ticks) at or after the job's due tick.
+
+`MacroCodec.connect_execute(stock, tech_done, target, need) -> (ok, consume, gain, seconds)` is the same for one CONNECT (`need` [B, C] = the pieces of each target's mover, as `RawObs.connect_need`; a route is the backend's and is not in it); the simulator calls it.
+
+`MacroCodec.bill_feasible(stock, tech_done, pole_need) -> [B, K]` is the clause; `MacroCodec.build_execute(stock, tech_done, kind, pole_need) -> (ok, consume, gain, seconds)`
+is the same plan with its flows, as `craft_execute` is for CRAFT: `consume` leaves the stock at the start of the job (stock items used, and the ingredients of
+what is crafted), `gain` is the surplus that returns when the crafts finish, `seconds` the hand-craft time.  A backend that takes the bill of a BUILD uses it, so the mask and the
+execution cannot disagree.  Cost note: the clause runs the planner on `[B, K, I]`, about three times the width of the CRAFT mask.
+
+### 10.4 The builder: `MacroSpec(builder_jobs=True)`
+
+One builder, the character (decided, `docs/LEARNED_LOGISTICS.md` section 3.3, `docs/SCRIPTED_EXECUTOR.md` section 5).
+* **BUILD, REMOVE and CONNECT return at issue.**  Their duration is `DUR_ISSUE` = 30 ticks (the time of a CRAFT), not `DUR_BUILD`; the job runs
+beside the strategist for as long as the backend says.  The effect of the job is the backend's: the machine appears when the job ends
+(simulator: at the first sub-step boundary at or after `pend_due`, at most 5 s late, `docs/SIM.md` 14.1; real game: when the executor places it).  The bill is taken at the start.
+* **The mask.**  While `RawObs.builder_busy > 0`: BUILD, REMOVE, CONNECT and MINE are masked (MINE is the same character).  WAIT, WAIT_LONG, CRAFT, RESEARCH
+and LAUNCH go on (that CRAFT may go on while a character without a player walks is `[unverified]`, probe E0).  `builder_busy = 0` gives the mask of the spec without the setting.
+* **Observation**, appended after everything else (`MacroCodec._jobs_features`, `jobs_dim` = 2 + K + (K with `remove`) + (C with `"belts"`) + 1): `log1p(builder_busy) / 6`; the busy flag; a one-hot
+of the action on the builder over (BUILD kinds, REMOVE kinds, CONNECT targets); a flag for a job that the executor made itself (housekeeping: hauling, refuelling, rebuilding).
+The encoding is pinned with the version (`test_the_jobs_features_are_pinned_with_the_setting_version`).  The `builder_busy` of the
+logistics block stays as it is.
+* **Fields.**  `RawObs.builder_busy` [B] float: seconds until the builder is free (exact when the job begins, falling with game time; 0 when idle).
+`RawObs.pending_job` [B] long: the action id (in this spec's table) of the BUILD, REMOVE or CONNECT on the builder, `PENDING_NONE` = -1, or `PENDING_HOUSEKEEPING` = -2.  A backend that does not
+report them leaves the defaults (idle, no job) and the setting has no effect beyond the shorter issue time.
+
+### 10.5 Belts and CONNECT: `MacroSpec(logistics="belts")`
+
+The stage adds the underground belt, the splitter and the pipe-to-ground (`LOGISTICS_ITEMS`) and the action `CONNECT(target)`: the job that
+extends a line toward the machines most starved of the target (`docs/LEARNED_LOGISTICS.md` section 3.4).  The strategist names no coordinates.
+
+* **Targets** (`spec.connect_items`, derived from `GameData`): every vocabulary item that some machine consumes (recipe ingredients of the crafter and silo kinds, the packs of the labs, the fuel of burner machines and boilers, the ammunition and fluids of turrets), the boilers' water, then `"power"` (the pole run).  46 for "belts" on the default vocabulary, in the order of `spec.items`, `"power"` last.
+* **Not yet a target:** steam (no steam fluid target; boilers are fed water, the steam pipe is the fluid solvers' business, slice Q).
+* **Mover** (`spec.connect_mover`): a belt for a solid, a pipe for a fluid, a small pole for power (`BILL_ITEMS`).
+* **Mask.**  `CONNECT(t)` is legal when the backend reports a route and the pieces of the minimum run are in stock or hand-craftable (the same planner as the bill, `connect_feasible`): `RawObs.connect_ok[t]` and `RawObs.connect_need[t]` pieces of the mover.  Both are inputs
+from the backend, like `site_ok` and `pole_need`: a route needs the map, which the codec does not have.  Not reported (the default today) means never legal.  A field of any other size than `C` raises `ValueError`.  With `builder_jobs` also only while the builder is idle.
+* **Duration** as BUILD (120 ticks, or the issue time with `builder_jobs`).  The effect is the backend's: the real executor builds the run (slices R and E5), the simulator draws from the job rows of kind `connect` (slice M).
+* `robots` (still unlanded) includes belts and so carries 47 `CONNECT` actions (its own targets), 299 actions in all.
+
+### 10.6 Cliffs: `MacroSpec(cliffs=True)`
+
+Adds the cliff capsule (`CLIFF_ITEM` = `cliff-explosives`; its recipe, ingredients and technologies come from `GameData`) so that the explosives decision of `docs/SCRIPTED_EXECUTOR.md` section 4.3 exists.  The closure, computed from the data and compared in
+`test_cliffs_pulls_the_technology_closure_of_the_capsule_from_the_game_data` (without `defence`):
+
+* items added: `explosives`, `barrel`, `grenade`, `cliff-explosives` (4; 65 items in all);
+* technologies added: `explosives`, `cliff-explosives`, `military`, `military-2` (4; 51 in all).  The technology `cliff-explosives` needs `explosives` and `military-2`; `military-2` needs `military`, `steel-processing` and `logistic-science-pack`; `explosives` needs `sulfur-processing` (already in the default).  `military-2` unlocks the `grenade` recipe, the `barrel` recipe is unlocked by `fluid-handling`, which the default spec already has, so the barrel is not a new technology and its item is not in the default vocabulary;
+* kinds added: assembling machine 1 and 2 on `barrel`, `grenade` and `cliff-explosives`, and the chemical plant on `explosives` (123 kinds in all; 3 more hand recipes: 39);
+* with `defence` the military technologies and the grenade are there already, and the setting adds `explosives`, `barrel`, `cliff-explosives` and the technologies `explosives` and `cliff-explosives`.
+
+The new items and technologies earn the `first_item`, `first_recipe_built` and `tech` bonuses and scale `total_research_value`: returns under `cliffs` are not comparable with the default's, as under `--logistics`.  Nothing in the MDP places the capsule or uses it on a cliff (the throw is the executor's, slice E5; capsules per crossing are `[unverified]`, probe E3); the setting is the vocabulary and the technology path.
+
+### 10.7 Caps off: `MacroSpec(caps_off=True)`
+
+`MacroCodec.caps` returns `CAPS_OFF` = 1e20 (the simulator's own "no cap", `_BIG`: finite, and small enough that its room divisions stay finite in float32) for every item: the stock cap (section 3, rule 1b) is gone, so a later step can claim no virtual physics of the class `stock_caps` (`docs/SCRIPTED_EXECUTOR.md` section 7.2).  Everything else is the default's: the tables, `cap_base` (kept in `to_json`, which carries `caps_off` only when it is set), the masks, the observation.  What it needs from the backends: **the simulator** takes its caps from `codec.caps`, so output never waits for stock room, and its dynamics must then supply the real limit (chests and belts that fill); **the bridge mod** computes its own cap from `cap_base` and `cap_seconds` (`macro.lua`) and must read `caps_off` from the spec JSON; until it does, a real game under `caps_off` still caps, and its header must keep `stock_caps` declared.  The scripted strategist (`baselines/scripted.py`) repeats the cap and ignores the setting.  `craft_cap` (the owner's flag arriving with the merge) does nothing under `caps_off`: there is no cap left to tighten.
+
+### 10.8 What the backends and the executor must supply
+
+| what | name | shape, dtype | read by | filled by (now) |
+|---|---|---|---|---|
+| seconds until the builder is free | `RawObs.builder_busy` | `[B]` float32 | busy mask, `jobs` features, logistics block | simulator: the job's remaining seconds under `builder_jobs` (zeros otherwise); real: `RealBackend._builder_fields` under a logistics variant |
+| action id of the running job (-1 none, -2 housekeeping) | `RawObs.pending_job` | `[B]` int64 | `jobs` features | simulator: filled under `builder_jobs`; real: not reported (-1) |
+| a route exists for the CONNECT target | `RawObs.connect_ok` | `[B, C]` bool, `C = len(spec.connect_items)` | CONNECT mask | simulator: a stub of slice M2 under belts; real: not reported (`[B, 0]`: CONNECT is never legal) |
+| pieces of the mover that the minimum run takes | `RawObs.connect_need` | `[B, C]` float32 | CONNECT mask | simulator: drawn from the connect row (stub); real: not reported (`[B, 0]`) |
+| the electric poles the next placement takes | `RawObs.pole_need` | `[B, K]` float32, as today | bill clause | as today |
+| machines per kind | `RawObs.machines` | `[B, K]` float32, as today | REMOVE mask | as today |
+
+Specs (`spec.to_json()` for the mod; every key below only when its setting is set, so the JSON of a spec without them is byte-identical to before): `remove`, `bill`, `builder_jobs`, `cliffs`, `caps_off` (booleans), `connect_items` (list, with belts), and with `bill` `bill_items` and `kind_bill` (per kind, sparse).  Codec entry points for the simulator and the executor:
+`build_execute` (the bill's flows), `bill_feasible`, `connect_feasible`, `caps`; tables `spec.kind_bill [K, I]`, `spec.kind_removable [K]`, `spec.connect_mover [C]`, `spec.remove_slice`, `spec.connect_slice`, `spec.decode_action`.  `RawObs` constructors that omit the three new fields still work (they default to "not reported");
+`blank_raw` fills them with the shapes of the spec.
+
+What waits for the real backend and the executor: reading `connect_ok`, `connect_need` and `pending_job` in `RealBackend._parse`/`raw()` (`builder_busy` is read), the mod's decoding of the `remove` and `connect` verbs, the bill of the spec taken from the stock by the executor (the real furnace job takes the level-4 inventory today, 10.9 item 7), `caps_off` in `macro.lua`, and the CLI flags of `scripts/play.py`, `eval_real.py` and `train_macro.py` for the settings.  The settings need no `trace.VARIANT_AXES` rows: the trace header carries them as `spec_flags` (below).
+
+**Traces and resumes.**  The five job settings are not rows of `trace.VARIANT_AXES` (five more booleans would multiply the product of variants by 32).  `record_episode` writes the spec's flags into the trace's `meta["spec_flags"]` only when a job setting is set, and `trace.spec_for_fingerprint(fp, flags=...)` / `trace.spec_for_trace(tr)` rebuild the spec from them and REFUSE a trace whose flags do not give its fingerprint; `trace.JOB_SETTING_FLAGS` is the table the guard test accepts as "recorded in the header, not enumerated".  `belts` is a value of the logistics axis (192 variants with the `craft_ticks` row of section 11: 30 and 120).  `train_macro._base_of_forced` passes the job settings through, so a run with them plus the mask-only flags of section 11 can be resumed from a checkpoint with fewer of those flags.  The scripts that load a trace (`audit_trace.py`, `logi_eval.py`, `logi_compare.py`) call `spec_for_trace(tr)`; a header whose flags do not give its fingerprint is REFUSED (exit status 2), and `logi_compare` also requires the two sets to share `spec_flags`.
+
+### 10.9 Open questions of the settings
+
+1. **One item per role in the bill.**  Wooden chest and small pole only; an iron chest or a medium pole in stock does not complete a bill, and a medium pole is never planned.  Alternatives would multiply the planner's candidates (chest x pole).  Is that acceptable for the variant?  **Known residual of `bill` (the wood stall):** 1 of 16 scripted simulator games (seed 2, env 0) stops at 21 technologies from about 2 h: the map's wood is gone (18 left), the stock holds 1 wooden chest, every cell needs wooden chests, an iron chest does not count, and `bill_unobtainable` looks only at recipe unlocks, so nothing is waived.  Owner question, recommendation: let any container item fill the chest role (preferred), or treat "no raw material left" as unobtainable.
+2. **The minimum bill** (one inserter per port, depot chests) is this slice's reading of "the bill of the cell, entity plus its inserters, poles and chests" with the cell solvers (slice J) not yet there.  Slice J's plan decides the real count; this table is the floor and should be compared with it (version `bill` 3 if it changes; 2 is the waiver and the mixed chest of 10.3).
+3. **REMOVE returns what share of the bill** is the backend's measurement; the silo is never offered.
+4. **CONNECT's minimum run** (`connect_need`) is a backend input; with an empty report CONNECT is never legal, which is what keeps `--logistics belts` playable today.
+5. `caps_off` removes the cap only; whether a game without it is honest also depends on what holds the items back (chests and belts that fill), which is M's and E5's work.
+6. **The bill could not be met from the start inventory (found by slice O, simulator, 4 seeds; fixed by `bill: v2`, second review bug 1).**  The start stock is 1 wood, 8 iron plates, 1 burner drill and 1 stone furnace.  Under v1 every BUILD of a furnace kind asked for 3 inserters and 2 wooden chests; the inserter needs the technology `electronics`, whose trigger is 10 copper plates produced, which only a furnace makes: the first furnace could not be built, and a game from the start stock stayed at one burner drill for ever (scripted strategist, 4 seeds, 20 game hours: 1 machine, 0 technologies; the reviewer's 256 random masked games of 3,000 decisions: 0 furnaces, 0 technologies, against 237 furnaces and 15 technologies without the bill).  Decided (the ledger's pick, the owners may overrule): **a part of the bill that cannot be obtained yet does not count** (10.3), so the early furnaces are hand-fed, as a player builds them, and a burner crafter's fuel shares its ingredient inserter and chest (a furnace cell is the furnace, 2 inserters, 2 chests).  Pinned by `tests/test_bill_v2.py`: from the start stock the first furnace cell is legal once the wood for its two chests is mined; the scripted strategist and random masked play (simulator, `bill` + `builder_jobs`) place a furnace and finish a technology.  The more faithful alternative (a burner-inserter bill, which a player can make before electronics) stays open for a later version.
+7. **The spec's bill and the real job's differ** (slice O, from the code; since `bill: v2` they differ by one chest): the spec's bill of `stone-furnace:iron-plate` is 1 furnace + 2 inserters + 2 wooden chests (one inserter for the ore and the fuel, one for the plates; a depot chest each for ingredients and products); the real backend's job takes the level task's inventory, 1 stone furnace + 2 inserters + 1 wooden chest (`level-4` of `micro_levels.py`; the depot chest of the cell is the arena's scenery chest, granted by the executor, `macro_skill.lua` `begin`), and falls back to the flat build when it is not in stock.  They agree on the furnace and the inserters and disagree by one chest.  **Blocked, for the executor's owner:** the job should read its materials from `spec.kind_bill` (sent in the spec JSON under `bill`) and build with what the stock holds of a part that cannot be obtained yet, as the codec's bill does; that is a change of the mod's skill job and of `real_backend.py`, not of the spec.  `docs/SCRIPTED_EXECUTOR.md` O says how the strategist bridges it.
+
+## 11. Mask-only variants: `force_research`, `force_launch`, `craft_cap`; the timing variant `craft_ticks`
 
 Three opt-in flags of `MacroSpec`, combinable with each other, with `defence` and with
 `research_switch`.  Each changes nothing but the mask: vocabularies, actions and reward stay
 those of the MDP without it, and the observation keeps its size and layout (with
-`EnvConfig.mask_in_obs`, the default, its appended mask bits follow the new mask); without them the MDP of sections 1-9 is unchanged in
+`EnvConfig.mask_in_obs`, the default, its appended mask bits follow the new mask); without them the MDP of sections 1-10 is unchanged in
 fingerprint, mask, observation, reward and backend behaviour.  The masks are computed in
 `MacroCodec`, so both backends apply them; the bridge mod needs nothing new (`to_json()`
 carries the flags).
@@ -273,12 +574,12 @@ carries the flags).
   30 by default.  The craft is queued and runs as before; only the time until the next decision
   changes, in both backends (`MacroSpec.action_duration` is where each takes its durations from).
   With 120, the duration of a BUILD, no decision but a RESEARCH start is shorter than two
-  seconds, so the half-second craft cannot serve as a filler that multiplies the decisions of a
+  seconds (without `builder_jobs`: with it, BUILD, REMOVE and CONNECT issues last 30 ticks (`DUR_ISSUE`) whatever `craft_ticks` is, the two settings were not designed together and the combination is untrained), so the half-second craft cannot serve as a filler that multiplies the decisions of a
   game (`docs/PPO.md` section 12, finding 7: no run collapses with it, and the games are
   slower).  Vocabularies, mask and observation are unchanged; the timing is another MDP, so any
   value but 30 enters the fingerprint (`d1e413eae47d` for the recipe's flags with 120), and
   `summary()` shows `craft-ticks=120`.  It is not one of the flags a checkpoint may be trained
-  on with.  `scripts/audit_trace.py` knows the values 30 and 120.
+  on with.  `trace.VARIANT_AXES` has a `craft_ticks` row with the values 30 and 120 (so trace headers, `spec_flags` and `spec_for_trace` round-trip it, and `scripts/audit_trace.py` reads such traces; 192 variants).  `to_json()` carries `craft_ticks` only when it is not 30, so the JSON of every other spec is what it was.
 * **Checkpoints**: a policy of the same MDP with fewer of these flags has the same network and
   observation, so `train_macro --resume ... --force-research` (or the others) trains it on with
   more of them (its new checkpoints carry the new fingerprint); any other mismatch is refused.

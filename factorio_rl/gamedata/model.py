@@ -117,6 +117,60 @@ def _tile_size(box) -> tuple[int, int]:
     return max(1, math.ceil(x1 - x0 - 1e-6)), max(1, math.ceil(y1 - y0 - 1e-6))
 
 
+@dataclass(frozen=True)
+class FluidConn:
+    """One pipe connection of a fluid box, as the dump gives it.  ``position`` is the cell of the entity (relative to its centre, north orientation) that the
+    connection stands on, or None where the prototype lists one position per direction (``positions``: north, east, south, west).  ``direction`` is the
+    heading 0 N 1 E 2 S 3 W that points out of the entity (the dump's 16-way integer divided by 4, or a name; the underground side of a pipe-to-ground
+    has the opposite of its open side), ``flow_direction`` ``input`` / ``output`` / ``input-output``, ``connection_type`` ``normal`` / ``underground`` / ``linked``."""
+    position: tuple | None
+    positions: tuple | None
+    direction: int
+    flow_direction: str
+    connection_type: str
+    max_underground_distance: int | None
+
+
+@dataclass(frozen=True)
+class FluidBox:
+    """One fluid box of an entity.  ``index`` counts the entity's boxes in the order ``fluid_boxes``, ``fluid_box``, ``output_fluid_box``, ``input_fluid_box``,
+    ``fluid_boxes_off_when_no_fluid_recipe`` (``source`` names the key); ``production_type`` and ``filter`` are None where the prototype gives none."""
+    index: int
+    source: str
+    production_type: str | None
+    filter: str | None
+    volume: float | None
+    connections: tuple
+
+
+@dataclass(frozen=True)
+class BuildRule:
+    """One ``tile_buildability_rules`` entry: ``area`` ``(x0, y0, x1, y1)`` relative to the entity (north), the tile layers that must be there and that must not."""
+    area: tuple
+    required_layers: frozenset
+    colliding_layers: frozenset
+
+
+_FLUID_KEYS = ("fluid_boxes", "fluid_box", "output_fluid_box", "input_fluid_box", "fluid_boxes_off_when_no_fluid_recipe")
+
+
+def _heading16(v) -> int:
+    """A prototype direction (16-way integer in 2.x, so 0, 4, 8, 12, or a name) as a heading 0..3; 0 to 3 as such."""
+    if isinstance(v, str):
+        return {"north": 0, "east": 1, "south": 2, "west": 3}.get(v, 0)
+    v = int(v)
+    return (v // 4) % 4 if v >= 4 else v
+
+
+def _xy(v) -> tuple | None:
+    return (float(v[0]), float(v[1])) if isinstance(v, (list, tuple)) and len(v) == 2 else None
+
+
+def _entries(lst) -> tuple:
+    return tuple({"name": e["name"], "type": e.get("type", "item"), "amount": _amount(e), "fluidbox_index": e.get("fluidbox_index"),
+                  "optional_fluidbox_indexes": tuple(e.get("optional_fluidbox_indexes") or ())} for e in lst or [])
+
+
 class GameData:
     """Parsed prototype data. Build with :meth:`load` (cached dump of the local install)."""
 
@@ -134,6 +188,29 @@ class GameData:
         self.containers: dict[str, int] = {}
         self.tree_mining_time: float = 0.5
         self.tree_wood: float = 4.0
+        # logistics prototypes read by the router (factorio_rl/solvers); additive, nothing above reads them
+        self.undergrounds: dict[str, dict] = {}   # name -> {"kind": "belt" | "pipe", "reach": int}
+        self.clearables: dict[str, dict] = {}     # name -> {"kind": "tree" | "rock", "mining_time": s, "yields": {item: n}}
+        self.cliff: dict | None = None            # {"explosive": item, "radius": tiles, "range": tiles, "cooldown_ticks": ticks}
+        self.footprints: dict[str, tuple[int, int]] = {}  # belts, pipes, undergrounds, poles: (w, h) tiles
+        # prototype fields read by the solvers (factorio_rl/solvers: cells, clearing, fluids); additive, nothing above reads them
+        self.inserter_protos: dict[str, dict] = {}    # name -> {"pickup": (x, y), "drop": (x, y), "energy_source": str, "rotation_speed": float, "extension_speed": float}
+        self.container_protos: dict[str, dict] = {}   # name -> {"size": (w, h) tiles, "inventory_size": int}
+        self.fuel_items: dict[str, dict] = {}         # item -> {"categories": tuple (fuel_categories; "chemical" where the item names none), "joules": float}
+        self.burner_protos: dict[str, dict] = {}      # entity with a burner energy source -> {"fuel_categories": tuple, "effectivity": float}
+        self.fluid_boxes: dict[str, tuple] = {}       # entity -> tuple of FluidBox
+        self.tile_sizes: dict[str, tuple] = {}        # every entity with a collision box or a tile size -> (w, h): tile_width / tile_height if given, else the collision box rounded up
+        self.entity_types: dict[str, str] = {}        # every entity with a collision box -> its data.raw type ("pipe", "storage-tank", "boiler", ...)
+        self.build_rules: dict[str, tuple] = {}       # entity -> tuple of BuildRule (tile_buildability_rules; the offshore pump's placement rule)
+        self.recipe_io: dict[str, dict] = {}          # recipe -> {"ingredients": (entry, ...), "products": (entry, ...), "optional_fluidbox_indexes": tuple}; entry = {"name", "type", "amount", "fluidbox_index", "optional_fluidbox_indexes"}
+        self.fluid_protos: dict[str, dict] = {}       # fluid -> {"heat_capacity": J per unit and degree, "default_temperature": float, "max_temperature": float}; None where absent
+        self.generator_protos: dict[str, dict] = {}   # name -> {"fluid_usage_per_tick": float, "maximum_temperature": float | None}
+        self.boiler_protos: dict[str, dict] = {}      # name -> {"energy_consumption_w": float, "target_temperature": float | None}
+        self.tile_fluids: dict[str, str] = {}         # tile -> the fluid an offshore pump on it gives
+        self.mining_max: dict[str, dict] = {}         # tree / simple-entity -> {item: largest amount one mining can give}
+        self.ammo_magazines: dict[str, dict] = {}     # ammo category -> {item: magazine size}
+        self.belt_speeds: dict[str, float] = {}       # transport belt -> speed (tiles per tick)
+        self.ammo_turrets: dict[str, dict] = {}       # ammo-turret -> {"ammo_category": str | None, "cooldown": ticks}
         self._parse(raw)
 
     # ------------------------------------------------------------------ loading
@@ -301,6 +378,8 @@ class GameData:
         for name, p in raw.get("container", {}).items():
             if "inventory_size" in p:
                 self.containers[name] = int(p["inventory_size"])
+        self._parse_logistics(raw)
+        self._parse_protos(raw)
         self.threat = self._parse_threat(raw)
         trees = [p for p in raw.get("tree", {}).values() if (p.get("minable") or {}).get("result") == "wood" or any(
             r.get("name") == "wood" for r in (p.get("minable") or {}).get("results", []))]
@@ -312,6 +391,145 @@ class GameData:
                 m = p["minable"]
                 counts.append(float(m.get("count", 1)) if "result" in m else sum(_amount(r) for r in m["results"] if r["name"] == "wood"))
             self.tree_wood = sorted(counts)[len(counts) // 2]
+
+    def _parse_logistics(self, raw: dict) -> None:
+        """Underground reach, clearable obstacles (trees, rocks), the cliff and its explosive, footprints of the movers."""
+        for name, p in raw.get("underground-belt", {}).items():
+            if "max_distance" in p:
+                self.undergrounds[name] = {"kind": "belt", "reach": int(p["max_distance"])}
+        for name, p in raw.get("pipe-to-ground", {}).items():
+            reach = 0
+            for c in (p.get("fluid_box") or {}).get("pipe_connections", []):
+                if c.get("connection_type") == "underground":
+                    reach = max(reach, int(c.get("max_underground_distance", 0)))
+            self.undergrounds[name] = {"kind": "pipe", "reach": reach}
+        for typ in ("transport-belt", "underground-belt", "pipe", "pipe-to-ground", "electric-pole"):
+            for name, p in raw.get(typ, {}).items():
+                if "collision_box" in p:
+                    self.footprints[name] = _tile_size(p["collision_box"][:2])
+
+        def yields(m: dict) -> dict:
+            if "results" in m:
+                return {e["name"]: _amount(e) for e in m["results"]}
+            if "result" in m:
+                return {m["result"]: float(m.get("count", 1))}
+            return {}
+        for name, p in raw.get("tree", {}).items():
+            m = p.get("minable")
+            if m:
+                self.clearables[name] = {"kind": "tree", "mining_time": float(m.get("mining_time", 1.0)), "yields": yields(m)}
+        for name, p in raw.get("simple-entity", {}).items():
+            m = p.get("minable")
+            if m and p.get("count_as_rock_for_filtered_deconstruction"):
+                self.clearables[name] = {"kind": "rock", "mining_time": float(m.get("mining_time", 1.0)), "yields": yields(m)}
+        cl = (raw.get("cliff") or {}).get("cliff")
+        if cl and cl.get("cliff_explosive"):
+            ex = cl["cliff_explosive"]
+            act = ((raw.get("capsule") or {}).get(ex) or {}).get("capsule_action") or {}
+            atk = act.get("attack_parameters") or {}
+            self.cliff = {"explosive": ex, "radius": float(act.get("radius", 0.0)), "range": float(atk.get("range", 0.0)),
+                          "cooldown_ticks": float(atk.get("cooldown", 0.0))}
+
+    def _parse_protos(self, raw: dict) -> None:
+        """Prototype fields for the solvers (inserters, containers, fuels, fluid boxes, recipe fluids, fluids, mining maxima, ammunition).  Each is parsed
+        exactly as the solver readers that used to open the dump themselves did, so that those could switch to these fields without a change of result."""
+        for name, p in (raw.get("inserter") or {}).items():
+            if "pickup_position" in p and "insert_position" in p:
+                self.inserter_protos[name] = {
+                    "pickup": tuple(p["pickup_position"]), "drop": tuple(p["insert_position"]),
+                    "energy_source": (p.get("energy_source") or {}).get("type", "void"),
+                    "rotation_speed": float(p.get("rotation_speed", 0.0)), "extension_speed": float(p.get("extension_speed", 0.0))}
+        for name, p in (raw.get("container") or {}).items():
+            if "inventory_size" in p and "collision_box" in p:
+                self.container_protos[name] = {"size": _tile_size(p["collision_box"][:2]), "inventory_size": int(p["inventory_size"])}
+        for typ in ITEM_TYPES:
+            for name, p in (raw.get(typ) or {}).items():
+                if p.get("fuel_value"):
+                    cats = tuple(p.get("fuel_categories") or ([p["fuel_category"]] if p.get("fuel_category") else ["chemical"]))
+                    self.fuel_items[name] = {"categories": cats, "joules": parse_energy(p["fuel_value"])}
+        owner: dict = {}   # (map name, entity name) -> data.raw type: the maps below are keyed by entity name, so a name in two types would be ambiguous
+
+        def put(mapname: str, d: dict, name: str, value, typ: str) -> None:
+            if name in d:
+                raise ValueError(f"GameData.{mapname}: the prototype name {name!r} occurs in two data.raw types ({owner[(mapname, name)]} and {typ}); "
+                                 f"these maps are keyed by entity name alone")
+            d[name], owner[(mapname, name)] = value, typ
+        for name, p in (raw.get("transport-belt") or {}).items():
+            if "speed" in p:
+                self.belt_speeds[name] = float(p["speed"])
+        for typ, ents in raw.items():
+            if not isinstance(ents, dict) or typ in ITEM_TYPES:
+                continue
+            for name, p in ents.items():
+                if not isinstance(p, dict):
+                    continue
+                es = p.get("energy_source")
+                if isinstance(es, dict) and es.get("type") == "burner":
+                    cats = tuple(es.get("fuel_categories") or ([es["fuel_category"]] if es.get("fuel_category") else ["chemical"]))
+                    put("burner_protos", self.burner_protos, name, {"fuel_categories": cats, "effectivity": float(es.get("effectivity", 1.0))}, typ)
+                if any(p.get(k) for k in _FLUID_KEYS):
+                    boxes = []
+                    for key in _FLUID_KEYS:
+                        v = p.get(key)
+                        boxes += [(key, b) for b in (v if isinstance(v, list) else [v]) if isinstance(b, dict)]
+                    if boxes:
+                        fb = tuple(FluidBox(
+                            i, key, b.get("production_type"), b.get("filter"), float(b["volume"]) if "volume" in b else None,
+                            tuple(FluidConn(
+                                position=_xy(c.get("position")), positions=tuple(_xy(q) for q in c["positions"]) if c.get("positions") else None,
+                                direction=_heading16(c.get("direction", 0)), flow_direction=c.get("flow_direction", "input-output"),
+                                connection_type=c.get("connection_type", "normal"),
+                                max_underground_distance=int(c["max_underground_distance"]) if "max_underground_distance" in c else None)
+                                for c in (b.get("pipe_connections") or []))) for i, (key, b) in enumerate(boxes))
+                        put("fluid_boxes", self.fluid_boxes, name, fb, typ)
+                if "collision_box" in p or ("tile_width" in p and "tile_height" in p):
+                    put("entity_types", self.entity_types, name, typ, typ)
+                    put("tile_sizes", self.tile_sizes, name, (int(p["tile_width"]), int(p["tile_height"])) if ("tile_width" in p and "tile_height" in p)
+                        else _tile_size(p["collision_box"][:2]), typ)
+                if p.get("tile_buildability_rules"):
+                    put("build_rules", self.build_rules, name, tuple(
+                        BuildRule(area=(*_xy(r["area"][0]), *_xy(r["area"][1])),
+                                  required_layers=frozenset(((r.get("required_tiles") or {}).get("layers") or {}).keys()),
+                                  colliding_layers=frozenset(((r.get("colliding_tiles") or {}).get("layers") or {}).keys()))
+                        for r in p["tile_buildability_rules"]), typ)
+        for name, r in (raw.get("recipe") or {}).items():
+            self.recipe_io[name] = {"ingredients": _entries(r.get("ingredients")), "products": _entries(r.get("results")),
+                                    "optional_fluidbox_indexes": tuple(r.get("optional_fluidbox_indexes") or ())}
+        for name, p in (raw.get("fluid") or {}).items():
+            self.fluid_protos[name] = {"heat_capacity": parse_energy(p["heat_capacity"]) if "heat_capacity" in p else None,
+                                       "default_temperature": float(p["default_temperature"]) if "default_temperature" in p else None,
+                                       "max_temperature": float(p["max_temperature"]) if "max_temperature" in p else None}
+        for name, p in (raw.get("generator") or {}).items():
+            self.generator_protos[name] = {"fluid_usage_per_tick": float(p.get("fluid_usage_per_tick", 0.0)),
+                                           "maximum_temperature": float(p["maximum_temperature"]) if "maximum_temperature" in p else None}
+        for name, p in (raw.get("boiler") or {}).items():
+            self.boiler_protos[name] = {"energy_consumption_w": parse_energy(p.get("energy_consumption")),
+                                        "target_temperature": float(p["target_temperature"]) if "target_temperature" in p else None}
+        for name, p in (raw.get("tile") or {}).items():
+            if isinstance(p, dict) and p.get("fluid"):
+                self.tile_fluids[name] = p["fluid"]
+        for typ in ("tree", "simple-entity"):
+            for name, p in (raw.get(typ) or {}).items():
+                m = p.get("minable")
+                if not m:
+                    continue
+                ents = m["results"] if "results" in m else ([{"name": m["result"], "amount": m.get("count", 1)}] if "result" in m else [])
+                out = {}
+                for e in ents:
+                    a = float(e["amount"]) if "amount" in e else float(e.get("amount_max", 0))
+                    a += 1.0 if float(e.get("extra_count_fraction", 0.0)) > 0 else 0.0
+                    out[e["name"]] = out.get(e["name"], 0.0) + a
+                self.mining_max[name] = out
+        for name, p in (raw.get("ammo") or {}).items():
+            at = p.get("ammo_type")
+            at = at[0] if isinstance(at, list) and at else at
+            cat = p.get("ammo_category") or (at or {}).get("category")
+            if cat:
+                self.ammo_magazines.setdefault(cat, {})[name] = int(p.get("magazine_size", 1))
+        for name, p in (raw.get("ammo-turret") or {}).items():
+            ap = p.get("attack_parameters") or {}
+            self.ammo_turrets[name] = {"ammo_category": ap.get("ammo_category") or next(iter(ap.get("ammo_categories") or []), None),
+                                       "cooldown": float(ap.get("cooldown", 60.0))}
 
     @staticmethod
     def _parse_threat(raw: dict) -> dict:

@@ -50,6 +50,23 @@ Factorio is only ever started through `factorio_rl.instance.FactorioInstance`: e
 gets a private write directory under `.instances/`, RCON is bound to 127.0.0.1, and your own
 `~/.factorio` (saves, mods, config) is never touched.
 
+### Windows
+
+Same code, other spelling of the commands (PowerShell). A Steam install of Factorio is found
+automatically (`FACTORIO_HOME` still wins); the server needs neither Steam nor an open game.
+Mods are linked into each instance with a directory junction (no admin rights or developer mode
+needed; a copy is the last resort), and the private write directory is `.instances\`, never
+`%APPDATA%\Factorio`. `stop(save=True)` saves through the server's `/server-save` command,
+since Factorio does not react to Ctrl-Break.
+
+```powershell
+uv venv --python 3.13 .venv
+uv pip install --python .venv\Scripts\python.exe torch --index-url https://download.pytorch.org/whl/cu128
+uv pip install --python .venv\Scripts\python.exe numpy gymnasium matplotlib tensorboard pytest
+.venv\Scripts\python -m pytest -m "not factorio"
+.venv\Scripts\python -m pytest -m factorio
+```
+
 ## Checks
 
 ```bash

@@ -7,17 +7,152 @@ and what the reports print (milestone timelines).
 """
 from __future__ import annotations
 
+import itertools
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, NamedTuple
 
+import numpy as np
 import torch
 
 from .envs.macro_vec import MacroVecEnv
-from .spec import RESOURCES, MacroSpec, RawObs
+from .spec import DUR_BUILD, DUR_CRAFT, IDLE_CAUSES, JOB_SETTINGS, LOGISTICS_LAYOUT, LOGISTICS_SELECTABLE, RESOURCES, SKILL_RECORD, MacroSpec, RawObs
 
 PolicyFn = Callable[[RawObs, torch.Tensor, torch.Tensor], torch.Tensor]  # (raw, mask, obs) -> actions [B]
+
+
+# ---------------------------------------------------------------------------------------------- spec of a trace
+class UnknownFingerprint(ValueError):
+    """A trace names a spec fingerprint that none of the known variants has."""
+
+
+class VariantAxis(NamedTuple):
+    """One flag of ``MacroSpec`` that a trace can have been recorded under: its constructor keyword, the values to build, and the
+    word that ``describe_variant`` puts in the variant's name for a value (None: nothing, the default)."""
+    flag: str
+    values: tuple
+    label: Callable[[Any], str | None]
+
+
+# THE TABLE OF VARIANT AXES.  Every MacroSpec flag that can differ between two traces has a row here, and this is the only place
+# that lists them: ``spec_variants`` builds the product of the rows and ``describe_variant`` names a spec from them.
+#
+# A MASK-ONLY flag (one that changes the action mask but not the observation, so that it enters the fingerprint only when set, such as
+# the force_research, force_launch and craft_cap flags of the owner's branch ``fix-training-collapse``) MUST be added as a row too:
+# the traces of a game played with it carry the fingerprint of that variant, and a variant that is not built here is not found by
+# ``spec_for_fingerprint``, so ``audit_trace.py`` and ``logi_eval.py`` REFUSE the trace.  tests/test_trace.py fails while a MacroSpec
+# flag has no row.  Keep the rows in the order the names should read (logistics first); the order of rows is the order of the loops.
+VARIANT_AXES: tuple[VariantAxis, ...] = (
+    VariantAxis("logistics", (None, *LOGISTICS_SELECTABLE), lambda v: f"logistics-{v}" if v else None),
+    VariantAxis("defence", (False, True), lambda v: "defence" if v else None),
+    VariantAxis("research_switch", (False, True), lambda v: "research-switch" if v else None),
+    # the three mask-only flags (docs/MACRO_SPEC.md section 11; all booleans, so two values each): the recipe of docs/PPO.md section 12
+    # is force_research + force_launch, craft_cap is the variant of its ablations
+    VariantAxis("force_research", (False, True), lambda v: "force-research" if v else None),
+    VariantAxis("force_launch", (False, True), lambda v: "force-launch" if v else None),
+    VariantAxis("craft_cap", (False, True), lambda v: "craft-cap" if v else None),
+    # the timing variant (docs/MACRO_SPEC.md section 11): the default and the one tested value (a CRAFT decision of DUR_BUILD ticks)
+    VariantAxis("craft_ticks", (DUR_CRAFT, DUR_BUILD), lambda v: f"craft-ticks-{v}" if v != DUR_CRAFT else None),
+)
+
+# THE JOB SETTINGS (slice N, docs/MACRO_SPEC.md section 10): remove, bill, builder_jobs, cliffs, caps_off.  They are NOT rows of the table above (five
+# more booleans would multiply the product by 32: 3,072 specs at every start of an audit).  A trace played with one carries the spec's flags in its
+# header (``meta["spec_flags"]``, written by ``record_episode`` only when a job setting is set or ``craft_ticks`` is not 30, so the traces of every other spec stay what they were)
+# and ``spec_for_fingerprint`` rebuilds the spec from them and checks the fingerprint.  tests/test_trace.py fails for a MacroSpec flag that is in
+# neither this tuple nor ``VARIANT_AXES``.
+JOB_SETTING_FLAGS: tuple[str, ...] = tuple(JOB_SETTINGS)
+
+_VARIANTS: dict[int | None, tuple[Any, dict[str, MacroSpec]]] = {}  # id(game data) (None: the default data) -> (that data, its variants)
+
+
+def spec_variants(gd=None) -> dict[str, MacroSpec]:
+    """Every MacroSpec a trace can have been recorded with, by fingerprint: the product of ``VARIANT_AXES`` (the default MDP, each
+    selectable ``logistics`` stage, with and without ``defence``, ``research_switch`` and each of the mask-only flags and each timing; the rows decide
+    the count, which tests/test_trace.py pins).  Built once per game data object (the
+    default data when ``gd`` is None): a different ``gd`` gets its own variants, not the ones of the first call."""
+    key = None if gd is None else id(gd)
+    if key not in _VARIANTS:
+        out: dict[str, MacroSpec] = {}
+        for combo in itertools.product(*(a.values for a in VARIANT_AXES)):
+            sp = MacroSpec(gd, **{a.flag: v for a, v in zip(VARIANT_AXES, combo)})
+            out[sp.fingerprint], gd = sp, sp.gd
+        _VARIANTS[key] = (gd if key is not None else None, out)  # the object stays referenced, so its id is not reused
+    return _VARIANTS[key][1]
+
+
+def spec_flags(spec: MacroSpec) -> dict:
+    """The constructor flags of ``spec`` that differ from the default (the rows of ``VARIANT_AXES`` and the job settings): what a trace header
+    records so that the spec can be rebuilt directly (``spec_for_fingerprint(..., flags=...)``)."""
+    out = {a.flag: getattr(spec, a.flag) for a in VARIANT_AXES if getattr(spec, a.flag) != a.values[0]}
+    out.update({n: True for n in JOB_SETTING_FLAGS if getattr(spec, n)})
+    return out
+
+
+def spec_for_trace(tr: "Trace", gd=None) -> MacroSpec:
+    """:func:`spec_for_fingerprint` for a loaded trace: its fingerprint and, when its header records them, its ``spec_flags``."""
+    return spec_for_fingerprint(tr.spec_fingerprint, gd, (tr.meta or {}).get("spec_flags"))
+
+
+def spec_for_fingerprint(fingerprint: str, gd=None, flags: dict | None = None) -> MacroSpec:
+    """The spec a trace was recorded with.  Raises :class:`UnknownFingerprint` for a fingerprint no variant has (another
+    game version, a variant of a later wave): decoding a trace under the wrong vocabulary reads the wrong item names.
+    Without ``flags`` the product of ``VARIANT_AXES`` decides.  A trace of a job setting is not in it: with its header's ``flags`` the spec is
+    rebuilt directly, and REFUSED (UnknownFingerprint) unless it has this very fingerprint (also when the fingerprint is in the table)."""
+    variants = spec_variants(gd)
+    if flags:  # a header that records its flags is always checked against them, a fingerprint of the table or not
+        if not isinstance(flags, dict):
+            raise UnknownFingerprint(f"trace fingerprint {fingerprint!r}: the header's spec_flags are {flags!r}, not a mapping of flag names to values")
+        allowed = {a.flag for a in VARIANT_AXES} | set(JOB_SETTING_FLAGS)
+        if set(flags) - allowed:
+            raise UnknownFingerprint(f"trace fingerprint {fingerprint!r}: its header records the flags {sorted(set(flags) - allowed)}, which this code does not know")
+        try:
+            sp = MacroSpec(next(iter(variants.values())).gd, **flags)
+        except (TypeError, ValueError, KeyError, AssertionError) as e:  # a value of the wrong type or range: a malformed header, refused like an unknown flag
+            raise UnknownFingerprint(f"trace fingerprint {fingerprint!r}: the header's spec_flags {flags} do not build a spec ({type(e).__name__}: {e})") from None
+        if sp.fingerprint != fingerprint:
+            raise UnknownFingerprint(f"trace fingerprint {fingerprint!r}: the flags of its header {flags} give the spec {sp.fingerprint!r} in this code "
+                                     f"(another game version or layout): refused")
+        return sp
+    if fingerprint not in variants:
+        sp0 = next(iter(variants.values()))
+        known = ", ".join(f"{fp} ({describe_variant(sp)})" for fp, sp in variants.items())
+        raise UnknownFingerprint(
+            f"trace fingerprint {fingerprint!r} matches no known MacroSpec variant of this code (game data version {sp0.gd.version}, "
+            f"logistics layout {LOGISTICS_LAYOUT}; a trace of another game version or layout, or of a variant of a later wave, has "
+            f"another fingerprint); known: {known}")
+    return variants[fingerprint]
+
+
+def describe_variant(spec: MacroSpec) -> str:
+    """"default", "defence", "logistics-inserters+defence", ... (the abstraction header names it; the words are the rows of ``VARIANT_AXES``)."""
+    parts = [a.label(getattr(spec, a.flag)) for a in VARIANT_AXES] + [n.replace("_", "-") for n in JOB_SETTING_FLAGS if getattr(spec, n)]
+    return "+".join(p for p in parts if p) or "default"
+
+
+def _logistics_block(spec: MacroSpec, raw: RawObs, i: int) -> dict:
+    """The ten measured RawObs fields of ``MacroSpec(logistics=...)`` (docs/MACRO_SPEC.md section 10), nonzero entries only.
+    **An empty block is "not measured"** (every field reads zero until the executor reports it), never a measurement of zero."""
+    kinds = [k.name for k in spec.kinds]
+    nzv = lambda names, row, d=4: {names[j]: round(float(row[j]), d) for j in torch.nonzero(row).flatten().tolist()}
+    out: dict = {}
+    idle = {kinds[k]: nzv(IDLE_CAUSES, raw.idle_cause[i, k]) for k in range(len(kinds)) if bool(raw.idle_cause[i, k].any())}
+    skill = {kinds[k]: nzv(SKILL_RECORD, raw.skill_record[i, k]) for k in range(len(kinds)) if bool(raw.skill_record[i, k].any())}
+    for key, val in (
+        ("idle_cause", idle), ("flow_eta", nzv(spec.items, raw.flow_eta[i])), ("site_dist", nzv(kinds, raw.site_dist[i], 2)),
+        ("ore_dist", nzv(RESOURCES, raw.ore_dist[i], 2)), ("skill_record", skill),
+    ):
+        if val:
+            out[key] = val
+    if float(raw.water_dist[i]) != 0.0:
+        out["water_dist"] = round(float(raw.water_dist[i]), 2)
+    if bool(raw.base_extent[i].any()):
+        out["base_extent"] = [round(float(x), 2) for x in raw.base_extent[i]]
+    for key in ("builder_busy", "link_tiles", "entities_per_pack"):
+        v = float(getattr(raw, key)[i])
+        if v != 0.0:
+            out[key] = round(v, 4)
+    return out
 
 
 def snapshot(spec: MacroSpec, raw: RawObs, i: int = 0) -> dict:
@@ -49,6 +184,8 @@ def snapshot(spec: MacroSpec, raw: RawObs, i: int = 0) -> dict:
     }
     if spec.research_switch:  # where every technology was left (without switching: "research" and "research_frac" say it all)
         out["tech_progress"] = nz(spec.techs, raw.tech_progress[i], 4)
+    if spec.logistics:  # the measured features of the variant; the key is absent from the default MDP's traces
+        out["logistics"] = _logistics_block(spec, raw, i)
     return out
 
 
@@ -76,7 +213,7 @@ class Trace:
         with open(path) as f:
             head = json.loads(f.readline())
             steps = [json.loads(line) for line in f if line.strip()]
-        return cls(head["spec_fingerprint"], head["backend"], head.get("meta", {}), head.get("start", {}), steps, head.get("episode"))
+        return cls(head.get("spec_fingerprint") or "", head["backend"], head.get("meta", {}), head.get("start", {}), steps, head.get("episode"))
 
     # ------------------------------------------------------------------ summaries
     @property
@@ -159,14 +296,38 @@ def record_episode(
     spec = env.spec
     obs, mask = env.reset()
     tr = Trace(spec.fingerprint, backend_name, dict(meta or {}), snapshot(spec, env.raw, env_index))
+    if any(getattr(spec, n) for n in JOB_SETTING_FLAGS) or spec.craft_ticks != DUR_CRAFT:  # a job setting, or any craft_ticks (30 and 120 are in the table, 90 is not): the flags go in the header
+        tr.meta["spec_flags"] = spec_flags(spec)
+    # MacroVecEnv resets a finished env inside ``step`` and calls ``on_episode_end`` first, while ``env.raw`` is still the final state:
+    # take the terminal snapshot there (and pass the call on to a hook the caller installed, e.g. play.py's picture of the factory)
+    final_box: dict = {}
+    prev_hook = getattr(env, "on_episode_end", None)
+
+    def _capture_final(ids, episodes) -> None:
+        if env_index in [int(x) for x in ids.tolist()]:
+            final_box["snap"] = snapshot(spec, env.raw, env_index)
+        if prev_hook is not None:
+            prev_hook(ids, episodes)
+
+    env.on_episode_end = _capture_final
+    try:
+        _record_loop(env, policy, spec, tr, obs, mask, final_box, max_steps, env_index, on_step)
+    finally:
+        env.on_episode_end = prev_hook
+    return tr
+
+
+def _record_loop(env, policy, spec, tr, obs, mask, final_box, max_steps, env_index, on_step) -> None:
     for i in range(max_steps):
         actions = policy(env.raw, mask, obs).to(env.device).long()
         a = int(actions[env_index])
         valid = bool(mask[env_index, a])
         prev_raw = env.raw
         obs, mask, reward, done, info = env.step(actions)
-        # after a terminal step env.raw already belongs to the next episode: rebuild the final
-        # snapshot from the episode summary instead
+        # after a terminal step env.raw already belongs to the next episode: the final snapshot is the one taken by the
+        # ``on_episode_end`` hook before the reset (``"final": True`` on the step); only an env without that hook falls back to the
+        # snapshot of the step before, patched with the episode summary, which is STALE in every counter that grew in the last step
+        # (``terminal_is_stale``: the audit does not compare counters against it)
         ended = bool(done[env_index])
         after = snapshot(spec, env.raw, env_index) if not ended else None
         step = {
@@ -176,7 +337,11 @@ def record_episode(
         if ended:
             ep = next(e for e in info["episodes"] if e["env"] == env_index)
             tr.episode = ep
-            last = dict(tr.steps[-1]["after"]) if tr.steps else snapshot(spec, prev_raw, env_index)
+            if "snap" in final_box:
+                last = final_box["snap"]
+                step["final"] = True
+            else:
+                last = dict(tr.steps[-1]["after"]) if tr.steps else snapshot(spec, prev_raw, env_index)
             last = {**last, "t": round(ep["game_hours"] * 3600.0, 2), "launched": ep["launched"], "rocket_parts": ep["rocket_parts"]}
             step["after"] = last
             tr.steps.append(step)
@@ -187,7 +352,15 @@ def record_episode(
         tr.steps.append(step)
         if on_step:
             on_step(i, step)
-    return tr
+
+
+def terminal_is_stale(tr: "Trace") -> bool:
+    """True when the last snapshot of a FINISHED episode is not a real final snapshot: the episode summary is set but the last step
+    lacks ``"final": True``.  Traces recorded before the fix, and envs without the ``on_episode_end`` hook, carry the snapshot of the step
+    before it with only ``t``, ``launched`` and ``rocket_parts`` patched, so every counter that grew in the last decision is too low in it
+    (found 2026-12-02: crude oil 981.5 at t=5387 and at t=5447 while the pumpjack made 764 more).  A trace cut by the step cap has no
+    episode summary and a real last snapshot."""
+    return tr.episode is not None and len(tr.steps) > 1 and not tr.steps[-1].get("final", False)
 
 
 def compare(a: Trace, b: Trace, items: list[str] | None = None) -> dict:
@@ -211,3 +384,922 @@ def compare(a: Trace, b: Trace, items: list[str] | None = None) -> dict:
         "end_t": (end_a["t"], end_b["t"]), "produced": prod,
         "launched": (end_a["launched"], end_b["launched"]),
     }
+
+
+# ------------------------------------------------------------------------------ records the executor reports (slice E)
+# docs/LOGI_EVAL.md section 5 is the specification.  Two sidecar files lie next to the trace ``X.jsonl``:
+#   ``X.counters.jsonl``  cumulative counters of what the daemon moved, one JSON line per report, ``t`` increasing
+#   ``X.jobs.jsonl``      one JSON line per finished job
+# Nothing emitted version 1, so there is no reader for it.  The counters are ``logi-counters/3``; the jobs are ``logi-job/3`` (what ``skills/jobs.py``
+# ``job_record`` writes: the ``/2`` record plus the required ``job_type``, so that the replacement test can tell a build from the courier's housekeeping);
+# the reader accepts ``/2`` too.  NOTE: Python stamps both tags itself (``RealBackend.counters_report``, ``job_record``), the mod does not send them, so a
+# tag cannot detect a mod and a Python that disagree about a record's fields: the field checks of ``load_counters`` and ``load_jobs`` are what do.
+COUNTERS_FORMAT = "logi-counters/3"
+JOBS_FORMAT = "logi-job/2"
+JOBS_FORMAT_3 = "logi-job/3"
+JOB_TYPES = ("build", "connect", "remove", "haul", "refuel", "rebuild")
+HOUSEKEEPING_TYPES = ("haul", "refuel", "rebuild")  # the courier's service jobs (restocking depots is `haul`): their ticks are its housekeeping time
+# What the daemon (macro_logistics.lua) moves, by class: a count of items it inserted into / removed from entities.  A class
+# in a game's ``virtual_scope`` may be nonzero; a class outside it must read zero, or the audit fails.
+FLOW_SCOPES = (
+    "ingredients",        # machine ingredients topped up
+    "products",           # finished products taken out of machines (and output chests) to the stockpile
+    "drill_output",       # drill chests and pumpjack fluid emptied
+    "fuel",               # burner drills, furnaces, boilers
+    "boiler_water",       # water to boilers, including the offshore pump's credit to the stockpile
+    "steam",              # steam passed to engines
+    "lab_packs",          # science packs put into labs
+    "silo_parts",         # rocket-part ingredients put into the silo
+    "ammunition",         # magazines and turret fluid
+    "repairs",            # repair packs used on damaged entities
+    "depot_hauling",      # items carried between depot chests and the stockpile
+)
+# Abstractions that are not item flows and so have no counter; they can only be named in ``virtual_scope``.
+ABSTRACTIONS = (
+    "flat_build_time",           # a BUILD takes a flat 120 ticks wherever the site is
+    "free_clearing",             # trees and rocks cleared for free
+    "free_drill_moves",          # exhausted drills move to fresh slots at no cost
+    "character_indestructible",  # the character cannot die
+    "inventory_bonus",           # the stockpile is the character's enlarged inventory, no walking
+    "hand_mining_bookkeeping",   # MINE as bookkeeping on real entities
+    "hand_craft_from_stockpile", # hand crafting draws on the stockpile at once
+    "stock_caps",                # stock caps stand in for blocked outputs
+    "battery_planner",           # the scripted planner places the turrets
+    "pole_healing",              # destroyed poles are replaced from the stockpile
+    "pole_lattice_wiring",       # the planner's lattice is the only wiring, and the A* trunk lines over it (the same abstraction)
+    "planner_site_choice",       # the lattice planner (macro_plan.lua) chooses the anchor of a build
+    "port_selection",            # the nearest-port rule picks the source port and the starved machine
+    "oracle_skill_stub",         # the oracle stub, not a learned checkpoint, does the placement of a job
+    "stockpile_hub",             # the stockpile is the hub every item passes through
+    "character_only_courier",    # the character is the only courier and builder
+)
+VIRTUAL_SCOPE_ALL = FLOW_SCOPES + ABSTRACTIONS  # stage 0 (the default MDP), and every game of wave 1 (docs/MACRO_SPEC.md section 10)
+# The 27 classes in the three groups the header prints (docs/SCRIPTED_EXECUTOR.md section 7.1, [designed]): what a scripted executor puts to the list is
+# that a script that CHOOSES is not a daemon that MOVES.  A partition: tests/test_trace.py fails while a class is in none or in two.
+DECIDER_CLASSES = ("planner_site_choice", "port_selection", "oracle_skill_stub", "battery_planner", "pole_lattice_wiring")  # a script chooses, the game runs it
+ACCEPTED_RULE_CLASSES = ("character_only_courier",)  # accepted by the owner: "the character is the courier ... as a human plays the early game"
+PHYSICS_CLASSES = tuple(c for c in VIRTUAL_SCOPE_ALL if c not in DECIDER_CLASSES + ACCEPTED_RULE_CLASSES)  # the game would do it differently (21)
+# The executor's steps (docs/SCRIPTED_EXECUTOR.md section 7.2).  A game's step is the explicit field ``executor_step`` of its settings
+# (``X.logi.json``) or of the trace's ``meta``; absent, the audit keeps its old rule keyed on the spec alone (``min_virtual_scope``).
+EXECUTOR_STEPS = ("R0", "R1", "R2", "R3", "R4", "R5", "R6")
+# The pieces of the executor (docs/SCRIPTED_EXECUTOR.md section 7.1, docs/LEARNED_LOGISTICS.md 3.7.1 rule 6): each is ``scripted`` or ``learned:<hash>``.
+EXECUTOR_PIECES = ("cells", "short_belts", "long_connect", "poles", "fuel_feed", "site_choice", "trips", "clearing", "turret_placement")
+ENTITY_CLASSES = ("machines", "poles", "belts", "inserters", "turrets", "other")
+# Script moves that belong to no flow scope (``other_moves`` of the counters line), and the abstraction each one is an instance of: a
+# positive count of a key whose abstraction the game does not declare is a finding.  ``cheat`` (the test-only macro_cheat op) belongs
+# to none: it always fails the audit of a real game.
+OTHER_MOVES = {"mine": "hand_mining_bookkeeping", "pickup": "free_drill_moves", "ore_moved": "free_drill_moves",
+               "drill_moved": "free_drill_moves", "cheat": None}
+COUNTERS_REQUIRED = ("t", "virtual_scope", "moved", "path", "entities", "other_moves", "placed", "cleared")
+COUNTERS_OPTIONAL = ("real_moves",)  # items a REAL entity (inserter, belt, pipe) moved: the only positive evidence of real movement
+CLEARED_KEYS = ("trees", "rocks")
+JOB_STATUSES = ("connected", "partial", "failed", "entity_destroyed", "character_died", "timeout")
+JOB_REQUIRED = ("job", "kind", "t_start", "t_end", "ticks", "placements", "removed", "invalid", "items_spent", "status", "job_eta",
+                "anchor", "anchor_dist", "store_dist", "machines_at_start", "walk_ticks", "walk_tiles", "trips", "clearing", "skill_hash",
+                "window", "level", "fail_reason", "flow", "ideal")
+
+
+def _min_by_spec(spec: MacroSpec) -> tuple[str, ...]:
+    """The classes a game of this variant MUST declare virtual: what the design leaves abstract in the variant's stage whatever
+    the executor does.  A game that declares fewer claims more realism than the stage has, and the audit fails it.
+
+    NOTE (for a follow-up in slice F's files): this belongs beside the spec's variant constants (``LOGISTICS_STAGES`` in
+    ``spec.py``); it lives here for now because ``spec.py`` is not slice G's.  Sources, all in docs/LEARNED_LOGISTICS.md:
+
+    default (stage 0, section 2.2 first column and section 1.1): every class the executor's daemon and planner serve - all
+    flow scopes except ``depot_hauling`` (the variant's depot chests: no depot, no count; ``ammunition`` and ``repairs`` only with
+    ``defence``: no turret without it) and the abstractions
+    flat_build_time, free_clearing, free_drill_moves, character_indestructible, inventory_bonus, hand_mining_bookkeeping,
+    hand_craft_from_stockpile, stock_caps, pole_lattice_wiring, planner_site_choice, stockpile_hub, character_only_courier
+    (section 1.1 rows macro.lua, the character, macro_plan.lua, spec.py caps), plus battery_planner and pole_healing with defence
+    (section 2.5 table rows 2, 4, 5).
+
+    ``logistics="inserters"`` (stage 1 as landed in waves 1 - 2): what section 2.2's "still abstracted" cell and the removal stages
+    leave: the daemon between cells and for fuel (flow scopes depot_hauling and fuel: section 2.2 stage 1 cell, section 8 slice E
+    gate 2), and every class whose removal stage is 2 or later: boiler_water, steam (stage 2 "offshore-pump water credit; steam
+    hand-over"), lab_packs and silo_parts (stage 2 "everything between machines of one factory"), ammunition (2.5 table row 2: stage 2)
+    and repairs (row 3: stage 3) with defence.  Abstractions: free_clearing (3.7: removed wave 2), hand_mining_bookkeeping (3.7: wave 3),
+    character_indestructible (2.5: wave 2), hand_craft_from_stockpile (2.2 stage 2 "the character's hands"), stock_caps (5.1 last
+    paragraph: kept for what is under the daemon), pole_lattice_wiring (3.7 pole rows: trunk power is CONNECT, wave 2), planner_site_choice
+    and port_selection (3.7: wave 3), stockpile_hub (2.2 stage 2 removes "the stockpile as a hub"), character_only_courier (2.2 stage 3),
+    plus battery_planner (2.5 row 4: stage 2) and pole_healing (2.5 row 5: stage 1 once a repair job exists, wave 2) with defence.
+    NOT required in stage 1 (the stage removes them, so a game may declare them or not): ingredients, products, drill_output
+    (2.2 stage 1: transfers inside a cell and the drill hand-over become real), flat_build_time (game time is charged: slice E),
+    free_drill_moves (2.2 stage 1), inventory_bonus (3.7 / 2.3: real 80-slot inventory from stage 1), oracle_skill_stub (3.7: gone
+    when the checkpoint passes the wave 1 gate; a game that uses the stub should declare it, which the audit cannot know).
+
+    Rows of the tables that map to no class: the oracles (BFS router, furnace column, battery planner as an oracle: baselines, not
+    abstractions of a game), the window re-centring rule (a camera rule, permanent), the minimum bill of materials in the BUILD
+    mask (grants nothing), and the two arena rows (free power, free fuel: arenas only).  "Lab and silo feeding" have no row of
+    their own: they are mapped by the stage 2 "everything between machines" cell."""
+    if spec.logistics is None:
+        # no depot_hauling: a default game has no depot, its count is always 0 there, and requiring it hid an ingredient feed
+        # mislabelled as depot_hauling from the scope rule (the executor review's mutation)
+        flows = [s for s in FLOW_SCOPES if (spec.defence or s not in ("ammunition", "repairs")) and s != "depot_hauling"]
+        absts = ["flat_build_time", "free_clearing", "free_drill_moves", "character_indestructible", "inventory_bonus", "hand_mining_bookkeeping",
+                 "hand_craft_from_stockpile", "stock_caps", "pole_lattice_wiring", "planner_site_choice", "stockpile_hub", "character_only_courier"]
+    else:
+        flows = ["depot_hauling", "fuel", "boiler_water", "steam", "lab_packs", "silo_parts"] + (["ammunition", "repairs"] if spec.defence else [])
+        absts = ["free_clearing", "hand_mining_bookkeeping", "character_indestructible", "hand_craft_from_stockpile", "stock_caps",
+                 "pole_lattice_wiring", "planner_site_choice", "port_selection", "stockpile_hub", "character_only_courier"]
+    if spec.defence:
+        absts += ["battery_planner", "pole_healing"]
+    return tuple(flows + absts)
+
+
+def check_step(step: str | None) -> str | None:
+    if step is not None and step not in EXECUTOR_STEPS:
+        raise ValueError(f"executor step {step!r} is not one of {EXECUTOR_STEPS}")
+    return step
+
+
+def min_virtual_scope(spec: MacroSpec, step: str | None = None, *, caps_off: bool = False, no_repairs: bool = False,
+                      skill_checkpoint: str | None = None) -> tuple[str, ...]:
+    """The classes a game of this variant AND executor step must declare virtual (the audit fails a game that declares fewer; declaring
+    more is always fine).  With ``step=None`` the rule is the old one keyed on the spec alone (``_min_by_spec``: every existing trace audits
+    as before).  With a step it is the table of docs/SCRIPTED_EXECUTOR.md section 7.2 (**[designed]**), the classes the step still
+    leaves to the daemon or the script (the section's 'physics classes still declared' and 'deciders declared' columns):
+
+    * ``R0``: the stage 0 game (the default spec): the old rule; a logistics spec at R0 is an error.
+    * ``R1``: the old rule of the ``logistics`` variants (slice E's stage 1: one cell kind real).  ``ingredients``, ``products``,
+      ``drill_output``, ``flat_build_time``, ``free_drill_moves`` and ``inventory_bonus`` are declared there for every kind not built by a
+      job, which the audit cannot know: not required (as today).  ``oracle_skill_stub``: not required, as today.
+    * ``R2`` (a real builder): R1 without ``free_clearing``, ``hand_craft_from_stockpile``, ``character_indestructible``.
+    * ``R3`` (the first realistic game): ``fuel``, ``boiler_water``, ``steam``, ``hand_mining_bookkeeping``, ``stock_caps``, and
+      ``ingredients``, ``products``, ``drill_output``, ``flat_build_time`` (the fluid kinds stay flat jobs), the deciders
+      ``planner_site_choice``, ``port_selection``, ``pole_lattice_wiring`` and ``character_only_courier``; with ``defence`` also
+      ``ammunition``, ``repairs``, ``pole_healing``, ``battery_planner``.  ``depot_hauling``, ``lab_packs``, ``silo_parts`` and
+      ``stockpile_hub`` are not required any more (the courier walks to chests, cells are real inserter cells).
+    * ``R4``: ``hand_mining_bookkeeping``, ``stock_caps`` unless the SPEC has a caps-off setting that is on (slice N adds it; read from
+      ``spec.caps_off`` when it exists), ``planner_site_choice``, ``port_selection``, ``character_only_courier``; with ``defence``
+      ``repairs``, ``battery_planner``.
+    * ``R5``: as R4 without ``hand_mining_bookkeeping``; with ``defence`` ``repairs`` unless ``no_repairs`` (the executor does not repair
+      and the game is labelled "no repairs": an OPERATOR LABEL until the executor writes it into the counters, so it is printed in the header).
+    * ``R6`` (robots): ``stock_caps`` (a ``MacroCodec`` rule that robots do not remove) unless the spec's caps-off setting is on,
+      ``planner_site_choice``, ``port_selection``; with ``defence`` ``battery_planner``.  The courier rule no longer holds.
+
+    ``caps_off=True`` raises ValueError unless the spec itself has the setting on: an operator flag must not be able to relax the audit.
+    ``skill_checkpoint="none"`` (the run's settings) adds ``oracle_skill_stub`` at R1 to R6: no learned checkpoint plays, so the stub does (**[designed]**);
+    None (not recorded) adds nothing, as before.
+    ``defence`` stands for 'with enemies' as everywhere in the variant table.  A step that does not fit the spec (``R1`` or later with the
+    default spec; ``R0`` with a logistics spec) is a ValueError: the audit refuses the trace (exit 2) instead of guessing."""
+    check_step(step)
+    spec_caps = bool(getattr(spec, "caps_off", False))
+    if caps_off and not spec_caps:
+        raise ValueError("caps_off: the spec has no caps-off setting that is on (spec.py gets it with slice N); an operator flag cannot relax the audit")
+    caps_off = spec_caps
+    if step is None:
+        return _min_by_spec(spec)
+    if step == "R0":
+        if spec.logistics is not None:
+            raise ValueError(f"executor step R0 is the default MDP, but the spec is {describe_variant(spec)}")
+        return _min_by_spec(spec)
+    if spec.logistics is None:
+        raise ValueError(f"executor step {step} needs a logistics variant, but the spec is {describe_variant(spec)}")
+    stub = ("oracle_skill_stub",) if skill_checkpoint == "none" else ()
+    if step == "R1":
+        return _min_by_spec(spec) + stub
+    d = spec.defence
+    if step == "R2":
+        need = {"depot_hauling", "fuel", "boiler_water", "steam", "lab_packs", "silo_parts", "hand_mining_bookkeeping", "stock_caps", "pole_lattice_wiring",
+                "planner_site_choice", "port_selection", "stockpile_hub", "character_only_courier"}
+        if d:
+            need |= {"ammunition", "repairs", "battery_planner", "pole_healing"}
+    elif step == "R3":
+        need = {"fuel", "boiler_water", "steam", "ingredients", "products", "drill_output", "flat_build_time", "hand_mining_bookkeeping", "stock_caps",
+                "pole_lattice_wiring", "planner_site_choice", "port_selection", "character_only_courier"}
+        if d:
+            need |= {"ammunition", "repairs", "battery_planner", "pole_healing"}
+    elif step == "R4":
+        need = {"hand_mining_bookkeeping", "planner_site_choice", "port_selection", "character_only_courier"} | (set() if caps_off else {"stock_caps"})
+        if d:
+            need |= {"repairs", "battery_planner"}
+    elif step == "R5":
+        need = {"planner_site_choice", "port_selection", "character_only_courier"} | (set() if caps_off else {"stock_caps"})
+        if d:
+            need |= {"battery_planner"} | (set() if no_repairs else {"repairs"})
+    else:  # R6
+        need = {"planner_site_choice", "port_selection"} | (set() if caps_off else {"stock_caps"}) | ({"battery_planner"} if d else set())
+    return tuple(c for c in VIRTUAL_SCOPE_ALL if c in need or c in stub)
+
+
+def audit_virtual_scope(spec: MacroSpec, declared: list[str], step: str | None = None, **kw) -> list[str]:
+    """Classes this variant (at this executor step) must declare virtual that the game's ``virtual_scope`` leaves out (empty list: fine)."""
+    missing = [c for c in min_virtual_scope(spec, step, **kw) if c not in declared]
+    where = describe_variant(spec) + (f" game at executor step {step}" if step else " game")
+    return [f"virtual_scope of a {where} lacks {missing}: it claims realism the variant{' and step' if step else ''} does not have"] if missing else []
+
+
+def scope_groups(scope) -> dict[str, list[str]]:
+    """``scope`` (a declared ``virtual_scope``) split into the three groups of the header: ``physics``, ``deciders``, ``accepted_rule``."""
+    s = set(scope)
+    return {"physics": [c for c in PHYSICS_CLASSES if c in s], "deciders": [c for c in DECIDER_CLASSES if c in s],
+            "accepted_rule": [c for c in ACCEPTED_RULE_CLASSES if c in s]}
+
+
+def check_pieces(pieces) -> dict[str, str]:
+    """The executor's piece table as a dict piece -> ``scripted`` or ``learned:<hash>``; unknown pieces and values are an error, a piece left
+    out is simply not in the dict (the header says 'not recorded' for it)."""
+    if not isinstance(pieces, dict):
+        raise ValueError("pieces must map piece names to 'scripted' or 'learned:<hash>'")
+    bad = [k for k in pieces if k not in EXECUTOR_PIECES]
+    if bad:
+        raise ValueError(f"unknown pieces {bad}; the executor's pieces are {EXECUTOR_PIECES}")
+    for k, v in pieces.items():
+        if not (v == "scripted" or (isinstance(v, str) and v.startswith("learned:") and len(v) > len("learned:"))):
+            raise ValueError(f"piece {k!r} is {v!r}, expected 'scripted' or 'learned:<hash>'")
+    return dict(pieces)
+
+
+def executor_info(src: dict) -> dict:
+    """The executor fields of a settings dict (``X.logi.json`` over the trace's ``meta``): ``executor_step`` (None: not recorded, the old rule keyed on
+    the spec), ``pieces`` (None: not recorded), ``no_repairs`` (an operator label), ``skill_checkpoint`` (None: not recorded), and ``caps_off``, which a
+    settings file cannot honour: it is passed on and ``min_virtual_scope`` refuses it (the caps-off setting belongs to the spec).  A malformed value is a
+    ValueError."""
+    return {"executor_step": check_step(src.get("executor_step")), "pieces": check_pieces(src["pieces"]) if src.get("pieces") is not None else None,
+            "caps_off": bool(src.get("caps_off", False)), "no_repairs": bool(src.get("no_repairs", False)), "skill_checkpoint": src.get("skill_checkpoint")}
+
+
+def run_settings(path: str | Path, tr: "Trace | None" = None) -> dict:
+    """How a game was run, from its settings file ``X.logi.json`` (which wins) over the trace's ``meta``: ``executor_step`` (None when not
+    recorded: the old rule), ``pieces`` (None when not recorded), ``caps_off``, ``no_repairs``, ``skill_checkpoint``.  Raises ValueError for a malformed value."""
+    src: dict = dict((tr.meta if tr is not None else {}) or {})
+    lp = sidecar_path(path, ".logi.json")
+    if lp.exists():
+        src.update(json.loads(lp.read_text(encoding="utf-8")))
+    return executor_info(src)
+
+
+def sidecar_path(trace_path: str | Path, suffix: str) -> Path:
+    p = Path(trace_path)
+    return p.with_name(p.stem + suffix)
+
+
+def counters_state(path: str | Path) -> str:
+    """"missing", "empty" (no line but blanks) or "present": the one reading of a ``.counters.jsonl`` that ``audit_trace.py`` and
+    ``logi_eval.load_game`` share, so that an empty file gets the same verdict from both (UNAUDITED: nothing was checked)."""
+    p = Path(path)
+    if not p.exists():
+        return "missing"
+    return "present" if p.read_text(encoding="utf-8").strip() else "empty"
+
+
+def _jsonl(path: Path) -> list[dict]:
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            if line.strip():
+                try:
+                    out.append(json.loads(line))
+                except json.JSONDecodeError as e:
+                    raise ValueError(f"{path.name} line {n}: not JSON ({e})") from None
+                if not isinstance(out[-1], dict):
+                    raise ValueError(f"{path.name} line {n}: a JSON object is expected")
+    return out
+
+
+def _num(v, where: str, *, lo: float | None = 0.0) -> float:
+    """A finite number (not a bool, not a string) not below ``lo``; else ValueError naming where."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v in (float("inf"), float("-inf")):
+        raise ValueError(f"{where}: {v!r} is not a finite number")
+    if lo is not None and v < lo:
+        raise ValueError(f"{where}: {v!r} is below {lo:g} (counters are cumulative and never negative)")
+    return float(v)
+
+
+def _check_counters(rec: dict, where: str, items=None) -> None:
+    if rec.get("format") != COUNTERS_FORMAT:
+        raise ValueError(f"{where}: format {rec.get('format')!r}, expected {COUNTERS_FORMAT!r}")
+    for key in COUNTERS_REQUIRED:
+        if key not in rec:
+            raise ValueError(f"{where}: missing {key!r}")
+    extra = sorted(set(rec) - set(COUNTERS_REQUIRED) - set(COUNTERS_OPTIONAL) - {"format"})
+    if extra:  # nothing is accepted and ignored: an unknown key could carry a move the audit never sees
+        hint = " (fluids such as steam are names of `moved` and `path` in logi-counters/3, not a separate key)" if "moved_unlisted" in extra else ""
+        raise ValueError(f"{where}: unknown keys {extra}{hint}")
+    _num(rec["t"], f"{where}: t")
+    if not isinstance(rec["virtual_scope"], list):
+        raise ValueError(f"{where}: virtual_scope must be a list")
+    bad = [x for x in rec["virtual_scope"] if x not in VIRTUAL_SCOPE_ALL]
+    if bad:
+        raise ValueError(f"{where}: virtual_scope names unknown classes {bad}; known: {list(VIRTUAL_SCOPE_ALL)}")
+    if len(set(rec["virtual_scope"])) != len(rec["virtual_scope"]):
+        raise ValueError(f"{where}: virtual_scope names a class twice")
+    unknown_item = lambda it: items is not None and it not in items
+    ins_sum: dict[str, float] = {}
+    rem_sum: dict[str, float] = {}
+    for scope, d in rec["moved"].items():
+        if scope not in FLOW_SCOPES:
+            raise ValueError(f"{where}: moved[{scope!r}] is not a flow scope; known: {list(FLOW_SCOPES)}")
+        if not isinstance(d, dict) or set(d) != {"inserted", "removed"}:
+            raise ValueError(f"{where}: moved[{scope!r}] needs exactly the keys inserted and removed")
+        for side, tab in d.items():
+            if not isinstance(tab, dict):
+                raise ValueError(f"{where}: moved[{scope!r}][{side!r}] must map item names to counts")
+            for it, v in tab.items():
+                if unknown_item(it):
+                    raise ValueError(f"{where}: moved[{scope!r}][{side!r}] names an unknown item {it!r}")
+                v = _num(v, f"{where}: moved[{scope!r}][{side!r}][{it!r}]")
+                (ins_sum if side == "inserted" else rem_sum)[it] = (ins_sum if side == "inserted" else rem_sum).get(it, 0.0) + v
+    for it, d in rec["path"].items():
+        if unknown_item(it):
+            raise ValueError(f"{where}: path names an unknown item {it!r}")
+        if not isinstance(d, dict) or set(d) != {"consumed", "daemon_inserted", "produced", "daemon_removed"}:
+            raise ValueError(f"{where}: path[{it!r}] needs exactly the keys consumed, daemon_inserted, produced, daemon_removed")
+        for k, v in d.items():
+            _num(v, f"{where}: path[{it!r}][{k!r}]")
+    # what the daemon moved, summed over scopes, is what the path counters say it inserted and removed
+    for it in set(ins_sum) | set(rem_sum) | set(rec["path"]):
+        p = rec["path"].get(it, {"daemon_inserted": 0.0, "daemon_removed": 0.0})
+        for side, tot, key in (("inserted", ins_sum.get(it, 0.0), "daemon_inserted"), ("removed", rem_sum.get(it, 0.0), "daemon_removed")):
+            if abs(tot - float(p[key])) > 1e-6 * max(1.0, abs(tot)):
+                raise ValueError(f"{where}: {it!r}: the scopes' {side} sum to {tot:g} but path[{it!r}][{key!r}] is {float(p[key]):g}")
+    om = rec["other_moves"]
+    if not isinstance(om, dict) or set(om) - set(OTHER_MOVES):
+        raise ValueError(f"{where}: other_moves must map keys from {list(OTHER_MOVES)} to {{item: count}}")
+    for k, tab in om.items():
+        if not isinstance(tab, dict):
+            raise ValueError(f"{where}: other_moves[{k!r}] must map item names to counts")
+        for it, v in tab.items():
+            if unknown_item(it):
+                raise ValueError(f"{where}: other_moves[{k!r}] names an unknown item {it!r}")
+            _num(v, f"{where}: other_moves[{k!r}][{it!r}]")
+    _num(rec["placed"], f"{where}: placed")
+    cl = rec["cleared"]
+    if not isinstance(cl, dict) or set(cl) != set(CLEARED_KEYS):
+        raise ValueError(f"{where}: cleared must be {{'trees': n, 'rocks': n}}")
+    for k, v in cl.items():
+        _num(v, f"{where}: cleared[{k!r}]")
+    if "real_moves" in rec:
+        if not isinstance(rec["real_moves"], dict):
+            raise ValueError(f"{where}: real_moves must map item names to counts")
+        for it, v in rec["real_moves"].items():
+            if unknown_item(it):
+                raise ValueError(f"{where}: real_moves names an unknown item {it!r}")
+            _num(v, f"{where}: real_moves[{it!r}]")
+    ent = rec["entities"]
+    if not isinstance(ent, dict) or set(ent) != {"lost", "rebuilt"}:
+        raise ValueError(f"{where}: entities needs exactly the keys lost and rebuilt")
+    for side, tab in ent.items():
+        if not isinstance(tab, dict) or set(tab) - set(ENTITY_CLASSES):
+            raise ValueError(f"{where}: entities[{side!r}] must map classes from {list(ENTITY_CLASSES)} to counts")
+        for cls, v in tab.items():
+            _num(v, f"{where}: entities[{side!r}][{cls!r}]")
+
+
+def load_counters(path: str | Path, items=None) -> list[dict]:
+    """Parse and validate ``X.counters.jsonl`` (format in docs/LOGI_EVAL.md section 5.1); ``items`` (the names of the game's data,
+    ``spec.gd.items``: items AND fluids, so steam is a name) also rejects unknown names.  Unknown keys of a line are refused.  Raises ValueError, with the line and the field, on anything that does not match: an empty
+    file, a negative or non-numeric count, ``moved`` that disagrees with ``path``, counters that fall from one line to the
+    next, a ``virtual_scope`` that changes during the game."""
+    path = Path(path)
+    recs = _jsonl(path)
+    if not recs:
+        raise ValueError(f"{path.name}: empty (a counters file has at least the report at the end of the game)")
+    prev = None
+    for n, rec in enumerate(recs, 1):
+        where = f"{path.name} line {n}"
+        _check_counters(rec, where, items)
+        if prev is not None:
+            if rec["t"] < prev["t"]:
+                raise ValueError(f"{where}: t falls from {prev['t']} to {rec['t']}")
+            if sorted(rec["virtual_scope"]) != sorted(prev["virtual_scope"]):
+                raise ValueError(f"{where}: virtual_scope changes during the game (it is declared once for the whole game)")
+            falls = []
+            for it, d in prev["path"].items():
+                falls += [(f"path[{it!r}][{k!r}]", v, rec["path"].get(it, {}).get(k, 0.0)) for k, v in d.items()]
+            for scope, d in prev["moved"].items():
+                for side, tab in d.items():
+                    falls += [(f"moved[{scope!r}][{side!r}][{it!r}]", v, rec["moved"].get(scope, {}).get(side, {}).get(it, 0.0)) for it, v in tab.items()]
+            for side, tab in prev["entities"].items():
+                falls += [(f"entities[{side!r}][{c!r}]", v, rec["entities"][side].get(c, 0.0)) for c, v in tab.items()]
+            for k, tab in prev["other_moves"].items():
+                falls += [(f"other_moves[{k!r}][{it!r}]", v, rec["other_moves"].get(k, {}).get(it, 0.0)) for it, v in tab.items()]
+            falls += [("placed", prev["placed"], rec["placed"])]
+            falls += [(f"cleared[{k!r}]", v, rec["cleared"][k]) for k, v in prev["cleared"].items()]
+            falls += [(f"real_moves[{it!r}]", v, rec.get("real_moves", {}).get(it, 0.0)) for it, v in prev.get("real_moves", {}).items()]
+            for name, was, now in falls:
+                if now + 1e-6 < was:
+                    raise ValueError(f"{where}: {name} falls from {was:g} to {now:g} (counters are cumulative)")
+        prev = rec
+    return recs
+
+
+def load_jobs(path: str | Path, items=None, kinds=None) -> list[dict]:
+    """Parse and validate ``X.jobs.jsonl`` (format in docs/LOGI_EVAL.md section 5.2); ``items`` and ``kinds`` (the spec's item
+    names and kind names, any container supporting ``in``) also reject unknown names."""
+    path = Path(path)
+    recs = _jsonl(path)
+    for n, rec in enumerate(recs, 1):
+        where = f"{path.name} line {n}"
+        if rec.get("format") not in (JOBS_FORMAT, JOBS_FORMAT_3):
+            raise ValueError(f"{where}: format {rec.get('format')!r}, expected {JOBS_FORMAT!r} or {JOBS_FORMAT_3!r}")
+        missing = [k for k in JOB_REQUIRED if k not in rec] + (["job_type"] if rec["format"] == JOBS_FORMAT_3 and "job_type" not in rec else [])
+        if "job_type" in rec and rec["job_type"] not in JOB_TYPES:
+            raise ValueError(f"{where}: job_type {rec['job_type']!r}, expected one of {JOB_TYPES}")
+        if missing:
+            raise ValueError(f"{where}: missing {missing}")
+        if rec["status"] not in JOB_STATUSES:
+            raise ValueError(f"{where}: status {rec['status']!r}, expected one of {JOB_STATUSES}")
+        for k in ("t_start", "t_end", "ticks", "placements", "removed", "invalid", "machines_at_start", "walk_ticks", "walk_tiles", "trips",
+                  "anchor_dist", "store_dist", "level", "window"):
+            _num(rec[k], f"{where}: {k}")
+        if rec["t_end"] < rec["t_start"]:
+            raise ValueError(f"{where}: t_end {rec['t_end']} is before t_start {rec['t_start']}")
+        if not isinstance(rec["kind"], str) or (kinds is not None and rec["kind"] not in kinds):
+            raise ValueError(f"{where}: kind {rec['kind']!r} is not one of the spec's kinds")
+        if rec["job_eta"] is not None and not 0.0 <= _num(rec["job_eta"], f"{where}: job_eta", lo=None) <= 2.0:
+            raise ValueError(f"{where}: job_eta {rec['job_eta']} outside 0..2 (null when no full window was measured)")
+        if not (isinstance(rec["anchor"], list) and len(rec["anchor"]) == 2):
+            raise ValueError(f"{where}: anchor must be [x, y] in tiles")
+        for ax, v in zip("xy", rec["anchor"]):
+            _num(v, f"{where}: anchor {ax}", lo=None)
+        if not (isinstance(rec["clearing"], dict) and set(rec["clearing"]) == {"trees", "rocks"}):
+            raise ValueError(f"{where}: clearing must be {{'trees': n, 'rocks': n}}")
+        for k, v in rec["clearing"].items():
+            _num(v, f"{where}: clearing {k}")
+        if not isinstance(rec["items_spent"], dict):
+            raise ValueError(f"{where}: items_spent must map item names to counts")
+        for it, v in rec["items_spent"].items():
+            _num(v, f"{where}: items_spent[{it!r}]")
+        if not isinstance(rec["skill_hash"], str):
+            raise ValueError(f"{where}: skill_hash must be a string (a checkpoint hash, or the literal 'oracle')")
+        if (rec["status"] == "connected") != (rec["fail_reason"] is None):
+            raise ValueError(f"{where}: fail_reason is null exactly when the status is 'connected'")
+        for k in ("flow", "ideal"):
+            if rec[k] is not None:
+                _num(rec[k], f"{where}: {k}")
+        if items is not None:
+            bad = [i for i in rec["items_spent"] if i not in items]
+            if bad:
+                raise ValueError(f"{where}: items_spent names unknown items {bad}")
+    return recs
+
+
+def audit_scopes(counters: list[dict]) -> list[str]:
+    """Problems found in the daemon's counters: the daemon moved items in a scope this game declares real (not in
+    ``virtual_scope``).  Empty list: clean.  Checks every report, so a scope that was real at the end but not before fails too."""
+    problems = []
+    for rec in counters:
+        for scope, d in rec["moved"].items():
+            if any(float(v) > 0 for side in d.values() for v in side.values()) and scope not in rec["virtual_scope"]:
+                total = sum(float(v) for side in d.values() for v in side.values())
+                problems.append(f"t={rec['t']:.0f}s: the daemon moved {total:g} items in scope {scope!r}, which is declared real")
+                break
+    return problems
+
+
+def audit_abstractions(counters: list[dict]) -> list[str]:
+    """The counters' other keys against the declared ``virtual_scope``: a positive ``other_moves`` count of a key whose abstraction
+    (``OTHER_MOVES``) is not declared; ``cheat`` with any positive count (always, it exists for tests); ``cleared`` trees or rocks
+    without ``free_clearing`` declared (clearing has no real cost yet).  Empty list: clean."""
+    problems = []
+    seen: set[str] = set()
+    for rec in counters:
+        for key, tab in rec["other_moves"].items():
+            tot = sum(float(v) for v in tab.values())
+            if tot <= 0 or key in seen:
+                continue
+            seen.add(key)
+            abst = OTHER_MOVES[key]
+            if abst is None:
+                problems.append(f"t={rec['t']:.0f}s: other_moves[{key!r}] is {tot:g}: a cheat in a real game")
+            elif abst not in rec["virtual_scope"]:
+                problems.append(f"t={rec['t']:.0f}s: other_moves[{key!r}] moved {tot:g} items, an instance of {abst!r}, which is declared real")
+        if "cleared" not in seen and sum(float(v) for v in rec["cleared"].values()) > 0 and "free_clearing" not in rec["virtual_scope"]:
+            seen.add("cleared")
+            problems.append(f"t={rec['t']:.0f}s: trees or rocks were cleared but free_clearing is declared real (clearing has no real cost yet)")
+    return problems
+
+
+def cannot_occur(spec: MacroSpec) -> frozenset[str]:
+    """Classes a game of this variant cannot have at all, whatever it declares: a depot (``depot_hauling``), port selection and the
+    oracle skill stub need the logistics variant's cells and jobs, and turrets (``ammunition``, ``repairs``, ``battery_planner``,
+    ``pole_healing``) need ``defence``.  A move counted in such a flow scope is a finding even when the game declares the class virtual
+    (a declaration alone is not an error): otherwise declaring it would hide an ingredient feed mislabelled into it.  Like
+    ``min_virtual_scope`` this belongs beside the spec's variant constants.  Sources: docs/LEARNED_LOGISTICS.md section 2.2 (the
+    default stage has no depot or cell service), section 2.5 (turrets exist only with ``defence``), section 3.7 (port selection and the
+    skill stub are the logistics variant's); ``derive_virtual`` in the executor gives each of them its own condition (a depot, a depot
+    service, a job kind, a turret)."""
+    out: set[str] = set()
+    if spec.logistics is None:
+        out |= {"depot_hauling", "port_selection", "oracle_skill_stub"}
+    if not spec.defence:
+        out |= {"ammunition", "repairs", "battery_planner", "pole_healing"}
+    return frozenset(out)
+
+
+def audit_cannot_occur(spec: MacroSpec, counters: list[dict]) -> list[str]:
+    """A positive move in a flow scope the variant cannot have (``cannot_occur``), declared virtual or not."""
+    bad = cannot_occur(spec)
+    problems, seen = [], set()
+    for rec in counters:
+        for scope, d in rec["moved"].items():
+            tot = sum(float(v) for side in d.values() for v in side.values() if float(v) > 0)
+            if scope in bad and tot > 0 and scope not in seen:
+                seen.add(scope)
+                problems.append(f"t={rec['t']:.0f}s: the daemon moved {tot:g} items in scope {scope!r}, a class a {describe_variant(spec)} game cannot have "
+                                f"(declaring it virtual does not excuse a move: a mislabelled feed)")
+    return problems
+
+
+def audit_skill_stub(counters: list[dict], jobs: list[dict] | None) -> list[str]:
+    """``oracle_skill_stub`` is declared whenever a job of the game was done by the stub: the jobs record the skill (``skill_hash``, ``"oracle"`` for the
+    stub of ``macro_skill.lua``), so the audit CAN know what ``min_virtual_scope`` could not.  The reverse (the stub declared although the jobs ran a
+    learned hash, which the mod's ``derive_virtual`` does for any kind with a job skill) claims less realism, not more: ``logi_eval`` warns about it."""
+    if not jobs or not counters:
+        return []
+    n = sum(1 for j in jobs if j["skill_hash"] == "oracle")
+    if n and "oracle_skill_stub" not in counters[-1]["virtual_scope"]:
+        return [f"{n} job(s) of the game were done by the oracle stub (skill_hash 'oracle') but oracle_skill_stub is not declared virtual: the game claims a learned skill it did not use"]
+    return []
+
+
+def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str | None = None, *, jobs: list[dict] | None = None,
+                   final_forced: bool = False, **kw) -> list[str]:
+    """Every audit of a counters file, in one place (``scripts/audit_trace.py`` and LOGI-EVAL's audit status use it): moves in a scope
+    declared real, the other keys against the declared abstractions, the minimum ``virtual_scope`` of the variant, the ``real_moves`` against the
+    cells of the game (``audit_real_moves``), and the coverage of the game with the agreement against the trace's statistics, which includes the
+    conservation of what machines consumed and produced against what the daemon moved (``audit_coverage``).  ``step`` is the executor step the
+    game ran at (``min_virtual_scope``; None: the old rule keyed on the spec); ``caps_off`` and ``no_repairs`` go to it.  ``jobs`` are the validated
+    records of ``X.jobs.jsonl`` (None: there is no such file, so no cell is known to have stood).  ``final_forced``: the game is of a version whose
+    backend always forces a counters report at the end (``final_report_is_forced``): the last report must then lie within ``FINAL_REPORT_GAP_S`` of
+    the end of the game."""
+    bad = cannot_occur(spec)
+    # a class the variant cannot have is audited by its own rule, declared or not: take it out of the scope rule (no double report)
+    declared_plus = [{**r, "virtual_scope": list(r["virtual_scope"]) + sorted(bad)} for r in counters]
+    return (audit_scopes(declared_plus) + audit_cannot_occur(spec, counters) + audit_abstractions(counters)
+            + audit_virtual_scope(spec, counters[-1]["virtual_scope"], step, **kw) + audit_skill_stub(counters, jobs) + audit_real_moves(spec, counters, jobs)
+            + audit_coverage(spec, tr, counters, jobs=jobs, final_forced=final_forced))
+
+
+# ------------------------------------------------------------------------------------------------ coverage of the game
+COVER_GAP_S = 600.0       # reports at most this far apart (and the last one this close to the trace end): section 5.1, "every 10 game minutes"
+PRODUCED_UPPER = 0.10     # path.produced may exceed the trace's production statistics by at most this share ...
+PRODUCED_LOWER = 0.98     # ... and at least this share of what the statistics leave to the machines (statistic minus hand crafts and MINE yields; items no machine makes are exempt)
+COUNT_ABS = 100.0         # absolute slack in items (statistics are sampled at step boundaries, the report at its own time)
+REMOVED_MARGIN = 0.90     # path.daemon_removed of a machine-made item is at least this share of what the machines made that neither the character nor a real cell took out, minus what they can hold in their output slots
+REMOVED_LOWER = 0.75      # the same share when the slots cannot be sized (a trace without machine counts): then of everything made that neither of them took out
+CONSUMED_LOWER = 0.9      # path.consumed of an ingredient is at least this share of what the machine production of the items made from it needs (recipes: the spec's kind_in / kind_out), allowing for productivity
+FINAL_REPORT_GAP_S = 1.0  # a game whose backend forces the last report (``final_report_is_forced``): that report lies at most this far before the end of the game
+
+
+def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: list[dict] | None = None, final_forced: bool = False) -> list[str]:
+    """Problems that make counters unfit as evidence about THIS game (empty list: fine).
+
+    * every report lies inside the game (``0 <= t <= trace end``), the first is at most 600 s from the start, consecutive reports at
+      most 600 s apart, the last at most 600 s before the trace end (a single report at t = 10 s for a one-hour game fails); with
+      ``final_forced`` (a game of a backend that always takes a last report when the game ends, ``final_report_is_forced``) the last report is
+      at most ``FINAL_REPORT_GAP_S`` (1 s) before the end instead: a missing final report is caught whether or not the marker of
+      ``RealBackend._close_game_records`` was written;
+    * **conservation, per report and non-fluid item** (``jobs``: the job records, for the cells' capacity): ``path.consumed`` is at most
+      ``1.10 x (daemon_inserted + what real cells could have delivered) + the character's hand-crafted consumption + 100``.  A machine can only
+      consume what something put into it, and the only movers are the daemon (counted), the real cells (``real_moves``, credited only up to what the
+      cells of the job records could physically have moved: ``audit_real_moves``) and the character's hand crafts (the trace).  Counters that hide
+      the daemon (every ``daemon_*`` set to 0, ``real_moves`` carrying the flow) fail here.  And ``path.daemon_removed`` of an item machines make is
+      at least ``REMOVED_MARGIN`` (90 %) of what they made that the character and the real cells did not take out, **less the rocks' yield** (the
+      counters' ``cleared.rocks`` x the largest yield per rock in the game data: clearing a rock gives items no machine made) **and less what the machines can
+      still hold in their output slots** (the most machines of each kind that made the item, from the trace's own snapshots, x the item's stack size
+      from the game data; a trace without machine counts is held to ``REMOVED_LOWER``, 75 %, of it instead).  Production implies consumption: the
+      machines' products, ``path.produced`` less what the character made, need their ingredients through the recipes (the spec's ``kind_in`` /
+      ``kind_out``; the kind that needs the least when several make an item), so ``path.consumed`` is at least ``CONSUMED_LOWER`` (90 %, with 10 %
+      allowed for productivity, -100) of that: counters cannot lower consumption (and with it the inserts the first rule demands) below the production;
+    * per report and item, against the trace's own production statistics (``produced``, the game's counter) of the snapshots on both
+      sides of the report's ``t`` (so a report between two steps is compared with both):
+      ``path.produced`` at most 10 % (+100 items) above the larger and at least ``PRODUCED_LOWER`` (98 %, -100) of the smaller **after taking out what
+      the character made**: the statistic counts hand crafts and MINE yields too, which no cell makes, so the lower bound is
+      ``(statistic - hand-crafted products - mined, up to that time) * 0.98 - 100`` (the accounting of ``factorio_rl.flow.free_supply``),
+      and it is not applied to items no machine kind produces (wood and other clearing yields).  A report with an empty ``path`` while
+      the game made iron plates fails; ``path.consumed`` at most start inventory + the larger production +10 % (+100); and, for science packs,
+      ``path.consumed`` at least 90 % (-100) of what the technologies finished by then needed (labs consume them), which fails
+      ``consumed = 0`` everywhere."""
+    stale = terminal_is_stale(tr)
+    # the game ended at the last step's time even when its snapshot is stale; a stale snapshot is left out of every comparison below
+    # (its counters are those of the step before: it would make an item that grew in the last step look overproduced by the counters)
+    good = [tr.start] + [x["after"] for x in (tr.steps[:-1] if stale else tr.steps)]
+    snaps = sorted((s for s in good if "produced" in s), key=lambda s: s["t"])
+    end_t = float(max(snaps[-1]["t"], tr.steps[-1]["after"]["t"] if stale else 0.0))
+    ts = [float(s["t"]) for s in snaps]
+    last_known_t = ts[-1]  # after it (a report inside a stale terminal step) the game's statistics are not known: no upper bound is checked
+    problems: list[str] = []
+    prev = 0.0
+    for rec in counters:
+        t = float(rec["t"])
+        if t > end_t + 1.0:
+            problems.append(f"a report at t={t:.0f}s lies after the end of the game ({end_t:.0f}s)")
+        if t - prev > COVER_GAP_S:
+            problems.append(f"no report between t={prev:.0f}s and t={t:.0f}s (more than {COVER_GAP_S:.0f}s)")
+        prev = t
+    if final_forced:
+        if end_t - prev > FINAL_REPORT_GAP_S:
+            problems.append(f"the last report is at t={prev:.0f}s, {end_t - prev:.0f}s before the end of the game ({end_t:.0f}s), but this game's backend always takes "
+                            f"a report when the game ends (within {FINAL_REPORT_GAP_S:g} s of it): the final report is missing, so the counters do not cover the game")
+    elif end_t - prev > COVER_GAP_S:
+        problems.append(f"the last report is at t={prev:.0f}s, {end_t - prev:.0f}s before the end of the game ({end_t:.0f}s): the counters do not cover the game")
+    import bisect
+    from .flow import hand_flows
+    from .spec import START_ITEMS
+    made_by_machines = {spec.items[i] for i in range(spec.n_items) if (spec.kind_out[:, i] > 0).any()}  # wood, clearing yields: no machine makes them
+    order = sorted(range(len(tr.steps) - (1 if stale else 0)), key=lambda k: tr.steps[k]["after"]["t"])
+    hm_total: dict[str, float] = {}  # what the character made or mined in the decisions up to the report (cumulative, reports are in time order)
+    hc_total: dict[str, float] = {}  # what its hand crafts consumed
+    next_step = 0
+    # the same sums up to the snapshot AFTER the report (the decision that straddles it included): the conservation checks take the character's
+    # hand flows as an allowance, so they read the larger sums
+    hm_hi: dict[str, float] = {}
+    hc_hi: dict[str, float] = {}
+    next_hi = 0
+    flows_of: dict[int, tuple[dict, dict]] = {}
+
+    def flows(n: int) -> tuple[dict, dict]:
+        if n not in flows_of:
+            flows_of[n] = hand_flows(spec, [tr.steps[order[n]]])
+        return flows_of[n]
+
+    caps = _RealCapacity(spec, jobs)
+    kind_names = [k.name for k in spec.kinds]
+    makers = {ii: [k for k in range(len(kind_names)) if float(spec.kind_out[k, ii]) > 0] for ii in range(spec.n_items)}  # the machine kinds that make an item
+    needs = _ingredient_needs(spec)
+    rock_max: dict[str, float] = {}  # the most one cleared rock can have given of an item (the game data's rocks; the counters do not say which rock)
+    for c in spec.gd.clearables.values():
+        if c["kind"] == "rock":
+            for item, n in c["yields"].items():
+                rock_max[item] = max(rock_max.get(item, 0.0), float(n))
+    have_machines = bool(snaps) and all("machines" in s for s in snaps)  # the machine counts the output slots are sized from (the trace's own snapshots)
+    mach_max: dict[str, float] = {}  # the most machines of each kind standing in any snapshot up to the one after the report (machines lost keep their count: they held output)
+    mach_next = 0
+    for rec in counters:
+        t = float(rec["t"])
+        if t > end_t + 1.0:
+            continue
+        j = bisect.bisect_right(ts, t)
+        lo_s = snaps[max(j - 1, 0)]
+        hi_s = snaps[min(j, len(snaps) - 1)] if j < len(snaps) else snaps[-1]
+        while have_machines and mach_next <= min(j, len(snaps) - 1):
+            for kn, v in snaps[mach_next]["machines"].items():
+                mach_max[kn] = max(mach_max.get(kn, 0.0), float(v))
+            mach_next += 1
+        while next_step < len(order) and tr.steps[order[next_step]]["after"]["t"] <= lo_s["t"]:
+            hp, hc = flows(next_step)
+            for it, v in hp.items():
+                hm_total[it] = hm_total.get(it, 0.0) + v
+            for it, v in hc.items():
+                hc_total[it] = hc_total.get(it, 0.0) + v
+            next_step += 1
+        while next_hi < len(order) and tr.steps[order[next_hi]]["after"]["t"] <= hi_s["t"]:
+            hp, hc = flows(next_hi)
+            for it, v in hp.items():
+                hm_hi[it] = hm_hi.get(it, 0.0) + v
+            for it, v in hc.items():
+                hc_hi[it] = hc_hi.get(it, 0.0) + v
+            next_hi += 1
+        n_cells, belts, cap_in, cap_out = caps.at(t)
+        rmd = rec.get("real_moves", {})
+        blind = stale and t > last_known_t + 1e-6  # the report lies in the last decision, whose final statistics were not recorded
+        done = set(lo_s.get("techs", []))
+        need = {p: sum(float(spec.tech_packs[k, spec.item_index[p]] * spec.tech_cost[k]) for k in range(spec.n_techs) if spec.techs[k] in done)
+                for p in spec.science_packs}
+        bad = []
+        cons_bad = []
+        for it in spec.items:
+            plo, phi = float(lo_s["produced"].get(it, 0.0)), float(hi_s["produced"].get(it, 0.0))
+            plo, phi = min(plo, phi), max(plo, phi)
+            d = rec["path"].get(it, {})
+            pp, pc = float(d.get("produced", 0.0)), float(d.get("consumed", 0.0))
+            if not blind and pp > phi * (1 + PRODUCED_UPPER) + COUNT_ABS:  # blind: an upper bound against an unknown final statistic is skipped
+                bad.append(f"{it}: path.produced {pp:g} exceeds the game's production statistics {phi:g}")
+            elif it in made_by_machines and pp < (plo - hm_total.get(it, 0.0)) * PRODUCED_LOWER - COUNT_ABS:
+                bad.append(f"{it}: path.produced {pp:g} is below {PRODUCED_LOWER:.0%} of what the game's production statistics {plo:g} leave to the machines "
+                           f"(minus {hm_total.get(it, 0.0):g} hand-crafted or mined)")
+            if not blind and pc > START_ITEMS.get(it, 0) + phi * (1 + PRODUCED_UPPER) + COUNT_ABS:
+                bad.append(f"{it}: path.consumed {pc:g} exceeds start + produced")
+            # not circular with ``moved`` = ``path.daemon_*``: what the daemon took OUT of entities was made by them (the game's statistic) or
+            # put in before; fluids are left out (their statistics are flows, not stocks)
+            if not blind and not spec.is_fluid[spec.item_index[it]] and float(d.get("daemon_removed", 0.0)) > phi * (1 + PRODUCED_UPPER) + float(d.get("daemon_inserted", 0.0)) + COUNT_ABS:
+                bad.append(f"{it}: the daemon removed {float(d['daemon_removed']):g} from entities but the game produced {phi:g} and the daemon put in {float(d.get('daemon_inserted', 0.0)):g}")
+            if not blind and not spec.is_fluid[spec.item_index[it]]:
+                ii = spec.item_index[it]
+                rmv = float(rmd.get(it, 0.0))
+                # what real cells could have delivered into / taken out of machines by now: the item's real_moves, at most the cells' capacity (belts of
+                # connect jobs have no capacity figure here: their real_moves are credited as reported, which the through-flow bound still limits)
+                cr_in = min(rmv, (1 + PRODUCED_UPPER) * float(cap_in[ii]) + COUNT_ABS * n_cells)
+                cr_out = min(rmv, (1 + PRODUCED_UPPER) * float(cap_out[ii]) + COUNT_ABS * n_cells)
+                di, dr = float(d.get("daemon_inserted", 0.0)), float(d.get("daemon_removed", 0.0))
+                allowed = (1 + PRODUCED_UPPER) * (di + cr_in) + hc_hi.get(it, 0.0) + COUNT_ABS
+                if pc > allowed:
+                    cons_bad.append(f"{it}: path.consumed {pc:g} but the daemon put in {di:g}, real cells could have delivered {cr_in:g} (real_moves {rmv:g}) and "
+                                    f"the character's hand crafts used {hc_hi.get(it, 0.0):g}: machines consumed what no counted mover delivered (the daemon's moves are hidden)")
+                left = pp - hm_hi.get(it, 0.0) - cr_out - float((rec.get("cleared") or {}).get("rocks", 0.0)) * rock_max.get(it, 0.0)
+                if it in made_by_machines:
+                    if have_machines:  # what stays in the machines' output slots has not been taken out yet: stack size x the machines that make the item
+                        held = sum(mach_max.get(kind_names[k], 0.0) for k in makers[ii]) * float(spec.gd.items[it].stack_size)
+                        floor, why = REMOVED_MARGIN * (left - held) - COUNT_ABS, f", their {held:g} output slots hold the rest"
+                    else:
+                        floor, why = REMOVED_LOWER * left - COUNT_ABS, " (the trace has no machine counts: a fraction of it is demanded)"
+                    if dr < floor:
+                        cons_bad.append(f"{it}: path.produced {pp:g} but the daemon removed only {dr:g} (real cells could have taken out {cr_out:g}, the character made "
+                                        f"{hm_hi.get(it, 0.0):g}{why}): machine output that no counted mover took out (the daemon's moves are hidden)")
+                # the recipes: what machines made implies what they consumed (consumption is taken when a craft starts, the product appears when it ends)
+                want = sum(r * max(0.0, float(rec["path"].get(spec.items[x], {}).get("produced", 0.0)) - hm_hi.get(spec.items[x], 0.0)) for x, r in needs.get(ii, ()))
+                want /= 1 + PRODUCED_UPPER  # a productivity bonus makes more than the recipe: fewer crafts for the same products
+                if pc < CONSUMED_LOWER * want - COUNT_ABS:
+                    cons_bad.append(f"{it}: path.consumed {pc:g} but the machines made {want:g} {it} worth of products (path.produced less what the character made, "
+                                    f"through the recipes): production that consumed nothing (the daemon's moves are hidden)")
+            if it in need and pc < 0.9 * need[it] - COUNT_ABS:
+                bad.append(f"{it}: path.consumed {pc:g} is below the {need[it]:g} the finished research needed")
+        # real_moves (items a real entity took out of a producer or delivered into a consumer: endpoint moves only) cannot exceed the item's through-flow
+        real_bad = []
+        for it, rm in rec.get("real_moves", {}).items():
+            d = rec["path"].get(it, {})
+            thru = float(d.get("consumed", 0.0)) + float(d.get("produced", 0.0))
+            # a bound on the item's own through-flow only: under the path definition a depot-served cell's depot fill and its endpoint inserter swing are
+            # the same items, so real_moves may equal the through-flow although the daemon moved all of it (the evaluation, not the emitter,
+            # decides how much counts as real: ``virtual_share`` clips it to what the daemon and the character left)
+            if float(rm) > (1 + PRODUCED_UPPER) * thru + COUNT_ABS:
+                real_bad.append(f"{it}: real_moves {float(rm):g} exceeds the item's through-flow {thru:g}")
+        bad = real_bad + bad + cons_bad  # first: the message is cut after four findings
+        if bad:
+            problems.append(f"t={t:.0f}s: " + "; ".join(bad[:4]) + (f" (and {len(bad) - 4} more)" if len(bad) > 4 else ""))
+            break  # one report's worth is evidence enough; the rest would repeat it
+    return problems
+
+
+# ------------------------------------------------------------------------------------------------ real entities: what the cells could have moved
+CELL_JOB_TYPES = (None, "build", "rebuild")  # jobs that leave a real cell standing (a /2 record has no job_type: it is a build); "failed" jobs are undone
+
+
+def _ingredient_needs(spec: MacroSpec) -> dict[int, list[tuple[int, float]]]:
+    # ``{ingredient index: [(product index, least ingredient per product), ...]}`` for the non-fluid items machines make: a product made by several
+    # machine kinds is credited with the kind that needs the LEAST of the ingredient (a lower bound), and an ingredient some maker does not need is not
+    # implied by that product at all (the ratio is 0).  From the spec's own ``kind_in`` / ``kind_out`` (per craft).
+    out: dict[int, list[tuple[int, float]]] = {}
+    for x in range(spec.n_items):
+        ks = [k for k in range(len(spec.kinds)) if float(spec.kind_out[k, x]) > 0]
+        if not ks or spec.is_fluid[x]:
+            continue
+        for y in range(spec.n_items):
+            if y == x or spec.is_fluid[y]:
+                continue
+            r = min(float(spec.kind_in[k, y]) / float(spec.kind_out[k, x]) for k in ks)
+            if r > 0:
+                out.setdefault(y, []).append((x, r))
+    return out
+
+
+class _RealCapacity:
+    """What the real entities of a game could have moved by game time ``t``, from its job records alone (independent of the counters).
+
+    A cell is a job of ``CELL_JOB_TYPES`` that placed something (``placements > 0``) and did not end ``failed`` (a failed job is undone).  Its
+    machine cannot have run before the job began: by ``t`` it made at most ``kind_rate x (t - t_start) + 1`` crafts, each taking ``kind_in`` and
+    giving ``kind_out`` (the spec's own numbers: crafting speed over recipe time at full power).  ``at(t)`` gives ``(cells, belts, cap_in, cap_out)``:
+    the number of cells that began by ``t``, whether a ``connect`` job (belts and pipes) began, and per item index the most the cells could have taken
+    in and put out.  A belt adds NO capacity: it carries what the cells at its ends make and take, so the cells' figures bound it as well (and a
+    ``connect`` job alone, with no cell, is not a mover: the reviewer's forgery that one connect job disabled every bound)."""
+
+    def __init__(self, spec: MacroSpec, jobs: list[dict] | None):
+        self.spec = spec
+        self.cells: list[tuple[float, int]] = []
+        self.belts: list[float] = []
+        for j in jobs or []:
+            if j["status"] == "failed" or not float(j["placements"]) > 0:
+                continue
+            jt = j.get("job_type")
+            if jt in CELL_JOB_TYPES:
+                if j["kind"] not in spec.kind_index:
+                    raise ValueError(f"job {j.get('job')}: kind {j['kind']!r} is not one of the spec's kinds")
+                self.cells.append((float(j["t_start"]), spec.kind_index[j["kind"]]))
+            elif jt == "connect":
+                self.belts.append(float(j["t_start"]))
+
+    def at(self, t: float):
+        cap_in = np.zeros(self.spec.n_items)
+        cap_out = np.zeros(self.spec.n_items)
+        n = 0
+        for t0, k in self.cells:
+            if t0 <= t:
+                n += 1
+                crafts = float(self.spec.kind_rate[k]) * (t - t0) + 1.0
+                cap_in += crafts * self.spec.kind_in[k]
+                cap_out += crafts * self.spec.kind_out[k]
+        return n, any(t0 <= t for t0 in self.belts), cap_in, cap_out
+
+
+def audit_real_moves(spec: MacroSpec, counters: list[dict], jobs: list[dict] | None) -> list[str]:
+    """``real_moves`` against the cells of the game (docs/LOGI_EVAL.md section 5.1).  A positive ``real_moves`` count is the only positive evidence of
+    real movement, so it must be backed by real entities the JOB RECORDS show: (1) some cell began by the report's ``t`` - a game
+    without cells, a default game above all, has no real moves; (2) per item, ``real_moves`` is at most 1.10 x what those cells could physically have taken
+    in and put out by then (``_RealCapacity``) + 100 per cell; a ``connect`` job adds nothing to it (the belts carry what the cells make and take).  Without a jobs file (``jobs`` None) no cell is known, so any positive ``real_moves`` is a finding.
+    Reports one problem (the first report that fails)."""
+    caps = None
+    for rec in counters:
+        rm = {it: float(v) for it, v in (rec.get("real_moves") or {}).items() if float(v) > 0}
+        if not rm:
+            continue
+        t = float(rec["t"])
+        who = f"t={t:.0f}s: real_moves {sum(rm.values()):g} items"
+        if spec.logistics is None:  # the job path exists only in the logistics variant: nothing of a default game is real, whatever a job log says
+            return [f"{who}, but no cell or connection had been built by then (a default game has none: nothing there is real)"]
+        if jobs is None:
+            return [f"{who}, but there is no job log (X.jobs.jsonl) to show a cell or a connection that could have moved them"]
+        caps = caps or _RealCapacity(spec, jobs)
+        n, belts, cin, cout = caps.at(t)
+        if n == 0:  # belts and pipes carry what cells make and take: a connect job alone is no mover and sizes nothing
+            return [f"{who}, but no cell had been built by then" + (" (a connect job carries what cells make or take: without a cell there is nothing to carry)" if belts else "")]
+        over = []
+        for it, v in rm.items():
+            ii = spec.item_index.get(it)
+            cap = (1 + PRODUCED_UPPER) * (float(cin[ii]) + float(cout[ii])) + COUNT_ABS * n if ii is not None else 0.0
+            if v > cap:
+                over.append(f"{it}: real_moves {v:g} exceeds the {cap:g} that the {n} cell(s) of the job log could have moved")
+        if over:
+            return [f"t={t:.0f}s: " + "; ".join(over[:4]) + (f" (and {len(over) - 4} more)" if len(over) > 4 else "")]
+    return []
+
+
+# ------------------------------------------------------------------------------------------------ the final report of a game
+# ``RealBackend._close_game_records`` takes a last counters report when a game ends and, in a logistics game, aborts the running job so that it gets
+# a record.  When either fails it writes a marker (``X.final_report_missing.json`` and ``job_stats["final_report_missing"]`` of the trace's meta):
+# the counters end early and the job statistics may lack the running job.  A game of that backend also stamps ``final_report_forced`` in its
+# meta (``scripts/play.py``): for such a game the last report lies at the end of the game, marker or none (``audit_coverage``, ``FINAL_REPORT_GAP_S``).
+FINAL_REPORT_SUFFIX = ".final_report_missing.json"
+MARKER_KEYS = ("what", "error", "last_report_t", "game_t")
+
+
+def _check_marker(raw, name: str) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{name}: a JSON object with the keys {list(MARKER_KEYS)} is expected")
+    if set(raw) != set(MARKER_KEYS):
+        raise ValueError(f"{name}: the marker needs exactly the keys {list(MARKER_KEYS)}, has {sorted(raw)}")
+    for k in ("what", "error"):
+        if not isinstance(raw[k], str) or not raw[k].strip():
+            raise ValueError(f"{name}: {k!r} must be a non-empty string, not {raw[k]!r}")
+    for k in ("last_report_t", "game_t"):
+        if raw[k] is not None:
+            _num(raw[k], f"{name}: {k}")
+    return dict(raw)
+
+
+def load_final_report_marker(trace_path: str | Path, tr: "Trace | None" = None) -> dict | None:
+    """The marker of a game whose final counters report or job abort failed, or None.  Two sources, either is enough: the sidecar
+    ``X.final_report_missing.json`` (``what``, ``error``, ``last_report_t``, ``game_t``) and ``tr.meta["job_stats"]["final_report_missing"]`` (the error text only;
+    ``what`` is then None).  A malformed marker (not JSON, wrong keys or types) is a ValueError: the trace is refused (exit 2), never read as 'no marker'.
+    The result adds ``sources`` (where it was found)."""
+    marker, sources = None, []
+    p = sidecar_path(trace_path, FINAL_REPORT_SUFFIX)
+    if p.exists():
+        try:
+            marker = _check_marker(json.loads(p.read_text(encoding="utf-8")), p.name)
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise ValueError(f"{p.name}: not JSON text ({e})") from None
+        sources.append(p.name)
+    js = ((tr.meta if tr is not None else None) or {}).get("job_stats")
+    if isinstance(js, dict) and "final_report_missing" in js:
+        err = js["final_report_missing"]
+        if not isinstance(err, str) or not err.strip():
+            raise ValueError(f"the trace's meta job_stats.final_report_missing must be the error text (a non-empty string), not {err!r}")
+        sources.append("the trace's meta (job_stats)")
+        if marker is None:
+            marker = {"what": None, "error": err, "last_report_t": None, "game_t": None}
+    return None if marker is None else {**marker, "sources": sources}
+
+
+def marker_text(marker: dict) -> str:
+    """The marker's fields on one line (what the audit prints beside the verdict)."""
+    return (f"the final counters report or job abort of the game FAILED: what={marker['what'] if marker['what'] is not None else 'not recorded (no sidecar)'}, "
+            f"error={marker['error']!r}, last_report_t={marker['last_report_t']}, game_t={marker['game_t']} (from {', '.join(marker['sources'])}): "
+            f"the counters do not cover the last stretch of the game")
+
+
+def marker_hides_jobs(marker: dict | None) -> bool:
+    """True when the running job's record may be missing from the job log: the marker's ``what`` names the job abort, or (marker from the trace's
+    meta alone, which has only the error text) it cannot be ruled out."""
+    return marker is not None and (marker["what"] is None or "job abort" in marker["what"])
+
+
+def final_report_is_forced(trace_path: str | Path, tr: "Trace") -> bool:
+    """True when the game's meta (or settings file ``X.logi.json``, which wins) says its backend always takes a report when the game ends
+    (``final_report_forced``, stamped by ``scripts/play.py`` for the real backend of this version).  Older traces lack it and keep the 600 s rule."""
+    src: dict = dict(tr.meta or {})
+    lp = sidecar_path(trace_path, ".logi.json")
+    if lp.exists():
+        src.update(json.loads(lp.read_text(encoding="utf-8")))
+    return forced_flag(src)
+
+
+def forced_flag(src: dict) -> bool:
+    '''``final_report_forced`` of a meta or settings dict: a boolean (absent: False); anything else is a ValueError (the trace is REFUSED), in every reader.'''
+    v = src.get("final_report_forced", False)
+    if not isinstance(v, bool):
+        raise ValueError(f"final_report_forced must be true or false, not {v!r}")
+    return v
+
+
+def scripted_pieces(jobs: list[dict] | None = None) -> dict[str, str]:
+    """The piece table of a scripted-executor game (``scripts/play.py``): every piece ``scripted``, except ``cells``, whose identity is what the game's own
+    job records say (``skill_hash``): the oracle stub is ``scripted``; any other hash (a checkpoint, or ``unknown``) makes it ``learned:<hash>`` (several
+    hashes joined with ``+``).  No jobs (none ran, or the simulator): the stub, as before."""
+    out = {p: "scripted" for p in EXECUTOR_PIECES}
+    ran = sorted({str(j["skill_hash"]) for j in jobs or []} - {"oracle"})
+    if ran:
+        out["cells"] = "learned:" + "+".join(ran)
+    return check_pieces(out)

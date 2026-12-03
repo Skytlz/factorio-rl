@@ -134,7 +134,7 @@ Full specification: `docs/MACRO_SPEC.md`.  Summary:
   research runs and a technology has every science pack it needs in stock, RESEARCH actions are
   the only valid ones; which technology stays the policy's choice.  Without it, policies of the
   default MDP trained long enough stopped starting research at about 37 of 47 technologies
-  (`docs/PPO.md` section 12; `docs/MACRO_SPEC.md` section 10).
+  (`docs/PPO.md` section 12; `docs/MACRO_SPEC.md` section 11).
 * **Observation (~1000 floats)**: per item stock and production/consumption rate; per kind
   machine count, utilisation, pole cost, site availability; per technology done / current /
   available; power capacity, demand, satisfaction; fuel; resources left; crafting queue; rocket
@@ -413,7 +413,7 @@ budget in the observation - each changed which runs drift, not that about one in
 (`docs/PPO.md` section 12, findings 5 - 7).  What a drift runs away with is the half-second
 CRAFT decision: a collapsed policy spends 93 % of its decisions on hand crafts nobody needs and
 is out of decisions after five game hours.  With CRAFT decisions of two seconds
-(`--craft-ticks 120`, `docs/MACRO_SPEC.md` section 10) no run of four collapsed, but the games
+(`--craft-ticks 120`, `docs/MACRO_SPEC.md` section 11) no run of four collapsed, but the games
 are slower (9.6 - 10.4 hours) and 65 - 89 % launch within the 12 hours; it is a variant, not
 part of the recipe.
 
@@ -489,6 +489,8 @@ and their ore must not be counted): 5.28 game hours, 3976 decisions, 15 157 enem
 machines lost and rebuilt, 355 gun turrets made (160 standing at the end), 13 167 magazines,
 evolution 0.38 at the launch.  Replaying the game gives the same game to the last digit - the
 engine is deterministic with enemies too.
+
+*Note, 2026-12-02: on Windows the start tick depends on the wall clock, so real games there were not repeatable from a seed (a rerun of seed 100 diverged at step 65); see the 2026-12-02 row of docs/LEDGER.md on repeatability.*
 
 **What was built for it** (two engineers' work, reviewed and measured in the real game):
 
@@ -625,11 +627,11 @@ unchanged strategist:
 | rung | logistics | what changes | status |
 |---|---|---|---|
 | 1 | virtual (mod script moves items/fluids) | — | **this prototype** |
-| 2 | *hauler*: the agent's character physically carries items between machines and depot chests (reach, walking time and inventory size enforced); fluids through real pipes inside pre-designed fluid blocks | executor only; the strategist's `WAIT` becomes "time spent hauling" and the simulator gains a throughput term | designed, not built |
-| 3 | belts/inserters or logistic robots laid out by *learned* skills: each `BUILD(kind)` becomes a goal-conditioned skill policy acting with primitive placements on a local grid observation | the executor's scripted placement is replaced skill by skill; skills are trained in the micro environment where "the cell produces" is the reward | first skill demonstrated (section 8) |
-| 4 | full game: enemies, default map settings, optionally Space Age | the executor survives losses (unregisters destroyed machines, re-wires poles); build kinds for turrets and their ammunition, military technologies; threat features in the observation; an attack model in the simulator calibrated on real games | built and measured (section 9): first launches with biters by the scripted strategist (3 of 14 real games) and by PPO policies trained in the simulator (2 of 48 games of learned policies); not reliable |
+| 2 | *hauler*: the agent's character physically carries items between machines and depot chests (reach, walking time and inventory size enforced); fluids through real pipes inside pre-designed fluid blocks.  In `docs/LEARNED_LOGISTICS.md` this is merged into stage 1, `MacroSpec(logistics="inserters")`: real inserters and chests inside a cell, the character as courier between cells | executor only; the strategist's `WAIT` becomes "time spent hauling" and the simulator gains a throughput term | designed.  Built so far: the opt-in spec variant `logistics="inserters"`, its vocabulary, fingerprint and measured-feature fields, with no dynamics behind them (`docs/MACRO_SPEC.md` section 10); every item still moves by the daemon |
+| 3 | belts/inserters or logistic robots laid out by *learned* skills: each `BUILD(kind)` becomes a goal-conditioned skill policy acting with primitive placements on a local grid observation | the executor's scripted placement is replaced skill by skill; skills are trained in the micro environment where "the cell produces" is the reward | first skill demonstrated (section 8).  The stages of `docs/LEARNED_LOGISTICS.md` are variants of the spec: stage 2 `logistics="belts"` (belts, splitters, undergrounds, pipes) and stage 3 `logistics="robots"` (roboports, robots, chests); `"belts"` can be selected since slice N (its `CONNECT` actions, `REMOVE`, the bill and builder-busy mask clauses, `cliffs` and a caps-off setting are opt-in `MacroSpec` settings, `docs/MACRO_SPEC.md` section 10.1 to 10.7), `"robots"` cannot until its wave lands, and none has dynamics behind it yet |
+| 4 | full game: enemies (with the logistics stages, `defence` is on from the first stage: `--defence --logistics ...`), default map settings, optionally Space Age | the executor survives losses (unregisters destroyed machines, re-wires poles); build kinds for turrets and their ammunition, military technologies; threat features in the observation; an attack model in the simulator calibrated on real games | built and measured (section 9): first launches with biters by the scripted strategist (3 of 14 real games) and by PPO policies trained in the simulator (2 of 48 games of learned policies); not reliable |
 
-The skill-level environment exists precisely to make rung 3 concrete: it has the same
+A game played under any `--logistics` flag is, until the executor reports real movement, a game under virtual logistics, and its results say so.  The skill-level environment exists precisely to make rung 3 concrete: it has the same
 vectorised interface as the strategist environment, runs in the real engine with real
 physics, and the same PPO implementation trains on it.
 

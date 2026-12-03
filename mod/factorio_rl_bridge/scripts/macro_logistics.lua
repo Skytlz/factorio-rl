@@ -28,6 +28,29 @@ local floor, ceil, max, min = math.floor, math.ceil, math.max, math.min
 local BUILDING_ROCKET = defines.rocket_silo_status.building_rocket
 local NO_MINABLE = defines.entity_status.no_minable_resources
 
+-- ------------------------------------------------------------------ counters
+-- Every move the daemon (or any other script) makes of an item or fluid between the stockpile and an entity is counted
+-- in the flow scope it belongs to (docs/LOGI_EVAL.md section 5.1): `S.mv[scope].inserted[item]` is what went INTO an
+-- entity (a consumer, a fuel slot, a turret, a boiler), `.removed[item]` what came OUT of one (a producer, a drill chest,
+-- a pump).  Pure bookkeeping: nothing here reads randomness or changes a game decision.
+logistics.SCOPES = { "ingredients", "products", "drill_output", "fuel", "boiler_water", "steam", "lab_packs", "silo_parts",
+                     "ammunition", "repairs", "depot_hauling" }
+
+function logistics.new_counters()
+  local mv = {}
+  for _, s in ipairs(logistics.SCOPES) do mv[s] = { inserted = {}, removed = {} } end
+  return mv
+end
+
+--- Count `n` of `item` moved in `scope`; side is "inserted" or "removed".
+local function count(S, scope, side, item, n)
+  if n > 0 then
+    local t = S.mv[scope][side]
+    t[item] = (t[item] or 0) + n
+  end
+end
+logistics.count = count
+
 -- Set by scripts/macro.lua (they need the placement planner):
 logistics.relocate = nil -- function(S, machine), called for a drill without ore
 logistics.lost = nil -- function(S, machine), called for a machine whose entity is gone
@@ -49,6 +72,7 @@ local function refuel(S, m, stock, inv)
   if ins > 0 then
     inv.remove{ name = f, count = ins }
     stock[f] = stock[f] - ins
+    count(S, "fuel", "inserted", f, ins)
   end
 end
 
@@ -67,6 +91,7 @@ local function collect(S, m, stock, fluid, inv, cap)
             out.remove{ name = p, count = ins }
             stock[p] = (stock[p] or 0) + ins
             m.moved = m.moved + ins
+            count(S, "products", "removed", p, ins)
           end
         end
       else
@@ -82,6 +107,7 @@ local function collect(S, m, stock, fluid, inv, cap)
         if r then
           fluid[p] = fluid[p] + r.amount
           m.moved = m.moved + r.amount
+          count(S, "products", "removed", p, r.amount)
         end
       else
         blocked = true
@@ -91,6 +117,55 @@ local function collect(S, m, stock, fluid, inv, cap)
   return blocked
 end
 
+--- A cell built by a job (macro_skill.lua) has its machine fed and emptied by real inserters.  The daemon serves only the DEPOT
+--- chests: it fills the input chest with the recipe's ingredients and empties the output chest into the stockpile (depot_hauling),
+--- and it still fuels a burner machine (fuel).  The machine's own ingredients and products are not touched.
+local function cell_ok(m)
+  for _, part in ipairs(m.cell.parts) do
+    if not part.valid then return false end
+  end
+  return m.cell.depot == nil or m.cell.depot.valid
+end
+
+local function serve_cell(S, m, stock, inv, cap)
+  local c = m.cell
+  for _, out_inv in ipairs(c.outs) do -- every chest the skill placed: whatever lies in it goes into the stockpile
+    if out_inv.valid then
+      for _, p in ipairs(m.prod_items or {}) do
+        if (stock[p] or 0) < cap[p] then
+          local n = out_inv.get_item_count(p)
+          if n > 0 then
+            local ins = inv.insert{ name = p, count = n }
+            if ins > 0 then
+              out_inv.remove{ name = p, count = ins }
+              stock[p] = (stock[p] or 0) + ins
+              m.moved = m.moved + ins
+              count(S, "depot_hauling", "removed", p, ins)
+            end
+          end
+        end
+      end
+    end
+  end
+  if m.fuel then refuel(S, m, stock, inv) end
+  if c.in_inv and c.in_inv.valid then
+    for _, g in ipairs(m.ing) do
+      local need = ceil(4 * m.cyc * g[2] - c.in_inv.get_item_count(g[1]) - 1e-9)
+      if need > 0 then
+        local n = min(need, stock[g[1]] or 0)
+        if n > 0 then
+          local ins = c.in_inv.insert{ name = g[1], count = n }
+          if ins > 0 then
+            inv.remove{ name = g[1], count = ins }
+            stock[g[1]] = stock[g[1]] - ins
+            count(S, "depot_hauling", "inserted", g[1], ins)
+          end
+        end
+      end
+    end
+  end
+end
+
 --- Top the ingredient buffer up to `cycles` whole crafts (never a partial craft).
 local function feed(S, m, stock, fluid, inv, cycles)
   local e, ing = m.e, m.ing
@@ -98,6 +173,7 @@ local function feed(S, m, stock, fluid, inv, cycles)
   if n == 0 then return end
   local inp = m.inp
   local have = m.have
+  local scope = m.role == "lab" and "lab_packs" or m.role == "silo" and "silo_parts" or "ingredients"
   for k = 1, n do
     local g = ing[k]
     local h, avail
@@ -120,12 +196,14 @@ local function feed(S, m, stock, fluid, inv, cycles)
       if g[3] then
         local ins = e.insert_fluid{ name = g[1], amount = min(need, fluid[g[1]]) }
         fluid[g[1]] = max(0, fluid[g[1]] - ins)
+        count(S, scope, "inserted", g[1], ins)
       else
         need = ceil(need - 1e-9)
         local ins = inp.insert{ name = g[1], count = need }
         if ins > 0 then
           inv.remove{ name = g[1], count = ins }
           stock[g[1]] = stock[g[1]] - ins
+          count(S, scope, "inserted", g[1], ins)
         end
       end
     end
@@ -234,6 +312,7 @@ function logistics.run(S)
       local add = min(room, S.n_offshore * S.pump_per_s * dt)
       fluid.water = fluid.water + add
       S.fstats.on_flow("water", add)
+      count(S, "boiler_water", "removed", "water", add)
     end
   end
 
@@ -248,8 +327,10 @@ function logistics.run(S)
     local role = m.role
     if m.dead or (run + m.phase) % m.every ~= 0 then
       -- not this machine's turn (slow machines are served every 2nd or 4th run)
-    elseif not m.e.valid or (m.chest_entity and not m.chest_entity.valid) then
+    elseif not m.e.valid or (m.chest_entity and not m.chest_entity.valid) or (m.cell and not cell_ok(m)) then
       logistics.lost(S, m) -- destroyed without the executor having been told
+    elseif role == "crafter" and m.cell then
+      serve_cell(S, m, stock, inv, cap)
     elseif role == "crafter" then
       local blocked = collect(S, m, stock, fluid, inv, cap)
       if m.fuel then refuel(S, m, stock, inv) end
@@ -266,6 +347,7 @@ function logistics.run(S)
               chest.remove{ name = p, count = ins }
               stock[p] = (stock[p] or 0) + ins
               m.moved = m.moved + ins
+              count(S, "drill_output", "removed", p, ins)
             end
           end
         end
@@ -285,6 +367,7 @@ function logistics.run(S)
       if w < 100 and fluid.water > 0 then
         local ins = e.insert_fluid{ name = "water", amount = min(200 - w, fluid.water) }
         fluid.water = max(0, fluid.water - ins)
+        count(S, "boiler_water", "inserted", "water", ins)
       end
     elseif role == "pumpjack" then
       for _, pf in ipairs(m.prod_fluids) do
@@ -294,6 +377,7 @@ function logistics.run(S)
           if r then
             fluid[p] = fluid[p] + r.amount
             m.moved = m.moved + r.amount
+            count(S, "drill_output", "removed", p, r.amount)
           end
         end
       end
@@ -310,6 +394,7 @@ function logistics.run(S)
         if cur and best and best ~= cur and S.ammo_rank[best] < S.ammo_rank[cur] then
           local back = inv.insert(slot) -- better magazines have arrived: the old ones go back
           if back > 0 then
+            count(S, "ammunition", "removed", cur, back)
             stock[cur] = (stock[cur] or 0) + back
             if back >= slot.count then slot.clear() else slot.count = slot.count - back end
           end
@@ -323,6 +408,7 @@ function logistics.run(S)
             if ins > 0 then
               inv.remove{ name = want, count = ins }
               stock[want] = stock[want] - ins
+              count(S, "ammunition", "inserted", want, ins)
             end
           end
         end
@@ -340,6 +426,7 @@ function logistics.run(S)
           if name and (fluid[name] or 0) > 0 then
             local ins = e.insert_fluid{ name = name, amount = min(100 - have, fluid[name]) }
             fluid[name] = max(0, fluid[name] - ins)
+            count(S, "ammunition", "inserted", name, ins)
           end
         end
       end
@@ -371,7 +458,10 @@ function logistics.run(S)
         local asked = room
         local r = b.e.valid and b.e.remove_fluid(b.steam_box, asked)
         if r and r.amount > 0 then
-          room = room - e.insert_fluid(r)
+          local got = e.insert_fluid(r)
+          room = room - got
+          count(S, "steam", "removed", r.name, r.amount)
+          count(S, "steam", "inserted", r.name, got)
           if r.amount < asked - 1e-6 then bi = bi + 1 end -- this boiler is drained
         else
           bi = bi + 1
@@ -415,6 +505,7 @@ function logistics.run(S)
     if used > 0 then
       inv.remove{ name = S.repair_item, count = used }
       S.istats.on_flow(S.repair_item, -used)
+      count(S, "repairs", "inserted", S.repair_item, used)
       S.repairs_used = S.repairs_used + used
     end
   end

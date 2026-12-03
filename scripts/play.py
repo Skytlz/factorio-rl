@@ -22,7 +22,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv  # noqa: E402
-from factorio_rl.spec import MacroCodec, MacroSpec  # noqa: E402
+from factorio_rl.spec import LOGISTICS_SELECTABLE, MacroCodec, MacroSpec  # noqa: E402
 from factorio_rl.trace import record_episode  # noqa: E402
 
 
@@ -38,7 +38,7 @@ def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Name
         if a.ore_radius:
             executor["ore_radius"] = a.ore_radius
         return RealBackend(spec, 1, instance_ids=[a.instance], seed=a.seed,
-                           cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor))
+                           cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics)))
     raise ValueError(kind)
 
 
@@ -50,7 +50,9 @@ def make_policy(name: str, spec: MacroSpec, env: MacroVecEnv, a: argparse.Namesp
     if name == "scripted":
         from factorio_rl.baselines.scripted import ScriptedStrategist
 
-        strat = ScriptedStrategist(spec)
+        from factorio_rl.baselines.scripted import ScriptedConfig
+
+        strat = ScriptedStrategist(spec, ScriptedConfig(job_materials=bool(getattr(a, "job_materials", False))))
         return lambda raw, mask, obs: strat.act(raw, mask)
     if name.startswith("ckpt:"):
         from factorio_rl.agent.model import Policy
@@ -83,6 +85,9 @@ def main() -> int:
     ap.add_argument("--research-switch", action="store_true",
                     help="use the MDP with research switching, MacroSpec(research_switch=True) (needed for policies trained with "
                          "--research-switch; not for --policy scripted, which does not know it)")
+    ap.add_argument("--logistics", choices=LOGISTICS_SELECTABLE, default=None,
+                    help="use the logistics MDP, MacroSpec(logistics=...) (needed for policies trained with --logistics; "
+                         "docs/MACRO_SPEC.md section 10: with the real backend the measured features are all zero for now)")
     ap.add_argument("--force-research", action="store_true",
                     help="use the MDP in which idle laboratories must start a research that can run, MacroSpec("
                          "force_research=True) (needed for policies trained with --force-research)")
@@ -99,8 +104,13 @@ def main() -> int:
     ap.add_argument("--enemies", action="store_true", help="real backend: generate the map with biters and leave pollution on")
     ap.add_argument("--render", action="store_true", help="real backend: save a picture of the final factory")
     ap.add_argument("--render-radius", type=int, default=600)
+    ap.add_argument("--job-materials", action="store_true",
+                    help="real backend, --logistics inserters, --policy scripted: the strategist crafts a furnace cell's bill and waits for the builder, so that furnace "
+                         "BUILDs run as jobs (docs/SCRIPTED_EXECUTOR.md 8, O).  Off by default: not yet shown to launch in 20 h games (docs/EXECUTOR.md 14.4)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
+    if a.job_materials and not (a.backend == "real" and a.logistics == "inserters" and a.policy == "scripted"):
+        ap.error("--job-materials needs --backend real --logistics inserters --policy scripted (the simulator's jobs are the spec's builder_jobs)")
     if a.research_switch and a.policy == "scripted":
         # ScriptedStrategist._research takes the best technology the mask offers and counts on a mask that offers
         # none while a research runs.  With research switching it offers one at nearly every decision.
@@ -108,8 +118,8 @@ def main() -> int:
                  "running research at almost every decision.  Its baseline is the game without --research-switch (it "
                  "never switches a research).")
 
-    spec = MacroSpec(defence=a.defence, research_switch=a.research_switch, force_research=a.force_research,
-                     craft_cap=a.craft_cap, force_launch=a.force_launch,
+    spec = MacroSpec(defence=a.defence, research_switch=a.research_switch, logistics=a.logistics,
+                     force_research=a.force_research, craft_cap=a.craft_cap, force_launch=a.force_launch,
                      **({"craft_ticks": a.craft_ticks} if a.craft_ticks else {}))
     device = "cpu"
     codec = MacroCodec(spec, device)
@@ -147,6 +157,8 @@ def main() -> int:
         return _json.loads(backend.instances[0].lua(code, timeout=300))
 
     def on_step(i: int, step: dict) -> None:
+        if step["action"].startswith("build("):
+            step["refused"] = backend.last_refused[0] if a.backend == "real" else None  # null, or why the executor refused this BUILD (builder busy, enemies on the site)
         if a.quiet:
             return
         now = time.time()
@@ -183,10 +195,33 @@ def main() -> int:
                 return _inner(raw, mask, obs)
 
         tr = record_episode(env, policy, backend_name=a.backend, max_steps=a.max_steps,
-                            meta={"policy": a.policy, "seed": a.seed, "max_hours": a.max_hours}, on_step=on_step)
+                            meta={"policy": a.policy, "seed": a.seed, "max_hours": a.max_hours, "enemies": bool(a.enemies),
+                                 "defence": bool(getattr(a, "defence", False)), "logistics": a.logistics}, on_step=on_step)
+        sidecars: dict = {}
+        if a.backend == "real":  # the counters (and jobs) of the game, beside the trace: docs/LOGI_EVAL.md section 5, scripts/audit_trace.py.  FIRST: this ends a job still
+            # running with its record, so that job's skill_hash and statistics are in the meta below (read before, the piece table and job_stats missed it)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            sidecars = backend.write_sidecars(out)
         if ground:
             tr.meta["ground_ore"] = ground
+        if a.logistics:  # the executor step and its pieces (docs/SCRIPTED_EXECUTOR.md 7.2: R1, slice E); nothing for the default game
+            from factorio_rl.trace import scripted_pieces
+
+            if a.backend == "real":  # the simulator has no executor: nothing there is a step of it
+                tr.meta["executor_step"] = "R1"
+            if a.job_materials:
+                tr.meta["job_materials"] = True
+            # every piece is scripted, and the cell skill is the oracle stub (oracle_skill_stub), unless a job of the game recorded another ``skill_hash``
+            game_jobs = (backend.job_archive[0][-1] if backend.job_archive[0] else backend.job_records[0]) if a.backend == "real" else []
+            tr.meta["pieces"] = scripted_pieces(game_jobs)
+        if a.backend == "real":  # the backend takes a last counters report when the game ends (RealBackend._close_game_records / episode_counters): the audit may demand it within 1 s
+            tr.meta["final_report_forced"] = True
+        if a.backend == "real" and a.logistics:  # how many furnace BUILDs ran as jobs and how many fell back to the flat build
+            tr.meta["job_stats"] = dict(backend.job_stats_archive[0][-1] if backend.job_stats_archive[0] else backend.job_stats[0])
         tr.save(out)
+        for kind, p in sidecars.items():
+            if p:
+                print(f"{kind}: {p}")
     finally:
         env.close()
 

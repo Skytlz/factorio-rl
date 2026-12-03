@@ -16,15 +16,20 @@ ticks/s on an empty map on a Ryzen 7800X3D), independent of wall-clock timing.
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 from . import paths
 from .rcon import RconClient, RconError
@@ -70,6 +75,71 @@ class FactorioError(RuntimeError):
 
 class BridgeError(FactorioError):
     """The bridge mod reported an error for an ``/rl`` call."""
+
+
+def _lock_file(f) -> None:
+    """Take an exclusive non-blocking lock on ``f``; raise OSError if another process holds it."""
+    if os.name == "nt":
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)  # one byte at offset 0 (may lie past EOF)
+    else:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_file(f) -> None:
+    if os.name == "nt":
+        try:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:  # not locked by us (the lock attempt had failed)
+            pass
+    else:
+        fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _is_junction(p: Path) -> bool:
+    if hasattr(os.path, "isjunction"):  # Python 3.12+
+        return os.path.isjunction(p)
+    try:  # 3.11: a reparse point that is not a symlink
+        return bool(os.lstat(p).st_file_attributes & 0x400) and not p.is_symlink()
+    except (OSError, AttributeError):  # (no st_file_attributes off Windows)
+        return False
+
+
+def _remove_mod_link(link: Path) -> None:
+    """Remove what an earlier use of the instance directory left as a mod: a symlink, a directory junction (rmdir keeps its
+    target) or the marked copy of ``_link_mod_windows``.  Anything else (a real directory, a file) is not ours and stays."""
+    if link.is_symlink():
+        link.unlink()
+    elif _is_junction(link):
+        os.rmdir(link)
+    elif (link / ".factorio_rl_copy").exists():
+        shutil.rmtree(link)
+
+
+def _link_mod_windows(link: Path, src: Path) -> None:
+    """Make ``link`` show ``src``: a symlink if permitted, else a directory junction (no admin
+    rights needed), else a copy (marked, and refreshed on every call)."""
+    marker = link / ".factorio_rl_copy"
+    if link.is_symlink() or _is_junction(link):
+        if os.path.realpath(link) == os.path.realpath(src):
+            return
+        link.unlink() if link.is_symlink() else os.rmdir(link)  # rmdir on a junction keeps the target
+    elif link.exists():
+        if not marker.exists():
+            raise FactorioError(f"refusing to replace real directory {link}")
+        shutil.rmtree(link)
+    try:
+        link.symlink_to(src, target_is_directory=True)
+        return
+    except OSError:  # WinError 1314: symlinks need admin rights or developer mode
+        pass
+    res = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(src)], capture_output=True, text=True,
+                         stdin=subprocess.DEVNULL)
+    if res.returncode == 0 and _is_junction(link):
+        return
+    shutil.copytree(src, link)
+    marker.write_text("copy of " + str(src), encoding="utf-8")
 
 
 def _port_free(port: int, kind: int) -> bool:
@@ -139,9 +209,11 @@ class FactorioInstance:
         for d in (self.write_dir, self.saves_dir, self.mods_dir):
             d.mkdir(parents=True, exist_ok=True)
         # One Python owner per instance directory.
-        self._lockfile = open(self.write_dir / ".pylock", "w")
+        # (Windows: append mode, because opening for write truncates, which a lock held by another
+        # process forbids; the file is empty either way.)
+        self._lockfile = open(self.write_dir / ".pylock", "a" if os.name == "nt" else "w")
         try:
-            fcntl.flock(self._lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _lock_file(self._lockfile)
         except OSError as e:
             raise FactorioError(f"instance {self.id} is already in use by another process") from e
         self.config_path.write_text(
@@ -152,31 +224,35 @@ class FactorioInstance:
             "check-updates=false\n"
             "autosave-interval=0\n"
             "enable-crash-log-uploading=false\n"
-            + (f"update-runner-threads-count={int(self.update_threads)}\n" if self.update_threads else "")
+            + (f"update-runner-threads-count={int(self.update_threads)}\n" if self.update_threads else ""),
+            encoding="utf-8",
         )
-        self.settings_path.write_text(json.dumps(SERVER_SETTINGS, indent=1))
+        self.settings_path.write_text(json.dumps(SERVER_SETTINGS, indent=1), encoding="utf-8")
         mod_list = [{"name": "base", "enabled": True}]
         mod_list += [{"name": m, "enabled": False} for m in _BUNDLED_OPTIONAL_MODS]
         # Mod links of an earlier owner of this instance id with other mods: the game enables every mod it finds in
         # the directory, listed or not, so a stale link would load a mod nobody asked for (two of ours define /rl).
         for old in self.mods_dir.iterdir():
-            if old.is_symlink() and old.name not in self.mods:
-                old.unlink()
+            if old.name not in self.mods:
+                _remove_mod_link(old)
         for m in self.mods:
             src = paths.MOD_ROOT / m
             if not (src / "info.json").exists():
                 raise FactorioError(f"mod directory not found: {src}")
             link = self.mods_dir / m
-            if link.is_symlink() or link.exists():
-                if not (link.is_symlink() and os.readlink(link) == str(src)):
-                    if link.is_symlink() or link.is_file():
-                        link.unlink()
-                    else:
-                        raise FactorioError(f"refusing to replace real directory {link}")
-            if not link.exists():
-                link.symlink_to(src, target_is_directory=True)
+            if os.name == "nt":
+                _link_mod_windows(link, src)
+            else:
+                if link.is_symlink() or link.exists():
+                    if not (link.is_symlink() and os.readlink(link) == str(src)):
+                        if link.is_symlink() or link.is_file():
+                            link.unlink()
+                        else:
+                            raise FactorioError(f"refusing to replace real directory {link}")
+                if not link.exists():
+                    link.symlink_to(src, target_is_directory=True)
             mod_list.append({"name": m, "enabled": True})
-        (self.mods_dir / "mod-list.json").write_text(json.dumps({"mods": mod_list}, indent=1))
+        (self.mods_dir / "mod-list.json").write_text(json.dumps({"mods": mod_list}, indent=1), encoding="utf-8")
 
     def _base_args(self) -> list[str]:
         return [str(self.binary), "-c", str(self.config_path), "--mod-directory", str(self.mods_dir)]
@@ -207,11 +283,11 @@ class FactorioInstance:
         args = ["--create", str(save)]
         if map_gen_settings is not None:
             p = self.write_dir / "map-gen-settings.json"
-            p.write_text(json.dumps(map_gen_settings))
+            p.write_text(json.dumps(map_gen_settings), encoding="utf-8")
             args += ["--map-gen-settings", str(p)]
         if map_settings is not None:
             p = self.write_dir / "map-settings.json"
-            p.write_text(json.dumps(map_settings))
+            p.write_text(json.dumps(map_settings), encoding="utf-8")
             args += ["--map-settings", str(p)]
         if seed is not None:
             args += ["--map-gen-seed", str(int(seed))]
@@ -256,9 +332,11 @@ class FactorioInstance:
             "--rcon-password", self.password,
         ]
         out = open(self.write_dir / "server.out", "w")
+        # Own session (POSIX) / own process group (Windows) so that the whole server can be signalled.
+        group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
         self.proc = subprocess.Popen(
             args, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            start_new_session=True,
+            **group,
         )
         out.close()
         deadline = time.time() + timeout
@@ -285,32 +363,62 @@ class FactorioInstance:
 
     def stop(self, *, save: bool = False, timeout: float = 30.0) -> None:
         """Stop the server. ``save=False`` kills it outright (episodes are throw-away)."""
+        if os.name == "nt" and save and self.rcon is not None and self.is_running():
+            self._save_windows(timeout)
         if self.rcon is not None:
             self.rcon.close()
             self.rcon = None
         if self.proc is None:
             return
         if self.proc.poll() is None:
-            try:
-                if save:
-                    os.killpg(self.proc.pid, signal.SIGINT)
-                    self.proc.wait(timeout=timeout)
-                else:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                    self.proc.wait(timeout=10)
-            except (subprocess.TimeoutExpired, ProcessLookupError):
+            if os.name == "nt":
+                self._stop_windows(save, timeout)
+            else:
                 try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                self.proc.wait(timeout=10)
+                    if save:
+                        os.killpg(self.proc.pid, signal.SIGINT)
+                        self.proc.wait(timeout=timeout)
+                    else:
+                        os.killpg(self.proc.pid, signal.SIGKILL)
+                        self.proc.wait(timeout=10)
+                except (subprocess.TimeoutExpired, ProcessLookupError):
+                    try:
+                        os.killpg(self.proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    self.proc.wait(timeout=10)
         self.proc = None
+
+    def _save_windows(self, timeout: float) -> None:
+        """Windows has no SIGINT: Factorio does not handle CTRL_BREAK (it dies with 0xC000013A
+        without saving), so ``stop(save=True)`` has the server save through its own console
+        command and waits for the log line that says the save is complete."""
+        def finished() -> int:
+            p = self.write_dir / "factorio-current.log"
+            return p.read_text(encoding="utf-8", errors="replace").count("Saving finished") if p.exists() else 0
+
+        before = finished()
+        try:
+            self.rcon.command("/server-save", timeout=timeout)
+        except (OSError, RconError):
+            return
+        deadline = time.time() + timeout
+        while finished() <= before and time.time() < deadline:
+            time.sleep(0.05)
+
+    def _stop_windows(self, save: bool, timeout: float) -> None:
+        """Windows counterpart of the killpg branch: ``proc.kill()`` (TerminateProcess; the server has no
+        child processes, and the Popen handle pins the PID). A requested save has already been
+        done by ``_save_windows``."""
+        proc = self.proc
+        proc.kill()
+        proc.wait(timeout=10)
 
     def close(self) -> None:
         self.stop()
         if self._lockfile is not None:
             try:
-                fcntl.flock(self._lockfile, fcntl.LOCK_UN)
+                _unlock_file(self._lockfile)
                 self._lockfile.close()
             finally:
                 self._lockfile = None
@@ -404,7 +512,7 @@ class FactorioInstance:
         p = self.write_dir / "factorio-current.log"
         if not p.exists():
             return "(no log)"
-        return "\n".join(p.read_text(errors="replace").splitlines()[-lines:])
+        return "\n".join(p.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
 
 
 # ---------------------------------------------------------------------- map presets

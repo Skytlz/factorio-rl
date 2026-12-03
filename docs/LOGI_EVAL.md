@@ -1,0 +1,675 @@
+# LOGI-EVAL: the fixed evaluation, its metrics and the records the executor must emit
+
+Slice G of wave 1 of `docs/LEARNED_LOGISTICS.md` (sections 7 and 8).  Code: `scripts/logi_eval.py` (the evaluation and the
+table), `factorio_rl/flow.py` (the flow reference, shared with the executor's `flow_eta`), `factorio_rl/trace.py` (traces, spec
+lookup, record parsers, the minimum `virtual_scope`), `scripts/audit_trace.py` (the audit).  Tests: `tests/test_logi_eval.py`,
+`tests/test_trace.py`, `tests/test_audit_p2.py` (the conservation checks, `real_moves` against the job log, the final-report marker: section 5.1).
+
+Wave 2, slice P of `docs/SCRIPTED_EXECUTOR.md` section 8, adds: the header of a scripted-executor game (the 27 classes in three groups and the
+piece table, section 2), the executor step as an explicit field and the **minimum `virtual_scope` per step** (section 6.1), `logi-job/3` (section 5.2),
+the real terminal snapshot of a trace (section 5.4) and the **replacement test** `scripts/logi_compare.py` (section 9; tests `tests/test_logi_compare.py`).
+
+Every result is one game on one map: a **point result**.  Every row carries its abstraction header, so that it cannot be read
+as an unassisted win (CLAUDE.md).  Where the data of today cannot give a metric the table prints **"not measured"**, and a
+milestone the game never reached prints **"not reached"**; a zero is never printed for a value that was not measured.
+
+## 0. Four quantities, four names
+
+| name | what | where |
+|---|---|---|
+| `factory_eta` | the factory's research output (or rocket parts) over what its machine counts could do with perfect movement of items; one number per game and window length | LOGI-EVAL (section 3) |
+| `job_eta` | the flow one BUILD job's cell achieves over its ideal flow, per job | the job record (section 5.2) |
+| `flow_eta` | the same ratio per item, a feature the strategist sees | `RawObs.flow_eta` (`spec.py`), filled by the executor from `factorio_rl/flow.py` |
+| `mix_eta` | the first figure of this slice, kept so quoted numbers stay traceable: per pack, packs made over the most of THAT pack the machine counts could make, each pack on its own.  Machine mix against use; **not** a logistics figure | LOGI-EVAL (section 3) |
+
+`factorio_rl/flow.py` is the one place that computes the reference (a linear program over the spec's kind tables), so `flow_eta`
+and `factory_eta` are measured against the same ideal.  It uses `MacroSpec` tables only (`kind_in`, `kind_out`, `kind_rate`,
+`lab_speed`, `tech_packs`, `tech_time`, all from `GameData`) and nothing of `MacroCodec`.
+
+## 1. Running it
+
+```
+# the table from traces that exist already (starts no game; the tests use it)
+python scripts/logi_eval.py --dry runs/play/real_*.jsonl
+# the fixed set in the real game: maps 100..800, enemies on (defence MDP) and the enemy-free control
+python scripts/logi_eval.py --policy scripted --enemies both --tag scripted
+# a small sample, two maps (the stage 0 row of section 7)
+python scripts/logi_eval.py --policy scripted --seeds 100 200 --enemies both --tag stage0
+```
+
+**The game lock.**  Several agents share one game install; `../.factorio_game.lock` (next to the worktrees) is the cooperative
+lock.  **It is outside the repository on purpose**: the one game install of this machine is shared by every worktree and every agent,
+so they must all find the same file, which a path inside one checkout could not give.  `--lock-file PATH` moves it and
+`--lock-file ''` runs without one (a lone checkout on its own machine); the option's help text says the same.  Run mode takes it **per game**, not for the whole set, so other agents can interleave: it creates the file exclusively
+(`os.O_EXCL`), waits and retries every 30 s while someone else holds it, and **refreshes the file's modification time every
+5 minutes while the game runs** (a thread; released in a `finally`).  Convention for every holder: a lock whose modification
+time is older than 45 minutes is stale and may be taken.  A game is killed after `--wall-limit-min` minutes (default 40, below
+the staleness limit), and **the process tree of `play.py` is killed before the lock is released**, so no `factorio.exe` outlives the lock
+(`kill_tree`).  Method: the exact `Popen` handle of `play.py`; on Windows `taskkill /PID <that pid> /T /F`.  On POSIX a `killpg`
+of play.py's session is **not enough**: `FactorioInstance.start` starts the server with `start_new_session=True`, so the server is in
+a session of its own and survives it (found in review, 2026-12-02), and a SIGKILL of play.py skips its own cleanup.  So POSIX
+`kill_tree` (1) lists the descendants of play.py through the parent links with `ps` while play.py is alive, whatever their session,
+(2) sends SIGTERM to play.py's session and waits `KILL_GRACE_S` (10 s), then (3) SIGKILLs what is left: play.py's session and the process group of every listed descendant that still has the group it
+had when listed (a vanished or reused pid is skipped).  **`play.py` has no SIGTERM handler today**, so it dies at once without closing
+its instance, the grace period is unused and the server is always SIGKILLed; the grace only helps if `play.py` later handles the signal and
+closes its instance.  No change to `instance.py` is needed.  **The POSIX path was written on Windows and
+has not been run**; `tests/test_logi_eval.py` starts the test's grandchild in its own session on POSIX, as the server is, and
+checks that it dies, but that test only runs on a POSIX machine (the process-table walk is tested from a canned `ps` listing on every
+platform).  The Windows kill cannot hit a process we did not start: `/T` follows parent links from our own live child only
+(the game server is `play.py`'s child, `factorio_rl/instance.py`), and the parent is alive when we call it, so its PID cannot have
+been reused (the earlier objection to `taskkill /T` in the launcher was about a parent that had already gone).  There is no kill by
+image name, so another agent's `factorio.exe` is never touched; `tests/test_logi_eval.py` checks this with a real process tree and an
+unrelated process that must keep running.  The method is recorded as `tree_kill` in `X.logi.json`.  A holder that cannot refresh the lock (a shell running the game suite, say) must keep each locked command
+under 45 minutes.
+
+`--dry` flags (a `WARNING` line under the table) a trace that has no `X.logi.json` (how the game was run is not recorded) or whose
+`X.logi.json` records a `play.py` exit other than 0 (the trace may not be of a finished game).
+
+Run mode starts `scripts/play.py --backend real` for each cell, writes `X.logi.json` (settings: commit, command, enemies, caps,
+wall time) and `X.audit.txt` (the output of `audit_trace.py`) next to each trace `X.jsonl`, then prints the table and writes
+`runs/logi_eval_<tag>.json`.  `play.py` writes its trace only when the episode ends, so a file at the trace path proves nothing about
+this game.  **Before each game the trace and its sidecars (`.logi.json`, `.audit.txt`, `.counters.jsonl`, `.jobs.jsonl`, `.counts.json`)
+of an earlier run with the same tag are deleted, and only a game that exited 0 and wrote a trace is scored.**  Every other cell
+(a crash, the wall limit, exit 0 without a trace) is printed as `missing cell: <name> (<why>)`, listed again under the table, and makes
+the exit status 2: a set with a hole is not a finished set.  `--logistics inserters` plays the variant; `--max-steps 20000` selects the other decision cap.
+`--executor-step R0..R6`, `--piece NAME=scripted|learned:<hash>` (repeated) and `--no-repairs` do not change how a game is played (`play.py` does not
+know them): they LABEL the run, writing `executor_step`, `pieces` and `no_repairs` into `X.logi.json`, which the header and the audit read back (sections 2 and 6.1).  There is
+no `--caps-off`: the caps-off setting belongs to the spec and is read from it (`spec.caps_off`, once `spec.py` has one; today it has none, so it is always off), never from an
+operator flag.  `no_repairs` is an **operator label** until the executor writes it itself; the header prints it as such whenever it is used, and prints "caps off" whenever the spec has it.
+Traces are read with `trace.spec_for_trace`: the spec is the variant of the fingerprint or, for a game with a job setting (`remove`, `bill`, `builder_jobs`, `cliffs`, `caps_off`), the spec rebuilt from the flags in the trace header (`meta["spec_flags"]`), which must give the fingerprint.
+
+Exit status of `logi_eval.py`: 0; 2 when any trace was refused (an unknown fingerprint, flags that do not give the fingerprint, a malformed trace or sidecar) or any cell is
+missing (above), which the table lists.  Exit status of `audit_trace.py` (the worst over its traces wins, in the order 2, 1, 3, 0): 1 a finding (an item beyond what was
+produced, a daemon move in a real scope, a missing minimum class, counters that do not cover the game, counters that hide the daemon's moves: section 5.1); 2 not auditable (unknown
+fingerprint, unreadable counters, a malformed final-report marker or jobs file); **3 UNAUDITED**: a logistics-variant trace without counters, or a trace of ANY variant whose counters file is empty
+(no line but blanks), or a game whose final-report marker exists (section 5.1: the evidence is incomplete, nothing is claimed wrong), which is not a pass.  `logi_eval.py` gives an empty file the same verdict (`unaudited` in the table's header, not a
+refusal; one shared reader, `factorio_rl.trace.counters_state`); a file with unreadable lines, or bytes that are not UTF-8, is refused (2) by both.
+
+**The fixed set** (`DESIGN.md` 7.2): map seeds 100 - 800; at most 20 game hours (owner decision), every result also read at the
+14 h mark; at most 9 000 decisions (`DESIGN.md` 7.2) or 20 000 (`DESIGN.md` 9), both options, and each row prints its caps and
+**which limit ended its game** (`launch`, `hour cap`, `decision cap`, `stall`, `other`); enemies on from the start with `defence`
+and an enemy-free control on the same maps.  One game per cell; no rate is printed from eight games.  The micro ladder belongs to
+slice D's scripts and is not run here.
+
+## 2. How to read the table
+
+One block per abstraction header (variant and its **spec fingerprint**, enemies, backend, **caps**, `virtual_scope`, policy, skill
+checkpoint; games that differ in any of these are in different blocks), one row per game: `launch`; `h end`; `ended by`;
+`@14h tech/mach/parts` (`*` = the game ended before 14 h); `end tech/mach`; `surv h` (`+` = alive at the end); `lost` machines;
+`sci/h pk` best hour; `evol`; `f_eta 10min` and `f_eta 1h` (research phase; `^` = above 1.05); `virt share`; `return`.  Below it
+the detail per game, per-pack values labelled as per-pack.
+
+* **Every group header ends with `AUDIT <status>`**: `AUDITED` (counters present and every audit passed: `audit_trace.py`), `FAILED`
+  (problems listed in the header), `UNAUDITED` (a logistics variant with no counters, or any variant with an empty counters file, or a game with a final-report marker or one stamped `final_report_forced` without counters: nothing, or not the whole game, was checked, so an unaudited result cannot
+  be quoted as audited), `NOT APPLICABLE` (the default variant has no counters to check).  Unreadable records put the trace in the
+  REFUSED list instead.  The status is part of the grouping key.
+* **Returns of different variants are not comparable** (`docs/MACRO_SPEC.md` section 10); the table notes it.
+* The `virtual_scope` of a game is the list the executor reports (section 5.1).  Until slice E reports one, the header says
+  `assumed: every class` (all 27 classes of `VIRTUAL_SCOPE_ALL`), true by `docs/MACRO_SPEC.md` section 10.
+* **A scripted-executor game** (its `X.logi.json`, or the trace's `meta`, has `executor_step` or `pieces`) prints, in the group header and in the detail
+  block: **`EXECUTOR scripted executor, step R3`** (with `with learned pieces [...]` when any piece is `learned:<hash>`; `PIECE TABLE NOT RECORDED` when a step is
+  given without its table: a result that does not print the table is not a result), the **piece table** (`cells`, `short_belts`, `long_connect`, `poles`, `fuel_feed`,
+  `site_choice`, `trips`, `clearing`, `turret_placement`, each `scripted` or `learned:<hash>`; a piece not recorded prints `not recorded`), and the declared
+  `virtual_scope` **in three groups** (docs/SCRIPTED_EXECUTOR.md section 7.1, `factorio_rl.trace.PHYSICS_CLASSES`, `DECIDER_CLASSES`, `ACCEPTED_RULE_CLASSES`, a
+  partition of the 27 classes that a test keeps): *physics classes* (21: the game would do it differently), *scripted deciders* (5: a script chooses, the game
+  runs what was chosen) and *the accepted rule* (1: `character_only_courier`).  The line "a launch here is NOT an unassisted win" is replaced by "a launch
+  here is a result of the scripted executor ...": a game run by scripts is never labelled unassisted.  Games with different steps or piece tables are in
+  different blocks.  **A game with neither field prints exactly what it printed before** (the four stage 0 traces give byte-identical output; the group lines
+  also appear for any game with executor counters, which have a declared list to split).
+* `enemies` is **read, never inferred** (evolution rises with time alone, so it says nothing about whether biters were on): from the
+  settings file of a run (`X.logi.json`), else from the trace's own `meta["enemies"]`, else `unknown`; a simulator trace reads `simulator`.
+  `play.py` does not record the setting in the trace today (see section 8).
+* **How to read `factory_eta`.**  It is the headline efficiency figure and must always be shown **with its rocket-part phase and with
+  idle-by-cause**, because it only sees the chain that limits research.  It is **not** a measure of how real the logistics are (that is
+  the virtual share).  In stage 1 it can fall for reasons that are logistics (inserter throughput, machines left unconnected by failed
+  jobs, depot hauling) and for reasons that are not (brownouts, missing fuel, research-switch gaps), so read it beside the idle causes.
+  With one game per cell, and games that do not repeat from a seed (section 7), **differences under about 0.1 between rows mean nothing**.
+* A value above 1.05 of any eta is printed with `^` and "above ideal: supply outside the machine model, or packs already loaded into the labs
+  from the previous window" and is **never capped**.  The second cause is the reviewer's diagnosis of the two largest single windows
+  (seed 100 enemies on at 3.0 h, 1.327; seed 100 enemies off at 0.33 h, 1.319): research consumed 48 to 67 packs that were neither
+  made in the window nor drawn from the stockpile, because they were already in the labs.  The buffers inside machines are bounded, so
+  this cancels over a game and does not affect the game-level figure.
+
+## 3. The metrics: where each number comes from
+
+Windows: **10 game minutes** (`docs/LEARNED_LOGISTICS.md` sections 3.8 and 7.1 ask for 10-minute windows) as the primary view
+and **1 hour** as the second; `mix_eta`, science per hour and the hourly lists use 1 hour.
+
+| metric | definition used here | source | today |
+|---|---|---|---|
+| share of item movement: **daemon / hand / unattributed / real** | per item the through-flow `T` = consumed + produced (the game's statistics) is split in three parts that sum to `T`: **daemon-moved** `min(T, daemon_inserted + daemon_removed)` (capped at 1; ratios above 1.05 are listed); **hand-crafted or mined** (the character's craft products and ingredients and MINE yields up to the report, from the trace, `flow.hand_flows`: the abstractions hand_craft_from_stockpile and hand_mining_bookkeeping, not logistics); **unattributed** (the rest: buffer timing, clearing wood, whatever the counters do not explain; **an upper bound on real movement, never printed as "real"**).  **Real** is printed only from positive evidence: the optional `real_moves` of the counters (items a real inserter, belt or pipe moved); without it real is "not measured".  One figure per part weighted by raw-material value times through-flow | `X.counters.jsonl`, `path` block (5.1) | waits for slice E ("not measured") |
+| `factory_eta` | per window: research units made over units the machine counts could do with perfect movement.  Reference (`flow.research_rate`): maximise the research rate of the technologies that ran in the window (their pack ratios and unit times, time-weighted), each kind at most at full speed, no item consumed faster than it is made plus the **free supply** (stock drawn down over the window, products of the window's hand crafts **net of their ingredients**, yield of its MINE actions); labs (`lab_speed`, count, times `1 +` the **research-speed bonus** of the finished technologies, time-weighted over the window, additive as in `FactorySim`) are the other limit.  No stock cap, no daemon service period, no fuel or electricity.  Windows with research running less than half the time are skipped (counted).  Once the last technology is done, windows with a silo are scored on **rocket parts** (a separate figure).  Summed over windows: measured / ideal.  `lab_bound` counts windows where the labs, not the pack supply, set the reference; windows whose ideal is 0 are counted (`dropped: ideal 0`) and printed | trace: `machines`, `stock`, actions, `research`, `research_frac` (and `tech_progress` of a research-switch trace: every unfinished technology counts with its own progress), `rocket_parts`; the spec | **measured** |
+| `mix_eta` | section 0; 1-hour windows in which the running research needs the pack, up to the last research completed; weighted by raw-material value | trace | measured; per-pack values from one game are noise |
+| idle machines by cause | time-weighted share of all machines idle for each cause (working, no ingredients, output full, no power, no fuel) | `RawObs.idle_cause`, `logistics` block | by cause: waits for slice E.  Measured: the time-weighted working share |
+| entities and power per science pack | raw-material value of the machines standing at the end and of every valid BUILD, over packs made; kWh = integral of electric demand, over packs | trace; `X.counts.json` when `play.py --render` wrote it | measured for machines |
+| game hours to milestones | first lab; first 10 and 60 red packs per minute (over 10 game minutes); `rocket-silo` researched; first rocket part; launch | trace | measured |
+| footprint | bounding box, belt and pipe tiles per machine, time-weighted | `RawObs.base_extent`, `link_tiles` | waits for slice E |
+| skill reliability | share of jobs `connected` with `job_eta` > 0.8 (jobs without one count as not reliable, counted apart); mean placements; invalid and removed; game time per job | `X.jobs.jsonl` (5.2) | waits for slice E |
+| builds refused, by reason | BUILD steps the executor refused (builder busy, bill short, enemies on the site, ...), counted per reason | trace: the optional `refused` key of a BUILD step (section 5.4) | "not measured" until a trace has the key |
+| launch rate | launched / games, always with `n` | trace | measured |
+| survival time | game hours until no lab and no drill works **for the rest of the game, a dead stretch of at least 10 game minutes** (shorter ones count as alive); `+` = alive at the end | trace: `working` | measured |
+| machines lost and rebuilt | lost: `RawObs.losses`, per game hour.  Rebuilt and other classes: the counters' `entities` block | trace; counters | lost: measured; rest waits for slice E |
+| science per hour | packs per colour per game hour, research units per hour | `produced`; completion times | measured |
+| evolution | at the end and at each milestone | trace | measured; **not zero without enemies** (below) |
+| abstraction header | variant, spec fingerprint, `logistics`, `virtual_scope`, defence, enemies, checkpoint hash, caps, what ended the game | spec, settings, counters | `virtual_scope` assumed all until slice E reports it |
+
+**Evolution without enemies.**  An enemy-free map is not evolution-free: the time factor still raises the evolution factor.  The two
+enemy-free stage 0 games read 0.13 (10.22 h) and 0.17 (14.08 h).  The game dump's map settings give `time_factor` = 4e-06 per game second.  With
+`E = k t / (1 + k t)` (k = 4e-06: 0.1282 at 10.22 h, 0.1685 at 14.08 h) both values are reproduced.  The `(1 - E)^2` scaling behind that
+formula comes from the wiki and **was not checked in the game**; the formula is a derivation that matches two data points, not a
+reading of the game.  The numbers matter only as the baseline of the enemies-on rows.
+
+**What `factory_eta` is, and is not.**  It is a capacity reference: what these machine counts could do if items moved perfectly,
+with the window's free supply added and the labs' research-speed bonus included.  It is not an upper bound in a strict sense, so a
+single window above 1 is possible and means supply outside the model: clearing yields of trees and rocks (not in the trace), items
+the production statistics count that no machine made, and packs already loaded into the labs from the previous window (timing: a window starts and ends mid-craft and mid-research).  Such values
+are flagged, never capped.
+
+## 4. Design choices of this slice (the document was not specific)
+
+1. *Pooled daemon share, three parts.*  Consumer and producer sides are pooled per item (a daemon that fills a depot chest while an
+   inserter empties the furnace scores 0.5, not 1 or 0).  The first version printed `real = 1 - virtual`; in a default game, where
+   everything is teleported, that printed "virtual 0.99 / real 0.01", and the 1 % was hand crafts, MINE yields, clearing wood and buffer
+   timing, not logistics.  Now the through-flow is split into daemon-moved, hand-crafted or mined (from the trace, one shared accounting) and
+   **unattributed**, which is an upper bound on real movement and never called real.
+2. *The reference is a joint linear program, not the simulator* (`factorio_rl/flow.py`).  The first version maximised each pack on its
+   own (`mix_eta`) and so mostly measured the strategist's machine mix; the project manager's ruling replaced it by the joint
+   reference.  The simplex (own, Bland's rule) was checked against scipy's HiGHS on 500 random problems (largest relative
+   difference 2.1 x 10^-15) and on all 1 033 problems of the four stage 0 games (3.7 x 10^-9), and against brute-force vertex
+   enumeration in `tests/test_logi_eval.py` (40 random cases).  scipy was used only in a scratch directory; the code does not depend on it.
+3. *Free supply.*  What the machines did not make is added to the supply so hand-made packs, hand-crafted intermediates and mined ore
+   do not read as production above the machine model.  Hand crafts count net of their ingredients (the ingredients are already in the
+   stock drawdown; adding the products alone double counted them and lowered eta).  **The intermediates a craft makes are counted, and
+   they come from the stock first.**  The game's production statistics count the gears, circuits and cables the executor crafts for a
+   hand-built drill (`docs/MACRO_SPEC.md` section 7), and the executor crafts only what the inventory lacks.  Two figures follow from the one
+   hand-crafting planner (`MacroCodec.hand_plan`, called and not copied):
+   * **Net flows (`flow.hand_net`, used by `free_supply`): exact up to snapshot timing.**  Every snapshot of the trace carries the stock, so
+     each craft is planned on the stock before its decision (the `after` stock of the step before it, `start` for the first) and its net is
+     products + surplus intermediates - what left the stock.  Intermediates taken from the stock, and intermediates crafted and used, net
+     to zero; only the plates they cost and the surplus (the 4th cable of two crafts) remain.  A drill built from 5 gears, 3 circuits and
+     10 plates in stock leaves no free gears, circuits or cables (`tests/test_logi_eval.py`).  The timing: machines and the daemon add to the
+     stock between two decisions, which the planner does not see.
+   * **Gross `H` (`flow.hand_flows`, used by the audit's lower bound and the `hand` share): an upper bound.**  The audit needs what
+     was made, not what changed in the stock, and its sound side is the large one, so every intermediate is counted as if the inventory held
+     none (one `craft(electric-mining-drill)` = the drill plus 5 gears, 3 circuits and 10 cables made, and 5 gears, 3 circuits, 9 cables, 23
+     iron plates and 5 copper plates consumed).  The lower bound `(S - H) * 0.5 - 100` only gets weaker, so an honest trace cannot
+     fail on it; the upper bound `path.produced <= 1.1 S + 100` does not use `H`.  The `hand` share of the item movement is, for the same
+     reason, a little high where stock supplied intermediates (the `unattributed` share, an upper bound on real movement, a little low).  The cost: a factory starved by its own stock
+   draw-down looks well.  The reviewer's check (free supply removed: 1.03 and 1.12; free supply raises the ideal by a median of 1 to 9 %)
+   says the measure is not circular.
+3b. *The lab bonus* is the sum of the `laboratory-speed` modifiers of the finished technologies (`spec.tech_lab_speed`), added as
+   `1 + bonus` to the lab capacity, which is how `FactorySim` combines them.  Per window the bonus is time-weighted over the snapshots
+   inside it (a technology finished mid-window counts for the rest of it).
+4. *Entities per pack* counts machines (and chests and poles when `.counts.json` exists), per pack of any colour.
+5. *Survival* is the start of the last dead stretch of at least 10 game minutes.
+6. *Launch at a mark*: a launch before the 14 h mark counts as launched at it; a mark never reached prints "not reached".
+7. *`job_eta` range 0 to 2.*  `docs/LEARNED_LOGISTICS.md` section 5.1 gives [0, 1].  Both are right for their object: the simulator's
+   draw is clamped to [0, 1]; the **measured** ratio of flow to ideal flow can exceed 1 (the ideal is a model), so the record allows 0 to 2
+   and `RawObs.flow_eta` is clamped to 0..2 in the encoding.
+8. *`anchor_dist`* is the straight-line distance in tiles from the character's position at the job's start to the anchor tile: the
+   character is the courier and the builder, and its walking time to the site is what the distance costs.
+9. *Run mode takes the lock per game* and keeps it fresh (section 1).
+10. *Record formats* (section 5) are this slice's reading of "job log" and "per-scope counters"; slice E may add optional fields,
+    not rename or drop required ones.
+11. *The audit refuses* an unknown fingerprint (exit 2) instead of falling back to a default spec, and refuses unreadable counters
+    (exit 2); a missing counters file of a logistics trace and an empty counters file of any trace are printed as **unaudited**, not as a pass.
+
+## 5. Records slice E must emit (counters version 3, jobs version 2; earlier counters versions have no reader)
+
+Both are JSON lines next to the trace `X.jsonl`.  `factorio_rl.trace.load_counters(path, names)` and `load_jobs(path, items, kinds)`
+validate them (and the names against the game data for counters, the spec's items and kinds for jobs) and raise `ValueError` naming the line and the field.  Every count is a finite
+JSON **number** (not a string), never negative.
+
+### 5.1 `X.counters.jsonl`: what the daemon moved (cumulative; at least one line every 10 game minutes and one at the end)
+
+```json
+{"format": "logi-counters/3", "t": 3600.0,
+ "virtual_scope": ["ingredients", "products", "fuel", "flat_build_time", "..."],
+ "moved": {"ingredients": {"inserted": {"iron-plate": 1234.0}, "removed": {}},
+           "products": {"inserted": {}, "removed": {"iron-gear-wheel": 600.0}}},
+ "path": {"iron-plate": {"consumed": 1500.0, "daemon_inserted": 1234.0, "produced": 1600.0, "daemon_removed": 900.0}},
+ "entities": {"lost": {"machines": 12, "poles": 40, "belts": 0, "inserters": 3, "turrets": 5},
+              "rebuilt": {"machines": 10, "poles": 38, "belts": 0, "inserters": 3, "turrets": 4}},
+ "other_moves": {"mine": {"iron-ore": 40.0}, "pickup": {}, "ore_moved": {}, "cheat": {}},
+ "placed": 212.0, "cleared": {"trees": 31.0, "rocks": 2.0},
+ "real_moves": {"iron-plate": 800.0}}
+```
+
+`/3` replaces `/2`.  What changed: (1) **`moved_unlisted` is gone**: fluids and every other name of the game data (`spec.gd.items`: steam is
+one, with water and crude oil) are names of `moved` and `path` like any item; (2) `other_moves`, `placed` and `cleared` are required and
+validated; (3) `real_moves` is a new optional key; (4) **an unknown key is refused** (nothing in a line is accepted and ignored).
+Why steam was missing: the spec's item list is built from the items the build kinds' recipes need (`MacroSpec` `need_items`), and no
+recipe has steam in it; the game data has it (`gd.items["steam"].is_fluid`).  Adding it to `spec.items` would change the item vocabulary
+and so every fingerprint (`docs/MACRO_SPEC.md` section 10), so **no change to `spec.py` is needed or wanted**: the format validates
+against the game data.  A name in `moved` or `path` that the spec has no item for (steam) is kept and audited like any other, and is left
+out of the spec-based figures (the statistics cover the spec's items only).
+
+* `t`: game seconds since the reset, non-decreasing.  The file is never empty.
+* `virtual_scope`: **the same list on every line**.  Names come from `FLOW_SCOPES` (`ingredients`, `products`, `drill_output`, `fuel`,
+  `boiler_water`, `steam`, `lab_packs`, `silo_parts`, `ammunition`, `repairs`, `depot_hauling`) and `ABSTRACTIONS` (`flat_build_time`,
+  `free_clearing`, `free_drill_moves`, `character_indestructible`, `inventory_bonus`, `hand_mining_bookkeeping`,
+  `hand_craft_from_stockpile`, `stock_caps`, `battery_planner`, `pole_healing`, `pole_lattice_wiring`, `planner_site_choice`,
+  `port_selection`, `oracle_skill_stub`, `stockpile_hub`, `character_only_courier`).  `pole_lattice_wiring` also covers the A*
+  trunk poles over the lattice: it is the same abstraction (poles placed free of the cell's own wiring).  An unknown name is an error.
+* `moved[scope]`: items or fluids the **daemon** inserted into or removed from entities, per scope.  A scope not in `virtual_scope` must stay
+  zero; **the audit fails on any positive count** (status 1; `any(float(v) > 0)`).
+* `path[item]`: `consumed`, `daemon_inserted` (into any entity on the item's path: consumers **and the depot chests that feed
+  them**), `produced`, `daemon_removed` (from producers **and output or depot chests**).  **Checked:** for every item the sum over
+  scopes of `moved[...].inserted[item]` equals `daemon_inserted`, and of `removed` equals `daemon_removed`.
+* `other_moves`: script moves that belong to no flow scope, per key and item (cumulative).  The keys, and the abstraction each is an
+  instance of (`factorio_rl.trace.OTHER_MOVES`; **the audit fails on a positive count whose abstraction is not declared** in `virtual_scope`):
+
+  | key | what | abstraction that must be declared |
+  |---|---|---|
+  | `mine` | hand mining yield | `hand_mining_bookkeeping` |
+  | `pickup` | the machine item and chest items an exhausted drill returns to the stockpile when no fresh slot exists | `free_drill_moves` |
+  | `ore_moved` | ore relocated under a burner drill (amounts conserved) | `free_drill_moves` |
+  | `drill_moved` | a drill and its chest re-created on a fresh slot at no cost (`move_drill`) | `free_drill_moves` |
+  | `cheat` | the test-only `macro_cheat` op | **none: a positive count always fails the audit of a real game** |
+
+  The mapping is confirmed by the executor's builder (and read from its section 14.1 and `derive_virtual`).  A new key is a format change.
+  **Every count in `other_moves`, `cheat` included, is cumulative and never negative**: a removal is counted as a positive count of its own,
+  never subtracted (version 3 refuses a falling or negative count).
+* `placed`: entities placed so far (a number).  `cleared`: `{trees, rocks}` cleared so far.  A positive `cleared` **requires `free_clearing`
+  declared** (clearing has no real cost yet); drop that rule when it does.
+* `real_moves` (optional): per item, the count a **real entity** (inserter, belt, pipe) moved.  It is the only positive evidence of real
+  movement the format can carry; without it the table prints real as "not measured".  **Bound, checked by the audit per item and report:**
+  `real_moves[item] <= 1.10 x (consumed + produced) + 100`: a real entity cannot move more than the item's through-flow.  `real_moves`
+  counts **the items a real entity (inserter, belt or pipe) takes out of a producer or delivers into a consumer: at most one move per unit
+  produced and one per unit consumed**.  Intermediate hops (chest to chest, belt segment to segment) are not counted, so `real_moves` cannot
+  exceed the through-flow.  A depot-served cell is consistent with this: the swing out of the depot chest into the consumer and the swing
+  out of the producer into the output chest are exactly the endpoint moves, and they are the same items the daemon filled and emptied, so
+  an honest `real_moves` can equal the through-flow although the daemon moved all of it.  **The evaluation, not the emitter, decides how
+  much of it counts as real**: the reported real share is clipped to what the daemon and the character left (`virtual_share` does this), so a
+  depot-served item reads daemon share 1 and real 0, and nobody can read inserter swings from a daemon-filled chest as real logistics.
+  Cheap emitters count the endpoint swings of inserters per item or the items a
+  belt or pipe delivers into a consumer; until one exists the executor omits the key.
+
+  **Backed by cells (second review, bug 2).**  The through-flow bound alone let a game with no real entity report the whole flow as `real_moves`
+  and its daemon moves as zero (a default game: virtual 0.0, hand 0.2, real 0.8).  `trace.audit_real_moves` now needs the **job log**
+  (`X.jobs.jsonl`, an independent record of what was built): a positive `real_moves` at report time `t` needs a cell (a build or rebuild job that
+  placed something, did not end `failed`, and began by `t`); a game without a job log or without cells (every default game) has no real
+  moves.  Per item the count is at most 1.10 x what those cells could physically have taken in and put out by `t` (per cell
+  `kind_rate x (t - t_start) + 1` crafts, each `kind_in` in and `kind_out` out: the spec's own numbers) + 100 per cell.  **A `connect` job adds no
+  capacity and is no mover:** belts carry what the cells at their ends make and take, so the cells' figures bound them too (the third review's
+  forgery, one `connect` job in an otherwise empty job log, used to switch every bound off because belts had no capacity figure).  On the 24 genuine
+  games the busiest items reach 0.6 to 0.81 of that capacity (steel and stone 0.2 to 0.6), so the bound is loose by a quarter to a factor of five,
+  not tight.  What it cannot see: a cell's real moves up to its capacity are credited as reported (a forger may hide
+  a cell's worth of daemon moves, never more); a log forged together with the counters; the kind of entity that moved the items (a cell's depot-served
+  swings are real entity moves, section 5.3 item 11).
+  **A limit to revisit in the slice that wires `CONNECT`.**  The cap is pooled over the job log's cells and every genuine cell so far moves its items between
+  its own depot chests.  Once belts carry items between cells and non-cell machines (flat builds, drills), genuine `real_moves` will be **refused**, not merely
+  capped: endpoint moves at a machine that is no cell are not covered by the cells' capacity, and an item taken out at one cell and delivered at another counts
+  twice (it exceeds 1.10 x the cells' output as soon as the cells run above about 0.55 of their capacity; genuine cells run at 0.6 to 0.81).  The rule must change
+  in that slice (per-cell `real_moves` from the mod, or a capacity that counts non-cell machines too).
+* **Cumulative, checked:** no `path`, `moved`, `entities`, `other_moves`, `placed`, `cleared` or `real_moves` counter falls between lines.
+  Unknown names are rejected.
+* **Coverage of the game, checked by the audit** (`factorio_rl.trace.audit_coverage`, not by the parser, because it needs the trace):
+  every `t` lies inside the game (`0 <= t <= the trace's end`); the first report is at most 600 s from the start, consecutive reports at
+  most 600 s apart, the last at most 600 s before the end of the trace (1 s for a trace stamped `final_report_forced`: see the final-report bullet below).
+  A single report at t = 10 s for a one-hour game fails.
+* **The final report of a game, and the marker.**  `RealBackend` takes a last report when a game ends (`episode_counters` for a game still on,
+  `_close_game_records` for one that ended) and, in a logistics game, aborts the running job so that it gets a record (status `timeout`).  When either
+  fails it writes a marker, `X.final_report_missing.json` = `{"what", "error", "last_report_t", "game_t"}` (`what` is "final counters report", "job
+  abort" or both), and `job_stats["final_report_missing"]` (the error text) in the trace's meta.  The audit reads both (`trace.load_final_report_marker`):
+  **the counters do not cover the game, so the status is never `audited`**: `audit_trace.py` exits 3 (UNAUDITED: the evidence is incomplete, nothing
+  is claimed wrong: the same class as a missing counters file; a finding elsewhere still gives 1) and prints the marker's fields, `logi_eval.py` prints
+  `AUDIT UNAUDITED` with them (and does not use the counters' `real_moves` for the real share).  A marker from the meta alone (the sidecar missing) counts
+  the same.  A malformed marker (not JSON, other keys, wrong types) is refused (exit 2).  If `what` contains "job abort" (or the marker comes from the meta,
+  which cannot say), the **job statistics are incomplete**: the running job's record may be missing from the job log; `audit_trace.py` prints
+  `job statistics: INCOMPLETE`, and `logi_eval.py` marks the skill-reliability figures `incomplete` with a note and a warning.  Independently of the
+  marker: a trace of this version carries `final_report_forced` in its meta (`scripts/play.py`, real backend) and for it the last counters report must
+  lie within 1 s of the end of the game (`FINAL_REPORT_GAP_S`, not 600 s): a final report lost without a marker, or a file cut afterwards, is caught.  Older
+  traces have no such field and keep the 600 s rule (the field is the version gate: a counters line carries no version of the backend).
+  A game stamped `final_report_forced` with **no counters file at all** is `UNAUDITED` in every variant (`audit_trace.py` exit 3, `logi_eval`
+  `AUDIT UNAUDITED`): the real backend always writes counters, so their absence is lost evidence, not "nothing to audit".  `logi_eval` reads the field the
+  same way (the trace's meta, the settings file over it) and refuses a value that is not a boolean, as `audit_trace.py` does.
+* **What ties the daemon counters to reality.**  The check that `moved` sums to `path.daemon_inserted` and `daemon_removed` is a
+  **consistency** check of the record with itself: it proves nothing when the emitter defines `daemon_*` as that sum (the executor does).
+  What does tie the counters to reality: the **game-side tolerance bands** below (`path.produced` and `path.consumed` against the trace's
+  own statistics), one **non-circular bound** (per non-fluid item and report, `daemon_removed <= 1.10 x the game's produced + daemon_inserted
+  + 100`: the daemon can only take out of entities what they made or what was put in; a bound on inserts, `daemon_inserted <= consumed + what
+  machines hold`, is not possible because depot chests are filled ahead of use), and the executor's **game test on a known layout**
+  (section 5.3), which is the only defence against a move counted in the wrong scope.
+* **Conservation: the daemon's moves cannot be hidden** (`audit_coverage`, per report and non-fluid item; second and third review, bug 2).  The audit
+  tells "the daemon moved nothing" from "its moves were not counted" with quantities the daemon does not write.  Four rules, each on its own record and
+  each refused by its own forged trace (`tests/test_audit_p2.py`):
+  (1) *consumed needs movers*: `path.consumed <= 1.10 x (daemon_inserted + C) + H + 100`, where `H` is what the character's hand crafts consumed (the trace,
+  an upper bound) and `C` what the real cells could have delivered: `min(real_moves[item], the capacity of the job log's cells)` (above).  A machine
+  consumes only what something put into it; the movers are the daemon (counted), real cells (capped by the job log) and the hand.  A depot-served cell
+  reads daemon-inserted AND real, which is why `C` only adds.
+  (2) *removed needs the output slots*: for an item machines make, `daemon_removed >= 0.90 x (path.produced - H' - R - held) - 100`, with `H'` the
+  character's hand-made and mined output, `R` the cells' real take-out and `held` what the machines can still hold in their output slots: the most
+  machines of each kind that make the item in any snapshot up to the report (the trace's `machines`) x the item's stack size (`GameData`).  A trace without
+  machine counts is held to 0.75 x (`path.produced - H' - R`) - 100 instead.  The old rule, a fixed quarter of what was made, passed counters whose removals
+  were scaled by 0.3.
+  (3) *production implies consumption*: through the recipes (the spec's `kind_in` / `kind_out`; the kind that needs the least ingredient when several make an
+  item) the machines' products, `path.produced - H'`, need `want` of each ingredient; `path.consumed >= 0.90 x want / 1.10 - 100` (10 % allowed for
+  productivity).  This closes "lower consumption and the inserts together": the first rule demands inserts only for the consumption that is reported, and now
+  the consumption cannot fall below the production.  Fluids are left out (pipes move them; their statistics are flows).
+  (4) the production floor, below: `path.produced >= 0.98 x (the game's statistic - H') - 100` (it was 0.5, then 0.9).
+  Rocks: clearing a rock gives items no machine made and no counter but `cleared.rocks` records, so rule (2) also subtracts `cleared.rocks` x the largest
+  yield per rock of the item in the game data (`GameData.clearables`: huge rock 37 stone and 37 coal, big rock 20 stone, big sand rock 22 stone); the
+  counters do not say which rock, so the best one is assumed (the genuine games cleared at most 9 rocks in 20 h).
+  Also from the job log: a job done by the oracle stub (`skill_hash` "oracle") requires `oracle_skill_stub` declared (`audit_skill_stub`); the reverse (the
+  stub declared although jobs ran a learned hash, which the mod's `derive_virtual` does for any kind with a job skill) over-declares and `logi_eval` warns.
+  **Where the numbers come from.**  On the 24 genuine games (slice O and E traces, up to 20 game hours) the largest value each rule tolerates is: removed, a
+  factor of 0.97 to 1.22 of (made - held) (the audit demands 0.90); consumed, exactly the recipes' figure (the audit demands 0.82 of it); produced,
+  exactly the statistic less `H'` (the audit demands 0.98).  The sampling allowances `1.10` and `100` are the production check's own: the statistics are
+  sampled at decision boundaries and a decision can last minutes; the 24 games need 0.2 % and 1 item, so both are about fifty times wider than the data,
+  and they are the room the residual below lives in (tightening them to 1.02 and 10 would shrink it; not re-measured at the 0.98 floor).
+  **What the checks cannot see.**  The strongest forgery that passes, found by bisection on three genuine games (cmp1h_default, a 1 h game; sliceO_3h; sliceO_20h)
+  scaling every non-pack count together: production at 98.2 % of the truth, consumption at 79 to 81 %, the inserts at 70 to 74 % and the removals at 80 to 89 % (the
+  slots hold more of a short game: 1 h hides the most).  So **up to roughly a quarter to 30 % of the daemon's inserts and 11 to 20 % of its removals can be
+  under-reported**, and a trace can hide a cell's capacity of real moves besides.  Not seen at all: the hand's share of the flow (`H` is an upper bound), a daemon
+  move counted in the wrong scope, hidden removals of items no machine makes, a log forged together with the counters, and anything the mod would have to report:
+  per-cell `real_moves` (so the cap could be per cell, not pooled), the entity kind that moved each item, and a `consumed` statistic in the trace.  **Consequence for
+  `logi_compare`:** under-counting lowers a game's virtual share, so its guard (the learned executor's virtual share is not higher than the script's) favours an
+  executor that under-counts: a gap smaller than the residual above is not evidence of anything.
+* **Agreement with the trace's own production statistics, checked per report and per item** against the snapshots on both sides of the
+  report's `t` (the statistics are sampled at decision boundaries).  The game's statistic counts everything made anywhere, **including
+  what the character hand crafted and mined, and items no machine makes** (wood from clearing), so the rule takes those out first.
+  Let `S` be the statistic, `H` the character's hand-crafted products, **the intermediates crafted for them included** (hand-built
+  drills and assemblers put hundreds of gears and circuits into `S` before any gear assembler exists; counted as if no stock held them, an
+  upper bound, so `H` is never too small: section 4, item 3), and MINE yields in the trace's decisions up to the report (gross,
+  the accounting of `factorio_rl.flow.free_supply`, one implementation shared with `factory_eta`).  Tolerance:
+  `path.produced` at most **10 %** (+100 items) above `S`; at least **50 %** (-100 items) of **`S - H`**, and this lower bound is **not applied
+  to items no machine kind produces** (wood and other clearing yields); `path.consumed` at most start inventory + `S` + 10 % (+100); for
+  science packs `path.consumed` at least **90 %** (-100) of what the technologies finished by then needed (the labs consume them).
+  Why: the cells must account for most of what the machines can make and may not exceed the game's total; the 10 % and 100 items absorb
+  sampling, the 50 % absorbs what the accounting misses.  The first version compared the cells with `S` alone and failed honest
+  counters built from all four stage 0 traces (wood from clearing, small poles and automation packs made by hand): that was the
+  reviewer's finding.  The tolerances are deliberately loose: they stop invented counters (consumed = 0 everywhere; an empty `path` for
+  a game that made iron plates; a count above what the game produced), not honest ones.  Tighten them when real counters exist.
+* `entities`: cumulative `lost` and `rebuilt` counts by class (`machines`, `poles`, `belts`, `inserters`, `turrets`, `other`).
+
+### 5.2 `X.jobs.jsonl`: one line per finished job
+
+```json
+{"format": "logi-job/2", "job": 17, "kind": "stone-furnace:iron-plate", "t_start": 5400.0, "t_end": 5441.5, "ticks": 2490,
+ "anchor": [120, -45], "anchor_dist": 83.5, "store_dist": 140.0, "machines_at_start": 212, "walk_ticks": 600, "walk_tiles": 90.0, "trips": 2,
+ "placements": 12, "removed": 1, "invalid": 0, "items_spent": {"inserter": 2, "small-electric-pole": 1},
+ "clearing": {"trees": 2, "rocks": 0}, "skill_hash": "oracle", "window": 14, "level": 4,
+ "status": "connected", "fail_reason": null, "job_eta": 0.91, "flow": 0.78, "ideal": 0.86,
+ "machine_status": {"working": 1}}
+```
+
+All keys except `machine_status` are required.  The parser checks: every numeric field is a finite number (not a string), counts and
+distances are >= 0, `anchor` is two numbers, `clearing` is `{trees, rocks}` with numeric counts, `items_spent` maps spec item names to
+numeric counts, `window` and `level` are numbers, `t_end >= t_start`, `kind` is one of the spec's kind names, `skill_hash` is a string.  `anchor`: tile `[x, y]`.  `anchor_dist`: tiles from the character's position at the
+job's start to the anchor (design choice 8), always defined.  `machines_at_start`: machines registered when the job began.
+`store_dist`: the straight-line distance in tiles from the job's anchor tile to the **store the job's items were carried from**
+(the stockpile or depot chest the character took `items_spent` out of; `0` when nothing was carried).  `walk_ticks`, `walk_tiles`,
+`trips`: the courier part; one trip is one carry from the store to the anchor and back, so a job's `walk_tiles` is at least about
+`2 * store_dist * trips` plus the approach (`anchor_dist`): a diagnostic, not validated, which makes a far store visible as walking cost.  `clearing`: trees and rocks cleared for the job.  `skill_hash`: hash of the
+skill checkpoint or `"oracle"`.  `window`: side of the job's window in tiles; `level`: micro level.  `status`: `connected`,
+`partial`, `failed`, `entity_destroyed`, `character_died`, `timeout`.  `fail_reason`: a string, `null` exactly when the status is
+`connected`.  `flow`, `ideal`: raw measured and ideal flow in items per game second; `job_eta` = `flow / ideal`, 0 to 2, `null`
+when no full window was measured.
+
+**`logi-job/3`** (emitted by `factorio_rl.skills.jobs.job_record`; `load_jobs` reads it and still reads `/2`.  Python stamps both format tags itself, the mod does not send them, so a tag cannot detect a mod and a Python that disagree about a record: the field checks do): the `/2` record plus the
+required `job_type`, one of `build`, `connect`, `remove`, `haul`, `refuel`, `rebuild`.  A `/2` record may carry `job_type` too.  The replacement test (section 9)
+needs it to separate the housekeeping (`haul`, `refuel`, `rebuild`; `factorio_rl.trace.HOUSEKEEPING_TYPES`; restocking a depot is a `haul`) from the jobs whose reliability and cost it compares.
+The builder's busy share is defined from the log (**[designed]**, PM ruling): the sum of ALL job `ticks` / the game's ticks.  Without `job_type` the housekeeping ticks are "not measured"
+(the busy share needs no type).
+
+### 5.3 For the executor slice (slice E): the contract
+
+The list is final.  The executor emits:
+
+1. `logi-counters/3` and `logi-job/2` exactly as above (nothing merged emits version 2, but the executor's stage 1 branch does and must change).
+   Required fields may not be dropped or renamed; the only optional counters key is `real_moves`; **no other top-level key** (an unknown
+   key is refused).
+2. **Steam and every fluid by name** in `moved` and `path`; `moved_unlisted` is dropped.
+3. `other_moves` limited to `mine`, `pickup`, `ore_moved`, `drill_moved`, `cheat`, **all cumulative and non-negative** (a removal is a positive
+   count, never a subtraction).  A positive count needs its abstraction declared; a positive `cheat` always fails.
+4. `placed` and `cleared` required; a positive `cleared` requires `free_clearing` declared.
+5. Counters cumulative, at least one report every 10 game minutes and one at the end; `virtual_scope` constant through a game.
+6. **The abstraction flags derived from the mod's state, not from a hand-written list** (the audit cannot see them, below): for example
+   `inventory_bonus` from the character's actual inventory bonus, `flat_build_time` from whether BUILD charges game time.  Do not declare a
+   class the variant cannot have (section 6: `depot_hauling` in a default game).
+7. Every daemon move counted in its **true scope**, with a game test on a known layout that checks the counters (an ingredient feed must
+   land in `ingredients`).
+8. Jobs carry `store_dist` (5.2).
+9. The `refused` key (`null` or a reason) on **every** BUILD step (5.4).
+10. `enemies`, `defence` and `logistics` in the trace `meta` (`play.py`).
+11. `real_moves` only from real entity counts (inserter, belt or pipe), the items it takes out of a producer or delivers into a consumer (at most one move per
+    unit produced and one per unit consumed; no intermediate hops; the endpoint swings of a depot-served cell are exactly these), within the bound of 5.1 (the item's through-flow); the evaluation clips it to what the daemon and the character left.
+12. The reference for `job_eta` and `flow_eta` is `factorio_rl/flow.py` (`research_rate`, `ideal_rates`, `rocket_part_rate`, `lab_bonus_of`):
+    do not write a second one.  The three names are `factory_eta` (LOGI-EVAL), `job_eta` (the job record) and `flow_eta` (the per-item
+    `RawObs` feature).
+
+**What the audit cannot see.**  It checks that the records agree with each other and with the trace, not that a move was labelled with its
+true scope: an ingredient feed relabelled into a class the variant can have and the game declares passes.  Abstractions without a counter (`inventory_bonus` and the like) can
+only be declared, so a game that lies about them is not caught.  A class the game declares virtual is not audited for its own moves
+(that is what declaring it means), except the classes the variant cannot have at all, which are audited as real whatever is declared
+(section 6).  Everything else is the executor's responsibility (items 6 and 7).
+
+### 5.4 In the trace itself
+
+`factorio_rl.trace.snapshot` records the ten `RawObs` fields of the variant under `"logistics"` when the spec has `logistics` set
+(nowhere else, so default traces are unchanged), nonzero entries only: **an empty block means "not measured"**.  The table's note on the variant's features follows what the trace
+contains: "a logistics block in N snapshots" or "no logistics block: not measured".
+
+A BUILD step may carry the optional key **`refused`**: `null` when the BUILD was accepted, else the reason (a short string: builder busy,
+bill short, enemies on the site, ...).  A trace with the key on some BUILD steps but not all is flagged: the table prints a WARNING and the figure is "not measured" (the steps
+without it would otherwise count as accepted).  Once the executor writes it, it writes it on **every** BUILD step, so zero refusals differ from
+"not recorded"; `logi_eval` reads it from `trace.steps[i]["refused"]` and prints "builds refused, by reason" (table column and detail
+line), and prints "not measured" for a trace whose BUILD steps do not have the key.
+
+The **last snapshot of a trace** is the real final state of the episode since slice P: `record_episode` takes it in `MacroVecEnv`'s `on_episode_end` hook, before
+the env resets, and marks the step `"final": true`.  The earlier recorder (and any env without the hook) wrote the previous snapshot with only `t`,
+`launched` and `rocket_parts` patched, so every counter that grew in the last decision was too low in it: a real 1.5 h game showed crude oil 981.5 at
+t = 5387 and at t = 5447 while the pumpjack made about 764 more in the last long wait, and the audit reported "path.produced 1745 exceeds the game's
+statistics 981.5" on honest counters.  `factorio_rl.trace.terminal_is_stale(trace)` is true for such a trace (episode ended, last step not marked).  The
+audit does **not** compare counters against a stale terminal snapshot: reports inside the last decision skip the upper bounds against the game's statistics
+(`path.produced`, `path.consumed`, `daemon_removed`), keep the lower bounds (against the last known snapshot) and the coverage rule (the true end time is
+still the end), and an in-range report is checked as before.  `audit_trace.py` prints a note for such a trace.  `scripts/logi_eval.py` is unchanged in what it
+reads (`steps[:-1]` stay the complete snapshots), so no published figure moves.  **A trace recorded by the old code stays stale; re-record to get a final
+snapshot.**  What this does not detect: counters inflated inside the last decision of such an old stale trace (the upper bounds are the ones skipped there).  Callers: `scripts/play.py` installs its own `env.on_episode_end` before `record_episode`; the recorder chains it (its hook still runs, once) and puts
+it back afterwards, so no change to `play.py`, the backends or the vec env was needed.
+
+## 6. The minimum `virtual_scope` per variant
+
+A game must declare at least these classes virtual (`factorio_rl.trace.min_virtual_scope`; the audit fails a trace whose counters
+declare fewer), because the stage design leaves them abstract whatever the executor does.  The function lives in `trace.py` only
+because `spec.py` is not slice G's: **it belongs beside the spec's variant constants; moving it is a follow-up for slice F's
+files.**  Declaring more is always allowed.  `research_switch` changes nothing.
+
+| variant | must be virtual |
+|---|---|
+| default, no defence (20) | flow: all except `ammunition`, `repairs`, `depot_hauling` (8); `flat_build_time`, `free_clearing`, `free_drill_moves`, `character_indestructible`, `inventory_bonus`, `hand_mining_bookkeeping`, `hand_craft_from_stockpile`, `stock_caps`, `pole_lattice_wiring`, `planner_site_choice`, `stockpile_hub`, `character_only_courier` |
+| default + defence (24) | the above, plus `ammunition`, `repairs`, `battery_planner`, `pole_healing` |
+| `logistics="inserters"` (16) | flow: `depot_hauling`, `fuel`, `boiler_water`, `steam`, `lab_packs`, `silo_parts`; `free_clearing`, `hand_mining_bookkeeping`, `character_indestructible`, `hand_craft_from_stockpile`, `stock_caps`, `pole_lattice_wiring`, `planner_site_choice`, `port_selection`, `stockpile_hub`, `character_only_courier` |
+| `inserters` + defence (20) | the above, plus `ammunition`, `repairs`, `battery_planner`, `pole_healing` |
+
+**`depot_hauling` is not in the default minimum** (the ruling after the executor review): a default game has no depot, its count is 0, and
+requiring it made the executor declare it, which blinded the scope rule to an ingredient feed mislabelled as `depot_hauling`.  It stays in
+the `inserters` minimum.  Checked the same way, entry by entry: nothing else in a minimum has a count that can only ever be zero.  Within
+the flow scopes, `ammunition` and `repairs` (with defence) and `silo_parts` can be zero in one game but not by construction; the
+abstractions have no counter at all (they are declared, not counted), so "zero" does not apply to them.  What the minimum cannot do alone: a
+class declared virtual is not audited for its own moves, so the audit also has **`cannot_occur(spec)`**: classes a variant cannot have are
+audited as real whatever the game declares (a declaration alone is not an error; any move in such a scope fails).  The sets: default
+variant `depot_hauling`, `port_selection`, `oracle_skill_stub`; any variant without `defence` also `ammunition`, `repairs`,
+`battery_planner`, `pole_healing`; the inserters variant (with defence) has none.  Only the flow scopes can show a count (the others are
+flags), so in effect the rule closes `depot_hauling` in a default game and `ammunition` and `repairs` without defence.  Checked against
+`docs/LEARNED_LOGISTICS.md` section 2 and the executor's `derive_virtual` (each class has its own condition: a depot, a depot service, a job
+kind, a turret): no class is wrong for a variant.  A class that cannot occur is also not in the variant's minimum, which is consistent.
+
+Sources (`docs/LEARNED_LOGISTICS.md`): see the docstring of `min_virtual_scope` for the row-by-row list (sections 2.2 stage columns,
+2.5 table rows 2 to 5, 3.7, 5.1).  Summary: the default's flow scopes are the daemon's by section 1.1; its abstractions are the
+3.7 rows; with defence rows 2 (ammunition), 3 (repairs), 4 (battery planner), 5 (pole healing) of the 2.5 table.  For `inserters`,
+stage 1 removes `ingredients`, `products`, `drill_output`, `flat_build_time`, `free_drill_moves`, `inventory_bonus`, so they are not
+required; `oracle_skill_stub` is not required either (a game using the stub should declare it, which the audit cannot know).
+Lab and silo feeding have no row of their own and are mapped only through the stage 2 "everything between machines" cell.
+
+**Rows that could not be mapped to a class:** the oracles (BFS router, furnace column: baselines, not abstractions of a game), the
+window re-centring rule (a camera rule), the minimum bill-of-materials mask (grants nothing), the two arena rows (free power and
+free fuel: arenas only).
+
+### 6.1 The minimum per executor step (wave 2)
+
+`min_virtual_scope(spec, step=None, *, caps_off=False, no_repairs=False, skill_checkpoint=None)`: with no step the rule above, keyed on the spec alone, so **every existing trace audits
+exactly as before**.  A game's step is the explicit field `executor_step` (`R0` to `R6`, docs/SCRIPTED_EXECUTOR.md section 7.2) of its `X.logi.json` (which wins) or
+of the trace's `meta`; `audit_trace.py`, `logi_eval.py` and `audit_counters(spec, tr, counters, step)` pass it on.  The default when the field is absent is *no step*,
+not R0.  The table is that of section 7.2 (the classes the step still leaves to the daemon or the script), as implemented; a game that declares more passes, fewer
+fails (`defence` stands for "with enemies"):
+
+| step | must be virtual without `defence` | `defence` adds |
+|---|---|---|
+| none, `R0`, `R1` | the table above (default spec: R0 or none; `logistics`: R1 or none) | as above |
+| `R2` (13) | `depot_hauling`, `fuel`, `boiler_water`, `steam`, `lab_packs`, `silo_parts`, `hand_mining_bookkeeping`, `stock_caps`, `pole_lattice_wiring`, `planner_site_choice`, `port_selection`, `stockpile_hub`, `character_only_courier` (R1 without `free_clearing`, `hand_craft_from_stockpile`, `character_indestructible`) | `ammunition`, `repairs`, `battery_planner`, `pole_healing` |
+| `R3` (13) | `fuel`, `boiler_water`, `steam`, `ingredients`, `products`, `drill_output`, `flat_build_time`, `hand_mining_bookkeeping`, `stock_caps`, `pole_lattice_wiring`, `planner_site_choice`, `port_selection`, `character_only_courier` | the same four |
+| `R4` (5) | `hand_mining_bookkeeping`, `stock_caps` (not with `caps_off`), `planner_site_choice`, `port_selection`, `character_only_courier` | `repairs`, `battery_planner` |
+| `R5` (4) | `stock_caps` (not with `caps_off`), `planner_site_choice`, `port_selection`, `character_only_courier` | `battery_planner`, `repairs` (not with `no_repairs`) |
+| `R6` (3) | `planner_site_choice`, `port_selection`, `stock_caps` (not with `caps_off`) | `battery_planner` |
+
+Points the table decides: `oracle_skill_stub` is added to the minimum of R1 to R6 when the run's settings say `skill_checkpoint` is `"none"` (the game then uses the stub; the audit knows it from the settings) and is in no minimum otherwise; the classes of
+section 7.2's R1 row that hold only "for every kind not built by a job" (`ingredients`, `products`, `drill_output`, `flat_build_time`, `free_drill_moves`,
+`inventory_bonus`) are not required at R1 or R2, as today, and R3 requires four of them (the fluid kinds stay flat jobs there); `character_only_courier` holds
+through R5 and is dropped at R6, while R6 keeps `stock_caps` unless the spec's caps are off.  `caps_off` is read from the spec (`spec.caps_off`); `min_virtual_scope(..., caps_off=True)` raises `ValueError` while the spec
+has no caps-off setting that is on, so an operator flag cannot relax the audit.  `no_repairs` is an operator label (a keyword and a settings key) until the executor writes it.
+A step that does not fit the spec (`R1` or later with the default MDP, `R0` with a logistics variant, a name outside `R0` to `R6`) is an error: `audit_trace.py`
+refuses the trace (exit 2) rather than guess.  `cannot_occur` is unchanged.
+
+## 7. Stage 0 row
+
+The present virtual-logistics game measured with the new metrics.  **A small sample, not the fixed set of eight maps: 4 games, 2
+seeds (100 and 200), 1 game per cell, point results.**  `--policy scripted`, caps 20 game hours and 9 000 decisions (neither bound:
+all four games ended by launch), the real game on Windows, game code of base commit `8634bec` (this slice changes neither the
+executor nor `play.py`).  The slice commit is the head of `wave1-slice-G`.
+
+```
+python scripts/logi_eval.py --policy scripted --seeds 100 200 --enemies both --max-hours 20 --max-steps 9000 --tag stage0
+python scripts/logi_eval.py --dry runs/play/<the four traces>.jsonl      # the table again, from the traces
+```
+
+Abstraction header, all four rows: **stage 0, default executor: all item and fluid movement is the daemon's (`virtual_scope` assumed
+all 27 classes: no counters exist), BUILD takes a flat 120 ticks, the character is the indestructible stockpile.  A launch here is
+not an unassisted win.**  Enemies on = `RealConfig(enemies=True)` with `MacroSpec(defence=True)`.
+
+| game | launch | game h | machines at end | evolution | alive at end | wall clock |
+|---|---|---|---|---|---|---|
+| seed 100, enemies on | yes | 15.99 | 532 | 0.46 | yes | 567 s |
+| seed 200, enemies on | yes | 6.76 | 804 | 0.41 | yes | 413 s |
+| seed 100, enemies off | yes | 10.22 | 390 | 0.13 | yes | 148 s |
+| seed 200, enemies off | yes | 14.08 | 623 | 0.17 | yes | 207 s |
+
+Efficiency figures (section 3), after the lab research-speed bonus entered the reference.  `factory_eta` is the joint reference; `mix_eta`
+is the old independent-maximum figure (unchanged: it does not use the labs).  Windows: research windows scored (labs binding; research idle,
+skipped; ideal 0, dropped).
+
+| game | `factory_eta` research, 10 min (windows; lab-bound; skipped; dropped) | research, 1 h | rocket parts, 10 min | rocket parts, 1 h | `mix_eta` (1 h) |
+|---|---|---|---|---|---|
+| seed 100, enemies on | 0.985 (41; 1; 13; 1) | 1.034 | 0.454 (40 windows) | 0.550 | 0.635 |
+| seed 200, enemies on | 0.871 (28; 2; 2; 1) | 0.937 | 0.576 (9) | not reached | 0.533 |
+| seed 100, enemies off | 0.936 (37; 0; 5; 0) | 0.867 | 0.780 (19) | 0.799 | 0.701 |
+| seed 200, enemies off | 0.927 (63; 0; 16; 0) | 0.915 | 0.895 (5) | 0.820 | 0.571 |
+
+*Re-run, 2026-12-02* (`--dry` on the four traces, after `free_supply` was changed to plan each hand craft on the stock the trace carries and the
+intermediates of hand crafts were counted): every figure of the table above is reproduced to the digits printed (windows, lab-bound,
+skipped and dropped counts included).  The stock-free count of the first version of that change had moved some by up to 0.001.
+
+Before the bonus the research figures were 1.047 / 0.957 / 0.988 / 0.959 (10 min) and 1.062 / 1.017 / 0.888 / 0.928 (1 h), in the same
+order, with the labs binding in 5 to 11 windows per game.  With the bonus the labs bind in 0 to 2 windows per game, the few windows
+still lab-bound read 0.79 to 0.98 (they read 1.13 to 1.46 before), and **no game-level figure is above 1.05** (the largest is 1.034).  The
+hand-craft correction (products net of ingredients) is in the same change; I did not separate the two effects.
+
+**Single windows above 1.05 remain**: 6 of 37, 9 of 63, 10 of 41 and 3 of 28 ten-minute research windows (largest 1.32, 1.24, 1.33 and
+1.12), and some windows well below 1 (under 0.5: 4, 3, 0 and 5).  They are flagged, not capped.  I did not diagnose them window by window;
+the likely sources are the ones the model leaves out (clearing yields, items the statistics count that no machine made) and window timing
+(research progress is read at window edges, mid-craft), which cancel over many windows and over a game, as the 1-hour and game-level figures show.
+
+Reading it: the research phase is at 0.87 to 1.03 of the reference, so at stage 0 the daemon's stock caps and service periods hold research back
+little; the rocket-part phase is lower (0.45 to 0.90): the silo is fed by the daemon and its parts are made slower than its cycles allow.  The
+`mix_eta` values (0.53 to 0.70) mostly measure the strategist's over-built machine mix, and its per-pack values are noise (seed 200 off:
+production 2.62; seed 100 off: utility 1.0).  All four traces audit with exit 0 (`AUDIT NOT APPLICABLE`: the default variant has no counters);
+survival is "alive at the end" in all four.  Differences of under 0.1 between rows mean nothing (section 2).
+
+**Real by construction versus measured.**  The virtual share is 1 for every class by construction of the default MDP; it is printed "not
+measured" (not 1.0) because the counters of section 5.1 do not exist yet.  **Measured:** `factory_eta`, `mix_eta`, milestones, science
+per hour, survival, machines lost, evolution, working share.  **Not measured:** virtual and real share, idle by cause, footprint,
+skill reliability, rebuilt entities.
+
+**Against `DESIGN.md` 7.2 and 9.**  Enemies off, seed 100: launch at 9.9 h there, 10.2 to 10.5 h here (two games, below).  Enemies off, seed
+200: no launch within 14 h with 95 rocket parts there; here 91 parts at 14 h and a launch at 14.08 h.  Enemies on, seed 200: 5.28 h and
+3 976 decisions there, 6.76 h and 4 750 decisions here: a different game, since the executor has changed since DESIGN section 9.
+
+**Real games are NOT repeatable from a seed on this machine.**  The reviewer (Opus) reran seed 100 with enemies off, same command and
+commit.  Both games launched and they differ: launch at 10.49 h against 10.22 h, 2 220 decisions against 2 258, 376 machines against 390,
+`rocket-silo` researched at 7.25 h against 6.91 h, overall `mix_eta` 0.69 against 0.70, per-pack utility 0.75 against 1.00 and production
+0.91 against 0.75.  The traces first differ at step 65 (t = 301 s) in `produced`.  This is the ledger's wall-clock start-tick follow-up:
+the same map and decisions give another game, **with or without enemies**.  `DESIGN.md` section 9's "deterministic with enemies too"
+does **not** hold here.  Consequently each row is one draw from a distribution nobody has sampled; **per-pack eta from a single game
+is noise**; differences between rows, and between these rows and `DESIGN.md`, are not significant.
+
+## 8. Follow-ups outside this slice's files
+
+* `scripts/eval_real.py` line 53 hardcodes `.venv/bin/python`, which does not exist on Windows or in a worktree, so it cannot run
+  there.  The fix (slice F's file, not edited here) is `py = sys.executable`.  `logi_eval.py` calls `play.py` with `sys.executable`.
+* `min_virtual_scope` and the class lists move beside the spec's variant constants in `spec.py`.
+* The wall-clock start tick (ledger follow-up) decides whether a row of this table can be reproduced; until fixed every row is one draw.
+* Relax `lab_packs` and `silo_parts` in the stage 1 minimum `virtual_scope` once the executor makes lab and silo feeding real (they are
+  required virtual today because stage 2 is where the design removes them).
+* `kill_tree` cannot reach the orphaned server of a `play.py` that has already died (the descendants are listed while it is alive);
+  record the server's PID in `X.logi.json` if that becomes a problem.  Its POSIX path has not been run (section 1).
+* The executor slice's game test on a known layout is the only defence against mislabelled scopes (an ingredient feed counted as
+  `depot_hauling` passes the audit).
+* The audit's tolerances (section 5.1) are loose by design; tighten them when real counters exist.
+* **`scripts/play.py` (slice F's file) should write the run's settings into the trace's `meta`**: `"enemies": a.enemies`, `"defence"`,
+  `"logistics"`, next to the `policy`, `seed` and `max_hours` it writes at line 168.  Until it does, a trace played outside `logi_eval` run
+  mode (which writes `X.logi.json`) has `enemies` = `unknown`.
+* **The executor** should write the `refused` key on every BUILD step (section 5.4), and emit `real_moves` once inserter or belt counts exist;
+  until then "builds refused" and the real share print "not measured".
+* A buffer-capacity bound on `daemon_inserted`: `daemon_inserted - consumed` is bounded by what machines and depot chests can hold (needs
+  the number of buffers and their capacity per item in the counters or the spec).
+* Whether `ore_moved` (ore relocated under burner drills) deserves an abstraction of its own instead of `free_drill_moves`.
+* Move `min_virtual_scope` and `cannot_occur` beside the spec's variant constants (slice F's files).
+* **No change to `spec.py` is needed** for fluids (the format validates against the game data).  If the project wants steam in the spec's
+  item vocabulary anyway, it is a spec change that moves every fingerprint (`docs/MACRO_SPEC.md` section 10).
+
+﻿## 9. The replacement test (`scripts/logi_compare.py`)
+
+The rule of `docs/LEARNED_LOGISTICS.md` section 3.7.1 (rules 2, 3, 4, 5 and 7) as a tool, run on **two sets of games** of the same maps and seeds, the same fixed strategist,
+enemies on, whose executors differ in one row of the piece table.  Nothing here starts a game.  `python scripts/logi_compare.py --piece trips --script
+<traces> --learned <traces>`; every number of the rule is a parameter of `Rule` and a flag (`--min-jobs 200 --min-maps 8 --min-games 2 --margin 0.05 --wilson-margin 0.02
+--cost-margin 0.20 --eta-floor 0.1 --spent-tol 1.05 --failed-tol 0.02 --job-eta-floor 0.05 --spread-k 1 --conf 0.95 --boots 2000 --seed 0 --enemies on`); all are **[designed]**
+guesses.  Exit status 0 win, 1 no win, 3 no verdict, 2 a trace refused.
+
+**What it computes.**  *Reliability* (rule 2): the share of jobs `connected` with `job_eta` > 0.8 over each executor's pooled jobs (housekeeping jobs not counted), with
+the Wilson interval of each, and the learned-minus-script difference with a percentile interval from a **two-stage bootstrap**: the maps are drawn with replacement (the same
+draw for both executors, so the pairing by map stays), then, inside each drawn map, the games of each executor.  **Non-inferiority [designed, PM ruling]** is: the lower bound of
+that difference above `-margin` (0.05).  The earlier form (the learned Wilson lower bound at or above the script's point estimate minus 0.02) is printed as a secondary figure and
+decides nothing.  *Cost* (rule 3): per (map, job kind) the median `ticks` of each executor, paired by map; the statistic is the mean over the pairs of (learned median minus
+script median), its interval from the same bootstrap.  **A (map, kind) cell the script has and the learned set lacks, or has fewer than `min_jobs_per_cell` jobs in, is a failure**
+(a piece that never logs the hard kind is not compared on it); a cell only the learned set has is left out and counted.  Housekeeping is `haul` (restocking a depot is one),
+`refuel` and `rebuild`.
+
+*Guards* (rules 3, 4 and 7), each measured, or the win is blocked (non-inferiority cannot be claimed on what was not measured).  Against the script's per-game values the learned mean
+may be worse by at most `spread_k` standard deviations of the script's per-game values: the builder busy share (all job ticks over game ticks), housekeeping ticks per game,
+idle by cause, entities per pack, hours to each milestone (the learned games must also reach it at least as often) and survival hours (spread on the low side).  Pooled:
+`items_spent` per job at most 1.05 times the script's; the share of failed jobs and the share of refused builds at most 0.02 above the script's (**[designed]**; a strict 'not
+higher' blocked a clearly better piece on Poisson noise alone); the mean `job_eta` of connected jobs not lower by more than 0.05.  Also `factory_eta` (10 minute and 1 hour windows)
+not below the script's by more than 0.1, the virtual share not higher, every game `AUDITED`.  The reviewer's two counter-examples are tests: a learned piece that logs only the
+easy kind (set A) and one with job_eta 0.81 against 0.93 and factory_eta 0.09 lower (set B) are `NO WIN`.
+**How it decides.**  `NO VERDICT` first, whatever the numbers say, when the games do not meet the rule's floor: fewer than 200 jobs for an executor, fewer than 8 maps in common,
+fewer than 2 games per map, enemies not on, a strategist not fixed and recorded, a piece table not recorded or not shared within a set, the executors differing in more than the one
+piece, or **the two sets not sharing the spec fingerprint, its `spec_flags` (the job settings of `docs/MACRO_SPEC.md` section 10, from the trace header), `executor_step`, `caps_off` and `no_repairs`** (`load_for_compare` carries them from each game's header).  The figures are
+still printed, labelled as resting on too little.  Otherwise **`WIN`** needs: non-inferior reliability; the upper bound of the paired ticks difference below 20 % of the script's median;
+every guard ok and measured; and superiority on at least one primary measure (the reliability difference lower bound above 0, or the ticks difference upper bound below 0).
+**Rule 5** (`site_choice`, `long_connect`) has no job-level reliability that stands alone: they are judged without it and without the cost test, by the guards plus superiority in
+entities per pack (more than one spread lower than the script's; **[designed]** reading of "entities per pack").  `NO WIN` otherwise; a piece non-inferior everywhere and superior
+nowhere is "a candidate" and replaces nothing.
+
+**Which rule items are checked.**  Checked: rule 2 (counts, non-inferiority, bootstrap), rule 3 (paired cost with the missing-cell failure), rule 4's guards above, rule 5 (as
+described), rule 7's `items_spent` and failed-job tolerances.  **Unchecked: rule 1, the arena entry gate**, which needs the checkpoint record (nothing writes it yet).  Until the executor
+writes the step into the counters line, a logistics game with counters but no step is shown as "step not recorded, audited under the R1 rule"; **it becomes a failure once the
+executor writes the step there.**
+
+**Worked example** (synthetic job logs, `tests/test_logi_compare.py`, seed 0, 2000 replicates): 8 maps x 2 games per executor, 15 jobs per game, enemies on, the `trips` piece
+`scripted` against `learned:ab12cd`.  Script 0.808 (Wilson 0.754 to 0.853), learned 0.971 (Wilson 0.941 to 0.986); difference +0.162, 95 % interval +0.117 to +0.213; non-inferior
+yes; paired ticks difference -457.2 over 16 pairs, script median 2747.0, interval -488.0 to -425.2, limit 549.4; every guard ok; **VERDICT: WIN**.  With `items_spent` 9 against 4:
+**NO WIN, guard 'items_spent per job' fails**; with 4 maps: **NO VERDICT**.  These are synthetic, made-up inputs, not measurements.
+
+**What it rests on.**  Every printed result names the games, maps and jobs of each set; a win is a statement about those games under that executor and strategist, with real games
+not repeatable from a seed (section 7).  The bootstrap draws are seeded, so a rerun gives the same interval.  The `logi-job/3` emitter (`skills/jobs.py`), `executor_step`, `pieces` and `caps_off` in `spec.py` exist now; `skill_checkpoint` is read from the run settings but `play.py` does not write it yet; per-game figures from a real log wait for real games.
