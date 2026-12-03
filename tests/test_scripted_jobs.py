@@ -190,21 +190,19 @@ def test_the_stock_caps_are_the_codecs_and_caps_off_is_honoured():
 
 # ----------------------------------------------------------------------------- the default is untouched
 # The stored sequences were checked on the machine of the owner (Windows, torch 2.11).  Three of the four hold on Linux with torch 2.15 too.
-# The fourth, the defence variant, does not: its enemy model destroys machines by ``floor(wound + 1e-4)`` of a float32 sum, a float that
-# differs by ~1e-7 between the platforms (the order of a matmul), and at decision 4337 of env 0 one platform loses a furnace one step
-# before the other; the strategist rebuilds, and from decision 5354 the two games are different games (7381 against 7458 decisions).  That is
-# float noise flipping a discrete outcome, so the exact pin cannot be made tolerant: it runs where it was recorded and nowhere else.
-RECORDED_ON = {"platform": "win32", "torch": "2.11.0+cu128"}
-PLATFORM_BOUND = ("defence",)  # chaotic in the enemy model: exact only on the recording platform
-
-
-@pytest.mark.parametrize("name", ["default", "defence", "research_switch", "inserters"])
+# The fourth, the defence variant, is not pinned (slice D3, issue 14): its enemy model destroys machines by ``floor(wound + 1e-4)`` of a
+# float32 sum, and a float that differs by ~1e-7 between two machines flips a destroyed machine; the strategist rebuilds and the two games
+# are different games (7381 decisions against 7458 on one Linux machine, from decision 4337).  It was pinned only where ``sys.platform`` and
+# the torch version were those of the recording, a gate that is not honest: what decides is not the platform (the same stored sequences
+# were reproduced exactly, 7458 and 8208 decisions, on a Linux machine, and on the Windows PC of the recording with 1, 4, 8 and 16 threads;
+# on that PC the thread count changes nothing, ``ATEN_CPU_CAPABILITY=default`` (the generic kernels instead of AVX512) gives 7292 and 8208
+# decisions, the first difference at decision 5354 of env 0, and ``=avx2`` the recorded game again: the vector kernels in use are the
+# variable, which no test can pin).
+# So the defence variant is guarded where nothing is recorded, in one run:
+# ``test_job_play_off_leaves_the_default_decisions_alone_in_the_same_run`` plays it with and without the job settings spelled out.
+@pytest.mark.parametrize("name", ["default", "research_switch", "inserters"])
 def test_the_default_decisions_are_those_of_origin(name):
     """Stored action sequences from origin e6eb835 (the strategist before slice O), simulator, SimConfig() randomised maps, two seeded envs."""
-    here = {"platform": sys.platform, "torch": torch.__version__}
-    if name in PLATFORM_BOUND and here != RECORDED_ON:
-        pytest.skip(f"the sequences of {name} (enemy model: a float noise can flip a destroyed machine) are exact only on {RECORDED_ON}, this is {here}; "
-                    "test_job_play_off_leaves_the_default_decisions_alone_in_the_same_run guards it everywhere")
     stored = json.loads(gzip.open(seq_baseline.DATA, "rt").read())[name]
     now = seq_baseline.record(name)
     assert [len(x) for x in now] == [len(x) for x in stored]
