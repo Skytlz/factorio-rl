@@ -923,11 +923,12 @@ class MacroSpec:
             "force_research": self.force_research,
             "craft_cap": self.craft_cap,
             "force_launch": self.force_launch,
-            "craft_ticks": self.craft_ticks,
             "ammo_priority": [a for a in AMMO_PRIORITY if a in self.item_index],
             "turret_fluid_priority": [f for f in TURRET_FLUID_PRIORITY if f in self.item_index],
             "repair_item": REPAIR_ITEM if REPAIR_ITEM in self.item_index else None,
         }
+        if self.craft_ticks != DUR_CRAFT:  # likewise (the mod does not read it; the record of the timing)
+            out["craft_ticks"] = self.craft_ticks
         # the keys of the job settings only when set, so that the JSON of every spec without them is byte-identical to what it was
         for name in JOB_SETTINGS:
             if getattr(self, name):

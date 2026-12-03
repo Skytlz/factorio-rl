@@ -573,7 +573,7 @@ carries the flags).
   slower).  Vocabularies, mask and observation are unchanged; the timing is another MDP, so any
   value but 30 enters the fingerprint (`d1e413eae47d` for the recipe's flags with 120), and
   `summary()` shows `craft-ticks=120`.  It is not one of the flags a checkpoint may be trained
-  on with.  `scripts/audit_trace.py` knows the values 30 and 120.
+  on with.  `trace.VARIANT_AXES` has a `craft_ticks` row with the values 30 and 120 (so trace headers, `spec_flags` and `spec_for_trace` round-trip it, and `scripts/audit_trace.py` reads such traces; 192 variants).  `to_json()` carries `craft_ticks` only when it is not 30, so the JSON of every other spec is what it was.
 * **Checkpoints**: a policy of the same MDP with fewer of these flags has the same network and
   observation, so `train_macro --resume ... --force-research` (or the others) trains it on with
   more of them (its new checkpoints carry the new fingerprint); any other mismatch is refused.
