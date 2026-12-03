@@ -1,5 +1,7 @@
 # factorio-rl — a prototype RL agent that learns to play Factorio
 
+[![CI](https://github.com/Skytlz/factorio-rl/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Skytlz/factorio-rl/actions/workflows/ci.yml)
+
 A hierarchical reinforcement-learning agent for **Factorio 2.1 (base game)** whose goal is
 the game's own victory condition: launching a rocket.  It drives the real game through the
 [Lua API](https://lua-api.factorio.com/latest/) (headless server + a small bridge mod over
@@ -54,6 +56,10 @@ gets a private write directory under `.instances/`, RCON is bound to 127.0.0.1, 
 .venv/bin/python -m pytest -m "not factorio"        # no game needed
 .venv/bin/python -m pytest -m factorio              # starts headless Factorio servers
 ```
+
+Both run in CI for every pull request and on `master` (`.github/workflows/ci.yml`), on a runner
+without a GPU and against the free headless server of the game version pinned there.  Changes
+reach `master` through pull requests (CLAUDE.md, "Branches, pull requests and CI").
 
 Tests that pin the design to the real game: `tests/test_spec_vs_game.py` (every numeric table
 of the MDP equals the running game's prototypes), `tests/test_handcraft_vs_game.py` (the

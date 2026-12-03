@@ -1,0 +1,63 @@
+name: Set up Python and headless Factorio
+description: >
+  Installs the project with CPU-only PyTorch, fetches the free headless Factorio server of one pinned version
+  (cached), and creates the game-data dump the MDP tables are generated from.
+
+inputs:
+  factorio-version:
+    description: Game version, e.g. 2.1.25. The fingerprints pinned in tests/ belong to this version.
+    required: true
+  factorio-sha256:
+    description: SHA-256 of factorio-headless_linux_<version>.tar.xz, from https://factorio.com/download/sha256sums/
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install uv and Python
+      uses: astral-sh/setup-uv@v10.4.1  # this action publishes no moving major tag
+      with:
+        python-version: "3.13"
+        activate-environment: true
+
+    - name: Install the project (CPU-only PyTorch)
+      shell: bash
+      run: |
+        uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+        uv pip install -e ".[dev]"
+
+    - name: Restore headless Factorio from the cache
+      id: factorio
+      uses: actions/cache@v6
+      with:
+        path: ~/factorio
+        key: factorio-headless-linux64-${{ inputs.factorio-version }}
+
+    - name: Download headless Factorio
+      if: steps.factorio.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        FACTORIO_VERSION: ${{ inputs.factorio-version }}
+        FACTORIO_SHA256: ${{ inputs.factorio-sha256 }}
+      run: |
+        archive="$RUNNER_TEMP/factorio-headless.tar.xz"
+        curl -fsSL --retry 3 -o "$archive" "https://factorio.com/get-download/${FACTORIO_VERSION}/headless/linux64"
+        echo "${FACTORIO_SHA256}  ${archive}" | sha256sum --check
+        tar -xJf "$archive" -C "$HOME"
+
+    - name: Dump the game data
+      shell: bash
+      env:
+        FACTORIO_VERSION: ${{ inputs.factorio-version }}
+      run: |
+        echo "FACTORIO_HOME=$HOME/factorio" >> "$GITHUB_ENV"
+        export FACTORIO_HOME="$HOME/factorio"
+        python - <<'PY'
+        import os
+        from factorio_rl.gamedata.model import GameData
+
+        gd = GameData.load()  # factorio --dump-data through FactorioInstance; written to factorio_rl/gamedata/cache
+        want = os.environ["FACTORIO_VERSION"]
+        assert gd.version == want, f"the game data is version {gd.version}, the workflow pins {want}"
+        print(f"game data {gd.version}: {len(gd.items)} items, {len(gd.recipes)} recipes, {len(gd.techs)} technologies")
+        PY
