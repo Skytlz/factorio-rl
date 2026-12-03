@@ -67,6 +67,46 @@ local function dims(g, d)
   return g.w, g.h
 end
 
+--- The counters' entity class (trace.ENTITY_CLASSES) of a part of a cell, by the prototype's TYPE (not its name).
+local function part_class(name)
+  local t = prototypes.entity[name].type
+  if t == "inserter" then return "inserters" end
+  if t == "electric-pole" then return "poles" end
+  if t == "transport-belt" or t == "underground-belt" or t == "splitter" then return "belts" end
+  return "other"
+end
+skill.part_class = part_class
+
+--- Count one part in a side of the counters.  Poles go to the pole counters the report reads (`macro_counters` replaces the
+--- entity table's `poles` by `poles_lost` / `poles_healed`).
+local function count_part(S, side, cls)
+  if cls == "poles" then
+    if side == "lost" then S.poles_lost = S.poles_lost + 1 else S.poles_healed = S.poles_healed + 1 end
+  else
+    S.ent[side][cls] = (S.ent[side][cls] or 0) + 1
+  end
+end
+
+--- A cell was lost (macro.lua lose_machine, before its parts are destroyed): its parts besides the machine count as lost, and what was
+--- lost is queued PER KIND, oldest first, for the job that builds that kind again (count_rebuilt).  An entry belongs to a lost machine
+--- of the kind that is still waiting to be rebuilt: entries beyond `lost_pending` were replaced by a flat BUILD (which has no parts) and
+--- are dropped, so a lost cell's parts are never credited to anything else and never stay pending behind a replaced machine.
+function skill.lost_cell(S, K, m)
+  S.lost_cells = S.lost_cells or {}
+  local q = S.lost_cells[K.name]
+  if not q then q = {}; S.lost_cells[K.name] = q end
+  while #q > (S.lost_pending[K.name] or 0) do table.remove(q, 1) end
+  local entry = {}
+  for _, part in ipairs(m.cell.parts) do
+    if part ~= m.e and part.valid then
+      local cls = part_class(part.name)
+      entry[cls] = (entry[cls] or 0) + 1
+      count_part(S, "lost", cls)
+    end
+  end
+  q[#q + 1] = entry
+end
+
 local function okey(ax, ay) return (ay + 32768) * 65536 + (ax + 32768) end -- tile key of J.owner (coordinates may be negative)
 
 local function dist(a, b) return math.sqrt((a[1] - b[1]) ^ 2 + (a[2] - b[2]) ^ 2) end
@@ -224,6 +264,33 @@ local function net_spent(J)
   return out
 end
 
+--- Rebuilt is counted when the job ENDS with its cell standing (connected, partial, or kept), never when a part is placed: a job that fails
+--- takes its parts back and counts nothing, and a part that is removed and placed again counts once.  The machine is rebuilt when the kind
+--- has a lost machine pending (`lost_pending`, the pool the flat BUILD uses too); the parts are credited against the oldest queued lost
+--- cell of the SAME kind (`lost_cells`), class by class, no more than that cell lost.
+function skill.count_rebuilt(S, J)
+  local K, m = J.K, J.m
+  local pend = S.lost_pending[K.name] or 0
+  local q = S.lost_cells and S.lost_cells[K.name]
+  if q then
+    while #q > pend do table.remove(q, 1) end -- replaced by a flat BUILD meanwhile
+  end
+  if pend < 1 then return end
+  S.lost_pending[K.name] = pend - 1
+  S.ent.rebuilt.machines = (S.ent.rebuilt.machines or 0) + 1
+  local entry = q and table.remove(q, 1)
+  if not entry then return end
+  for _, part in ipairs(m.cell.parts) do
+    if part ~= m.e and part.valid then
+      local cls = part_class(part.name)
+      if (entry[cls] or 0) > 0 then
+        entry[cls] = entry[cls] - 1
+        count_part(S, "rebuilt", cls)
+      end
+    end
+  end
+end
+
 local function finish(S, J, status, reason)
   if status == "entity_destroyed" then
     J.m = nil -- the registry already dropped the machine (lose_machine); the other parts went with it, and what they held is lost
@@ -236,15 +303,15 @@ local function finish(S, J, status, reason)
   elseif status ~= "connected" and status ~= "partial" and not J.keep then
     undo(S, J)
   end
+  if J.m and status ~= "entity_destroyed" then skill.count_rebuilt(S, J) end -- the cell stands: it replaces a lost one, if there is one
   give_back(S, J)
   local t_end = game.tick
-  local cleared = S.P.cleared
   local rec = {
     job = J.id, kind = J.K.name, t_start = (J.t0 - S.tick0) / 60, t_end = (t_end - S.tick0) / 60, ticks = t_end - J.t0,
     anchor = { J.site.fp[1], J.site.fp[2] }, anchor_dist = J.anchor_dist, store_dist = 0, machines_at_start = J.machines_at_start,
     walk_ticks = J.walk_ticks, walk_tiles = J.walk_tiles, trips = 0, placements = J.placements, removed = J.removed,
     invalid = J.invalid, items_spent = net_spent(J),
-    clearing = { trees = cleared.trees - J.cleared0.trees, rocks = cleared.rocks - J.cleared0.rocks },
+    clearing = J.clearing,
     status = status, fail_reason = reason, flow = J.flow, window_s = J.window_s, product = J.product, machine_status = J.machine_status,
     actions = J.used,
   }
@@ -377,6 +444,10 @@ function skill.begin(S, K, k, site, poles, pole_item, cleared0)
   J.walk_tiles = dist({ cp.x, cp.y }, J.target)
   J.walk_ticks = ceil(J.walk_tiles / speed)
   J.due = game.tick + J.walk_ticks
+  -- the job's own clearing: what the planner removed for ITS site and poles between the BUILD's start (cleared0) and here.  Nothing else runs
+  -- in between (one synchronous call), so the difference is exact; read later, the global counter would also hold the trees and rocks of the
+  -- flat BUILDs the strategist makes while the job runs (review 2, bug 8)
+  J.clearing = { trees = P.cleared.trees - cleared0.trees, rocks = P.cleared.rocks - cleared0.rocks }
   S.job = J
   S.job_stats.started = S.job_stats.started + 1
   return true
@@ -424,7 +495,7 @@ function skill.advance(S)
     J.machine_status = { [status_name(m.e)] = 1 }
     local powered = true
     for _, part in ipairs(m.cell.parts) do
-      if part.type == "inserter" and part.status == defines.entity_status.no_power then powered = false end
+      if part.valid and part.type == "inserter" and part.status == defines.entity_status.no_power then powered = false end
     end
     if J.flow > 0 and powered then return finish(S, J, "connected", nil) end
     if not powered then return finish(S, J, "partial", "an inserter of the cell has no power") end
@@ -465,6 +536,10 @@ function skill.step(S, req)
   local J, T = S.job, S.task
   if not (J and T) then return { s = 2, why = "no job is running" } end
   if J.phase ~= "act" then return { s = 2, why = "the job is not in its action phase (" .. J.phase .. ")" } end
+  if not (J.depot and J.depot.valid) then -- destroyed before the machine stood: nothing was registered, so no event told the job
+    finish(S, J, "entity_destroyed", "the depot chest is gone")
+    return { s = 2, why = "the depot chest of the job is gone: the job ended" }
+  end
   restore(S, J)
   local now = game.tick
   if now < J.clock then return { s = 2, why = "the builder is busy for " .. (J.clock - now) .. " more ticks", wait = J.clock - now } end
@@ -581,14 +656,31 @@ bridge.register("macro_job_obs", function(req)
   if not S then error("macro: no episode") end
   local J, T = S.job, S.task
   if not (J and T) then return { active = false } end
+  if not (J.depot and J.depot.valid) then
+    finish(S, J, "entity_destroyed", "the depot chest is gone")
+    return { active = false }
+  end
   restore(S, J)
   local W, fp = T.size, J.site.fp
   local ctx = { ai = 0, ox = J.wx, oy = J.wy, W = W, H = W }
   local en, out = encoder(S), {}
   local area = { { J.wx, J.wy }, { J.wx + W, J.wy + W } }
   local ents, poles = {}, {}
+  -- LuaEntity values are not stable table keys (find_entities_filtered returns other objects than the ones J.owner holds), so the set of
+  -- the job's parts is keyed by unit_number: "A unique number identifying this entity for the lifetime of the save ... Only entities
+  -- inheriting from EntityWithOwnerPrototype, as well as ItemRequestProxyPrototype and EntityGhostPrototype are assigned a unit number.
+  -- Returns nil otherwise" (LuaEntity.unit_number).  Every type the job places inherits it (furnace, inserter, container, belt, pole);
+  -- for one that did not, `is_owned` falls back to the tile of the entity's position (always inside its footprint) and its name.  (Not
+  -- script.register_on_object_destroyed: its registration number is stable for any object, but registering is a permanent global side effect.)
   local owned = {}
-  for _, o in pairs(J.owner) do owned[o] = true end
+  for _, o in pairs(J.owner) do
+    if o.valid and o.unit_number then owned[o.unit_number] = true end
+  end
+  local function is_owned(e)
+    if e.unit_number then return owned[e.unit_number] == true end
+    local o = J.owner[okey(floor(e.position.x), floor(e.position.y))]
+    return o ~= nil and o.valid and o.name == e.name
+  end
   for _, e in pairs(S.surface.find_entities_filtered{ area = area }) do
     local kind = e.type
     if kind ~= "resource" and kind ~= "item-entity" and kind ~= "character" and kind ~= "tree" and kind ~= "simple-entity" then
@@ -596,7 +688,7 @@ bridge.register("macro_job_obs", function(req)
     end
   end
   for _, e in ipairs(ents) do -- static planes (a_register): everything the job did not place is FIXED
-    if not owned[e] then
+    if not is_owned(e) then
       local x0, y0, w, h = en:_box(e, ctx)
       for j = 0, h - 1 do
         for i = 0, w - 1 do

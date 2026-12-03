@@ -606,6 +606,7 @@ local function do_build(S, name)
   local K = S.kinds[k]
   local P, inv = S.P, S.inv
   if inv.get_item_count(K.machine) < 1 then return fail(S, "build " .. name .. ": no " .. K.machine .. " in stock") end
+  if S.job_kinds[name] then refresh_plans(S) end -- S.cell_ok is as old as the last refresh: a stale 1 refused the BUILD with "no site"
   local job = use_cell(S, K, k)
   if job and S.job then
     S.job_stats.blocked = S.job_stats.blocked + 1
@@ -898,6 +899,7 @@ local function lose_machine(S, m, gone, cause)
     if part and part.valid and part ~= gone then part.destroy() end
   end
   if m.cell then -- a cell is one machine with its inserters and chests
+    skill.lost_cell(S, K, m) -- the parts besides the machine count as lost, per kind, for the job that builds the cell again
     for _, part in ipairs(m.cell.parts) do
       if part.valid and part ~= gone then part.destroy() end
     end
