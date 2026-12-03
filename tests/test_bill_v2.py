@@ -278,6 +278,42 @@ def test_the_plate_furnace_is_a_bootstrap_cell_of_the_chest_role_too_when_the_wo
     assert codec.bill_counts(raw.stock, raw.tech_done)[0, k, 1] == 2  # and what the stock holds of any container
 
 
+@pytest.mark.parametrize("stock,want", [
+    (dict(iron_plate=30, copper_plate=10), (2, 0)),  # no wood, no container: the inserters are covered, a chest is not (a wooden one needs wood)
+    (dict(iron_plate=500, copper_plate=500), (2, 0)),  # (review: the parts were evaluated one after the other and this was (0, 0): richer, cheaper)
+    (dict(inserter=2), (2, 0)),
+    (dict(iron_plate=30, copper_plate=10, wood=2), (2, 1)),
+    (dict(iron_plate=30, copper_plate=10, iron_chest=1), (2, 1)),
+    (dict(iron_plate=30, copper_plate=10, wood=4), (2, 2)),
+    (dict(iron_plate=7, copper_plate=10, wood=4), (1, 2)),  # 7 plates pay one inserter (v3, as before)
+])
+def test_the_bootstrap_parts_of_a_plate_furnace_are_chosen_jointly(bspec, codec, stock, want):
+    """(review of 1c0602a) ``bill_counts`` sets the parts of a bootstrap cell together: the candidate that charges the most (the raw units of the parts,
+    the inserter before the chest on a tie) that the stock and the hand planner cover.  Evaluated part by part the inserter count was fixed with the
+    chest still at 2 crafted wooden chests, infeasible without wood for every inserter count, and fell to 0: a rich policy with no wood got every
+    iron-plate furnace for the machine alone.  Stone-furnace iron cell, every technology done, 50 stone (the machine itself is made of it)."""
+    raw = codec.blank_raw(1)
+    raw.stock[:] = 0
+    raw.stock[0, bspec.item_index["stone"]] = 50
+    for n, a in stock.items():
+        raw.stock[0, bspec.item_index[n.replace("_", "-")]] = a
+    raw.tech_done[:] = True
+    got = codec.bill_counts(raw.stock, raw.tech_done)[0, bspec.kind_index[IRON_CELL]]
+    assert tuple(int(x) for x in got) == want and [bspec.items[i] for i in bspec.bill_wcols] == ["inserter", "wooden-chest"]
+
+
+def test_the_part_that_nothing_can_make_is_still_charged_up_to_the_stock_next_to_the_joint_choice(bspec, codec):
+    """The v2 part unchanged: no technology, so no unlocked recipe makes the inserter: it is charged as far as the stock holds it whatever the plates are."""
+    raw = codec.blank_raw(1)
+    raw.stock[:] = 0
+    raw.stock[0, bspec.item_index["stone"]] = 50
+    raw.stock[0, bspec.item_index["iron-plate"]] = 500
+    raw.stock[0, bspec.item_index["inserter"]] = 1
+    raw.stock[0, bspec.item_index["wood"]] = 4
+    raw.tech_done[:] = False
+    assert tuple(int(x) for x in codec.bill_counts(raw.stock, raw.tech_done)[0, bspec.kind_index[IRON_CELL]]) == (1, 2)
+
+
 def test_connect_execute_does_not_charge_a_negative_report():
     """Issue 15: ``connect_feasible`` clamps ``connect_need`` at 0 and ``connect_execute`` passed a negative one through as a negative charge."""
     sp = MacroSpec(logistics="belts", builder_jobs=True)

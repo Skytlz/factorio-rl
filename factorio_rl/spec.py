@@ -812,6 +812,7 @@ class MacroSpec:
 
         cont = [i for i in range(I) if bill_ok and self.bill_covered[i] and gd.items[self.items[i]].place_result in gd.containers]
         self.bill_containers = np.array(sorted(cont, key=lambda i: (hand_cost(i), i)), np.int64)
+        self.bill_wvalue = np.array([hand_cost(int(i)) for i in self.bill_wcols], np.float64)  # [W] the raw units of a part: what 'the most charged' weighs
         self.bill_bootstrap = np.zeros((K, len(self.bill_wcols)), bool)
         for w, i in enumerate(self.bill_wcols):
             roots = set().union(*(leaves(int(j), set()) for j in ([i] if not self.bill_w_chest[w] else self.bill_containers)))  # (the chest role: every container item)
@@ -1071,6 +1072,7 @@ class MacroCodec:
         self.bill_waivable = t(s.bill_waivable, torch.bool)
         self.bill_wcols, self.bill_containers = t(s.bill_wcols, torch.long), t(s.bill_containers, torch.long)  # (bill v3)
         self.bill_w_chest, self.bill_bootstrap = t(s.bill_w_chest, torch.bool), t(s.bill_bootstrap, torch.bool)
+        self.bill_wvalue = t(s.bill_wvalue, torch.float64)
         self.bill_boot_kinds = t(np.nonzero(s.bill_bootstrap.any(1))[0], torch.long)
         self.pending_slices = (s.build_slice, s.remove_slice, s.connect_slice)
         self.jobs_dim = (2 + sum(sl.stop - sl.start for sl in self.pending_slices) + 1) if s.builder_jobs else 0
@@ -1221,17 +1223,25 @@ class MacroCodec:
             have[:, self.bill_w_chest] = held[:, self.bill_containers].sum(1, keepdim=True)  # any container item fills the chest role
         counts = torch.minimum(full.unsqueeze(0), torch.where(makes, torch.full_like(have, float("inf")), have).unsqueeze(1))  # [B, K, W]
         kb = self.bill_boot_kinds
-        for w in range(W if kb.numel() else 0):  # (over the waivable parts, not over envs)
-            ks = kb[self.bill_bootstrap[kb, w]]
-            if ks.numel() == 0:
-                continue
-            N = int(full[ks, w].max().item())
-            n = torch.arange(N + 1, device=stock.device, dtype=stock.dtype)
-            cand = counts[:, ks].unsqueeze(2).repeat(1, 1, N + 1, 1)  # [B, Ks, N+1, W]
-            cand[..., w] = n.view(1, 1, -1)
-            ok = self._bill_plan(stock, tech_done, self._counts_need(stock, ks.repeat_interleave(N + 1), cand.reshape(B, -1, W)), False)[0]
-            ok = ok.reshape(B, -1, N + 1) & (n.view(1, 1, -1) <= counts[:, ks, w].unsqueeze(2))
-            counts[:, ks, w] = ((ok.to(stock.dtype) * (n + 1)).amax(-1) - 1).clamp(min=0)
+        if kb.numel():  # the bootstrap parts of a kind are chosen JOINTLY (a part's count depends on the others: no wood makes every chest count infeasible)
+            boot = self.bill_bootstrap[kb]  # [Ks, W]
+            top = [int(full[kb][boot[:, w], w].max().item()) if bool(boot[:, w].any()) else 0 for w in range(W)]
+            grid = torch.cartesian_prod(*[torch.arange(n + 1) for n in top]).reshape(-1, W).to(stock.device)  # [G, W], every candidate
+            G = grid.shape[0]
+            cap = counts[:, kb]  # [B, Ks, W] the most each part may be charged (rule 1)
+            cand = torch.where(boot.unsqueeze(0).unsqueeze(2), grid.to(stock.dtype).view(1, 1, G, W), cap.unsqueeze(2))  # [B, Ks, G, W]
+            valid = (cand <= cap.unsqueeze(2)).all(-1)
+            ok = self._bill_plan(stock, tech_done, self._counts_need(stock, kb.repeat_interleave(G), cand.reshape(B, -1, W)), False)[0]
+            ok = ok.reshape(B, -1, G) & valid
+            # the candidate that charges the most: the largest value (raw units of the parts charged, ``bill_wvalue``), ties by part order (the part with
+            # the lower index first, so the larger count of the earlier part), packed into one integer score
+            base = max(top) + 1
+            val = torch.round(grid.double() @ self.bill_wvalue * 1000.0).long()
+            lex = (grid.long() * (base ** torch.arange(W - 1, -1, -1, device=stock.device))).sum(1)
+            score = (val * (base ** W) + lex).view(1, 1, G)
+            best = torch.where(ok, score, torch.full_like(score, -1).expand_as(ok)).argmax(-1)  # [B, Ks]
+            pick = cand.gather(2, best.view(B, -1, 1, 1).expand(-1, -1, 1, W))[:, :, 0]  # [B, Ks, W]
+            counts[:, kb] = torch.where(ok.any(-1, keepdim=True), pick, torch.where(boot.unsqueeze(0), torch.zeros_like(cap), cap))
         return counts
 
     def bill_need(self, stock: torch.Tensor, tech_done: torch.Tensor, pole_need: torch.Tensor) -> torch.Tensor:

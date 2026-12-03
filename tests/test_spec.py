@@ -1245,11 +1245,12 @@ def test_the_bill_clause_changes_the_build_mask_both_ways(spec, bspec, bcodec):
     assert bcodec.action_mask(r4)[0, bspec.build_slice.start + ks]
 
 
-def reference_feasible(sp, hand_ok, stock, need, bootstrap=(False, False)):
+def reference_bill(sp, hand_ok, stock, need, bootstrap=(False, False)):
     """(bill v3) An independent statement of the waiver rule (10.3) and an independent hand planner for the plan itself.  The rule: the parts of a bill that
     nothing can make (the inserter and the chest while their recipe is locked) count only as far as the stock holds them; the chest role is filled by the
     wooden chests in stock, then the iron chests, and the rest is crafted as wooden chests; a ``bootstrap`` cell (it makes a plate its inserters are made of)
-    is charged the most inserters, up to the above, that the planner covers together with the rest of its bill, the poles aside, which come on top.
+    is charged the parts JOINTLY: of every (inserters, chests) up to the above that the planner covers together with the rest of its bill, the poles aside, which come
+    on top, the one with the most value (raw units: ``sp.bill_wvalue``), the larger count of the earlier part (the inserter) on a tie.  -> (feasible, (inserters, chests)).
     The planner: the items in an order where each comes after everything that needs it; an item is taken from stock
     first and the rest is crafted by the hand recipe that makes it, whose ingredients join the needs.  No tensors, no levels."""
     gd = sp.gd
@@ -1305,18 +1306,22 @@ def reference_feasible(sp, hand_ok, stock, need, bootstrap=(False, False)):
     n_ch = base.get("wooden-chest", 0.0)
     if "inserter" not in rec:
         n_ins = min(n_ins, math.floor(stock.get("inserter", 0.0)))
-    elif bootstrap[0]:
-        while n_ins > 0 and not plan(with_parts(n_ins, n_ch)):
-            n_ins -= 1
     if "wooden-chest" not in rec:  # (the recipe is locked: only what the containers in stock cover)
         n_ch = min(n_ch, math.floor(stock.get("wooden-chest", 0.0)) + math.floor(stock.get("iron-chest", 0.0)))
-    if bootstrap[1]:  # (the chest role too: its containers are made of plates as well)
-        while n_ch > 0 and not plan(with_parts(n_ins, n_ch)):
-            n_ch -= 1
+    if bootstrap[0] or bootstrap[1]:  # (the chest role too: its containers are made of plates as well)
+        cands = [(a, b) for a in (range(int(n_ins) + 1) if bootstrap[0] else [n_ins]) for b in (range(int(n_ch) + 1) if bootstrap[1] else [n_ch])
+                 if plan(with_parts(a, b))]
+        vi, vc = (float(x) for x in sp.bill_wvalue)
+        n_ins, n_ch = max(cands, key=lambda c: (round((c[0] * vi + c[1] * vc) * 1000), c[0], c[1])) if cands else (
+            0.0 if bootstrap[0] else n_ins, 0.0 if bootstrap[1] else n_ch)
     req = with_parts(n_ins, n_ch)
     if poles > 0:
         req["small-electric-pole"] = poles
-    return plan(req)
+    return plan(req), (n_ins, n_ch)
+
+
+def reference_feasible(*args, **kw):
+    return reference_bill(*args, **kw)[0]
 
 
 @pytest.mark.parametrize("unlocked", [True, False])
@@ -1337,14 +1342,16 @@ def test_the_bill_clause_agrees_with_the_hand_planner_on_random_stocks(bspec, bc
     tech = torch.full((B, s.n_techs), unlocked)
     hand_ok = bcodec.hand_unlocked(tech).numpy()
     got = bcodec.bill_feasible(stock, tech, pole_need).numpy()
+    counts = bcodec.bill_counts(stock, tech)  # [B, K, W] (inserter, chest), against the reference's joint choice
     n_true = 0
     for b in range(B):
         st = {s.items[i]: float(stock[b, i]) for i in range(s.n_items) if stock[b, i] > 0}
         for k in range(s.n_kinds):
             need = dict(bill_of(s, s.kinds[k].name))
             need["small-electric-pole"] = need.get("small-electric-pole", 0.0) + float(pole_need[b, k])
-            want = reference_feasible(s, hand_ok[b], st, need, bootstrap=(bool(s.bill_bootstrap[k][~s.bill_w_chest].any()), bool(s.bill_bootstrap[k][s.bill_w_chest].any())))
+            want, parts = reference_bill(s, hand_ok[b], st, need, bootstrap=(bool(s.bill_bootstrap[k][~s.bill_w_chest].any()), bool(s.bill_bootstrap[k][s.bill_w_chest].any())))
             assert bool(got[b, k]) == want, (b, s.kinds[k].name, need)
+            assert tuple(float(x) for x in counts[b, k]) == tuple(float(x) for x in parts), (b, s.kinds[k].name, need, counts[b, k].tolist(), parts)
             n_true += want
     assert 100 < n_true < B * s.n_kinds - 100  # the sample has both answers, many times
 
