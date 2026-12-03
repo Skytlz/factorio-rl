@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -32,7 +32,7 @@ from .. import paths
 from .costs import CostModel, Mover, raw_values
 from ..gamedata.model import GameData
 from .grid import DIRV, Own, Terrain, WorldGrid
-from .router import Clearing, NoRoute, Piece, Route, _clearings, find_route, validate_route
+from .router import SEARCH_BUDGET, Clearing, NoRoute, Piece, Route, _clearings, find_route, validate_route
 
 Tile = tuple
 
@@ -364,6 +364,16 @@ class FluidParams:
     site_candidates: int = 4
     allow_clearing: bool = True
     near_weight: float = 0.1
+    search_budget: int | None = None      # router work units of one whole plan (every pipe run and every candidate of it share them); None: the router's SEARCH_BUDGET
+    _budget: object = field(default=None, repr=False, compare=False)   # the one-item list of work units left, made by ``_with_budget`` at the entry of a plan
+
+
+def _with_budget(params: "FluidParams") -> "FluidParams":
+    """``params`` carrying the ONE router work budget of this plan (kept when it already has one, so a plan that calls another shares it).  Before this every
+    ``_connect`` had its own 1 000 000 units, so a plan's worst case was the number of candidates times several seconds (issue 10)."""
+    if params._budget is not None:
+        return params
+    return replace(params, _budget=[SEARCH_BUDGET if params.search_budget is None else int(params.search_budget)])
 
 
 @dataclass(frozen=True)
@@ -937,7 +947,7 @@ def _connect(grid, a: FluidEnd, b: FluidEnd, fid: int, mover: Mover, costs, stoc
     STATS["runs"] += 1
     try:
         r = find_route(grid, mover, a.tile, b.tile, costs=costs, stock=stock, banned=banned, fluid=fid,
-                       src_open=-1 if a.toward is None else a.toward, dst_open=b.toward)
+                       src_open=-1 if a.toward is None else a.toward, dst_open=b.toward, max_nodes=params._budget)
     except NoRoute as e:
         STATS["failed"] += 1
         raise FluidError(e.code, f"{label}: {e.reason}", e.needs)
@@ -1073,7 +1083,7 @@ def plan_power(grid: WorldGrid, data: FluidProtos, gd, *, demand_w: float | None
     port, the top end of each top engine) are banned for pipes and a candidate whose open port faces an existing pipe is skipped.  ``near``: where the block is
     wanted (default the grid centre); the pump candidates and the block position are ranked by the run length and, lightly, by the distance to it.
     Raises ``FluidError``."""
-    params = params or FluidParams()
+    params = _with_budget(params or FluidParams())
     costs = costs or CostModel.from_gamedata(gd)
     mover = Mover.pipe(gd)
     pump_e, boiler_e, engine_e = _only(gd, "offshore-pump", params.pump), _only(gd, "boiler", params.boiler, ("heat",)), _only(gd, "generator", params.engine)
@@ -1192,7 +1202,7 @@ def plan_power(grid: WorldGrid, data: FluidProtos, gd, *, demand_w: float | None
 
 def blocks_for_demand(data: FluidProtos, gd, demand_w: float, params: FluidParams | None = None) -> list:
     """Engines per block when the demand needs more boilers than one pump is held to: ``[n_engines, ...]``, each fit for :func:`plan_power`."""
-    params = params or FluidParams()
+    params = _with_budget(params or FluidParams())
     pump_e, boiler_e, engine_e = _only(gd, "offshore-pump", params.pump), _only(gd, "boiler", params.boiler, ("heat",)), _only(gd, "generator", params.engine)
     eng_w = gd.machines[engine_e].energy_w
     k = boiler_rates(data, gd, pump_e, boiler_e, engine_e)["engines_per_boiler"]
@@ -1291,7 +1301,7 @@ def find_machine_sites(grid: WorldGrid, data: FluidProtos, gd, entity: str, reci
                        params: FluidParams | None = None, limit: int = 8) -> list:
     """Candidate ``(x, y, direction)`` for a fluid machine: the footprint is placeable and the tile in front of every used port is placeable too,
     nearest to ``near`` first (centre distance; ties by direction, row, column)."""
-    params = params or FluidParams()
+    params = _with_budget(params or FluidParams())
     costs = costs or CostModel.from_gamedata(gd)
     blocked = _footprint_blocked(grid, costs, params, banned)
     pipe_here = (grid.own == int(Own.PIPE)) | (grid.own == int(Own.PIPE_UG)) | (grid.own_fluid != 0)
@@ -1325,7 +1335,7 @@ def plan_fluid_machine(grid: WorldGrid, data: FluidProtos, gd, entity: str, reci
     with no end is refused (``missing_endpoint``: the machine would block); the ports the recipe does not use are banned for pipes.  Fluid ports and
     their sides come from the prototype; the recipe's fluids go to the boxes in order, or by ``fluidbox_index``.  Solid ingredients and products are
     listed in ``info`` for the cell solver of slice J (inserters are not planned here)."""
-    params = params or FluidParams()
+    params = _with_budget(params or FluidParams())
     costs = costs or CostModel.from_gamedata(gd)
     mover = Mover.pipe(gd)
     x, y, d = int(site[0]), int(site[1]), int(site[2])
@@ -1436,7 +1446,7 @@ def plan_pumpjacks(grid: WorldGrid, data: FluidProtos, gd, wells, dst: FluidEnd,
     existing trunk.  ``wells``: ``[(x, y)]`` or ``[(x, y, yield_fraction)]`` (grid tiles of the crude-oil resource entities).  Number: ``count``, else
     enough for ``crude_per_s``, else one.  A shortfall of wells is a warning, no wells that fit is ``no_site``.  Electric poles for the pumpjacks are
     not planned."""
-    params = params or FluidParams()
+    params = _with_budget(params or FluidParams())
     costs = costs or CostModel.from_gamedata(gd)
     mover = Mover.pipe(gd)
     pj = _pumpjack_entity(gd, data, pumpjack)
@@ -1536,7 +1546,7 @@ def plan_oil_field(grid: WorldGrid, data: FluidProtos, gd, wells, entity: str, r
     """Pumpjacks on crude-oil wells, a refinery (or chemical plant that takes crude) at ``site`` (or the first of :func:`find_machine_sites` that works),
     the crude run from the pumpjacks to the machine's crude port, and a run for every other port.  Other input fluids (water for advanced oil processing)
     come from ``feeds``, every product fluid goes to ``sinks`` (:class:`FluidEnd`), as in :func:`plan_fluid_machine`."""
-    params = params or FluidParams()
+    params = _with_budget(params or FluidParams())
     costs = costs or CostModel.from_gamedata(gd)
     if site is not None:
         sites = [site]

@@ -159,25 +159,18 @@ def _pair_clash(a, b, c, d, W) -> bool:
     return any(lo1 < v < hi1 for v in (lo2, hi2)) or any(lo2 < v < hi2 for v in (lo1, hi1))
 
 
+# Counters for the tests, reset by the caller: ``searches`` relaxed searches run, ``expanded`` node expansions, ``peak_entries`` the most dict and heap entries one
+# search held (best + prev + pushes: about 3 entries of 100 bytes per node), ``nodes`` branch-and-bound nodes (searches of ``_solve_stages``).
+STATS = {"searches": 0, "expanded": 0, "peak_entries": 0, "nodes": 0}
+
+
 class _SearchCap(Exception):
     """Internal: a search used up its node budget (``find_route`` turns it into ``NoRoute("search_cap")``)."""
 
 
-_MASK64 = (1 << 64) - 1
-
-
-def _zob(v: int) -> int:
-    """A fixed 64-bit hash of an int (splitmix64 finaliser): the search keys a partial run by the set of tiles and hops it used."""
-    z = (v * 0x9E3779B97F4A7C15 + 0x632BE59BD9B4E019) & _MASK64
-    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
-    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64
-    return z ^ (z >> 31)
-
-
-# Work units: one node expansion is 1 (about 19 us of CPython on 256 x 256 maps with real prices); a path-checking (``simple`` / ``exact``) expansion
-# also walks the partial run, and every ``_WALK`` steps of such a walk are one more unit (measured: 363 us per ``simple`` and 534 us per ``exact`` expansion on
-# long runs, 5 to 20 us on short ones).  So a budget counts work, not expansions, and one number bounds the TIME of a call; it is not a clock (determinism).
-_WALK = 64
+# Work units: one node expansion of the relaxed search is 1 (about 19 us of CPython on 256 x 256 maps with real prices).  A call's budget counts
+# expansions of all its searches (the branch and bound of ``_solve_stages`` runs several), so one number bounds the TIME of a call; it is not a clock
+# (determinism).
 
 
 SEARCH_BUDGET = 1_000_000   # work units of a ``find_route`` call by default (execution-time planning); CONNECT's mask-time planning passes far less
@@ -185,14 +178,12 @@ SEARCH_BUDGET = 1_000_000   # work units of a ``find_route`` call by default (ex
 
 def default_search_cap(W: int = 0, H: int = 0) -> int:
     """The work budget of one ``find_route`` call (all its searches, the stock diagnosis and the pre-check together), ``SEARCH_BUDGET`` = 1 000 000 units,
-    the same for every grid.  A unit is one relaxed node expansion (about 19 us of CPython on 256 x 256 with real prices) plus one unit per 64 steps a
-    path-checking expansion walks along its partial run; the pre-check counts W x H / 20.  What it bounds is TIME, not a clock (determinism):
-    in the worst case every unit is a full-price relaxed expansion, 1 000 000 x 19 us = 19 s per call; measured (CPU seconds on the shared dev PC)
-    the hardest 256 x 256 instance built, a sink on a two-tile island that only an underground reaches, takes about 3.1 s per 400 000 units, see
-    docs/SOLVER_ROUTER.md for the table.  A run that exists is found in a part of the grid (a 60 x 60 open grid on tie-rich unit prices takes about
-    25 000 units, the 7 x 6 grid of the second review proves "no run" in at most 16 000), a goal walled off by terrain is caught long before the cap
-    by the connectivity pre-check (``_same_part``).  ``find_route(max_nodes=...)`` takes an int or a shared one-item list; CONNECT passes 50 000 per
-    target when it builds the masks (``connect.MASK_BUDGET``)."""
+    the same for every grid.  A unit is one relaxed node expansion (about 19 us of CPython on 256 x 256 with real prices) and no more.  One unit is also charged per node a bounded flood fill touches, and the pre-checks count W x H / 20.
+    What it bounds is TIME, not a clock (determinism).  The budget never changes WHICH run is the cheapest: a search that runs out raises
+    ``search_cap``, it never returns a dearer run (slice H4).  ``router.STATS`` counts expansions, searches and live entries of the last call, the proxy
+    that the tests bound instead of a clock or a memory meter; docs/SOLVER_ROUTER.md has the tables.  ``find_route(max_nodes=...)`` takes an int or a
+    shared one-item list; CONNECT passes 50 000 per target when it builds the masks (``connect.MASK_BUDGET``), shared out in round-robin slices
+    among the candidates of a target."""
     return SEARCH_BUDGET
 
 
@@ -236,29 +227,30 @@ def _same_part(surch, W: int, H: int, P: tuple, T: tuple, reach: int) -> bool:
     return lp >= 0 and lt >= 0 and find(lp) == find(lt)
 
 
-def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, max_u, max_k, simple, start_heads=(0, 1, 2, 3),
-            src_hop=None, dst_hop=None, exact=False, ub=INF, budget=None, own_belt=None, floor=0):
-    """Cheapest run, or None.  Node = (tile index, heading, inside a hop, hops used, capsules used, blast cover left, path hash); the hops and
-    capsules are carried only where they matter: ``max_u`` / ``max_k`` None means the count is not tracked (it is checked afterwards).
+def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, max_u, max_k, start_heads=(0, 1, 2, 3),
+            src_hop=None, dst_hop=None, budget=None, floor=0, sban=None, eban=None):
+    """The RELAXED search: the cheapest run in the state graph, or None.  Node = (tile index, heading, inside a hop, hops used, capsules used, blast cover
+    left), packed in ONE int (``base + 8 W H * extra``, ``base = (tile * 4 + heading) * 2 + inside``) so that the dicts hold ints, not tuples; the hops and
+    capsules are carried only where they matter: ``max_u`` / ``max_k`` None means the count is not tracked (``_solve_stages`` checks it afterwards).
     Pipe end rule (``src_hop`` / ``dst_hop``, both None for belts and for the default): ``src_hop`` is the only heading in which a hop may start on the
     source tile (-1: none), ``dst_hop`` the only heading in which a hop may end on the sink tile (None: none, as always).  They restrict the moves of
     the one search, so the result is the cheapest run that keeps the rule.
 
-    ``simple`` forbids a tile twice and two clashing pairs.  Then the pruning by ``best[node]`` is NOT sound (a cheaper partial run that already used a
-    tile removes the only continuation that works), so a ``simple`` search is a fast heuristic: it never returns an invalid run, and it may miss one.
-    ``exact`` (implies ``simple``) keys a partial run by the hash of its tiles and hops, so only two runs that used exactly the same ones are
-    compared: the answer is the true cheapest self-avoiding run.  It is as slow as that sounds: ``ub`` (only runs cheaper than it are kept) and
-    ``budget`` (a one-item list, the work units left: 1 per expansion and 1 per ``_WALK`` steps walked along partial runs; ``_SearchCap`` when it falls below ``floor``) bound it.  ``own_belt`` (flat list of tiles that hold an own belt)
-    switches on the end rule of a belt run without ``end_heading``: a run is accepted at the sink only if some heading from it faces neither the
-    run nor an own belt."""
-    simple = simple or exact
-    walked = [0]        # steps taken walking partial runs since the last expansion (charged to the budget as work)
+    The search knows no path rule (a tile once only, no two clashing pairs): it is a lower bound of the real answer, and ``_solve_stages`` makes it
+    exact by banning what the run it returns breaks: ``sban`` (a set of packed ``base`` states: no run may be in that state of that tile) and ``eban``
+    (a set of ``entry * W * H + exit`` of hops that may not be used).  ``budget`` (a one-item list, the work units left: 1 per expansion; ``_SearchCap``
+    when it falls below ``floor``) bounds it.  The end rule of a belt run (the last belt faces neither the run nor, without ``end_heading``, an own belt)
+    is NOT checked here: it only forbids one tile of the run (the tile the last belt faces), so ``_solve_end`` gets it by searching with that tile banned
+    (``surch`` INF)."""
     DX, DY = (0, 1, 0, -1), (-1, 0, 1, 0)
+    N = W * H
+    N8 = 8 * N
     pidx, tidx, tx, ty = P[1] * W + P[0], T[1] * W + T[0], T[0], T[1]
     hop = reach >= 2 and pug is not None and (max_u is None or max_u >= 1)
     # a step costs at least pb for one tile, a hop at least 2 * pug - pb for at most ``reach`` tiles: both bounds per tile of Manhattan distance
     hs = max(0.0, min(pb, (2 * pug - pb) / reach)) if hop else pb
-    ubf = ub - 1e-9
+    U = max_u + 1 if max_u is not None else 1       # extra = u + U * (k + K * c): hops used, capsules used, blast cover left
+    K = max_k + 1 if max_k is not None else 1
     cost0, k0, c0 = pb + surch[pidx], 0, 0
     if cliff is not None and cliff[pidx]:
         if max_k is not None and max_k < 1:
@@ -266,155 +258,197 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
         cost0, k0, c0 = cost0 + cap_price, (1 if max_k is not None else 0), tpc - 1
     best, prev, heap, cnt = {}, {}, [], 0
     h0 = hs * (abs(P[0] - tx) + abs(P[1] - ty))
-    z0 = _zob(pidx) if exact else 0
-    if cost0 + h0 < ubf:
+    if cost0 + h0 < INF:
         for h in start_heads:
-            n = (pidx, h, False, 0, k0, c0, z0)
+            b0 = (pidx * 4 + h) * 2
+            if sban is not None and b0 in sban:
+                continue
+            n = b0 + N8 * U * (k0 + K * c0)
             best[n], prev[n] = cost0, None
             heap.append((cost0 + h0, h0, cnt, cost0, n))
             cnt += 1
     heapq.heapify(heap)
-
-    def on_path(node, idx):
-        n = 0
-        while node is not None:
-            n += 1
-            if node[0] == idx:
-                walked[0] += n
-                return True
-            pr = prev[node]
-            node = pr[0] if pr else None
-        walked[0] += n
-        return False
-
-    def pair_clash(node, a, b):
-        nd, n = node, 0
-        while nd is not None:
-            n += 1
-            pr = prev[nd]
-            if pr is None:
-                break
-            if pr[1] == "hop" and _pair_clash(a, b, pr[0][0], nd[0], W):
-                walked[0] += n
-                return True
-            nd = pr[0]
-        walked[0] += n
-        return False
-
-    def end_has_heading(node, arrival):
-        """Does some heading from the sink face neither a tile of the run nor an own belt (off the grid counts as free)?"""
-        run = set()
-        while node is not None:
-            run.add(node[0])
-            walked[0] += 1
-            pr = prev[node]
-            node = pr[0] if pr else None
-        for d in range(4):
-            fx, fy = tx + DX[d], ty + DY[d]
-            if fx < 0 or fy < 0 or fx >= W or fy >= H:
-                return True
-            f = fy * W + fx
-            if f not in run and not own_belt[f]:
-                return True
-        return False
     goal = None
-    while heap:
-        _, _, _, g, node = heapq.heappop(heap)
-        if g > best[node]:
-            continue
-        if budget is not None:
-            budget[0] -= 1 + walked[0] // _WALK
-            walked[0] = 0
-            if budget[0] < floor:
-                raise _SearchCap()
-        idx, h, via, u, k, c, z = node
-        if idx == tidx and (not via or dst_hop is not None):
-            if own_belt is None or end_has_heading(node, h):
+    nexp = 0
+    try:
+        while heap:
+            _, _, _, g, node = heapq.heappop(heap)
+            if g > best[node]:
+                continue
+            nexp += 1
+            if budget is not None:
+                budget[0] -= 1
+                if budget[0] < floor:
+                    raise _SearchCap()
+            base, ext = node % N8, node // N8
+            via, h, idx = base & 1, (base >> 1) & 3, base >> 3
+            if ext:
+                u = ext % U
+                k = (ext // U) % K
+                c = ext // (U * K)
+            else:
+                u = k = c = 0
+            if idx == tidx and (not via or dst_hop is not None):
                 goal = node
                 break
-            continue
-        x, y = idx % W, idx // W
-        for m in range(4):
-            if via and m != h:
-                continue
-            nx, ny = x + DX[m], y + DY[m]
-            if nx < 0 or ny < 0 or nx >= W or ny >= H:
-                continue
-            q = ny * W + nx
-            s = surch[q]
-            if s == INF or q == pidx:  # a run never comes back to its source tile
-                continue
-            add, nk, nc = pb + s, k, 0
-            if cliff is not None and cliff[q]:
-                if c > 0:
-                    nc = c - 1
-                else:
-                    if max_k is not None and k >= max_k:
-                        continue
-                    add += cap_price
-                    nk = k + 1 if max_k is not None else 0
-                    nc = tpc - 1
-            if simple and on_path(node, q):
-                continue
-            ng = g + add
-            hh = hs * (abs(nx - tx) + abs(ny - ty))
-            if ng + hh >= ubf:
-                continue
-            nn = (q, m, False, u, nk, nc, z ^ _zob(q) if exact else 0)
-            if ng < best.get(nn, INF):
-                best[nn], prev[nn] = ng, (node, "step")
-                heapq.heappush(heap, (ng + hh, hh, cnt, ng, nn))
-                cnt += 1
-        if hop and not via and (max_u is None or u < max_u) and not bad[h % 2][idx] and not (idx == pidx and src_hop is not None and h != src_hop):
-            ax, bd, pcs = h % 2, bad[h % 2], pc[h % 2]
-            ex, ey = x, y
-            for kk in range(1, reach + 1):
-                ex, ey = ex + DX[h], ey + DY[h]
-                if ex < 0 or ey < 0 or ex >= W or ey >= H:
-                    break
-                e = ey * W + ex
-                if kk >= 2:
-                    s = surch[e]
-                    if s < INF and (e != tidx or dst_hop == h) and e != pidx and not bd[e] and not (simple and (on_path(node, e) or pair_clash(node, idx, e))):  # the sink is entered by a belt, never left behind
-                        add, nk, nc, ok = 2 * pug - pb + s, k, 0, True
-                        if cliff is not None and cliff[e]:
-                            if max_k is not None and k >= max_k:
-                                ok = False
-                            else:
-                                add += cap_price
-                                nk = k + 1 if max_k is not None else 0
-                                nc = tpc - 1
-                        if ok:
-                            ng = g + add
-                            hh = hs * (abs(ex - tx) + abs(ey - ty))
-                            if ng + hh < ubf:
-                                nn = (e, h, True, u + 1 if max_u is not None else 0, nk, nc, z ^ _zob(e) ^ _zob(W * H + idx * (W * H) + e) if exact else 0)
+            x, y = idx % W, idx // W
+            back = -1 if idx == pidx else h ^ 2   # a step straight back would stand on the tile just left: no valid run does it (the first heading is only the hop direction)
+            for m in range(4):
+                if via and m != h:
+                    continue
+                if m == back:
+                    continue
+                nx, ny = x + DX[m], y + DY[m]
+                if nx < 0 or ny < 0 or nx >= W or ny >= H:
+                    continue
+                q = ny * W + nx
+                s = surch[q]
+                if s == INF or q == pidx:  # a run never comes back to its source tile
+                    continue
+                nb = (q * 4 + m) * 2
+                if sban is not None and nb in sban:
+                    continue
+                add, nk, nc = pb + s, k, 0
+                if cliff is not None and cliff[q]:
+                    if c > 0:
+                        nc = c - 1
+                    else:
+                        if max_k is not None and k >= max_k:
+                            continue
+                        add += cap_price
+                        nk = k + 1 if max_k is not None else 0
+                        nc = tpc - 1
+                ng = g + add
+                hh = hs * (abs(nx - tx) + abs(ny - ty))
+                nn = nb + N8 * (u + U * (nk + K * nc))
+                if ng < best.get(nn, INF):
+                    best[nn], prev[nn] = ng, node
+                    heapq.heappush(heap, (ng + hh, hh, cnt, ng, nn))
+                    cnt += 1
+            if hop and not via and (max_u is None or u < max_u) and not bad[h % 2][idx] and not (idx == pidx and src_hop is not None and h != src_hop):
+                ax, bd, pcs = h % 2, bad[h % 2], pc[h % 2]
+                ex, ey = x, y
+                for kk in range(1, reach + 1):
+                    ex, ey = ex + DX[h], ey + DY[h]
+                    if ex < 0 or ey < 0 or ex >= W or ey >= H:
+                        break
+                    e = ey * W + ex
+                    if kk >= 2:
+                        s = surch[e]
+                        nb = (e * 4 + h) * 2 + 1
+                        if s < INF and (e != tidx or dst_hop == h) and e != pidx and not bd[e] \
+                                and not (sban is not None and nb in sban) and not (eban is not None and idx * N + e in eban):   # the sink is entered by a belt, never left behind
+                            add, nk, nc, ok = 2 * pug - pb + s, k, 0, True
+                            if cliff is not None and cliff[e]:
+                                if max_k is not None and k >= max_k:
+                                    ok = False
+                                else:
+                                    add += cap_price
+                                    nk = k + 1 if max_k is not None else 0
+                                    nc = tpc - 1
+                            if ok:
+                                ng = g + add
+                                hh = hs * (abs(ex - tx) + abs(ey - ty))
+                                nn = nb + N8 * ((u + 1 if max_u is not None else 0) + U * (nk + K * nc))
                                 if ng < best.get(nn, INF):
-                                    best[nn], prev[nn] = ng, (node, "hop")
+                                    best[nn], prev[nn] = ng, node
                                     heapq.heappush(heap, (ng + hh, hh, cnt, ng, nn))
                                     cnt += 1
-                if nogap[e] or pcs[e]:
-                    break
+                    if nogap[e] or pcs[e]:
+                        break
+    finally:       # the counters of the tests (a proxy for time and memory, no clock): see ``STATS``
+        STATS["searches"] += 1
+        STATS["expanded"] += nexp
+        STATS["peak_entries"] = max(STATS["peak_entries"], len(best) + len(prev) + cnt)
     if goal is None:
         return None
     chain, kinds, node = [], [], goal
     while node is not None:
-        pr = prev[node]
-        chain.append(node)
-        kinds.append(pr[1] if pr else None)
-        node = pr[0] if pr else None
+        base, ext = node % N8, node // N8
+        via = base & 1
+        chain.append((base >> 3, (base >> 1) & 3, bool(via), ext % U, (ext // U) % K, ext // (U * K), 0))
+        kinds.append("hop" if via else "step")
+        node = prev[node]
+    kinds[-1] = None
     chain.reverse()
     kinds.reverse()
     return chain, kinds, best[goal]
 
 
-def _solve_run(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, own_belt, budget):
+_POCKET = 128   # tiles: a part of the ground this small, shut in, is found without a search
+
+
+def _closed_off(surch, W: int, H: int, A: tuple, B: tuple, reach: int, nogap, pc, hop_at_a: bool) -> bool:
+    """Is the part of the ground that ``A`` is in (4-connected tiles with a finite price, plus straight jumps of 2 to ``reach`` tiles over anything but
+    unexplored ground and an own underground end of the axis: ``nogap`` and ``pc``, as the search's hop loop stops there) a pocket of at most ``_POCKET``
+    tiles that does not hold ``B``?  True is "surely no run" (the same over-approximation as ``_same_part``, but it costs a search of the pocket, not of
+    the grid: a sink or a source shut in by water, foreign ground, unexplored ground or its own entities is answered at once, where the A* from the other
+    end would have explored the whole grid to find out).  False is "maybe", and costs about 130 tiles of a flood fill.  ``hop_at_a``: may an underground
+    start or end ON ``A`` (the sink is entered by a belt and never left behind, so for the sink of a belt run it may not)."""
+    a, b = A[1] * W + A[0], B[1] * W + B[0]
+    if a == b:
+        return False
+    seen = {a}
+    order = [a]
+    stack = [a]
+
+    def add(u):
+        seen.add(u)
+        order.append(u)
+        stack.append(u)
+
+    def grow():
+        while stack:
+            v = stack.pop()
+            x, y = v % W, v // W
+            for u in ((v - W) if y > 0 else -1, (v + W) if y < H - 1 else -1, (v - 1) if x > 0 else -1, (v + 1) if x < W - 1 else -1):
+                if u < 0 or u in seen:
+                    continue
+                if u == b:
+                    return False
+                if surch[u] < INF:
+                    add(u)
+                    if len(seen) > _POCKET:
+                        return False
+        return True
+    if not grow():
+        return False
+    i = 0
+    while reach >= 2 and i < len(order):     # the pocket is shut in for steps: can an underground leave it?
+        v = order[i]
+        i += 1
+        if v == a and not hop_at_a:
+            continue
+        x, y = v % W, v // W
+        for dx, dy in ((0, -1), (1, 0), (0, 1), (-1, 0)):
+            pcs = pc[0 if dx == 0 else 1]
+            for k in range(1, reach + 1):
+                nx, ny = x + dx * k, y + dy * k
+                if nx < 0 or ny < 0 or nx >= W or ny >= H:
+                    break
+                u = ny * W + nx
+                if k >= 2:
+                    if u == b:
+                        return False
+                    if u not in seen and surch[u] < INF:
+                        add(u)
+                        if len(seen) > _POCKET or not grow():
+                            return False
+                if nogap[u] or pcs[u]:
+                    break
+    return True
+
+
+def _solve_run(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, budget):
     """``_solve_stages`` with a cheap exit for the goal that no run reaches: the stages first get an eighth of ``budget``; if that is not enough, the
     connectivity pre-check (``_same_part``) says whether the goal can be reached at all, and only then do they go on with the rest."""
     total = budget[0]
     if total <= 0:
         raise _SearchCap()
-    args = (W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, own_belt, budget)
+    jump = reach if pug is not None else 0
+    if _closed_off(surch, W, H, T, P, jump, nogap, pc, dst_hop is not None) or _closed_off(surch, W, H, P, T, jump, nogap, pc, src_hop != -1):
+        return None
+    args = (W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, budget)
     if total // 8 >= 2000:
         try:
             return _solve_stages(*args, total - total // 8)
@@ -426,56 +460,118 @@ def _solve_run(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, ca
     return _solve_stages(*args, 0)
 
 
-def _solve_stages(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, own_belt, budget, floor):
-    """The cheapest valid run, or None; ``_SearchCap`` if the work budget falls below ``floor``.  One budget serves every stage:
+def _solve_stages(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, budget, floor):
+    """The cheapest valid run, or None; ``_SearchCap`` if the work budget falls below ``floor``.  Exact (no budget-dependent "cheapest", no hash):
+    branch and bound over relaxed searches.  ``_search`` knows no path rule, so its answer is a lower bound; a node of the tree is a set of bans
+    (``sban``: states of a tile; ``eban``: hops) and carries the cheapest run of the relaxed search under them.  The node of the least cost is taken:
+    if its run is valid, it is the answer (every other node costs at least as much, and every valid run lies in some node); else the run breaks one rule
+    and the node splits in two, both keeping every valid run of the parent:
 
-    1. the relaxed search (a tile may be used twice) with the hops and capsules untracked: fast, and a lower bound of everything below;
-    2. where a run (of any stage) uses more hops or capsules than the stock holds, or repeats a tile, or lets two undergrounds clash, the search is repeated
-       with the counts tracked / the path checked (``simple``: sound but pruned by ``best[node]``, so it may miss a run);
-    3. a ``simple`` search that finds nothing is repeated ``exact`` (it can still find a run, and says None only if there is none): on a small region this
-       is a proof, on a big one the budget ends it (``_SearchCap``, reported as ``search_cap``, "no verdict");
-    4. a ``simple`` run dearer than the relaxed lower bound is looked up again ``exact`` for a cheaper one (``ub`` = its cost, the counts tracked), with a
-       thirty-second of the budget at most; running out of it keeps the run already found.
-    ``exact`` keys a partial run by a 64-bit hash of its tiles and hops, so "the cheapest" and "no run" hold up to a hash collision."""
-    total = budget[0]
+    * a tile used twice, first in the state ``a``: a valid run uses the tile once or never, so it either uses it in state ``a`` (child 1: every other
+      state of the tile is banned) or not in state ``a`` (child 2: ``a`` is banned);
+    * two hop pairs that clash (the same axis, one end between the ends of the other): a valid run has not both, so the children ban the one and the other;
+    * more hops or capsules than the stock holds: the counts are tracked from then on (in the state of the search, so exactly) and the node is searched
+      again.
 
-    def run(simple, tu, tk, floor=floor, **kw):
-        return _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug if tu else None, cap_k if tk else None, simple,
-                       starts, src_hop, dst_hop, own_belt=own_belt, budget=budget, floor=floor, **kw)
-    track_u = track_k = simple = False
-    lower, res = 0.0, None
-    for _ in range(8):
-        was_simple = simple
-        res = run(simple, track_u, track_k)
-        if res is None and simple:
-            res = run(True, track_u, track_k, exact=True)
-        if res is None:
-            break
+    The work budget is the sum of the expansions of all the searches (1 each).  A run that exists is a node whose relaxed run is valid (most calls: the
+    root); "no run" is the tree running empty, and the bans keep the tree small, since each one removes the family of runs that share the clash."""
+    N = W * H
+    trk = [False, False]       # are the hops / the capsules counted in the state yet
+
+    def run(sb, eb):
+        return _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug if trk[0] else None, cap_k if trk[1] else None,
+                       starts, src_hop, dst_hop, budget, floor, sb or None, eb or None)
+    heap, seen, cnt = [], set(), 0
+
+    def push(sb, eb):
+        nonlocal cnt
+        if (sb, eb) in seen:
+            return
+        seen.add((sb, eb))
+        STATS["nodes"] += 1
+        r = run(sb, eb)
+        if r is not None:
+            heapq.heappush(heap, (r[2], len(sb) + len(eb), cnt, sb, eb, (trk[0], trk[1]), r))
+            cnt += 1
+    push(frozenset(), frozenset())
+    while heap:
+        _, _, _, sb, eb, tr, res = heapq.heappop(heap)
         chain, kinds, cost = res
-        tiles = [n[0] for n in chain]
-        again = False
-        if cap_ug is not None and sum(1 for k in kinds if k == "hop") > cap_ug and not track_u:
-            track_u, again = True, True
-        if cap_k is not None and len(_capsule_idx(chain, kinds, cliff)) > cap_k and not track_k:
-            track_k, again = True, True
+        flip = False
+        if cap_ug is not None and not tr[0] and sum(1 for k in kinds if k == "hop") > cap_ug:      # a node found before the counts were tracked
+            trk[0], flip = True, True
+        if cap_k is not None and not tr[1] and len(_capsule_idx(chain, kinds, cliff)) > cap_k:
+            trk[1], flip = True, True
+        if flip:
+            seen.discard((sb, eb))
+            push(sb, eb)
+            continue
+        first, dup = {}, None
+        for i, n in enumerate(chain):
+            if n[0] in first:
+                dup = (chain[first[n[0]]], n)
+                break
+            first[n[0]] = i
+        if dup is not None:
+            sa, sbb = ((a[0] * 4 + a[1]) * 2 + (1 if a[2] else 0) for a in dup)
+            if sa == sbb:
+                raise NoRoute("conflict", "the cheapest run keeps standing on one tile twice")
+            x0 = dup[0][0] * 8
+            push(sb | (frozenset(range(x0, x0 + 8)) - {sa}), eb)       # the tile is used, in the state of its first visit only
+            push(sb | {sa}, eb)                                         # or not in that state (in another one, or not at all)
+            continue
         pairs = [(chain[i - 1][0], chain[i][0]) for i in range(1, len(chain)) if kinds[i] == "hop"]
-        clash = any(_pair_clash(*pairs[i], *pairs[j], W) for i in range(len(pairs)) for j in range(i))
-        if (len(set(tiles)) != len(tiles) or clash) and not simple:
-            simple, again = True, True
-        if not was_simple:
-            lower = max(lower, cost)       # a relaxed run is a lower bound of every constrained one
-        if not again:
-            break
-    else:
-        raise NoRoute("conflict", "the cheapest run keeps standing on one tile twice")
-    if res is not None and simple and res[2] > lower + 1e-9:
-        try:
-            better = run(True, True, True, exact=True, ub=res[2], floor=max(floor, budget[0] - max(2000, total // 32)))
-        except _SearchCap:
-            better = None
-        if better is not None:
-            res = better
-    return res
+        clash = next(((pairs[i], pairs[j]) for j in range(len(pairs)) for i in range(j) if _pair_clash(*pairs[i], *pairs[j], W)), None)
+        if clash is not None:
+            (a, b), (c, d) = clash
+            push(sb, eb | {a * N + b})
+            push(sb, eb | {c * N + d})
+            continue
+        return res
+    return None
+
+
+def _solve_end(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, own_belt, forced, budget):
+    """``_solve_run`` plus the end rule of a belt run, exactly.  The rule says: the last belt faces a tile that is not a tile of the run.  With
+    ``forced`` (the tile index the last belt faces, given ``end_heading``; None: no rule, pipes) that tile is banned from the run.  Without it
+    (``own_belt``: flat list of own belt tiles) some neighbour of the sink that holds no own belt must stay out of the run (a neighbour off the
+    grid always does): the cheapest run is the best over those neighbours with that one banned.  The run that ignores the rule is searched first;
+    it is the answer when it keeps the rule (it is a lower bound of every other)."""
+    pidx, tidx = P[1] * W + P[0], T[1] * W + T[0]
+
+    def banned(f):
+        s = list(surch)
+        s[f] = INF
+        return s
+
+    def solve(s):
+        return _solve_run(W, H, s, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, budget)
+    if forced is not None:
+        if forced == pidx and pidx != tidx:
+            return None            # the last belt would face the first one
+        return solve(surch if forced == pidx else banned(forced))
+    res = solve(surch)
+    if res is None or own_belt is None:
+        return res
+    cand = []
+    for dx, dy in ((0, -1), (1, 0), (0, 1), (-1, 0)):
+        fx, fy = T[0] + dx, T[1] + dy
+        if fx < 0 or fy < 0 or fx >= W or fy >= H:
+            return res             # off the grid is always free
+        if not own_belt[fy * W + fx]:
+            cand.append(fy * W + fx)
+    run = {n[0] for n in res[0]}
+    if any(f not in run for f in cand):
+        return res
+    best = None
+    for f in cand:
+        if f == pidx and pidx != tidx:
+            continue
+        r = solve(banned(f))
+        if r is not None and (best is None or r[2] < best[2] - 1e-12):
+            best = r
+    return best
+
 
 def _terrain_name(grid, x, y) -> str:
     t = Terrain(int(grid.terrain[y, x]))
@@ -518,7 +614,7 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
     heading the hop runs in, equals ``dst_open``; with ``dst_open=None`` (or -1) the run ends in a plain pipe, as before.  None means "no rule" and
     gives exactly the results of a call without the keyword.  The search itself keeps the rule (it finds the cheapest run that satisfies it, it
     does not repair a cheaper one), and ``validate_route`` checks it with the same keywords.
-    ``max_nodes``: the work budget of the whole call (default ``default_search_cap()`` = ``SEARCH_BUDGET``, 1 000 000 work units, see there; the path-checking and exact searches, the stock diagnosis and the pre-check are charged to it too), or a one-item
+    ``max_nodes``: the work budget of the whole call (default ``default_search_cap()`` = ``SEARCH_BUDGET``, 1 000 000 work units, see there; every search of the call, the stock diagnosis and the pre-checks are charged to it), or a one-item
     list that several calls share (CONNECT).  A call that uses it up raises ``NoRoute("search_cap")``, which says nothing about whether a run exists.
     ``src_feed`` must name the heading of an own belt that really feeds the source tile (else ``blocked_endpoint``).
     Raises ``NoRoute``; for ``stock`` its ``needs`` says what the run would consume (only when a valid run exists with an unlimited stock).
@@ -619,9 +715,12 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
     cap_ug = int(cap_u) if cap_u != INF else None
     cap_k = int(ncaps) if ncaps != INF else None
     reach = mover.hop_reach if hop_name else 0
-    own_belt = None
+    own_belt, forced = None, None
     if mover.kind == "belt" and end_heading is None:
         own_belt = ((grid.own == int(Own.BELT)) | (grid.own == int(Own.UNDERGROUND))).ravel().tolist()
+    elif mover.kind == "belt":
+        fx, fy = dst[0] + DIRV[int(end_heading)][0], dst[1] + DIRV[int(end_heading)][1]
+        forced = fy * W + fx if grid.in_bounds(fx, fy) else None
     bud = max_nodes if isinstance(max_nodes, list) else [default_search_cap(W, H) if max_nodes is None else int(max_nodes)]
     budget_n = bud[0]
     reach = mover.hop_reach if hop_name else 0
@@ -630,17 +729,19 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
         return NoRoute("search_cap", f"the search used up its work budget (of {budget_n} units at the start of the call) between {src} and {dst} on a {W}x{H} grid: "
                                      "no verdict (a run may or may not exist); pass a larger max_nodes to search on")
     try:
-        res = _solve_run(W, H, surch_l, cliff_l, bad, pc, nogap, src, dst, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop,
-                         own_belt, bud)
+        res = _solve_end(W, H, surch_l, cliff_l, bad, pc, nogap, src, dst, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop,
+                         own_belt, forced, bud)
     except _SearchCap:
         raise cap_error() from None
     if res is None:
-        if cap_u != INF or not cap_ok or ncaps != INF:  # is there a run if stock were not a limit?  then say so
-            full = mover.hop_reach >= 2 and mover.hop_entity is not None
+        hop_stock = mover.hop_entity is not None and mover.hop_reach >= 2 and stock[mover.hop_entity] != INF
+        cap_stock = bool(costs.explosive) and bool(cliff.any()) and ncaps != INF      # explosives matter only where there is a cliff
+        if hop_stock or cap_stock:  # is there a run if stock were not a limit?  then say so (``max_hops`` is no stock: it still binds)
+            full = mover.hop_reach >= 2 and mover.hop_entity is not None and (max_hops is None or max_hops >= 1)
             try:
-                r2 = _solve_run(W, H, sl_on, cl_all, bad, pc, nogap, src, dst, pb, costs.piece_price(mover.hop_entity) if full else None,
+                r2 = _solve_end(W, H, sl_on, cl_all, bad, pc, nogap, src, dst, pb, costs.piece_price(mover.hop_entity) if full else None,
                                 mover.hop_reach if full else 0, tpc, costs.capsule_price() if costs.explosive or costs.unit_prices else 0.0,
-                                None, None, starts, src_hop, dst_hop, own_belt, bud)
+                                max_hops if full else None, None, starts, src_hop, dst_hop, own_belt, forced, bud)
             except _SearchCap:
                 raise cap_error() from None
             if r2 is not None:
@@ -947,6 +1048,20 @@ def validate_route(grid: WorldGrid, route: Route, mover: Mover, *, costs: CostMo
             runs[-1] += 1
         else:
             cliff_run = 0
+    for i, p in enumerate(pcs):         # the entities: a plain piece is the mover's, an underground end is its hop entity; ``needs`` is what the pieces count
+        want = mover.hop_entity if p.role in ("input", "output") else mover.entity
+        if p.entity != want:
+            errs.append(f"piece {i} {p.tile} is a {p.entity}, a {mover.kind} run places {want} there")
+    expect = {}
+    for p in pcs:
+        expect[p.entity] = expect.get(p.entity, 0) + 1
+    if route.capsules and costs is not None and costs.explosive:
+        expect[costs.explosive] = len(route.capsules)
+    have = {e: n for e, n in route.needs.items() if n}
+    if costs is None and route.capsules:
+        have = {e: n for e, n in have.items() if e in expect}      # (without the prices the explosive's name is not known)
+    if have != expect:
+        errs.append(f"the route says it needs {dict(sorted(route.needs.items()))}, its pieces count {dict(sorted(expect.items()))}")
     for c in route.capsules:
         cx, cy = int(c[0]), int(c[1])
         if not grid.in_bounds(cx, cy) or int(grid.terrain[cy, cx]) != int(Terrain.CLIFF):
@@ -1016,6 +1131,8 @@ def validate_route(grid: WorldGrid, route: Route, mover: Mover, *, costs: CostMo
                 errs.append("the last belt faces into an own belt")
         elif belt and last.direction != end_heading:
             errs.append("the last belt does not face the heading that was asked for")
+        elif belt and (last.x + DIRV[last.direction][0], last.y + DIRV[last.direction][1]) in set(tiles):     # a given heading may point at an own belt, never into the run
+            errs.append("the last belt faces into the run")
     else:
         known = costs.gd.poles if costs is not None and costs.gd is not None else {}
         src = [(int(x), int(y)) for x, y in sources]

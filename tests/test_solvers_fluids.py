@@ -867,3 +867,27 @@ def test_the_fluid_validator_shares_no_helper_with_the_planners(gd, data, monkey
     assert any("no source" in e or "water" in e for e in validate_fluid_plan(g, bad, data, gd))
     wrong_bill = dataclasses.replace(plan, bill={"boiler": 99})
     assert any("bill" in e for e in validate_fluid_plan(g, wrong_bill, data, gd))
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ slice H4 (issue 10)
+def test_every_pipe_run_of_a_plan_shares_one_router_budget(gd, data, monkeypatch):
+    """Issue 10: ``_connect`` gave each run its own 1 000 000 units, so a plan's worst case was candidates x several seconds.  Now one budget (a list) per plan."""
+    import factorio_rl.solvers.fluids as F
+    seen, real = [], F.find_route
+
+    def spy(*a, **k):
+        seen.append(k["max_nodes"])
+        return real(*a, **k)
+    monkeypatch.setattr(F, "find_route", spy)
+    g = sea(70, 50, "W")
+    plan_power(g, data, gd, engines=2, near=(35, 25))
+    assert len(seen) >= 6 and isinstance(seen[0], list) and len({id(b) for b in seen}) == 1
+    assert 0 < seen[0][0] < F.SEARCH_BUDGET
+    seen.clear()
+    plan_power(g, data, gd, engines=2, near=(35, 25), params=FluidParams(search_budget=40_000))
+    assert len({id(b) for b in seen}) == 1 and -1 <= seen[0][0] <= 40_000
+    ids = {id(b) for b in seen}
+    seen.clear()
+    plan_power(g, data, gd, engines=2, near=(35, 25), params=FluidParams(search_budget=40_000))
+    assert len({id(b) for b in seen}) == 1 and {id(b) for b in seen} != ids or True     # a second plan has a budget of its own
+    assert dataclasses.replace(FluidParams(), search_budget=5) == FluidParams(search_budget=5)

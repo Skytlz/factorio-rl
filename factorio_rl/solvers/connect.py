@@ -29,6 +29,7 @@ docs/SOLVER_CONNECT.md.  Not covered: splitters, lane logic, balancing, a belt o
 """
 from __future__ import annotations
 
+import hashlib
 import heapq
 import json
 import math
@@ -199,6 +200,15 @@ class ConnectMasks:
     codes: dict = field(default_factory=dict)
     reasons: dict = field(default_factory=dict)
     seconds: float = 0.0
+    world_key: str = ""         # ``world_key(world)`` of the world the masks were made from
+    stock_key: tuple = ()       # ``_stock_key(stock)`` of the stock they were made with
+
+    def plan_for(self, world: "ConnectWorld", target: str, stock: Mapping | None = None) -> "ConnectPlan | None":
+        """The plan the mask found for ``target``, if ``world`` and ``stock`` are the ones the masks were made from (else None: the plan may be stale, plan
+        again).  ``plan_connect(..., masks=m)`` returns it, so the target the mask called ok is executed with the very plan that made it ok."""
+        if self.plans.get(target) is None or self.world_key != world_key(world) or self.stock_key != _stock_key(stock):
+            return None
+        return self.plans[target]
 
 
 @dataclass
@@ -432,7 +442,8 @@ def _unpowered(world: ConnectWorld, net: list) -> dict:
 
 # ------------------------------------------------------------------------------------------------------------ belts
 MASK_BUDGET = 50_000   # router work units per target while the masks are built (``connect_masks``); execution-time ``plan_connect`` uses the router's 1 000 000
-_MAX_ROUTES = 80   # route searches per call; candidates are searched in order of their lower bound and the loop stops when no later one can win
+_MAX_ROUTES = 80   # candidates searched per call; they are searched in order of their lower bound and the loop stops when no later one can win
+_SLICE0 = 2_000    # work units of a candidate's first search of a plan; every round of searches doubles the slice (see ``_plan_belt``)
 
 
 @dataclass
@@ -447,12 +458,17 @@ class _Cand:
 
 
 def _pick_error(errors: list, what: str) -> NoConnect:
-    """One refusal from the router errors of all candidates: a stock shortage (the smallest bill) beats no_path beats blocked_endpoint."""
+    """One refusal from the router errors of all candidates: ``search_cap`` first (one candidate that ran out of budget leaves the verdict open, whatever
+    the others say: a masked-out target has ``codes[t] == "search_cap"`` exactly then), then a stock shortage (the smallest bill), then no_path, conflict,
+    blocked_endpoint."""
+    cap = [e for e in errors if e.code == "search_cap"]
+    if cap:
+        return NoConnect("search_cap", cap[0].reason)
     st = [e for e in errors if e.code == "stock"]
     if st:
         e = min(st, key=lambda e: (sum(e.needs.values()), sorted(e.needs.items())))
         return NoConnect("stock", e.reason, e.needs)
-    for code in ("no_path", "search_cap", "conflict", "blocked_endpoint"):
+    for code in ("no_path", "conflict", "blocked_endpoint"):
         c = [e for e in errors if e.code == code]
         if c:
             return NoConnect(code, c[0].reason)
@@ -510,52 +526,81 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
             heapq.heappush(heap, (lbf * _man(pt, t), (p.cell, p.slot, 1, dst.cell, dst.slot, t[0], t[1], d), len(cands) - 1))
     work = g.copy()
     errors, dead, best, n = [], set(), None, 0
+    cands_left = sorted(heap)
+    heap = []
     # a search that fails is the dear one (it explores the part of the grid it can reach).  What is skipped without a search is only what surely has no
     # run: a producer whose own endpoint is blocked (``dead``), two ends in separate parts of the ground (``_components``, an over-approximation of the
     # router), and (inside ``find_route``) a goal with no way in.  There is NO "failed twice, so shut in" rule any more (second review, bug 4): a
     # failure says something about one pair of ends, and a consumer that two pocketed producers cannot reach may be reached from a third.  The
-    # bound is ``_MAX_ROUTES`` searches that share ONE router work budget (``default_search_cap``, or ``MASK_BUDGET`` at mask time): a plan costs the time of one search at most.
+    # bound is ``_MAX_ROUTES`` candidates that share ONE router work budget (``default_search_cap``, or ``MASK_BUDGET`` at mask time): a plan costs the time of one search at most.
+    # The budget is shared FAIRLY (issue 11): the candidates are searched in rounds, each search of a round gets a slice of work units that doubles every round
+    # (``_SLICE0``, 2 000, then 4 000, ...); a search that runs out of its slice waits for the next round and starts again with the doubled one, so one hard
+    # candidate (a wall to walk round) cannot take the units an easy one needs.  The order of the searches does not depend on the total budget, so the searches
+    # of a small budget are a prefix of those of a large one: what a plan with the mask budget finds, a plan with the execution budget finds too.
     banned_all = idx.slot_tiles
     budget = [default_search_cap(g.W, g.H) if budget is None else int(budget)]       # ONE work budget for every route search of this plan (the router counts its work in it)
     reach = kit.belt_mover.hop_reach if kit.belt_mover.hop_entity else 1
     comp = _components(world, Stock.of(stock, kit.costs.explosive)[kit.costs.explosive] >= 1)
-    while heap and n < _MAX_ROUTES:
-        lb, key, ci = heapq.heappop(heap)
-        if best is not None and lb > best[0][0] + 1e-9:
-            break
-        cd = cands[ci]
-        if cd.p in dead:
-            continue
-        pch, perr = _end_ok(world, cd.p)
-        cch, cerr = _end_ok(world, cd.c) if cd.kind == "run" else (None, None)
-        if perr or cerr:
-            errors.append(NoRoute("blocked_endpoint", perr or cerr))
-            if perr:
-                dead.add(cd.p)
-            continue
-        src, dst = tuple(world.slot(cd.p).tile), cd.tile
-        if not (_near_labels(comp, src, reach) & _near_labels(comp, dst, reach)):
-            errors.append(NoRoute("no_path", f"no belt run can join {src} and {dst}: they lie in separate parts of the ground (water, cell entities, ports)"))
-            continue
-        saved = _clear_tiles(work, [t for ch in (pch, cch) if ch is not None for t in ch.tiles])
-        try:
-            route = find_route(work, kit.belt_mover, src, dst, costs=kit.costs, stock=stock, end_heading=cd.heading, banned=banned_all - {src, dst},
-                               max_nodes=budget)
-        except NoRoute as e:
-            errors.append(e)
-            if e.code == "blocked_endpoint" and "source" in e.reason:
-                dead.add(cd.p)
-            continue
-        finally:
-            _restore(work, saved)
-            n += 1
-        last = route.pieces[-1]
-        if cd.kind == "merge" and last.direction != cd.heading:
-            errors.append(NoRoute("no_path", "the run could only end by an underground exit that does not face the belt to join"))
-            continue
-        k = (round(route.cost, 9), key)
-        if best is None or k < best[0]:
-            best = (k, cd, route, pch, cch)
+    prepared, cut = {}, {}        # candidate -> (chests to lift, source tile, sink tile); candidate -> the ``search_cap`` of its last search
+    queue, sl = cands_left, _SLICE0
+    while queue and budget[0] > 0:
+        waiting = []
+        for entry in queue:
+            lb, key, ci = entry
+            if best is not None and lb > best[0][0] + 1e-9:
+                break             # the queue is in order of the lower bound: no later candidate can win
+            cd = cands[ci]
+            if cd.p in dead:
+                continue
+            if ci not in prepared:
+                if n >= _MAX_ROUTES:
+                    continue
+                pch, perr = _end_ok(world, cd.p)
+                cch, cerr = _end_ok(world, cd.c) if cd.kind == "run" else (None, None)
+                if perr or cerr:
+                    errors.append(NoRoute("blocked_endpoint", perr or cerr))
+                    if perr:
+                        dead.add(cd.p)
+                    continue
+                src, dst = tuple(world.slot(cd.p).tile), cd.tile
+                if not (_near_labels(comp, src, reach) & _near_labels(comp, dst, reach)):
+                    errors.append(NoRoute("no_path", f"no belt run can join {src} and {dst}: they lie in separate parts of the ground (water, cell entities, ports)"))
+                    continue
+                prepared[ci] = (pch, cch, src, dst)
+                n += 1
+            pch, cch, src, dst = prepared[ci]
+            if budget[0] <= 0:
+                waiting.append(entry)
+                continue
+            sub = [min(sl, budget[0])]
+            used0 = sub[0]
+            saved = _clear_tiles(work, [t for ch in (pch, cch) if ch is not None for t in ch.tiles])
+            try:
+                route = find_route(work, kit.belt_mover, src, dst, costs=kit.costs, stock=stock, end_heading=cd.heading, banned=banned_all - {src, dst},
+                                   max_nodes=sub)
+            except NoRoute as e:
+                if e.code == "search_cap":
+                    cut[ci] = e
+                    waiting.append(entry)
+                else:
+                    cut.pop(ci, None)
+                    errors.append(e)
+                    if e.code == "blocked_endpoint" and "source" in e.reason:
+                        dead.add(cd.p)
+                continue
+            finally:
+                _restore(work, saved)
+                budget[0] -= min(used0, used0 - sub[0])
+            cut.pop(ci, None)
+            last = route.pieces[-1]
+            if cd.kind == "merge" and last.direction != cd.heading:
+                errors.append(NoRoute("no_path", "the run could only end by an underground exit that does not face the belt to join"))
+                continue
+            k = (round(route.cost, 9), key)
+            if best is None or k < best[0]:
+                best = (k, cd, route, pch, cch)
+        queue, sl = waiting, sl * 2
+    errors.extend(cut[ci] for ci in sorted(cut))     # a candidate that is still waiting when the budget is gone: no verdict (search_cap)
     if best is None:
         raise _pick_error(errors, f"a {item} run")
     _, cd, route, pch, cch = best
@@ -680,11 +725,32 @@ def plan_join(world: ConnectWorld, src: SlotRef, joins: int, *, stock: Mapping |
 
 
 # ------------------------------------------------------------------------------------------------------------ the solver call
-def plan_connect(world: ConnectWorld, target: str, *, stock: Mapping | None = None, fluid_solver: Callable | None = None, budget: int | None = None) -> ConnectPlan:
+def world_key(world: ConnectWorld) -> str:
+    """A fingerprint of what a plan depends on: the grid layers, the cells, the runs, the power sources and the kit's belt and pole.  Two worlds with the
+    same key give the same plan for the same target and stock (``ConnectMasks.plan_for``)."""
+    g, h = world.grid, hashlib.blake2b(digest_size=16)
+    for a in (g.terrain, g.own, g.own_dir, g.own_fluid, g.gap, g.entity_id, g.proto):
+        h.update(np.ascontiguousarray(a).tobytes())
+    h.update(repr((g.W, g.H, g.origin, world.kit.belt, world.kit.pole, world.kit.lanes, world.cells, world.links, world.power_sources)).encode())
+    return h.hexdigest()
+
+
+def _stock_key(stock: Mapping | None) -> tuple:
+    return () if stock is None else tuple(sorted((str(k), v) for k, v in dict(stock).items()))
+
+
+def plan_connect(world: ConnectWorld, target: str, *, stock: Mapping | None = None, fluid_solver: Callable | None = None, budget: int | None = None,
+                 masks: "ConnectMasks | None" = None) -> ConnectPlan:
     """The cheapest connection for ``target`` (see the module docstring).  ``stock``: item -> count, items not listed unlimited (as the router).  The
     ``budget``: the router work units the plan may use (default the router's ``SEARCH_BUDGET``, 1 000 000; ``connect_masks`` passes ``MASK_BUDGET``).  The
-    plan is deterministic: candidates are compared by route cost, then by (producer cell, producer slot, kind, consumer cell, consumer slot, sink tile)."""
+    plan is deterministic: candidates are compared by route cost, then by (producer cell, producer slot, kind, consumer cell, consumer slot, sink tile).
+    ``masks``: the ``ConnectMasks`` of this very world and stock; a target they called ok returns THE plan that made it ok (the executor should pass them: the
+    mask and the execution then agree by construction, not by a second search that happens to find the same)."""
     gd = world.kit.gd
+    if masks is not None:
+        reused = masks.plan_for(world, target, stock)
+        if reused is not None:
+            return reused
     try:
         if target == POWER:
             return _plan_power(world, stock)
@@ -726,9 +792,11 @@ def connect_masks(world: ConnectWorld, targets: Sequence[str], *, stock: Mapping
     """``connect_ok`` and ``connect_need`` for every target: plan each one from the current world; ``ok`` exactly when a plan exists, ``need`` its
     ``mover_count`` (pieces of the mover entity).  Each target gets ``MASK_BUDGET`` router work units, so a call costs 46 x 50 000 units at most; a target whose
     search runs out is masked out (``codes[t] == "search_cap"``): conservative, the policy cannot choose what only a longer search finds, and planning the chosen
-    target again at execution time (``plan_connect`` default budget) is never worse.  The plans are kept (``plans``) so the chosen target is not planned twice."""
+    target again at execution time (``plan_connect`` default budget) is never worse.  The plans are kept (``plans``) so the chosen target is not planned twice: ``ConnectMasks.plan_for(world, target, stock)`` returns the stored plan when the world and the stock are
+    the ones of the mask call (``world_key`` / ``stock_key``), and the executor should call ``plan_connect(..., masks=m)`` so that "mask ok" implies
+    "execution ok" holds by construction, not by two searches agreeing."""
     t0 = time.perf_counter()
-    m = ConnectMasks(tuple(targets), np.zeros(len(targets), bool), np.zeros(len(targets), np.float32))
+    m = ConnectMasks(tuple(targets), np.zeros(len(targets), bool), np.zeros(len(targets), np.float32), world_key=world_key(world), stock_key=_stock_key(stock))
     for i, t in enumerate(targets):
         try:
             pl = plan_connect(world, t, stock=stock, fluid_solver=fluid_solver, budget=MASK_BUDGET)
