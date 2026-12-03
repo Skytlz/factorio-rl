@@ -337,7 +337,7 @@ skill checkpoint or `"oracle"`.  `window`: side of the job's window in tiles; `l
 `connected`.  `flow`, `ideal`: raw measured and ideal flow in items per game second; `job_eta` = `flow / ideal`, 0 to 2, `null`
 when no full window was measured.
 
-**`logi-job/3`** (proposed by slice P, **to be agreed with the builder of E3**; nothing emits it yet; `load_jobs` reads it and still reads `/2`): the `/2` record plus the
+**`logi-job/3`** (proposed by slice P; emitted for the cell jobs by `factorio_rl/skills/jobs.py` since executor step R1, docs/LEDGER.md 2026-12-02; `load_jobs` reads it and still reads `/2`): the `/2` record plus the
 required `job_type`, one of `build`, `connect`, `remove`, `haul`, `refuel`, `rebuild`.  A `/2` record may carry `job_type` too.  The replacement test (section 9)
 needs it to separate the housekeeping (`haul`, `refuel`, `rebuild`; `factorio_rl.trace.HOUSEKEEPING_TYPES`; restocking a depot is a `haul`) from the jobs whose reliability and cost it compares.
 The builder's busy share is defined from the log (**[designed]**, PM ruling): the sum of ALL job `ticks` / the game's ticks.  Without `job_type` the housekeeping ticks are "not measured"
@@ -602,5 +602,4 @@ yes; paired ticks difference -457.2 over 16 pairs, script median 2747.0, interva
 **NO WIN, guard 'items_spent per job' fails**; with 4 maps: **NO VERDICT**.  These are synthetic, made-up inputs, not measurements.
 
 **What it rests on.**  Every printed result names the games, maps and jobs of each set; a win is a statement about those games under that executor and strategist, with real games
-not repeatable from a seed (section 7).  The bootstrap draws are seeded, so a rerun gives the same interval.  Waits for slice E / E3: the `logi-job/3` emitter, `executor_step`,
-`pieces` and `skill_checkpoint` written into the run settings, `caps_off` in `spec.py`, per-game figures from a real log.
+not repeatable from a seed (section 7).  The bootstrap draws are seeded, so a rerun gives the same interval.  The `logi-job/3` emitter (`skills/jobs.py`), `executor_step`, `pieces` and `caps_off` in `spec.py` exist now; `skill_checkpoint` is read from the run settings but `play.py` does not write it yet; per-game figures from a real log wait for real games.
