@@ -105,6 +105,8 @@ power the wire chain, the supply of every electric entity and the bill.  The ins
 fields into `GameData` the switch is that one method.
 ## 7. Results (every number names what it was measured on)
 
+Router budget (round 2): one `plan_connect` shares ONE router work budget over its (at most `_MAX_ROUTES` = 80) route searches, so a plan costs the time of one search at most (about 3 s measured at worst); over the 46 targets of the codec's mask the worst `connect_masks` measured was 2.5 s (3.3 s with no undergrounds in stock; 6.4 s before) on a 28-link 150 x 110 world, in CPU seconds on a shared PC.  The theoretical bound is 46 plans x one budget.
+
 Tests: `tests/test_solvers_connect.py`, 27 pure tests (23, plus 4 of slice H3: two pocketed producers do not shut a consumer, a source shut in on all sides leaves by an underground, a sink with no free neighbour is `no_path`, the review's grid) (they need the local game data cache and skip without it; the cells are planned on the real dump, the grids are synthetic).  Each fails without the
 behaviour it tests; mutations of the code were run (chests not removed, `end_heading` not passed, a fully fed consumer still joined) and each fails a test; the validator's own checks were then mutated one at a time (the
 loading-drop check, the unloading-pickup check, the last-belt-faces-the-unloading-inserter check with the heading taken from the plan instead of derived) and each fails the validator attack test, which

@@ -20,7 +20,7 @@ INTERFACE (fixed by the first commit of slice R; what the executor slices, the m
 * ``NoConnect`` codes: ``unsupported`` (a fluid, an unknown target), ``no_target`` (no cell consumes it, or nothing needs power), ``fed`` (every
   consumer is fully fed, every cell is powered), ``no_source`` (no producer slot is free, no powered pole exists), ``mixed_slot`` (the only slots
   serve several items: one belt carries one item), ``mixed_items`` (a join onto a belt of another item), and the router's ``blocked_endpoint``,
-  ``no_path``, ``stock`` (``needs`` is the item -> count the run consumes, so the executor knows what to craft), ``conflict`` and ``search_cap`` (a router search used up its node budget:
+  ``no_path``, ``stock`` (``needs`` is the item -> count the run consumes, so the executor knows what to craft), ``conflict`` and ``search_cap`` (the plan's router work budget ran out:
 no verdict).
 
 Pure Python on ``WorldGrid``; nothing here reads, starts or needs the game.  Every number comes from the prototypes (``GameData``, the router's
@@ -44,7 +44,7 @@ from .. import paths
 from .cells import CellKit, CellPlan, PortSlot
 from .costs import INF, Mover, Stock
 from .grid import DIRV, Own, Terrain, WorldGrid
-from .router import Clearing, NoRoute, Piece, Route, find_pole_line, find_route, validate_route
+from .router import Clearing, NoRoute, Piece, Route, default_search_cap, find_pole_line, find_route, validate_route
 
 Tile = tuple  # (x, y) in grid coordinates
 DATA_DIR = Path(__file__).with_name("data")
@@ -513,8 +513,9 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
     # run: a producer whose own endpoint is blocked (``dead``), two ends in separate parts of the ground (``_components``, an over-approximation of the
     # router), and (inside ``find_route``) a goal with no way in.  There is NO "failed twice, so shut in" rule any more (second review, bug 4): a
     # failure says something about one pair of ends, and a consumer that two pocketed producers cannot reach may be reached from a third.  The
-    # bound is ``_MAX_ROUTES`` searches, each capped by the router's node budget.
+    # bound is ``_MAX_ROUTES`` searches that share ONE router work budget (``default_search_cap``): a plan costs the time of one search at most.
     banned_all = idx.slot_tiles
+    budget = [default_search_cap(g.W, g.H)]       # ONE work budget for every route search of this plan (the router counts its work in it)
     reach = kit.belt_mover.hop_reach if kit.belt_mover.hop_entity else 1
     comp = _components(world, Stock.of(stock, kit.costs.explosive)[kit.costs.explosive] >= 1)
     while heap and n < _MAX_ROUTES:
@@ -537,7 +538,8 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
             continue
         saved = _clear_tiles(work, [t for ch in (pch, cch) if ch is not None for t in ch.tiles])
         try:
-            route = find_route(work, kit.belt_mover, src, dst, costs=kit.costs, stock=stock, end_heading=cd.heading, banned=banned_all - {src, dst})
+            route = find_route(work, kit.belt_mover, src, dst, costs=kit.costs, stock=stock, end_heading=cd.heading, banned=banned_all - {src, dst},
+                               max_nodes=budget)
         except NoRoute as e:
             errors.append(e)
             if e.code == "blocked_endpoint" and "source" in e.reason:

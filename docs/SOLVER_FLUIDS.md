@@ -16,7 +16,7 @@ gd = GameData.load()
 
 Every planner takes the `WorldGrid`, `data`, `gd` and keywords `costs` (default `CostModel.from_gamedata(gd)`), `stock` (as the router's), `banned` (tiles), `params`
 (`FluidParams`), `fluid_ids` (fluid name to the network id the grid uses in `own_fluid`; new ids are made above every id on the grid).  Each returns a
-`FluidPlan` that has already passed `validate_fluid_plan`, or raises `FluidError` (a `NoRoute`: codes `blocked_endpoint`, `no_path`, `stock` and `conflict` from the
+`FluidPlan` that has already passed `validate_fluid_plan`, or raises `FluidError` (a `NoRoute`: codes `blocked_endpoint`, `no_path`, `stock`, `conflict` and `search_cap` (the router's work budget ran out: no verdict) from the
 router, plus `no_site`, `no_pump_site`, `capacity`, `missing_endpoint`, `recipe`, `layout`, `blocked`, and `invalid`, which means the validator refused the planner's own output
 and is a bug).
 
@@ -122,7 +122,7 @@ a bill that differs from the entities.  Grid cells of an existing machine's flui
 
 ## 5. Tests and measurements
 
-`tests/test_solvers_fluids.py`, 57 pure tests, all on synthetic grids (arrays built in the test, sizes 30x20 to 128x128, named seeds) with the prototypes from the real dump
+`tests/test_solvers_fluids.py`, 59 pure tests, all on synthetic grids (arrays built in the test, sizes 30x20 to 128x128, named seeds) with the prototypes from the real dump
 (skipped when the cache is missing).  They cover: sizes and ports from the dump and their rotation; the pump rule offsets; exact pump sites on a straight shore (every row from 1 to
 H-2, facing the sea) and none on a one-tile stream, none without water, none on a tree or own entity; sizing (4 MW gives 5 engines and 3 boilers, 1.8 MW one boiler); a valid block on
 each of four shores with the steam geometry checked in the test; 8 seeded random maps with trees, rocks, ore and foreign ground; the boiler limit (21 boilers refused at the derived 20,

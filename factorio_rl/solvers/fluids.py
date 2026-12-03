@@ -42,7 +42,7 @@ MEASURED_ITEMS_PER_S = {k: float(v["value"]) for k, v in json.loads((Path(__file
 
 
 class FluidError(NoRoute):
-    """A fluid plan that cannot be made.  ``code``: the router's (``blocked_endpoint``, ``no_path``, ``stock``, ``conflict``) or ``no_site``,
+    """A fluid plan that cannot be made.  ``code``: the router's (``blocked_endpoint``, ``no_path``, ``stock``, ``conflict``, ``search_cap``: the router's work budget ran out, no verdict) or ``no_site``,
     ``no_pump_site``, ``capacity``, ``missing_endpoint``, ``recipe``, ``layout``, ``blocked``, ``invalid`` (the validator found faults: a bug)."""
 
 
