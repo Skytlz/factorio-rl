@@ -1211,7 +1211,8 @@ class MacroCodec:
         technologies only (not the poles, not the site), so that a backend that has only those can ask it.  The bill, less (1) a part that no unlocked
         hand recipe makes (v2): at most what the stock holds, for the chest role what the containers in it hold; (2) a bootstrap kind
         (``MacroSpec.bill_bootstrap``, a cell that makes a raw material of the part's own recipe: the iron-plate furnace and the inserter): the
-        most of the part, up to (1), that the hand planner covers together with the rest of the bill.  Everything else is charged in full."""
+        counts of its bootstrap parts, up to (1), that the hand planner covers together with the rest of the bill, chosen JOINTLY (every combination in one
+        planner call): the one that charges the most value (``MacroSpec.bill_wvalue``), ties to the earlier part.  Everything else is charged in full."""
         full = self.kind_bill[:, self.bill_wcols]  # [K, W]
         B, K, W = stock.shape[0], full.shape[0], full.shape[1]
         if W == 0:
