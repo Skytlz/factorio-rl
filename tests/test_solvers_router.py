@@ -1161,3 +1161,279 @@ def test_a_refinery_with_five_networks_routes_in_every_orientation(gd, quarter_t
         for dx, dy in ((1, 0), (0, 1)):
             assert fl_at.get((x + dx, y + dy), f) == f, ((x, y), f, fl_at[(x + dx, y + dy)])
     assert len(routes) == 5
+
+
+# ============================================================================================ review 2, slice H3: the router's search
+REVIEW_GRID = ["...<~~^..",
+               ".~><.^.~#",
+               ".~v~~#~.<",
+               ".~~....>~",
+               "~#v.^~...",
+               "^.~.>~..#",
+               "~.>.~....",
+               "..~~.^.~^"]
+
+
+def _brute_cost(g, mover, costs, src, dst, end_heading=None, max_pairs=None):
+    """The exact cheapest self-avoiding run by exhaustive depth-first search (branch and bound), written from the rules alone: a run is a
+    sequence of straight moves, a belt turns anywhere, an underground pair of 2..reach tiles starts in the heading the run arrived in and is
+    followed by a straight step, nothing stands on a tile twice, two pairs on one line never nest or overlap, the sink is entered by a plain piece,
+    and (``end_heading`` None) some heading from the sink faces neither the run nor an own belt (off the grid is free).  Returns the cost or None.
+    Only free ground and own belts occur on the grids that use it (no cliffs, no gaps, no own undergrounds)."""
+    W, H = g.W, g.H
+    pb, pug, reach = costs.piece_price(mover.entity), costs.piece_price(mover.hop_entity), mover.hop_reach
+    fed = g.fed_mask() if mover.kind == "belt" else np.zeros((H, W), bool)
+    own = (g.own != int(Own.NONE))
+
+    def free(t):
+        x, y = t
+        return 0 <= x < W and 0 <= y < H and g.terrain[y, x] == int(Terrain.FREE) and not own[y, x] and not fed[y, x]
+    lb = max(0.0, min(pb, (2 * pug - pb) / reach))
+    V = ((0, -1), (1, 0), (0, 1), (-1, 0))
+    best = [math.inf]
+
+    def end_ok(used):
+        if end_heading is not None or mover.kind != "belt":
+            return True
+        for dx, dy in V:
+            f = (dst[0] + dx, dst[1] + dy)
+            if not (0 <= f[0] < W and 0 <= f[1] < H) or (f not in used and not (g.own[f[1], f[0]] in (int(Own.BELT), int(Own.UNDERGROUND)))):
+                return True
+        return False
+
+    def clash(a, b, pairs):
+        for c, d in pairs:
+            same_col = a[0] == b[0] == c[0] == d[0]
+            same_row = a[1] == b[1] == c[1] == d[1]
+            if same_col or same_row:
+                i = 1 if same_col else 0
+                lo1, hi1, lo2, hi2 = min(a[1 - i], b[1 - i]), max(a[1 - i], b[1 - i]), min(c[1 - i], d[1 - i]), max(c[1 - i], d[1 - i])
+                if max(lo1, lo2) < min(hi1, hi2):
+                    return True
+        return False
+
+    def dfs(t, h, used, pairs, cost, via):
+        if cost + lb * (abs(t[0] - dst[0]) + abs(t[1] - dst[1])) >= best[0] - 1e-12:
+            return
+        if t == dst and not via:
+            if end_ok(used):
+                best[0] = cost
+            return
+        for m in range(4):
+            if via and m != h:
+                continue
+            q = (t[0] + V[m][0], t[1] + V[m][1])
+            if free(q) and q not in used:
+                used.add(q)
+                dfs(q, m, used, pairs, cost + pb, False)
+                used.discard(q)
+        if not via and (max_pairs is None or len(pairs) < max_pairs):
+            for k in range(2, reach + 1):
+                e = (t[0] + k * V[h][0], t[1] + k * V[h][1])
+                if not (0 <= e[0] < W and 0 <= e[1] < H):
+                    break
+                if free(e) and e not in used and e != dst and not clash(t, e, pairs):
+                    used.add(e)
+                    pairs.append((t, e))
+                    dfs(e, h, used, pairs, cost + 2 * pug - pb, True)
+                    pairs.pop()
+                    used.discard(e)
+    for h0 in range(4):
+        dfs(src, h0, {src}, [], pb, False)
+    return None if best[0] == math.inf else best[0]
+
+
+def test_review_repro_grid_has_the_run_the_review_built_by_hand(gd, belt):
+    """Bug 3 (second review): the search pruned a partial run by ``best[node]`` in the path-checking mode and lost the only run that works; it
+    reported ``stock`` with an unlimited stock.  The run is an underground (6,1)-(6,5) south, then (6,6) E, (7,6) N, (7,5) N, (7,4) W, (6,4) N, (6,3) N."""
+    g = grid(*REVIEW_GRID)
+    want = [(6, 1), (6, 5), (6, 6), (7, 6), (7, 5), (7, 4), (6, 4), (6, 3)]
+    for cm in (CostModel.unit(gd), CostModel.from_gamedata(gd)):
+        for eh in (None, 0):
+            r = find_route(g, belt, (6, 1), (6, 3), costs=cm, end_heading=eh)
+            check(g, r, belt, end_heading=eh)
+            assert [p.tile for p in r.pieces] == want and r.hops == 1
+        r = find_route(g, belt, (6, 1), (6, 3), costs=cm, stock={UG: 2})
+        assert [p.tile for p in r.pieces] == want
+        with pytest.raises(NoRoute) as e:
+            find_route(g, belt, (6, 1), (6, 3), costs=cm, stock=NOUG)
+        assert e.value.code == "stock" and e.value.needs == {UG: 2}      # the shortage is real now: this run needs the pair
+        assert _brute_cost(g, belt, cm, (6, 1), (6, 3), 0) == pytest.approx(find_route(g, belt, (6, 1), (6, 3), costs=cm, end_heading=0).cost)
+
+
+def test_a_stock_error_is_only_raised_when_a_valid_run_exists_with_more_stock(gd, belt):
+    """The diagnosis search no longer accepts a run that stands on one tile twice: ``stock`` only where more stock really gives a run, ``no_path`` where
+    nothing does (here a water band wider than an underground reaches)."""
+    cm = CostModel.unit(gd)
+    one = grid(*["..~..", "..~..", "..~..", "..~.."])                      # one tile of water: a pair crosses it
+    for stock, code in ((None, None), (NOUG, "stock")):
+        if code is None:
+            assert find_route(one, belt, (0, 1), (4, 1), costs=cm, stock=stock).hops == 1
+        else:
+            with pytest.raises(NoRoute) as e:
+                find_route(one, belt, (0, 1), (4, 1), costs=cm, stock=stock)
+            assert e.value.code == "stock" and e.value.needs == {UG: 2}
+    wide = grid(*["..~~~~~~..", "..~~~~~~..", "..~~~~~~.."])             # six tiles: the hop reaches 5
+    for stock in (None, NOUG, {UG: 4}):
+        with pytest.raises(NoRoute) as e:
+            find_route(wide, belt, (0, 1), (9, 1), costs=cm, stock=stock)
+        assert e.value.code == "no_path", stock
+
+
+def _random_belt_grids(rng, n):
+    for _ in range(n):
+        W, H = rng.randint(3, 6), rng.randint(3, 6)
+        rows = ["".join(rng.choice("......~~~^>v<") for _ in range(W)) for _ in range(H)]
+        g = grid(*rows)
+        fed, own = g.fed_mask(), g.own != 0
+        ok = [(x, y) for y in range(H) for x in range(W) if g.terrain[y, x] == 0 and not own[y, x] and not fed[y, x]]
+        if len(ok) < 2:
+            continue
+        yield rows, g, rng.choice(ok), rng.choice(ok), rng.choice([None, None, 0, 1, 2, 3]), rng.choice([None, None, 0, 2, 4])
+
+
+@pytest.mark.parametrize("model", ["unit", "priced"])
+def test_belt_router_equals_an_exhaustive_search_on_random_grids(gd, belt, model):
+    """A few hundred seeded small grids (free ground, water, own belts): the router finds a run exactly when an exhaustive search of every
+    self-avoiding run does, at the same cost, and the run passes the independent validator.  Three stocks: unlimited, one pair, none."""
+    cm = CostModel.unit(gd) if model == "unit" else CostModel.from_gamedata(gd)
+    rng = random.Random(2024 if model == "unit" else 2025)
+    cmp = found = hopping = 0
+    for rows, g, a, b, eh, pairs in _random_belt_grids(rng, 330):
+        stock = None if pairs is None else {UG: 2 * pairs}
+        mp = None if pairs is None else pairs
+        ref = _brute_cost(g, belt, cm, a, b, eh, mp)
+        try:
+            r = find_route(g, belt, a, b, costs=cm, stock=stock, end_heading=eh)
+        except NoRoute as e:
+            assert ref is None, (rows, a, b, eh, pairs, str(e), ref)
+            if pairs is not None:
+                full = _brute_cost(g, belt, cm, a, b, eh, None)
+                assert e.code == ("stock" if full is not None else "no_path"), (rows, a, b, eh, pairs, str(e))
+            else:
+                assert e.code == "no_path", (rows, a, b, eh, str(e))
+            cmp += 1
+            continue
+        assert ref is not None and r.cost == pytest.approx(ref, abs=1e-9), (rows, a, b, eh, pairs, r.cost, ref)
+        assert validate_route(g, r, belt, end_heading=eh) == [], (rows, a, b, eh)
+        cmp += 1
+        found += 1
+        hopping += r.hops > 0
+    assert cmp > 250 and found > 100 and hopping > (15 if model == "unit" else 5)
+
+
+def test_pipe_router_equals_an_exhaustive_search_on_random_grids(gd):
+    pm, cm = Mover.pipe(gd), CostModel.unit(gd)
+    rng = random.Random(77)
+    found = hopping = cmp = 0
+    for _ in range(200):
+        W, H = rng.randint(3, 7), rng.randint(3, 6)
+        g = grid(*["".join(rng.choice("......~~~") for _ in range(W)) for _ in range(H)])
+        ok = [(x, y) for y in range(H) for x in range(W) if g.terrain[y, x] == 0]
+        if len(ok) < 2:
+            continue
+        a, b = rng.choice(ok), rng.choice(ok)
+        ref = _brute_cost(g, pm, cm, a, b)
+        try:
+            r = find_route(g, pm, a, b, costs=cm)
+        except NoRoute as e:
+            assert ref is None and e.code == "no_path", (g.terrain.tolist(), a, b, str(e))
+            cmp += 1
+            continue
+        assert ref is not None and r.cost == pytest.approx(ref, abs=1e-9), (g.terrain.tolist(), a, b)
+        assert validate_route(g, r, pm) == []
+        found += 1
+        cmp += 1
+        hopping += r.hops > 0
+    assert cmp > 150 and found > 60 and hopping > 5
+
+
+def test_the_last_belt_never_faces_an_own_belt_without_an_end_heading(gd, belt):
+    """Second review, router.py:123-139: with ``end_heading=None`` the last belt could face an own belt (the router's own validator rejected the run).
+    A sink whose three other sides are own belts has no valid way in: it is ``no_path``, not a run that ends facing a belt."""
+    cm = CostModel.unit(gd)
+    g = grid(".....", "..^..", ".>.<.", ".....", ".....")       # belts N, W-facing east and east-facing west of the sink (2,2); the only free side is south
+    g.own_dir[2, 1], g.own_dir[2, 3] = 3, 1                        # they point away from the sink: they do not feed it
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, (2, 4), (2, 2), costs=cm)
+    assert e.value.code == "no_path"
+    r = find_route(g, belt, (2, 4), (2, 2), costs=cm, end_heading=0)       # a given heading is the caller's business
+    assert r.pieces[-1].direction == 0
+    g2 = grid(".....", "..^..", ".>...", ".....", ".....")
+    g2.own_dir[2, 1] = 3
+    r = find_route(g2, belt, (2, 4), (2, 2), costs=cm)
+    check(g2, r, belt)
+    assert r.pieces[-1].direction == 1                                  # east: the free side, not north (own belt) and not back south
+
+
+def test_a_search_cap_ends_a_hopeless_search_with_a_clear_code(gd, belt):
+    """Second review: no node cap, an unreachable goal explored the grid twice (17.6 s on 256 x 256).  The default cap is eight node expansions per tile of the grid
+    (eight per tile, at least 50 000, at most 400 000); ``max_nodes`` overrides it; ``search_cap`` says nothing about whether a run exists."""
+    from factorio_rl.solvers.router import default_search_cap
+    assert [default_search_cap(w, h) for w, h in ((10, 10), (100, 100), (300, 300), (1000, 1000))] == [50_000, 80_000, 400_000, 400_000]
+    cm = CostModel.unit(gd)
+    g = WorldGrid.empty(60, 60)
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, (0, 0), (59, 59), costs=cm, max_nodes=5)
+    assert e.value.code == "search_cap" and "max_nodes" in e.value.reason
+    assert find_route(g, belt, (0, 0), (59, 59), costs=cm).cost > 0         # the cap is no obstacle to a run that exists
+    g = WorldGrid.empty(130, 130)                                           # a sink walled in by water eight tiles thick: caught by the pre-check, fast
+    g.terrain[55:75, 55:75] = int(Terrain.WATER)
+    g.terrain[63:67, 63:67] = int(Terrain.FREE)
+    import time
+    t0 = time.perf_counter()
+    for stock in (None, NOUG):
+        with pytest.raises(NoRoute) as e:
+            find_route(g, belt, (0, 0), (64, 64), costs=cm, stock=stock)
+        assert e.value.code == "no_path"
+    assert time.perf_counter() - t0 < 5.0
+    with pytest.raises(NoRoute) as e:                                       # a sink the pre-check cannot refuse (a gap of 3 water tiles is hopped), tiny budget
+        find_route(g, belt, (0, 0), (50, 50), costs=cm, max_nodes=300)
+    assert e.value.code == "search_cap"
+
+
+# ---- validate_route: what it used to accept
+def _route(kind, *pieces, capsules=(), clearings=()):
+    return Route_(kind, tuple(Piece_(*p) for p in pieces), 0.0, {}, tuple(clearings), tuple(capsules), 0.0)
+
+
+from factorio_rl.solvers.router import Piece as Piece_, Route as Route_  # noqa: E402
+
+
+def test_validate_route_rejects_a_dangling_underground_and_an_unpaired_exit(gd, belt):
+    g = WorldGrid.empty(10, 3)
+    ok = _route("belt", (BELT, 0, 1, 1, None), (UG, 1, 1, 1, "input"), (UG, 4, 1, 1, "output"), (BELT, 5, 1, 1, None))
+    assert validate_route(g, ok, belt, end_heading=1) == []
+    dangling = _route("belt", (BELT, 0, 1, 1, None), (BELT, 1, 1, 1, None), (UG, 2, 1, 1, "input"))
+    assert any("entry" in e and "no exit" in e for e in validate_route(g, dangling, belt, end_heading=1))
+    unpaired = _route("belt", (UG, 2, 1, 1, "output"), (BELT, 3, 1, 1, None), (BELT, 4, 1, 1, None))
+    assert any("exit" in e and "no entry" in e for e in validate_route(g, unpaired, belt, end_heading=1))
+    mid = _route("belt", (BELT, 0, 1, 1, None), (UG, 3, 1, 1, "output"), (BELT, 4, 1, 1, None))
+    assert any("not preceded by its entry" in e for e in validate_route(g, mid, belt, end_heading=1))
+    pipe = Mover.pipe(gd)
+    p_dangling = _route("pipe", (PIPE, 0, 1, -1, None), (PTG, 1, 1, 3, "input"))
+    assert any("no exit" in e for e in validate_route(g, p_dangling, pipe))
+
+
+def test_validate_route_checks_the_heading_of_a_run_that_ends_in_an_exit(gd, belt):
+    """An underground exit faces the way the run goes: with no ``end_heading`` it may not face an own belt, with one it must face it."""
+    g = grid(".....", ".....", ".....")
+    g.own[0, 4], g.own_dir[0, 4], g.proto[0, 4] = int(Own.BELT), 0, 2         # an own belt at (4, 0), facing north (it feeds nothing on the grid)
+    r = _route("belt", (UG, 0, 0, 1, "input"), (UG, 3, 0, 1, "output"))
+    assert "the last belt faces into an own belt" in validate_route(g, r, belt)
+    assert validate_route(g, r, belt, end_heading=1) == []
+    assert "the last belt does not face the heading that was asked for" in validate_route(g, r, belt, end_heading=2)
+    ring = grid(".....", "..>..", ".....")                                    # an exit that faces a tile of its own run
+    loop = _route("belt", (BELT, 1, 2, 0, None), (BELT, 1, 1, 0, None), (BELT, 1, 0, 1, None), (BELT, 2, 0, 2, None), (BELT, 2, 1, 3, None))
+    assert any("faces into" in e for e in validate_route(WorldGrid.empty(5, 3), loop, belt))
+
+
+def test_validate_route_rejects_capsules_on_tiles_that_are_not_cliffs(gd, belt):
+    cm = CostModel.from_gamedata(gd)
+    g = grid("..#..", "..#..")
+    r = find_route(g, belt, (0, 0), (4, 0), costs=cm, stock={EXPL: 3, UG: 0})
+    assert r.capsules and validate_route(g, r, belt, costs=cm) == []
+    moved = Route_(r.kind, r.pieces, r.cost, r.needs, r.clearings, ((0, 1),), r.builder_seconds)
+    assert any("not a cliff tile" in e for e in validate_route(g, moved, belt, costs=cm))
+    off = Route_(r.kind, r.pieces, r.cost, r.needs, r.clearings, r.capsules + ((9, 9),), r.builder_seconds)
+    assert any("not a cliff tile" in e for e in validate_route(g, off, belt, costs=cm))
