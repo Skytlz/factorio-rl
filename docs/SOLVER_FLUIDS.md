@@ -16,7 +16,7 @@ gd = GameData.load()
 
 Every planner takes the `WorldGrid`, `data`, `gd` and keywords `costs` (default `CostModel.from_gamedata(gd)`), `stock` (as the router's), `banned` (tiles), `params`
 (`FluidParams`), `fluid_ids` (fluid name to the network id the grid uses in `own_fluid`; new ids are made above every id on the grid).  Each returns a
-`FluidPlan` that has already passed `validate_fluid_plan`, or raises `FluidError` (a `NoRoute`: codes `blocked_endpoint`, `no_path`, `stock`, `conflict` and `search_cap` (the router's work budget ran out: no verdict) from the
+`FluidPlan` that has already passed `validate_fluid_plan`, or raises `FluidError` (a `NoRoute`: codes `blocked_endpoint`, `no_path`, `stock`, `conflict` and `search_cap` (the router's work budget ran out: no verdict; one budget per PLAN, `FluidParams.search_budget`, default the router's 1 000 000 units, shared by every pipe run and candidate of the plan: before slice H4 each run had its own; the candidates of `plan_power`, the port orders of `_route_machine`, the trunk tiles of `_join` and the sites of `plan_oil_field` are searched fairly (about a quarter of what is left to each in the first pass, never less than the guaranteed share `budget / (2 x candidates)`, so any number of hard candidates leaves an easy one its share; later rounds give the cut ones an equal share of what is left), and `FluidPlan.proven` is False when a candidate that could have been cheaper was cut) from the
 router, plus `no_site`, `no_pump_site`, `capacity`, `missing_endpoint`, `recipe`, `layout`, `blocked`, and `invalid`, which means the validator refused the planner's own output
 and is a bug).
 

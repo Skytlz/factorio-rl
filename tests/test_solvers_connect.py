@@ -703,3 +703,111 @@ def test_a_mask_target_that_runs_out_of_its_budget_is_masked_out_as_search_cap(k
         plan_connect(w, "iron-plate")           # the execution-time planning is not limited by the mask budget
     except NoConnect as e:
         assert e.code != "search_cap"
+
+
+# ------------------------------------------------------------------------------------------------ slice H4 (issue 11): a fair mask budget, honest codes
+def wall_world(kit, behind=True, island=False, easy=True):
+    """130 x 200, an 8-wide water wall over 196 rows (open at the bottom only); the consumer (a gear cell) at (80, 10) and one producer in the open at (100, 70); with ``behind`` a
+    second producer at (30, 10), nearer by lower bound but behind the wall (the search for it explores the strip round the wall); with ``island`` a third
+    producer on an island of water; `easy=False` leaves the open producer out."""
+    g = blank(130, 200)
+    water(g, 38, 46, 0, 196)
+    specs = [(GEAR, (80, 10), {"utilisation": 0.2})] + ([(FURNACE, (100, 70))] if easy else [])
+    if behind:
+        specs.append((FURNACE, (30, 10)))
+    if island:
+        specs.append((FURNACE, (100, 150)))
+    w = build(kit, g, specs)
+    if island:
+        gg = w.grid.copy()
+        x0, y0 = 100, 150
+        gg.terrain[y0 - 12:y0 + 14, x0 - 12:x0 + 16] = gg.terrain[y0 - 12:y0 + 14, x0 - 12:x0 + 16]       # (the ring is cut below)
+        ring = gg.terrain
+        ring[y0 - 12:y0 + 14, x0 - 12:x0 - 4] = int(Terrain.WATER)
+        ring[y0 - 12:y0 + 14, x0 + 8:x0 + 16] = int(Terrain.WATER)
+        ring[y0 - 12:y0 - 4, x0 - 12:x0 + 16] = int(Terrain.WATER)
+        ring[y0 + 6:y0 + 14, x0 - 12:x0 + 16] = int(Terrain.WATER)
+        w = dataclasses.replace(w, grid=gg)
+    return w
+
+
+def test_one_hard_candidate_does_not_starve_an_easy_one_of_the_mask_budget(kit):
+    """Issue 11, point 1: the 50 000 mask units were per plan, so the producer behind the wall (nearer by lower bound, searched first) used all of them and the
+    easy producer got none: adding a producer removed an action.  Now a search gets a quarter of what is left, so the easy one still has its share, and the plan says that it is not proven (``proven`` False: the cut candidate could be cheaper)."""
+    easy = build(kit, (lambda g: (water(g, 38, 46, 0, 196), g)[1])(blank(130, 200)), [(GEAR, (80, 10), {"utilisation": 0.2}), (FURNACE, (100, 70))])
+    both = wall_world(kit, behind=True)
+    m1 = connect_masks(easy, ["iron-plate"])
+    assert m1.ok[0], m1.codes
+    m2 = connect_masks(both, ["iron-plate"])
+    assert m2.ok[0], m2.codes                       # before: search_cap, while the execution below plans the easy one
+    pl = plan_connect(both, "iron-plate")
+    assert validate_connect(both, pl) == [] and pl.src.cell == 1 and pl.cost == m2.plans["iron-plate"].cost == m1.plans["iron-plate"].cost
+    assert m1.plans["iron-plate"].proven and pl.proven and not m2.plans["iron-plate"].proven      # the mask plan is the best FOUND; the execution plan searched everything
+
+
+def test_a_budget_cut_candidate_makes_the_code_search_cap_not_no_path(kit):
+    """Issue 11, point 2: with one candidate out of budget and another on an island the mask said ``no_path`` (``_pick_error`` ranked it above
+    ``search_cap``) while execution planned the target.  A masked-out target has ``codes[t] == "search_cap"`` whenever a candidate ran out."""
+    w = wall_world(kit, behind=True, island=True, easy=False)
+    m = connect_masks(w, ["iron-plate"])
+    assert not m.ok[0] and m.codes["iron-plate"] == "search_cap", (m.codes, m.reasons)
+    errs = [C.NoRoute("no_path", "island"), C.NoRoute("search_cap", "cut"), C.NoRoute("stock", "dear", {"transport-belt": 3})]
+    assert C._pick_error(errs, "x").code == "search_cap"
+    assert C._pick_error(errs[::2], "x").code == "stock"
+    assert C._pick_error(errs[:1] + [C.NoRoute("blocked_endpoint", "b")], "x").code == "no_path"
+
+
+def test_the_mask_plan_is_the_execution_plan_by_construction(kit):
+    """Issue 11, point 2 (structural): ``connect_masks`` keeps the plans with the world and stock they were made for, and ``plan_connect(masks=...)`` returns
+    the very plan for a target the mask called ok; for another world (or stock) it plans again."""
+    w = build(kit, blank(64, 20), [(FURNACE, (2, 4)), (GEAR, (30, 4))])
+    m = connect_masks(w, ["iron-plate", "copper-plate", "power"])
+    assert m.ok[0] and m.plans["iron-plate"] is not None
+    assert plan_connect(w, "iron-plate", masks=m) is m.plans["iron-plate"]
+    assert m.plan_for(w, "iron-plate") is m.plans["iron-plate"] and m.plan_for(w, "copper-plate") is None
+    w2 = apply_connect(w, m.plans["iron-plate"])
+    assert m.plan_for(w2, "iron-plate") is None
+    assert m.plan_for(w, "iron-plate", stock={UG: 2}) is None
+    other = plan_connect(w, "iron-plate", stock={UG: 2}, masks=m)
+    assert other is not m.plans["iron-plate"] and other.cost == m.plans["iron-plate"].cost
+    assert C.world_key(w) == C.world_key(build(kit, blank(64, 20), [(FURNACE, (2, 4)), (GEAR, (30, 4))])) != C.world_key(w2)
+
+
+def many_wall_world(kit, nh):
+    """``wall_world`` with ``nh`` hard producers behind the wall (nearer by lower bound than the easy one), after the re-review's ``starve2.py``."""
+    specs = [(GEAR, (80, 10), {"utilisation": 0.2}), (FURNACE, (110, 150))]
+    spots = sorted([(x, y) for y in range(2, 190, 8) for x in (2, 10, 18, 26) if abs(x - 80) + abs(y - 10) < 165], key=lambda s: abs(s[0] - 80) + abs(s[1] - 10))
+    placed = 0
+    for s in spots:
+        if placed >= nh:
+            break
+        try:
+            build(kit, (lambda g: (water(g, 38, 46, 0, 196), g)[1])(blank(130, 200)), specs + [(FURNACE, s)])
+            specs.append((FURNACE, s))
+            placed += 1
+        except Exception:
+            continue
+    return build(kit, (lambda g: (water(g, 38, 46, 0, 196), g)[1])(blank(130, 200)), specs), placed
+
+
+@pytest.mark.parametrize("nh", [5, 12, 20])
+def test_many_hard_producers_do_not_starve_the_easy_one_of_the_mask_budget(kit, nh):
+    """Re-review of slice H4: with the quarter rule 12 or 20 hard producers before the easy one used up the 50 000 mask units (``search_cap`` while the execution plans the target).
+    Every candidate has a guaranteed first share now: the mask is ok, deterministic, and its plan is the execution plan."""
+    w, placed = many_wall_world(kit, nh)
+    assert placed == nh
+    m = connect_masks(w, ["iron-plate"])
+    assert m.ok[0], m.codes
+    again = connect_masks(w, ["iron-plate"])
+    assert again.ok[0] and again.plans["iron-plate"].cost == m.plans["iron-plate"].cost
+    pl = plan_connect(w, "iron-plate")
+    assert validate_connect(w, pl) == [] and pl.cost <= m.plans["iron-plate"].cost + 1e-9
+
+
+def test_a_candidate_skipped_past_the_route_limit_makes_the_plan_unproven(kit, monkeypatch):
+    """A candidate beyond ``_MAX_ROUTES`` is never searched; if its lower bound is at or below the chosen cost the plan says so (``proven`` False)."""
+    w, _ = many_wall_world(kit, 5)
+    assert plan_connect(w, "iron-plate").proven
+    monkeypatch.setattr(C, "_MAX_ROUTES", 1)
+    pl = plan_connect(w, "iron-plate")
+    assert not pl.proven
