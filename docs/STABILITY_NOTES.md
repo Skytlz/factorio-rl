@@ -758,7 +758,7 @@ If that is what collapsed seeds 3 and 4, the same two seeds trained without the 
 
 Summary.  Both seeds collapsed again with the stall rule off: `stab3_nostall_s3` launches in 83.6 % of 256 fresh games at its best
 checkpoint (85.2 M) and 0.8 % at 120.1 M, `stab3_nostall_s4` in 19.9 % (85.2 M) and 0.4 % (120.1 M).  So the stall cut is not necessary
-for the collapse; the explanation of section 8.6 is contradicted as the cause, and it stays as a description of what a collapsed policy
+for the collapse; the explanation of section 8.6 is contradicted as a necessary cause, and it stays as a description of what a collapsed policy
 does.  The critic is still far above the realised return at stuck states (for example +47.5 against -75.6 on seed 3 at 120.1 M), so the
 overestimate itself does not need the cut.  Why it appears is open.
 
@@ -897,8 +897,7 @@ best checkpoint is again a poor selector (`ckpt_best`, trainer's choice by windo
 
 The training window does not show the collapse.  At 120.1 M the logged window of seed 3 reads 0.635 launched, 4 662 decisions and 13.55 game
 hours per episode, while fresh games give 0.8 % launched (seed 4: 0.145 against 0.4 %).  The reason is probably that without the stall rule
-stuck games almost never end during training: the logged `episode/count` (my reading: episodes that ended in that update) is 54 to 105 per update from 47 M
-to 89 M and falls to 28 (94.4 M), 12 (104.9 M), 4 (115.3 M) and 0 (120.1 M) in seed 3 (seed 4: 54 to 97 from 47 M to 89 M, then 13 at 94.4 M and 2 to 3 after 110 M), so a window
+stuck games almost never end during training: the logged `episode/count` (my reading: episodes that ended in that update) is 39 to 137 per update from 47 M to 89 M and falls to 28 (94.4 M), 12 (104.9 M), 4 (115.3 M) and 0 (120.1 M) in seed 3 (seed 4: 34 to 119 from 47 M to 89 M, then 13 at 94.4 M and 0 to 3 after 110 M), so a window
 of 512 episodes covers tens of millions of decisions and is made of games that ended early.  Inferred, not tested.  It means the training
 log cannot be used to detect this collapse; the fresh-game evaluation can.
 
@@ -962,6 +961,8 @@ recipe)** and is not a fair test of it, because the learning-rate and entropy sc
 than a 200 M run would).  10.4 is **his recipe as documented (200 M decisions)** and is the fair test of it.  Wall-clock figures are noisy (other agents
 share the PC) and carry no conclusion.
 
+Each launch share is from 256 games.  The 95 % binomial half-width of one evaluation is about +-6 points at 50 to 60 %, +-5 at 75 to 80 %, +-3.7 at 90 %, +-1.5 at 98 %.  A difference between two evaluations needs about 5 to 8 points to exceed evaluation noise alone; checkpoints of one run share the same 256 maps, so their differences are somewhat less noisy.  Training-run variation is not included.
+
 ### 10.1 What was run
 
 Worktree `factorio-rl-stab2`, branch `stability-2`.  Training commit: `150c3bf` (`origin/Yunushans_Branch` at the time) for `stab4_owner_s1` to `s3` and
@@ -986,7 +987,7 @@ separate tables (10.3 and 10.5).
 
 **The seed 4 cut.**  The first seed 4 run of the 120 M set (`stab4_owner_s4`) ended at update 212 (55.57 M decisions) with no END line and no traceback, probably stopped by an unrelated process kill on the
 machine at about 00:25 (reported to me, not proven); its files (`runs/stab2_eval/stab4_owner_s4__*.json`, all the 52.4 M checkpoint, 10.2 % launched) are not used below.  It was rerun in full as
-`stab4_owner_s4b` (same seed and recipe), and the tables use that run.
+`stab4_owner_s4b` (same seed and recipe), and the tables use that run.  The two runs are identical up to 55.6 M (all 212 training-window rows of `stab4_owner_s4` equal the first 212 of `stab4_owner_s4b` on the columns I compared, and the 52.4 M evaluations are identical at 10.2 %), consistent with an external stop, not proof.
 
 ### 10.2 Set A: his recipe truncated to our 120 M schedule (not his documented 200 M recipe)
 
@@ -1004,7 +1005,7 @@ Forced research and launch ON.  Launched of 256 games per row.
 
 Training window of `stab4_owner_s1` (`runs/stab4_owner_s1/progress.csv`, every 40th update and the last; window = last 512 episodes):
 
-| M decisions | launched | stalled | game-time limit | decisions per episode | game hours | s/dec | WAIT share | explained var | approx KL |
+| M decisions | launched | stalled | game-time or decision limit | decisions per episode | game hours | s/dec | WAIT share | explained var | approx KL |
 |---|---|---|---|---|---|---|---|---|---|
 | 10.5 | nan | nan | nan | nan | nan | nan | 0.234 | 0.965 | 0.0123 |
 | 21.0 | 0.000 | 0.000 | 1.000 | 2672 | 12.01 | 16.2 | 0.236 | 0.997 | 0.0220 |
@@ -1031,7 +1032,7 @@ Training window of `stab4_owner_s1` (`runs/stab4_owner_s1/progress.csv`, every 4
 
 Training window of `stab4_owner_s2` (`runs/stab4_owner_s2/progress.csv`, every 40th update and the last; window = last 512 episodes):
 
-| M decisions | launched | stalled | game-time limit | decisions per episode | game hours | s/dec | WAIT share | explained var | approx KL |
+| M decisions | launched | stalled | game-time or decision limit | decisions per episode | game hours | s/dec | WAIT share | explained var | approx KL |
 |---|---|---|---|---|---|---|---|---|---|
 | 10.5 | nan | nan | nan | nan | nan | nan | 0.155 | 0.965 | 0.0136 |
 | 21.0 | 0.000 | 0.000 | 1.000 | 3595 | 12.01 | 12.0 | 0.178 | 0.997 | 0.0139 |
@@ -1058,7 +1059,7 @@ Training window of `stab4_owner_s2` (`runs/stab4_owner_s2/progress.csv`, every 4
 
 Training window of `stab4_owner_s3` (`runs/stab4_owner_s3/progress.csv`, every 40th update and the last; window = last 512 episodes):
 
-| M decisions | launched | stalled | game-time limit | decisions per episode | game hours | s/dec | WAIT share | explained var | approx KL |
+| M decisions | launched | stalled | game-time or decision limit | decisions per episode | game hours | s/dec | WAIT share | explained var | approx KL |
 |---|---|---|---|---|---|---|---|---|---|
 | 10.5 | nan | nan | nan | nan | nan | nan | 0.149 | 0.969 | 0.0120 |
 | 21.0 | 0.000 | 0.000 | 1.000 | 3359 | 12.01 | 12.9 | 0.195 | 0.996 | 0.0175 |
@@ -1085,7 +1086,7 @@ Training window of `stab4_owner_s3` (`runs/stab4_owner_s3/progress.csv`, every 4
 
 Training window of `stab4_owner_s4b` (`runs/stab4_owner_s4b/progress.csv`, every 40th update and the last; window = last 512 episodes):
 
-| M decisions | launched | stalled | game-time limit | decisions per episode | game hours | s/dec | WAIT share | explained var | approx KL |
+| M decisions | launched | stalled | game-time or decision limit | decisions per episode | game hours | s/dec | WAIT share | explained var | approx KL |
 |---|---|---|---|---|---|---|---|---|---|
 | 10.5 | nan | nan | nan | nan | nan | nan | 0.200 | 0.964 | 0.0115 |
 | 21.0 | 0.000 | 0.000 | 1.000 | 3362 | 12.01 | 12.9 | 0.207 | 0.997 | 0.0349 |
@@ -1116,7 +1117,7 @@ Forced masks OFF, default MDP (`55897a13be6c`), weights trained under `ef959eda9
 | stab4_owner_s4b | best off | 104.9 | 0 (0.0 %) | 19048 | 3.72 | 2.0 | 0.0 / 34.4 / 65.6 |
 | stab4_owner_s4b | final off | 120.1 | 0 (0.0 %) | 19936 | 3.01 | 1.2 | 0.0 / 93.0 / 7.0 |
 
-Files `runs/stab2_eval/<run>__{best,final}__off.json`; forced masks OFF, 256 games per row.
+Files `runs/stab2_eval/<run>__{best,final}__off.json`; forced masks OFF, 256 games per row (games that reach both limits together, within 0.01 h, are counted as time).
 
 
 ### 10.4 Set B: his recipe as documented, 200 M decisions (the fair test)
@@ -1172,7 +1173,7 @@ Training window (`runs/<run>/progress.csv`) of the same runs, as logged by the t
 
 Training window of `stab4_owner200_s1` (`runs/stab4_owner200_s1/progress.csv`, every 100th update and the last; window = last 512 episodes):
 
-| M decisions | launched | stalled | game-time limit | decisions per episode | game hours | s/dec | WAIT share | explained var | approx KL |
+| M decisions | launched | stalled | game-time or decision limit | decisions per episode | game hours | s/dec | WAIT share | explained var | approx KL |
 |---|---|---|---|---|---|---|---|---|---|
 | 26.2 | 0.000 | 0.000 | 1.000 | 2818 | 12.01 | 15.3 | 0.304 | 0.998 | 0.0146 |
 | 52.4 | 0.000 | 0.000 | 1.000 | 3530 | 12.00 | 12.2 | 0.158 | 0.999 | 0.0113 |
@@ -1185,7 +1186,7 @@ Training window of `stab4_owner200_s1` (`runs/stab4_owner200_s1/progress.csv`, e
 
 Training window of `stab4_owner200_s2` (`runs/stab4_owner200_s2/progress.csv`, every 100th update and the last; window = last 512 episodes):
 
-| M decisions | launched | stalled | game-time limit | decisions per episode | game hours | s/dec | WAIT share | explained var | approx KL |
+| M decisions | launched | stalled | game-time or decision limit | decisions per episode | game hours | s/dec | WAIT share | explained var | approx KL |
 |---|---|---|---|---|---|---|---|---|---|
 | 26.2 | 0.000 | 0.000 | 1.000 | 2335 | 12.01 | 18.5 | 0.285 | 0.998 | 0.0141 |
 | 52.4 | 0.000 | 0.000 | 1.000 | 4959 | 12.00 | 8.7 | 0.077 | 1.000 | 0.0147 |
@@ -1198,7 +1199,7 @@ Training window of `stab4_owner200_s2` (`runs/stab4_owner200_s2/progress.csv`, e
 
 Training window of `stab4_owner200_s3` (`runs/stab4_owner200_s3/progress.csv`, every 100th update and the last; window = last 512 episodes):
 
-| M decisions | launched | stalled | game-time limit | decisions per episode | game hours | s/dec | WAIT share | explained var | approx KL |
+| M decisions | launched | stalled | game-time or decision limit | decisions per episode | game hours | s/dec | WAIT share | explained var | approx KL |
 |---|---|---|---|---|---|---|---|---|---|
 | 26.2 | 0.000 | 0.000 | 1.000 | 3672 | 12.01 | 11.8 | 0.243 | 0.998 | 0.0140 |
 | 52.4 | 0.000 | 0.000 | 1.000 | 3629 | 12.00 | 11.9 | 0.246 | 0.999 | 0.0119 |
@@ -1211,7 +1212,7 @@ Training window of `stab4_owner200_s3` (`runs/stab4_owner200_s3/progress.csv`, e
 
 Training window of `stab4_owner200_s4` (`runs/stab4_owner200_s4/progress.csv`, every 100th update and the last; window = last 512 episodes):
 
-| M decisions | launched | stalled | game-time limit | decisions per episode | game hours | s/dec | WAIT share | explained var | approx KL |
+| M decisions | launched | stalled | game-time or decision limit | decisions per episode | game hours | s/dec | WAIT share | explained var | approx KL |
 |---|---|---|---|---|---|---|---|---|---|
 | 26.2 | 0.000 | 0.000 | 1.000 | 2061 | 12.01 | 21.0 | 0.347 | 0.997 | 0.0156 |
 | 52.4 | 0.000 | 0.000 | 1.000 | 4612 | 12.00 | 9.4 | 0.076 | 1.000 | 0.0114 |
@@ -1238,7 +1239,7 @@ Forced masks OFF, default MDP, same weights and games as 10.4.
 | stab4_owner200_s4 | best off | 150.7 | 0 (0.0 %) | 19968 | 1.44 | 0.8 | 0.0 / 98.8 / 1.2 |
 | stab4_owner200_s4 | final off | 200.0 | 0 (0.0 %) | 20000 | 1.27 | 0.1 | 0.0 / 100.0 / 0.0 |
 
-Files `runs/stab2_eval/<run>__{best,final}__off.json`; forced masks OFF, 256 games per row.
+Files `runs/stab2_eval/<run>__{best,final}__off.json`; forced masks OFF, 256 games per row (games that reach both limits together, within 0.01 h, are counted as time).
 
 
 ### 10.6 Next to our own recipes, and next to his reported figures
@@ -1281,7 +1282,7 @@ Drop from the highest-launching evaluated checkpoint of a run (any of its snapsh
 | owner 200 M, masks ON | 3 | best (196.6) | 78.5 | 76.6 | 2.0 |
 | owner 200 M, masks ON | 4 | best (150.7) | 99.2 | 61.3 | 37.9 |
 
-Rows exist only for runs with a final evaluation.  The 120 M and 200 M owner runs have snapshots at 52.4, 78.6 and 104.9 M (and 150.7 M at 200 M); the older runs have the snapshots they were evaluated at in phases 1 to 1c.
+Rows exist only for runs with a final evaluation.  The 120 M and 200 M owner runs have snapshots at 52.4, 78.6 and 104.9 M (and 150.7 M at 200 M); the older runs have the snapshots they were evaluated at in phases 1 to 1c.  The highest checkpoint is chosen on these same evaluation games, from 2 to 6 checkpoints depending on the run, so its share is biased up and drops are slightly overstated, more for runs with more evaluated checkpoints (the owner runs).
 
 
 His reported figures for the same four seeds at 200 M (`docs/PPO.md` section 12, his machine; I did not re-measure them) are 91.4 %, 97.7 %, 92.6 % and 98.4 % launched.  Next to them, our set B final
@@ -1294,7 +1295,7 @@ checkpoints, by 12 game hours and at the 20-hour limit (`runs/stab2_eval/stab4_o
 | 3 | 92.6 | 25.4 | 76.6 |
 | 4 | 98.4 | 48.4 | 61.3 |
 
-One run per seed, 256 games, simulator, virtual logistics, forced masks ON on our side.
+One run per seed, 256 games, simulator, virtual logistics, forced masks ON on our side.  The comparison is not like-for-like: the training runs are independent draws even at the same seed (another machine; he reports one seed giving 98.4 % and 46.9 % under two settings that should not have mattered), and his seeds 1 to 3 were trained before LAUNCH was given precedence over forced research while ours all have it (`factorio_rl/spec.py` line 1254).  The evaluation limits are comparable only in the 'by 12 h' column.
 
 
 ### 10.7 What this shows and does not show
@@ -1302,16 +1303,15 @@ One run per seed, 256 games, simulator, virtual logistics, forced masks ON on ou
 Measured, four seeds and one run each.  At 200 M, three of four seeds hold their highest level to the end: seed 1 (98.4 % at its best, 157.3 M, and at 200 M), seed 2 (100.0 % at 183.5 M and at 200 M) and seed 3
 (78.5 % at 196.6 M against 76.6 % final; it learns late, with 0 % at 105 M and 45.7 % at 150.7 M).  Seed 4 does not: it was at 99.2 % at 150.7 M and ended at 61.3 %, a drop of 37.9 points, with 38.7 % of its
 final games ending at the decision limit and 14 333 decisions per game against 2 624 at the snapshot.  The worst drop from a mid-run snapshot to final is that one.  In the 120 M set the rerun seed 4
-holds 90.6 % from 104.9 M to 120.1 M, and seed 1 falls from 78.9 % at 104.9 M to 50.8 % at 120.1 M (27.3 % of its games at the decision limit); seeds 2 and 3 hold.  So in 8 runs of this recipe, the
-two with a late drop are one of four seeds in each set, at different seeds (seed 1 at 120 M, seed 4 at 200 M).  With the same measure (final against the highest evaluated checkpoint) our own recipes were
+holds 90.6 % from 104.9 M to 120.1 M, and seed 1 falls from 78.9 % at 104.9 M to 50.8 % at 120.1 M (27.3 % of its games at the decision limit); seeds 2 and 3 hold.  So in the 4 runs of his recipe as documented and the 4 runs of its 120 M truncation, the two with a late drop are one of four seeds in each set, at different seeds (seed 1 at 120 M, seed 4 at 200 M).  With the same measure (final against the highest evaluated checkpoint) our own recipes were
 worse: the combined recipe of phase 1b has seed 3 at 0.4 % from 91.4 % and seed 4 at 0.0 % from 58.6 %, and the phase 1c repeats without the stall rule collapse in both seeds (10.6, drop table).  With
 the masks off every checkpoint launches in 0 % of games (all 16 evaluated masks-off checkpoints of 10.3 and 10.5), so the numbers above are for policy plus masks and cannot be read as a policy that launches by itself.
 
 Inferred.  The policies need the forced launch rule for the launch itself and the forced research rule to keep research going; I did not separate the two.  The drift of seed 4 at 200 M and of seed 1 at 120 M looks
-like the collapse of our earlier runs in form (more decisions per game, launches at the decision limit), but I did not probe its mechanism here (the stall-state probe of section 9 was not rerun).
+like the collapse of our earlier runs in form (more decisions per game, launches at the decision limit) and like the drift section 12 itself describes for his seeds 5 and 6 (decisions per game rising, mostly hand crafts; our seed 4 final is 69.6 % CRAFT, `runs/stab2_eval/stab4_owner200_s4__final.json`), but I did not probe its mechanism here (the stall-state probe of section 9 was not rerun).
 
 Not shown.  Nothing about more than four seeds or more than one run per seed: one drifting seed of four is a count, not a rate, and the stability of the recipe is not established by three holding seeds.
-The runs are one machine and one simulator version; the comparison with his figures differs in machine, game limit (12 against 20 hours) and in the games drawn, so equal numbers are not expected.  The comparison with
+The runs are one machine and one simulator version; the comparison with his figures is not like-for-like: the training runs are independent draws even at the same seed (another machine; he reports one seed giving 98.4 % and 46.9 % under two settings that should not have mattered), and his seeds 1 to 3 were trained before LAUNCH was given precedence over forced research while ours all have it (`factorio_rl/spec.py` line 1254).  The evaluation limits are comparable only in the 'by 12 h' column.  The comparison with
 our own recipes confounds the forced masks with the recipe, because those had no masks.  Evaluations are at one checkpoint per tag; the best checkpoint is chosen by the trainer from its training window, not by
 these evaluations.
 
@@ -1323,10 +1323,10 @@ default-MDP games exactly for this checkpoint (measured; one checkpoint, one see
 
 ### 10.9 The two accounts side by side
 
-Where they agree.  Both accounts find that no recipe is stable on every seed: his issue 1, as relayed to me (I have not read the issue text), says about one run in three drifts and reports his `sim_slots_v1` at 95.3 % at about 120 M, and
+Where they agree.  Both accounts find that no recipe is stable on every seed: his comment on issue 1 (2026-12-03) says that about one run in three of the recipe drifts, whatever was changed (`docs/PPO.md` section 12, findings 6 and 7), and reports his `sim_slots_v1` at 95.3 % at about 120 M, and
 our runs, with and without his rules, show a late drop in some seeds.  Section 12 of `docs/PPO.md` and these notes also agree that the training-window launch rate is not the same measurement as a fresh-game evaluation.
 
-Where they measured different things.  Section 12 compares recipes by training-window launch share and by evaluations at 200 M with a 12-hour limit; our tables use fresh games at 20 hours, snapshots at 52 to 151 M, the best and the final checkpoint,
+Where they measured different things.  Section 12 judges by 256-game evaluations at 200 M with a 12-hour limit and reports training curves alongside, warning they are no guide; our tables use fresh games at 20 hours, snapshots at 52 to 151 M, the best and the final checkpoint,
 and report the forced masks as part of the system.  His recipe adds two mask rules which our earlier phases did not have, so the earlier collapses (phase 1b seeds 3 and 4, phase 1c) were policies without those rules and the
 runs here are policies with them; I did not run his recipe without the masks, nor our combined recipe with them, so which rule is responsible for the difference is not separated.  At his documented 200 M, three of our four seeds are at or above 76 %
-and hold, and one drifts; his four seeds are all above 91 %.  The two sets differ in machine and seed draws and ours has one more late drift than his table shows, a difference four seeds cannot resolve.  Neither account refutes the other.
+and hold, and one drifts; his six runs of the recipe give four at 91.4 to 98.4 % and two that drift (seed 5 61.7 %, seed 6 28.5 %); on seeds 1 to 4 ours give two holding near 100 %, one late learner (seed 3, 76.6 %) and one drift (seed 4).  One drift in four is consistent with his 'about one run in three'; that it fell on seed 4 here and not there is expected if a seed is a draw, as he says.  His comment and section 8.9 agree on choosing the checkpoint by evaluation, and he considers the two accounts reconciled (he suggests pointing to `docs/PPO.md` section 12, findings 6 and 7, instead of the 'not reconciled' note at the top of these notes).  His reported `sim_slots_v1` run (95.3 % at 120.1 M) used the first recipe (default MDP, no forced masks, no action cost, 5 000 decisions, stall rule at 45 minutes), so it is a different recipe from both sets here.  Neither account refutes the other.
