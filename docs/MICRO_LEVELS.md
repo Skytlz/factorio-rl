@@ -95,8 +95,10 @@ depends on (at level 6 the furnace's coal inserter comes last, so a `k = 1` pref
 
 **Success and gates.**  Values are whole items (plates stored or smelted, items counted in a window), so a perfect layout reads 18 of 18.75
 at level 4, 19 at level 5, 31 at level 6, 30 at level 7 and 47 or 48 of 47.4 on the belt levels (51 or 52 of 51.42 before the rig ruling) (one run of 24 to 768 arenas shows exactly
-these).  `level.success(value)` is true at or above **`floor(ideal) - 1`**: 13 (3u), 17 (4), 17 (5), 30 (6), 29 (7), 46 (8a, 8b, 9; 50 before the rig ruling); one item of slack for the
-quantisation of the window, so a layout that works always passes and one that loses a third of the window does not.  The wave 1 gates (90 % for 3u, 4, 5;
+these).  `level.success(value)` is true at or above **`floor(ideal) - floor_slack`**: 13 (3u), 17 (4), 17 (5), 30 (6), 29 (7), 46 (8a, 8b, 9; 50 before the rig ruling); one COUNTED item of
+slack for the quantisation of the window (`floor_slack`: 1 on the levels that count items per window, and on the `flow` levels 7, 8a, 8b, 9 `max(1, ceil(3600 / final_ticks))`, because a `flow`
+value is `count * 3600 / final_ticks` items per minute: 1 at the default 3600 ticks, **3 at `final_ticks=1200`**, where a perfect level-8a layout counts 15 or 16 plates and reads 45 or 48 against
+a floor of 44 (it was 46, and about a fifth of perfect episodes failed: review 2)), so a layout that works always passes and one that loses a third of the window does not.  The wave 1 gates (90 % for 3u, 4, 5;
 80 % for 8 band A) are success **rates** over episodes: `level.success_rate(values)` with `k=None`.  `level.gate_ready` is `False` at level
 6 with the default measure, whose `success_rate` raises (section 3.4); with `measure='share'` it is `True` and the success floor is **0.95** of the window.  docs/LEARNED_LOGISTICS.md is not changed here; its sentence on the gate measure (the per-episode "reward >= 0.9 x
 ideal" style test, if it states one) should say "success rate with `level.success`, at or above floor(ideal) - 1, `k=None`".

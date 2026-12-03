@@ -1051,6 +1051,30 @@ def test_every_ideal_is_in_the_unit_of_its_reward(no_game):
         assert a.task.reward.source == "stored" and b.ideal == pytest.approx(2 * a.ideal), name
 
 
+def test_the_flow_floor_has_one_item_of_slack_per_window_not_per_minute(no_game):
+    """'flow' values are ``count * 3600 / final_ticks``: at 1200 ticks one counted plate is 3 per minute, so a perfect level-8a layout
+    that counts 15 plates (15.8 of ideal) reads 45 against the old floor of 46 (review 2, micro levels).  The floor gives one COUNTED
+    item of slack; at 3600 ticks and longer nothing changes."""
+    for name in ("level-7", "level-8a", "level-8b", "level-9"):
+        for ft in (600, 1200, 1800, 3600, 7200):
+            lv = make_level(name, final_ticks=ft)
+            q = ML.TICKS_PER_MINUTE / ft  # one counted item, in items per minute
+            assert lv.task.reward.source == "flow"
+            assert lv.floor_slack == max(1, math.ceil(q)) and lv.success_floor == int(np.floor(lv.ideal)) - lv.floor_slack
+            worst = math.floor(lv.ideal / q + 1e-9)  # the fewest items a perfect layout counts in the window (the sink's phase)
+            assert lv.success(worst * q), (name, ft, worst * q, lv.success_floor)
+            assert not lv.success(0.0)
+    a = make_level("level-8a", final_ticks=1200)
+    assert (a.floor_slack, a.success_floor) == (3, 44) and a.success(45.0) and a.success(48.0) and not a.success(42.0)
+    for name, floor in (("level-8a", 46), ("level-8b", 46), ("level-9", 46), ("level-7", 29)):
+        lv = make_level(name)
+        assert lv.floor_slack == 1 and lv.success_floor == floor  # the default window: unchanged
+    for name in ("level-3u", "level-4", "level-5", "level-6"):  # items per window: one item, whatever the window
+        for ft in (1200, 3600):
+            kw = {} if name == "level-3u" else {"final_ticks": ft}
+            assert make_level(name, **kw).floor_slack == 1
+
+
 # ============================================================================================ wave 2, slice T: level 6 share measure, level 12a, the assisted flag
 def test_level_6_share_measure_is_opt_in_and_changes_nothing_but_the_reward(no_game):
     old, new = make_level("level-6"), make_level("level-6", measure="share")
