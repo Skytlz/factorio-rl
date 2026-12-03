@@ -108,7 +108,7 @@ other game-data document in the repo; this table is it.  `FluidBox`, `FluidConn`
 |---|---|---|
 | `inserter_protos` | name -> `{pickup (x, y), drop (x, y), energy_source (type string, "void" if none), rotation_speed, extension_speed}`; only inserters that have both positions | `CellProtos`; fluid slice (`inserter_tiles`) |
 | `container_protos` | name -> `{size (w, h) from the collision box rounded up, inventory_size}` | `CellProtos` |
-| `fuel_items` | item -> `{category (default "chemical"), joules}`; items with a `fuel_value` of any item type | `CellProtos` |
+| `fuel_items` | item -> `{categories (tuple: `fuel_categories`, else the singular `fuel_category`, else ("chemical",)), joules}`; items with a `fuel_value` of any item type.  `CellProtos.fuel_items` lists an item under each of its categories (uranium-fuel-cell: nuclear, 8 GJ) | `CellProtos` |
 | `burner_protos` | any entity with a burner energy source -> `{fuel_categories, effectivity}` | `CellProtos` (machines only) |
 | `fluid_boxes` | entity -> tuple of `FluidBox(index, source, production_type, filter, volume, connections)`; `FluidConn(position, positions, direction 0..3, flow_direction, connection_type, max_underground_distance)`.  `index` counts the keys `fluid_boxes`, `fluid_box`, `output_fluid_box`, `input_fluid_box`, `fluid_boxes_off_when_no_fluid_recipe` in that order (`source` names the key) | `CellProtos` (`fluid_ports`); fluid slice (`boxes`, `reach`, `boiler_fluids`) |
 | `tile_sizes` | every entity with a collision box or a tile size -> `(w, h)`: `tile_width` / `tile_height` where both are given (the offshore pump), else the collision box rounded up | fluid slice (`size`) |
@@ -121,7 +121,10 @@ other game-data document in the repo; this table is it.  `FluidBox`, `FluidConn`
 | `tile_fluids` | tile -> fluid (tiles with a `fluid`) | fluid slice (`water_fluid`) |
 | `mining_max` | tree / simple-entity -> `{item: largest amount one mining can give}` (`amount` or `amount_max`, plus 1 where `extra_count_fraction` > 0; not weighted by probability) | `clearing.yields_of` |
 | `ammo_magazines` | ammo category -> `{item: magazine size}` | `CellProtos` |
+| `belt_speeds` | transport belt -> `speed` (tiles per tick; belt, fast and express in this dump) | slice R (`ConnectKit.from_raw`, to switch after it merges) |
 | `ammo_turrets` | ammo turret -> `{ammo_category, cooldown (ticks, default 60)}` | `CellProtos` |
+
+**Defaults applied when a field is absent** (silent fallbacks, none is a game rule: they only fill a gap in a prototype): an ammo turret's `cooldown` 60 ticks; an inserter's `rotation_speed` and `extension_speed` 0.0; an inserter's `energy_source` "void" (so neither electric nor burner); a burner energy source's fuel categories ("chemical",) when it names none; an item's fuel categories ("chemical",) when it names none; a generator's `fluid_usage_per_tick` 0.0; a boiler's `energy_consumption_w` 0.0 (`parse_energy(None)`); a connection's `flow_direction` "input-output", `connection_type` "normal", `direction` 0 (north); a recipe entry's `type` "item".  Fluid temperatures, heat capacity, `maximum_temperature` and `target_temperature` have no default: they are None when absent.  The maps keyed by entity name (`fluid_boxes`, `entity_types`, `tile_sizes`, `build_rules`, `burner_protos`) raise `ValueError` at load if a name occurs in two `data.raw` types; there is no collision in the 2.1.25 dump.
 
 Not added because it exists: a machine's `fixed_recipe` is `GameData.machines[name].extra["fixed_recipe"]` (crafting machines and silos); a drill's `resource_categories`, a resource's category and fluid
 products are in `machines` / `resources`; engine and pump numbers are in `machines[...].extra` (`fluid_per_s`, `maximum_temperature`, `pumping_speed_per_s`, `target_temperature`).  Not parsed because nobody reads it: the

@@ -33,7 +33,9 @@ def raw():
         "tile": {"water": {"fluid": "water"}, "grass-1": {}},
         "item": {"coal": {"stack_size": 50, "fuel_value": "4MJ", "fuel_category": "chemical"}, "wood": {"stack_size": 100, "fuel_value": "2MJ"},
                  "iron-plate": {"stack_size": 100}, "rocket-fuel": {"stack_size": 10, "fuel_value": "100MJ", "fuel_category": "chemical"},
-                 "nuclear-fuel": {"stack_size": 1, "fuel_value": "1.2GJ", "fuel_category": "nuclear"}},
+                 "nuclear-fuel": {"stack_size": 1, "fuel_value": "1.2GJ", "fuel_categories": ["nuclear"]},
+                 "hybrid-fuel": {"stack_size": 1, "fuel_value": "1MJ", "fuel_categories": ["chemical", "nuclear"]}},
+        "transport-belt": {"transport-belt": {"speed": 0.03125, "collision_box": [[-0.4, -0.4], [0.4, 0.4]]}, "fast-transport-belt": {"speed": 0.0625}, "no-speed": {}},
         "ammo": {"firearm-magazine": {"magazine_size": 10, "ammo_category": "bullet"}, "rocket": {"ammo_type": [{"category": "rocket"}]}},
         "ammo-turret": {"gun-turret": {"collision_box": [[-0.7, -0.7], [0.7, 0.7]], "attack_parameters": {"ammo_category": "bullet", "cooldown": 6, "range": 18}}},
         "inserter": {"inserter": {"pickup_position": [0, -1], "insert_position": [0, 1.2], "rotation_speed": 0.014, "extension_speed": 0.035,
@@ -85,8 +87,10 @@ def test_inserters_containers_and_fuels(gd):
         "burner-inserter": {"pickup": (0, -1), "drop": (0, 1.2), "energy_source": "burner", "rotation_speed": 0.01, "extension_speed": 0.02}}   # "broken" has no pickup
     assert gd.container_protos == {"wooden-chest": {"size": (1, 1), "inventory_size": 16}, "steel-chest": {"size": (1, 1), "inventory_size": 48}}  # no collision box: not a footprint
     assert gd.containers == {"wooden-chest": 16, "steel-chest": 48, "no-size": 5}                                                                 # the old field is untouched
-    assert gd.fuel_items == {"coal": {"category": "chemical", "joules": 4e6}, "wood": {"category": "chemical", "joules": 2e6},
-                             "rocket-fuel": {"category": "chemical", "joules": 1e8}, "nuclear-fuel": {"category": "nuclear", "joules": 1.2e9}}
+    assert gd.fuel_items == {"coal": {"categories": ("chemical",), "joules": 4e6}, "wood": {"categories": ("chemical",), "joules": 2e6},   # the singular fuel_category and no field both mean chemical
+                             "rocket-fuel": {"categories": ("chemical",), "joules": 1e8}, "nuclear-fuel": {"categories": ("nuclear",), "joules": 1.2e9},
+                             "hybrid-fuel": {"categories": ("chemical", "nuclear"), "joules": 1e6}}
+    assert gd.belt_speeds == {"transport-belt": 0.03125, "fast-transport-belt": 0.0625}
     assert gd.items["wood"].fuel_value_j == 2e6                                                  # the old field is untouched
     assert gd.burner_protos["stone-furnace"] == {"fuel_categories": ("chemical", "nuclear"), "effectivity": 0.8}
     assert gd.burner_protos["boiler"] == {"fuel_categories": ("chemical",), "effectivity": 1.0}
@@ -148,7 +152,7 @@ def test_real_dump_inserters_containers_fuels_and_fluid_boxes_equal_the_raw_prot
         assert (p["rotation_speed"], p["extension_speed"], p["energy_source"]) == (r["rotation_speed"], r["extension_speed"], r["energy_source"]["type"])
     assert real.inserter_protos["long-handed-inserter"]["pickup"] == (0, -2) and real.inserter_protos["burner-inserter"]["energy_source"] == "burner"
     assert real.container_protos["wooden-chest"] == {"size": (1, 1), "inventory_size": 16}
-    assert real.fuel_items["coal"] == {"category": "chemical", "joules": 4e6} and real.fuel_items["rocket-fuel"]["joules"] == 1e8
+    assert real.fuel_items["coal"] == {"categories": ("chemical",), "joules": 4e6} and real.fuel_items["rocket-fuel"]["joules"] == 1e8
     assert real.burner_protos["stone-furnace"]["fuel_categories"] == ("chemical",) and real.burner_protos["boiler"]["effectivity"] == 1.0
     ref = real.fluid_boxes["oil-refinery"]
     raw_boxes = d["assembling-machine"]["oil-refinery"]["fluid_boxes"]
@@ -192,7 +196,7 @@ def test_cell_protos_are_a_view_of_gamedata_and_read_no_file(gd, monkeypatch):
     pr = CellProtos(gd)
     assert pr.inserters["burner-inserter"] == {"pickup": (0, -1), "drop": (0, 1.2), "electric": False, "burner": True}
     assert pr.containers == {"wooden-chest": (1, 1), "steel-chest": (1, 1)}
-    assert pr.fuel_items == {"chemical": {"coal": 4e6, "wood": 2e6, "rocket-fuel": 1e8}, "nuclear": {"nuclear-fuel": 1.2e9}}
+    assert pr.fuel_items == {"chemical": {"coal": 4e6, "wood": 2e6, "rocket-fuel": 1e8, "hybrid-fuel": 1e6}, "nuclear": {"nuclear-fuel": 1.2e9, "hybrid-fuel": 1e6}}  # an item under each of its categories
     assert pr.burners == {"stone-furnace": {"cats": ("chemical", "nuclear"), "eff": 0.8}, "boiler": {"cats": ("chemical",), "eff": 1.0}}  # machines only
     assert pr.ammo == {"bullet": {"firearm-magazine": 10}, "rocket": {"rocket": 1}} and pr.turrets == {"gun-turret": {"cat": "bullet", "cooldown": 6.0}}
     assert pr.fluid_ports["oil-refinery"] == [((-1.0, 2.0), 2), ((2.0, -2.0), 0)] and pr.fluid_ports["stone-furnace"] == []
@@ -204,3 +208,32 @@ def test_clearing_yields_come_from_the_game_data_it_is_given(gd, monkeypatch):
     monkeypatch.setattr(Path, "read_text", lambda *a, **k: (_ for _ in ()).throw(AssertionError("the dump was opened")))
     assert yields_of(gd, "tree-01") == (("wood", 10),)                       # this dump's tree, not the installed game's (4 wood)
     assert yields_of(gd, "huge-rock") == (("coal", 50), ("stone", 50))
+
+
+def test_a_nuclear_fuel_is_found_for_a_nuclear_burner_and_not_for_a_chemical_one():
+    from factorio_rl.solvers.cells import CellKit, _fuel_item
+    kit = CellKit.from_raw(raw())
+    assert _fuel_item(kit, ("nuclear",))[0] in ("nuclear-fuel", "hybrid-fuel")
+    assert "nuclear-fuel" not in kit.protos.fuel_items["chemical"] and _fuel_item(kit, ("chemical",))[0] != "nuclear-fuel"
+
+
+@needs_dump
+def test_real_dump_uranium_fuel_cell_burns_in_the_nuclear_category_and_belt_speeds_equal_the_dump():
+    d, real = json.loads(REAL.read_text(encoding="utf-8")), GameData.load()
+    assert real.fuel_items["uranium-fuel-cell"] == {"categories": ("nuclear",), "joules": 8e9} and real.fuel_items["coal"]["categories"] == ("chemical",)
+    assert real.burner_protos["nuclear-reactor"]["fuel_categories"] == ("nuclear",)
+    assert real.belt_speeds == {n: p["speed"] for n, p in d["transport-belt"].items()} and real.belt_speeds["transport-belt"] == 0.03125
+    from factorio_rl.solvers.cells import CellProtos
+    assert CellProtos(real).fuel_items["nuclear"] == {"uranium-fuel-cell": 8e9}
+
+
+def test_a_prototype_name_in_two_types_is_an_error_not_a_silent_first_wins():
+    for key, extra in (("fluid_boxes", {"pipe": {"pipe": {"fluid_box": {"pipe_connections": []}}}, "storage-tank": {"pipe": {"fluid_box": {"pipe_connections": []}}}}),
+                       ("entity_types", {"container": {"x": {"collision_box": [[0, 0], [1, 1]]}}, "wall": {"x": {"collision_box": [[0, 0], [1, 1]]}}}),
+                       ("burner_protos", {"furnace": {"x": {"collision_box": [[-1, -1], [1, 1]], "energy_source": {"type": "burner"}}}, "boiler": {"x": {"collision_box": [[-1, -1], [1, 1]], "energy_source": {"type": "burner"}}}})):
+        bad = raw()
+        for k in ("container", "furnace", "boiler", "pipe-to-ground", "offshore-pump", "mining-drill", "assembling-machine", "generator", "tree", "simple-entity", "ammo-turret", "inserter"):
+            bad.pop(k, None)
+        bad.update(extra)
+        with pytest.raises(ValueError, match="two data.raw types"):
+            GameData(bad)

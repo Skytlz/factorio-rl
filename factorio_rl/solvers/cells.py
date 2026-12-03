@@ -210,7 +210,8 @@ class CellProtos:
         self.containers: dict = {name: p["size"] for name, p in gd.container_protos.items()}
         self.fuel_items: dict = {}  # fuel category -> {item: joules}
         for name, p in gd.fuel_items.items():
-            self.fuel_items.setdefault(p["category"], {})[name] = p["joules"]
+            for cat in p["categories"]:   # an item burns in every category it names
+                self.fuel_items.setdefault(cat, {})[name] = p["joules"]
         self.burners: dict = {name: {"cats": p["fuel_categories"], "eff": p["effectivity"]}   # machine -> {"cats": fuel categories, "eff": effectivity}
                               for name, p in gd.burner_protos.items() if name in gd.machines}
         self.ammo: dict = {cat: dict(mags) for cat, mags in gd.ammo_magazines.items()}  # ammo category -> {item: magazine size}
