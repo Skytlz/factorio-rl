@@ -38,6 +38,11 @@ local function on_command(cmd)
   end
 end
 
+-- The map is created paused and saved so: a server started on it stands at tick 0 (see the bridge mod).
+function bridge.on_init()
+  game.tick_paused = true
+end
+
 function bridge.add_commands()
   commands.add_command("rl", "factorio_rl micro bridge (RCON only): /rl <json>", on_command)
 end

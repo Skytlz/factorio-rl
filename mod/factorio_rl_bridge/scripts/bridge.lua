@@ -38,6 +38,10 @@ end
 
 function bridge.on_init()
   storage.bridge = storage.bridge or { created_tick = game.tick }
+  -- The map is created paused, and the pause is saved with it: a server started on it stands at tick 0 until a
+  -- step runs ticks.  Paused only by the launcher's first RCON command, it ran for a few ticks first (2 to 4 on
+  -- one machine), a number that depends on the wall clock and so made the start of every episode differ.
+  game.tick_paused = true
 end
 
 -- ---------------------------------------------------------------- generic ops

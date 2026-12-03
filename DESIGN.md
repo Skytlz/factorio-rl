@@ -102,7 +102,7 @@ The prototype attacks both, at different fidelity, and keeps one interface betwe
 |---|---|
 | run the game without a window, many copies | `factorio --start-server save.zip -c <private config.ini> --mod-directory <private>`; one write directory per instance (Factorio locks it); the user's `~/.factorio` is never touched (`factorio_rl/instance.py`) |
 | commands in, data out | RCON on 127.0.0.1; one custom console command registered by the mod (`commands.add_command("rl", …)`) takes a JSON request and answers with `rcon.print(helpers.table_to_json(…))` |
-| exact, synchronous MDP steps | the server stays frozen (`game.tick_paused = true`); a step applies the action and sets `game.ticks_to_run = n`; the engine runs exactly `n` ticks at full speed and freezes again.  Measured: ≈ 11 000 ticks/s on an empty map, 0.06 ms per RCON round trip |
+| exact, synchronous MDP steps | the server stays frozen (`game.tick_paused = true`, set by the mod when the map is created, so every game starts at tick 0); a step applies the action and sets `game.ticks_to_run = n`; the engine runs exactly `n` ticks at full speed and freezes again.  Measured: ≈ 11 000 ticks/s on an empty map, 0.06 ms per RCON round trip |
 | an agent body without a player | `surface.create_entity{name="character"}`; `LuaControl` gives it a crafting queue (`begin_crafting`), `mine_entity`, inventories |
 | acting | `LuaSurface.can_place_entity` / `create_entity`, `LuaEntity.set_recipe`, `get_inventory(defines.inventory.…)`, `insert_fluid`, `LuaForce.add_research`, `LuaEntity.launch_rocket` |
 | observing | inventories, `LuaForce.technologies` / `current_research` / `research_progress`, `LuaForce.get_item_production_statistics`, `LuaEntity.status`, electric network statistics, resource entities |
