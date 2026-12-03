@@ -550,7 +550,7 @@ def test_connect_ok_and_connect_need_match_actually_planning_every_target_on_a_w
         assert m.ok[i] and m.need[i] == pl.mover_count == sum(1 for p in pl.pieces if p.entity == pl.mover) > 0, t
         assert m.plans[t] == pl and validate_connect(w, pl) == [], t
     assert n_ok >= 3 and n_ok == int(m.ok.sum()) and spec.connect_items[-1] == "power"
-    assert set(m.codes.values()) <= {"no_target", "no_source", "fed", "mixed_slot", "unsupported", "no_path", "stock", "blocked_endpoint"}
+    assert set(m.codes.values()) <= {"no_target", "no_source", "fed", "mixed_slot", "unsupported", "no_path", "stock", "blocked_endpoint", "search_cap", "conflict"}
     assert sum(1 for t in spec.connect_items if t in w.kit.gd.items and w.kit.gd.items[t].is_fluid and m.codes.get(t) == "unsupported") >= 1
 
 
@@ -574,5 +574,76 @@ def test_fifty_mixed_cells_then_a_hundred_random_connect_decisions_stay_valid_an
         accepted += 1
         kinds[pl.kind] += 1
     assert accepted >= 15 and {"run", "merge", "power"} <= set(kinds)
-    assert set(codes) <= {"no_target", "no_source", "fed", "mixed_slot", "unsupported", "no_path", "stock", "blocked_endpoint"}
+    assert set(codes) <= {"no_target", "no_source", "fed", "mixed_slot", "unsupported", "no_path", "stock", "blocked_endpoint", "search_cap", "conflict"}
     assert len(w.links) == kinds["run"] + kinds["merge"]
+
+# ------------------------------------------------------------------------------------------------ review 2, slice H3: the shortcuts of the candidate loop
+def test_two_failed_producers_do_not_shut_the_consumer_for_a_third_that_can_reach_it(kit, monkeypatch):
+    """Second review, bug 4 (fail-twice rule): the consumer's tile was treated as shut in after two searches failed against it, although the failures
+    came from the PRODUCERS (their out tiles sit in pockets).  A third producer with an open way must still get its run."""
+    w = build(kit, blank(110, 50), [(FURNACE, (4, 4)), (FURNACE, (4, 26)), (FURNACE, (60, 40)), (GEAR, (30, 20), {"utilisation": 0.2})])
+    pockets = {tuple(w.slot(SlotRef(c, 1 if False else [i for i, s in enumerate(w.cells[c].slots) if s.kind == "out"][0])).tile) for c in (0, 1)}
+    real, tried = C.find_route, []
+
+    def fake(grid, mover, src, dst, **kw):
+        tried.append(src)
+        if tuple(src) in pockets:
+            raise C.NoRoute("no_path", "the source sits in a pocket (test double)")
+        return real(grid, mover, src, dst, **kw)
+    monkeypatch.setattr(C, "find_route", fake)
+    pl = plan_connect(w, "iron-plate")
+    assert pl.src.cell == 2 and validate_connect(w, pl) == []
+    assert {tuple(t) for t in tried} >= pockets            # both pocket producers were really tried first
+
+
+def test_a_source_whose_four_neighbours_are_taken_still_leaves_by_an_underground(kit):
+    """Second review, bug 4 (``_open_side``): a producer's out tile with no free neighbour was skipped, but the router leaves such a tile with an
+    underground entry that hops over a neighbour."""
+    w = two_cells(kit)
+    ps = w.slot(SlotRef(0, [i for i, s in enumerate(w.cells[0].slots) if s.kind == "out"][0]))
+    sx, sy = ps.tile
+    g = w.grid.copy()
+    for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+        if int(g.own[sy + dy, sx + dx]) == int(Own.NONE):
+            g.own[sy + dy, sx + dx] = int(Own.OTHER)                  # a machine, a chest: anything own
+    assert all(int(g.own[sy + dy, sx + dx]) != int(Own.NONE) for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0)))
+    w = dataclasses.replace(w, grid=g)
+    w._idx = None
+    pl = plan_connect(w, "iron-plate")
+    assert validate_connect(w, pl) == []
+    assert pl.pieces[0].role == "input" and pl.bill[UG] >= 2        # the run starts with an underground entry on the port tile
+
+
+def test_a_sink_with_no_free_neighbour_is_refused_at_once_with_no_path(kit):
+    """A belt enters its sink from a neighbour and never leaves it behind with an underground, so a sink with no free neighbour has no run."""
+    from factorio_rl.solvers.costs import CostModel, Mover
+    w = two_cells(kit)
+    g = w.grid.copy()
+    ins_slots = [s for s in w.cells[1].slots if s.kind == "in"]
+    for cs in ins_slots:                                             # every input slot of the consumer: the plan may use any of them
+        cx, cy = cs.tile
+        for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+            if int(g.own[cy + dy, cx + dx]) == int(Own.NONE):
+                g.own[cy + dy, cx + dx] = int(Own.OTHER)
+    w = dataclasses.replace(w, grid=g)
+    w._idx = None
+    with pytest.raises(NoConnect) as e:
+        plan_connect(w, "iron-plate")
+    assert e.value.code == "no_path"
+    from factorio_rl.solvers.router import NoRoute, find_route
+    with pytest.raises(NoRoute) as e:
+        eg = WorldGrid.empty(10, 10)
+        for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+            eg.own[5 + dy, 5 + dx] = int(Own.OTHER)
+        find_route(eg, kit.belt_mover, (1, 1), (5, 5), costs=kit.costs)
+    assert e.value.code == "no_path" and "neighbour" in e.value.reason
+
+
+def test_the_router_failure_of_a_stock_error_with_unlimited_stock_is_gone(kit):
+    """Bug 3 reached CONNECT as ``no_path``; the shortcut that turned a ``stock`` error of an unlimited stock into no_path is no longer needed (and is
+    gone): the review's grid, as a world, plans."""
+    from factorio_rl.solvers.router import NoRoute, find_route
+    rows = ["...<~~^..", ".~><.^.~#", ".~v~~#~.<", ".~~....>~", "~#v.^~...", "^.~.>~..#", "~.>.~....", "..~~.^.~^"]
+    g = WorldGrid.from_text(rows)
+    r = find_route(g, kit.belt_mover, (6, 1), (6, 3), costs=kit.costs, end_heading=0)
+    assert [p.tile for p in r.pieces][:2] == [(6, 1), (6, 5)]

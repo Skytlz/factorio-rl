@@ -66,9 +66,11 @@ would fail and the plan would be refused.)  A merge removes only the producer's 
   `mix=False` and connects each of its packs.* The choice of what to connect is a **scripted decider**.  Its virtual-scope class is **`port_selection`** (`trace.DECIDER_CLASSES`; its comment is "the nearest-port rule picks the source port and the
   starved machine"); the pole runs fall under the existing `pole_lattice_wiring` decider.  A learned connector may replace it later; whether a scripted CONNECT may be permanent is open question 6 of
   `docs/SCRIPTED_EXECUTOR.md` and is not presumed here.  The belts and inserters themselves are real, so no physics class is declared by this solver.
-* Search shortcuts **[designed]**, all of which only skip searches that the router would answer `no_path`: an end with no free neighbour is skipped; two ends in different parts of a conservative
-  connectivity map (ground a belt may stand on, ports banned, parts joined across any straight gap up to the underground reach) are skipped; a source or sink that fails against two different partners and
-  never succeeded is treated as shut in for the rest of the call.  So "nearest" is exact among the ends that can be reached.
+* Search shortcuts **[designed]**, all of which only skip searches that the router would answer `no_path` (second review, bug 4: two of them did not, and are gone): two ends in different parts of a conservative
+  connectivity map (ground a belt may stand on, ports banned, parts joined across any straight gap up to the underground reach) are skipped; a producer whose own port is blocked is skipped.  Gone: the
+  "fails against two different partners, so shut in" rule (the failures came from the partners: two pocketed producers shut a consumer that a third could reach) and `_open_side` (a source with no free neighbour
+  still leaves under a neighbour by an underground entry; a SINK with no free neighbour is `no_path` inside `find_route` now, because a belt enters its sink from a neighbour).  Failing searches are cheap
+  through the router's own pre-check and node budget (`docs/SOLVER_ROUTER.md` section 2).  So "nearest" is exact among the producers that can reach the consumer, up to `_MAX_ROUTES` searches.
 
 ## 4. The masks
 
@@ -94,7 +96,7 @@ Cost: section 7.
 
 ## 6. The validator
 
-`validate_connect` shares nothing with the planner but the data types.  It turns inserter vectors with its own matrices (the cell slice's review found a shared rotation let a bug through), reads the
+`validate_connect` shares nothing with the planner but the data types (slice H3: it used the planner's `_is_electric`, `ConnectWorld.fed`, `_Index.tile_item` and `ConnectKit.inserter_vectors`; it now has its own, `_v_electric`, `_v_fed`, `_v_tile_items`, `_v_vectors`, `_v_slot`, `_v_cap`, and a test that breaks the planner's versions and still validates).  It turns inserter vectors with its own matrices (the cell slice's review found a shared rotation let a bug through), reads the
 cells' entities itself, covers poles by tile arithmetic and chases the wire chain on its own.  The run is checked by the router's `validate_route` (independent of `find_route`).  It checks: the
 source and destination slots (single item, kinds, not already used), first and last tile, the chests removed (exactly the depot chests at the ports), the loading inserter drops onto the first tile and
 picks from the producer, the unloading inserter picks from the last tile and drops into the consumer (a drill's drop tile from the prototype vector), no tile carries two items, no belt feeds a belt of
@@ -120,7 +122,8 @@ map with 400 trees, three ponds and two poles (seed 5): 30 plans accepted (runs,
 **Cost per decision** (one run on a shared Windows PC with 16 logical processors at about 75 % load from other jobs, CPython; numbers are for scale): `connect_masks` over the 46 targets on a world of
 50 cells on 150 x 110 (4 seeds, 6 rounds each, 24 calls): mean 0.144 s, median 0.117 s, max 0.418 s; a single `plan_connect` is typically 2 to 60 ms.  The slow cases are searches that fail: the router
 explores the whole grid before it says no (0.8 s for a sink in a pocket on this map, 5 to 7 s under load when it reports a run standing on one tile twice, section 9); the shortcuts of section 3 remove the
-cheap ones.  Before them, the 100-decision test took 189 s on the same loaded PC; now 16 s.
+cheap ones.  Before them, the 100-decision test took 189 s on the same loaded PC; now 16 s.  **Slice H3** (second review, CPU seconds, a PC shared with other jobs; the same 100-decision test, same seed):
+  the 100 decisions on 50 cells: 18.6 s before, 12.1 s after (28 plans accepted instead of 27: the old shortcuts refused one that exists); `connect_masks` over the 46 targets of that world, fresh: 0.23 s before, 0.50 s after (the shortcuts are gone, the failing searches are cheaper); one search for a goal walled off by water on 256 x 256: 5.0 s before, 0.6 s after (pre-check); a sink with no free neighbour on 256 x 256: 5.1 s before, 0.0 s after; the router alone, 5 runs on 128 x 128 / 256 x 256 maps with trees and water, unit prices and two pairs in stock: 8.9 / 31.2 s before, 3.8 / 10.7 s after; real prices 0.09 / 0.19 s before, 0.11 / 0.22 s after.
 
 ## 8. Not covered
 
@@ -131,7 +134,7 @@ the network can carry the cell); removing a connection; the choice among targets
 
 ## 9. Findings for other slices
 
-* **Router (slice H), open items for the router's owner; `router.py` is not ours.**  (1) `find_route` can raise `stock` with the message "the stock holds inf undergrounds" when the stock is unlimited: its
+* **Router (slice H).  Both items below are fixed in slice H3** (the workaround that turned such a `stock` into `no_path` is gone, the router no longer raises it; the early exit for ends in separate parts is the router's `_same_part`); kept as the record.  (1) `find_route` could raise `stock` with the message "the stock holds inf undergrounds" when the stock is unlimited: its
   first search fails in path-checking mode and its unlimited search then returns a run that stands on one tile twice.  This slice keeps a workaround (`connect.py` turns such an error into `no_path`: `needs`
   non-empty and the stock listing no limit on those items) and the cost of those searches (5 to 7 s under load) is cut by treating the ends as shut in.  (2) Every failing search explores the whole grid
   before it says no (0.8 s for a sink in a pocket on the 150 x 110 map of the repro); an early exit for ends in separate parts of the ground would help every caller.  Repro for both: `scenery_world(kit, 5)`
