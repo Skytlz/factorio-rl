@@ -293,6 +293,39 @@ def test_an_arena_that_already_holds_agent_entities_is_not_planned(no_game):
     assert int(a[0]) == spec.A_DONE and "prefix" in oracle.reasons[0] and oracle.reasons[1] == ""
 
 
+def test_agent_built_entities_are_detected_on_a_level_without_a_remove_channel(no_game):
+    level = make_level("level-3u")
+    spec, b, obs, mask, pl = synthetic(level, 2, 1)
+    assert spec.remove_channel is None  # level 3u: the mask has no remove channel, so only the planes can say that the agent has built something
+    oracle = MO.make_oracle(spec)
+    p = pl.copy()
+    p[0, spec.plane(f"occ:{oracle.kind('mining-drill')}"), 4, 4] = 1.0  # an occupied tile that is not `fixed`: the agent's own
+    p[0, spec.plane("fixed"), 4, 4] = 0.0
+    a = oracle.act(torch.from_numpy(p.reshape(2, -1)), mask)
+    assert int(a[0]) == spec.A_DONE and "prefix" in oracle.reasons[0] and oracle.reasons[1] == ""
+
+
+def test_level_6_oracle_is_not_optimal_when_it_can_feed_only_the_furnace(no_game):
+    level = make_level("level-6")
+    spec, b, obs, mask, pl = synthetic(level, 8, 5)
+    fine = MO.make_oracle(spec)
+    fine.act(obs, mask)
+    assert fine.optimal and not any(fine.notes)
+    m = mask.clone()
+    for i in range(8):  # no inserter may drop into the boiler: the one-inserter fallback
+        boiler = set(MO.View(spec, pl[i], mask[i].numpy()).goal(2))
+        for d in range(4):
+            c = spec.channel_index(fine.kind("inserter"), d)
+            for y in range(spec.H):
+                for x in range(spec.W):
+                    if spec.drop_tile(fine.kind("inserter"), x, y, d) in boiler:
+                        m[i, c * spec.cells + y * spec.W + x] = False
+    oracle = MO.make_oracle(spec)
+    assert oracle.optimal
+    oracle.act(obs, m)
+    assert all(len(p) == 1 for p in oracle._plans) and all(oracle.notes) and not oracle.optimal
+
+
 def test_level_5_oracle_uses_the_fewest_poles_that_a_brute_force_check_allows(no_game):
     level = make_level("level-5")
     spec, b, obs, mask, pl = synthetic(level, 24, 17)
