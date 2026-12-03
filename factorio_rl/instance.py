@@ -7,7 +7,8 @@ on its write directory).  The game is driven through RCON bound to 127.0.0.1.
 
 Stepping model
 --------------
-The bridge mod keeps the simulation frozen (``game.tick_paused = true``).  The Python
+The bridge mod keeps the simulation frozen (``game.tick_paused = true``, from the creation of the
+map on, so that a new map is started at tick 0 and not a few wall-clock-dependent ticks later).  The Python
 side applies an action with an RCON command, then asks the engine to advance exactly
 ``n`` ticks (``game.ticks_to_run = n``) and polls until they are done.  This gives a
 fully synchronous, deterministic MDP step at the engine's maximum speed (about 11k
@@ -156,6 +157,11 @@ class FactorioInstance:
         self.settings_path.write_text(json.dumps(SERVER_SETTINGS, indent=1))
         mod_list = [{"name": "base", "enabled": True}]
         mod_list += [{"name": m, "enabled": False} for m in _BUNDLED_OPTIONAL_MODS]
+        # Mod links of an earlier owner of this instance id with other mods: the game enables every mod it finds in
+        # the directory, listed or not, so a stale link would load a mod nobody asked for (two of ours define /rl).
+        for old in self.mods_dir.iterdir():
+            if old.is_symlink() and old.name not in self.mods:
+                old.unlink()
         for m in self.mods:
             src = paths.MOD_ROOT / m
             if not (src / "info.json").exists():
@@ -228,7 +234,11 @@ class FactorioInstance:
         return self.proc is not None and self.proc.poll() is None
 
     def start(self, save: Path | str, *, timeout: float = 120.0, paused: bool = True) -> "FactorioInstance":
-        """Start the server on ``save`` and connect RCON. Leaves the game tick-paused by default."""
+        """Start the server on ``save`` and connect RCON.  Leaves the game tick-paused by default.
+
+        A map created with one of this project's mods is paused from its creation (the mod's ``on_init``), so the
+        server stands at the tick the save was written at - tick 0 for a new map - whatever the wall clock does
+        between the start of the process and the first command.  ``paused=False`` lets it run."""
         if self.is_running():
             raise FactorioError("server already running")
         save = Path(save)
@@ -269,8 +279,8 @@ class FactorioInstance:
         # disabled" warning and is not executed; send a throw-away one.
         self.rcon.lua("local _ = 0")
         self.rcon.lua(f"game.speed = {self.idle_speed if self.idle_speed else self.game_speed}")
-        if paused:
-            self.rcon.lua("game.tick_paused = true")
+        # explicit either way: a map of this project's mods arrives paused, one made without them (mods=()) running
+        self.rcon.lua(f"game.tick_paused = {'true' if paused else 'false'}")
         return self
 
     def stop(self, *, save: bool = False, timeout: float = 30.0) -> None:
