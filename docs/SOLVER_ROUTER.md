@@ -32,8 +32,10 @@ from factorio_rl.solvers import (WorldGrid, Terrain, Own, Mover, CostModel, Stoc
   `(entity, x, y, direction, variant)`; `Piece(entity, x, y, direction, role)` with role `input` / `output` for an underground pair.
 * `NoRoute(code, reason, needs)`, codes `blocked_endpoint`, `no_path`, `stock`, `conflict`, `search_cap`; for `stock`, `needs` is a dict item -> count that the run would consume,
   so that the executor knows what to craft (the router does not search for a run that fits the stock: no material-limited search).  `stock` is raised only where a VALID run
-  (one that never stands on a tile twice) exists with an unlimited stock.  `search_cap` (slice H3) says that the search used up its node budget (`max_nodes`, default
-  `default_search_cap(W, H)` = 8 per tile, at least 50 000, at most 400 000): no verdict, a run may or may not exist.
+  (one that never stands on a tile twice) exists with an unlimited stock.  `search_cap` (slice H3) says that the search used up its work budget (`max_nodes`, default
+  `default_search_cap(W, H)` = 400 000 work units, more on grids under 4096 tiles): no verdict, a run may or may not exist.  After the second review's round 2 `stock` is true to its
+  word: every search stage re-checks the hop and capsule counts of its run against the stock, so it is raised only when no run fits the stock and one with an unlimited stock exists.
+  `src_feed` must name the heading of an own belt that really feeds the source tile (else `blocked_endpoint`: it used to side-load the entry silently).
 * `stock`: a mapping item -> count.  Items not listed are unlimited, except the cliff explosive, which counts 0 unless listed.
 ## 2. What it does
 
@@ -59,15 +61,19 @@ fast heuristic that never returns an invalid run (a quarter of the budget); (2) 
 hops, so only runs with the same history are compared, and says None only if no run exists (a sixteenth of the budget; exponential, so on a large region it ends in
 `search_cap`); (3) where the `simple` run costs more than the relaxed lower bound, an `exact` search with that cost as an upper bound looks for a cheaper one (a
 thirty-second of the budget; running out keeps the run found).  A run whose cost equals the lower bound is certified optimal without it.  The diagnosis search for `stock` runs the
-same procedure, so `stock` means what it says.  The sink rule of a belt run without `end_heading` (some heading from the sink faces neither the run nor an own belt) is checked at the
-goal in the search, so no run ends facing an own belt; a sink with no free neighbour at all is `no_path` at once (a belt enters its sink from a neighbour).
+same procedure, so `stock` means what it says (the exact fallback's run is re-checked against the stock too, fixed in round 2).  `exact` keys a partial run by a 64-bit Zobrist hash of its tiles and hops, so "the true cheapest run" and "no run" hold up to a hash collision (about 2^-64 per pair of partial runs; not detected).  The sink rule of a belt run without `end_heading` (some heading from the sink faces neither the run nor an own belt) is checked at the
+goal in the search, so no run ends facing an own belt; a sink whose neighbours are all water or foreign entities is `no_path` at once (a belt enters its sink from a neighbour); a cliff neighbour is not a wall, it can be blasted, so that sink is a `stock` error where the explosives are missing.
 
 **Search cap and pre-check (slice H3).**  Before, a goal that no run reaches explored the whole grid twice (17.6 s on 256 x 256, 89 s on 512 x 512 with real prices, as measured by
 the second review; the stock diagnosis was the second search).  Now: a search that has used an eighth of its budget without an answer runs the connectivity pre-check `_same_part` (4-connected
 tiles that a run may stand on, parts joined across straight gaps up to the hop reach: an over-approximation, so "different parts" means surely no run) and answers `no_path`
-at once if the ends are in different parts; otherwise it goes on to the whole budget and then raises `search_cap`.  The default budget, 8 node expansions per tile (at least 50 000, at most
-400 000), is above what an A* that finds a run uses even on the tie-rich unit prices (a 60 x 60 open grid needs about 25 000), and bounds a failing call to about 14 s at the top.  `max_nodes`
-overrides it.
+at once if the ends are in different parts; otherwise it goes on to the whole budget and then raises `search_cap`.  **One work budget bounds the time of a call** (round 2): the budget is a single list of work units shared by every stage (relaxed, `simple`, `exact`, the stock diagnosis, the pre-check), and
+`max_nodes` may be such a list so that several calls share it (CONNECT shares one per plan).  A relaxed expansion is 1 unit (about 19 us on 256 x 256), a path-checking expansion is 1 plus one unit per 64 steps it
+walks along its partial run (measured 363 us per `simple` and 534 us per `exact` expansion on long runs), the pre-check W x H / 20.  No wall clock is read, so a call is deterministic.  Default 400 000
+units, 150 more per tile below 4096 tiles (a proof "no run" on a 7 x 6 grid takes a few hundred thousand units but 0.1 s).  **Worst case:** at most 400 000 x 19 us = 7.6 s if every unit were a full relaxed
+expansion; measured, CPU time on a shared PC, the hardest 256 x 256 instance built (a sink on a two-tile island that only an underground reaches, asked with and without undergrounds in stock) takes
+2.4 to 3.1 s and ends in `search_cap`; the old code needed 4.1 to 4.5 s there (and 17.6 s on the unreachable-goal grid of the first review).  Cost of the cap: on 90 random 256 x 256 maps with 20 to 45 % water,
+5 runs that exist (found by the old code in 2.2 to 4.6 s, 13 to 16 hops) now end in `search_cap`; `max_nodes` asks for more.  The typical call is unchanged (median 30 to 60 ms).
 
 **Prices** (`costs.py`).  piece = raw-material value of its recipe closure from `GameData` (`raw_values`: ore, coal, stone, wood 1, crude oil 0.1, water 0, plus
 0.05 per crafting second; the idea of `MacroSpec._item_values` over all recipes); clearing a tree or rock = `max(0, lam * mining_time / mining_speed -
@@ -88,7 +94,7 @@ than the stock raises `NoRoute("stock")` when a valid one exists with more stock
 
 ## 3. Tests and measurements
 
-`tests/test_solvers_router.py` (98 pure tests after slice H3, which added 11 on the points below, the review's `_open_side` grid among them) on synthetic maps (text maps, random maps of 8x8 to 45x45, seeds named in the tests).  Adversarial cases:
+`tests/test_solvers_router.py` (107 pure tests after slice H3 and its round 2) on synthetic maps (text maps, random maps of 8x8 to 45x45, seeds named in the tests).  Adversarial cases:
 water wider than the reach (no route), no undergrounds in stock, a full-height own belt (must be crossed under), cliff with stock 0 (detour or no route), with
 stock and a dear detour (crosses, capsules listed), with stock and a cheap detour (detours), the same map flipped by the stock alone, a cliff band thicker than one
 blast (two capsules; stock 1 fails), an underground under a cliff with no explosives, dear against cheap clearing flipping the route, a multi-tile rock charged once,
@@ -103,6 +109,8 @@ Router speed, re-measured after the review fixes, one run on a shared Windows PC
 and cliffs, a 100-tile run, real prices: belt 128x128 19 ms, 256x256 29 ms, 512x512 58 ms (before the tighter heuristic: 319 / 454 / 505 ms); unit prices (hops
 everywhere) 91 / 99 / 194 ms; pipe 47 / 80 / 86 ms; pole line (100 x 40 tiles) A* 25 / 29 / 54 ms, bidirectional Dijkstra 264 / 493 / 540 ms (about 10 times slower).
 Numbers vary with the machine; they are for scale, not a claim.
+
+**Round 2 tests (the second reviewer's six items).**  `test_router_equals_an_exhaustive_search_with_cliffs_own_undergrounds_feeds_and_end_rules` (4 parametrisations, 400 seeded grids of 3 to 7 by 3 to 6 tiles each, a port of the reviewer's independent brute force): cliffs with capsule stocks 0, 1, 2 and 9, own underground pairs with their gaps, `src_feed` with a real feeding belt, `allow_fed_dst`, pipes with `src_open` / `dst_open`, unit and real prices; found or not, cost, error code (`stock` exactly where more stock gives a run), `validate_route` and never `search_cap`: 1 600 grids, 0 mismatches (belt 118 + 137 runs found, 41 + 33 with a feed, pipe 288 + 300 found; 45 to 119 with capsules, 11 and 10 belt runs with hops).  On the old router the two belt parametrisations fail.  Single repros, each failing on the router of f23a128: the pipe grid where a run of two pairs fits the stock (`stock` was raised), the cliff-only sink (`stock` needs one explosive, was `no_path`), the 7 x 6 pipe grid (`no_path`, was `search_cap`), `src_feed` that no belt feeds (`blocked_endpoint`), and the shared work budget (a one-item list is charged, never overdrawn by more than one expansion).
 
 **Slice H3 (second review) tests.**  The review's repro grid with the run it built by hand (fails on the old router with `stock`); `stock` only where more stock gives a valid run;
 `test_belt_router_equals_an_exhaustive_search_on_random_grids`: 330 seeded grids of 3 to 6 tiles per side (free ground, water, own belts), unit and real prices, stock unlimited / one
