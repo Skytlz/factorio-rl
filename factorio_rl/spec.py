@@ -108,9 +108,11 @@ LOGISTICS_FIELDS = ("idle_cause", "flow_eta", "site_dist", "ore_dist", "water_di
 # encoding, a duration, the bill table), also when no shape changes: a checkpoint trained on the old meaning must not load silently.
 # tests/test_spec.py pins the versions.  ``logistics="belts"`` is a setting of its own (CONNECT, version CONNECT_LAYOUT, part of the
 # "logistics" key of the fingerprint).
-# bill 2 (this slice, second review bug 1): a bill part that cannot be obtained yet does not count, and a burner crafter has no fuel inserter
+# bill 2 (second review bug 1): a bill part that cannot be obtained yet does not count, and a burner crafter has no fuel inserter
 # (bill v1, retired: nothing was trained on it, its bill+builder_jobs fingerprint was 8821ecb15967).
-JOB_SETTINGS = {"remove": 1, "bill": 2, "builder_jobs": 1, "cliffs": 1, "caps_off": 1}
+# bill 3 (third review, issue 6): a cell that makes a raw material of its own ports (the iron-plate furnace and the inserter) is built with what the
+# stock and the hand planner can cover, and any container item fills the chest role (bill+builder_jobs 9d267b85af4b of bill v2 is retired too).
+JOB_SETTINGS = {"remove": 1, "bill": 3, "builder_jobs": 1, "cliffs": 1, "caps_off": 1}
 CONNECT_LAYOUT = 1
 # The RawObs fields that these settings read (all default to "not reported", see RawObs.__post_init__).
 JOB_FIELDS = ("pending_job", "connect_ok", "connect_need")
@@ -786,6 +788,35 @@ class MacroSpec:
         self.bill_covered = np.zeros(I, bool)  # the items a bill plan can see: the levels of the hand planner and the final-product level
         for lv in [self.hand_final_items] + self.hand_levels:
             self.bill_covered[lv] = True
+        # bill v3 (docs/MACRO_SPEC.md 10.3), all read from the data.  (1) The chest role: any item that places a container prototype (and that the
+        # hand planner sees) fills it, cheapest first (the raw units of its hand recipe); the design's wooden chest stays the item that is crafted
+        # for it and the one a REMOVE returns.  (2) The bootstrap table [K, W]: W = the waivable items in item order; a kind is a bootstrap kind of a
+        # part when it makes (``kind_out``) a raw material of the part, an item of its hand-recipe closure that no hand recipe makes (the iron and
+        # copper plates of the inserter): such a cell is how that supply starts, so it is built with what the stock and the planner can cover.
+        self.bill_wcols = np.nonzero(self.bill_waivable)[0]
+        self.bill_w_chest = np.array([self.items[i] == BILL_ITEMS["chest"] for i in self.bill_wcols], bool)
+        cost: dict[int, float] = {}
+
+        def hand_cost(i: int) -> float:
+            if i not in cost:
+                h = self.item_hand[i]
+                cost[i] = 1.0 if h < 0 else float((self.hand_in[h] * np.array([hand_cost(j) if self.hand_in[h, j] > 0 else 0.0 for j in range(I)])).sum()
+                                                  / max(float(self.hand_out[h, i]), 1.0))
+            return cost[i]
+
+        def leaves(i: int, seen: set) -> set:
+            h = self.item_hand[i]
+            if h < 0:
+                return {i}
+            return set().union(*(leaves(j, seen) for j in np.nonzero(self.hand_in[h])[0])) if self.hand_in[h].any() else {i}
+
+        cont = [i for i in range(I) if bill_ok and self.bill_covered[i] and gd.items[self.items[i]].place_result in gd.containers]
+        self.bill_containers = np.array(sorted(cont, key=lambda i: (hand_cost(i), i)), np.int64)
+        self.bill_bootstrap = np.zeros((K, len(self.bill_wcols)), bool)
+        for w, i in enumerate(self.bill_wcols):
+            roots = leaves(int(i), set())
+            for k in self.kinds:
+                self.bill_bootstrap[k.index, w] = bool(roots & set(np.nonzero(self.kind_out[k.index] > 0)[0].tolist())) and self.kind_bill[k.index, i] > 0
         # the mover item of a CONNECT target: belts for solids, pipes for fluids, poles for the power network
         self.connect_mover = np.array([ix[BILL_ITEMS["pole"]] if n == POWER_TARGET else ix[BILL_ITEMS["pipe"] if self.is_fluid[ix[n]] else BILL_ITEMS["belt"]]
                                        for n in self.connect_items], np.int64)
@@ -1038,6 +1069,9 @@ class MacroCodec:
         self.connect_mover = t(s.connect_mover, torch.long)
         self.bill_pole = int(s.item_index.get(BILL_ITEMS["pole"], 0))  # (a game without the item has no bill that uses it: see MacroSpec)
         self.bill_waivable = t(s.bill_waivable, torch.bool)
+        self.bill_wcols, self.bill_containers = t(s.bill_wcols, torch.long), t(s.bill_containers, torch.long)  # (bill v3)
+        self.bill_w_chest, self.bill_bootstrap = t(s.bill_w_chest, torch.bool), t(s.bill_bootstrap, torch.bool)
+        self.bill_boot_kinds = t(np.nonzero(s.bill_bootstrap.any(1))[0], torch.long)
         self.pending_slices = (s.build_slice, s.remove_slice, s.connect_slice)
         self.jobs_dim = (2 + sum(sl.stop - sl.start for sl in self.pending_slices) + 1) if s.builder_jobs else 0
         self.obs_dim += self.jobs_dim
@@ -1152,14 +1186,71 @@ class MacroCodec:
         makes = (self.hand_unlocked(tech_done).float() @ (self.hand_out > 0).float()) > 0  # [B, I]: an unlocked hand recipe makes the item
         return self.bill_waivable.unsqueeze(0) & ~makes
 
+    def _counts_need(self, stock: torch.Tensor, kinds: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        """[B, X, I]: what X candidate builds take, candidate x being a build of ``kinds[x]`` that is charged ``counts[:, x]`` [B, W] of the waivable
+        parts.  The machine and the other items of the bill in full; the chest role from the containers the stock holds, cheapest first, and the
+        rest as the design's chest item (the one the planner crafts)."""
+        B, X = counts.shape[0], kinds.shape[0]
+        need = self.kind_bill[kinds].unsqueeze(0).repeat(B, 1, 1)
+        if self.bill_wcols.numel() == 0:
+            return need
+        need[:, :, self.bill_wcols] = counts
+        n = (counts * self.bill_w_chest).sum(-1)  # [B, X] the chests of the candidate (only one waivable part is the chest role)
+        need[:, :, self.bill_wcols[self.bill_w_chest]] = 0.0
+        held = stock.floor().clamp(min=0)[:, self.bill_containers]  # [B, Cn], cheapest first
+        take = torch.minimum(held.unsqueeze(1), (n.unsqueeze(2) - (held.cumsum(1) - held).unsqueeze(1)).clamp(min=0))  # [B, X, Cn]
+        need[:, :, self.bill_containers] += take
+        need[:, :, self.bill_wcols[self.bill_w_chest]] += (n - take.sum(2)).unsqueeze(2)
+        return need
+
+    def bill_counts(self, stock: torch.Tensor, tech_done: torch.Tensor) -> torch.Tensor:
+        """[B, K, W]: how many of each waivable part (``MacroSpec.bill_wcols``: the inserter and the chest) a BUILD of every kind is charged: THE
+        waiver rule (bill v3) that the mask, :meth:`build_execute` and :meth:`bill_waived` (hence a REMOVE's refund) all read.  It reads the stock and the
+        technologies only (not the poles, not the site), so that a backend that has only those can ask it.  The bill, less (1) a part that no unlocked
+        hand recipe makes (v2): at most what the stock holds, for the chest role what the containers in it hold; (2) a bootstrap kind
+        (``MacroSpec.bill_bootstrap``, a cell that makes a raw material of the part's own recipe: the iron-plate furnace and the inserter): the
+        most of the part, up to (1), that the hand planner covers together with the rest of the bill.  Everything else is charged in full."""
+        full = self.kind_bill[:, self.bill_wcols]  # [K, W]
+        B, K, W = stock.shape[0], full.shape[0], full.shape[1]
+        if W == 0:
+            return torch.zeros(B, K, 0, device=stock.device)
+        makes = ((self.hand_unlocked(tech_done).float() @ (self.hand_out > 0).float()) > 0)[:, self.bill_wcols]  # [B, W]
+        held = stock.floor().clamp(min=0)
+        have = held[:, self.bill_wcols].clone()
+        if self.bill_containers.numel():
+            have[:, self.bill_w_chest] = held[:, self.bill_containers].sum(1, keepdim=True)  # any container item fills the chest role
+        counts = torch.minimum(full.unsqueeze(0), torch.where(makes, torch.full_like(have, float("inf")), have).unsqueeze(1))  # [B, K, W]
+        kb = self.bill_boot_kinds
+        for w in range(W if kb.numel() else 0):  # (over the waivable parts, not over envs)
+            ks = kb[self.bill_bootstrap[kb, w]]
+            if ks.numel() == 0:
+                continue
+            N = int(full[ks, w].max().item())
+            n = torch.arange(N + 1, device=stock.device, dtype=stock.dtype)
+            cand = counts[:, ks].unsqueeze(2).repeat(1, 1, N + 1, 1)  # [B, Ks, N+1, W]
+            cand[..., w] = n.view(1, 1, -1)
+            ok = self._bill_plan(stock, tech_done, self._counts_need(stock, ks.repeat_interleave(N + 1), cand.reshape(B, -1, W)), False)[0]
+            ok = ok.reshape(B, -1, N + 1) & (n.view(1, 1, -1) <= counts[:, ks, w].unsqueeze(2))
+            counts[:, ks, w] = ((ok.to(stock.dtype) * (n + 1)).amax(-1) - 1).clamp(min=0)
+        return counts
+
     def bill_need(self, stock: torch.Tensor, tech_done: torch.Tensor, pole_need: torch.Tensor) -> torch.Tensor:
-        """[B, K, I]: the bill of every kind plus the electric poles its next placement takes (``RawObs.pole_need``: small poles).  Bill v2: a part
-        that cannot be obtained yet (:meth:`bill_unobtainable`: no unlocked hand recipe makes it) does not count beyond what the stock holds, so the
-        first furnace cell, whose inserters need technology that only copper can pay for, is a cell hand-fed until then (as a player builds it)."""
-        need = self.kind_bill.unsqueeze(0).repeat(pole_need.shape[0], 1, 1)
+        """[B, K, I]: what a BUILD of every kind takes: the bill with the waiver of :meth:`bill_counts` (bill v3), plus the electric poles its next
+        placement takes (``RawObs.pole_need``: small poles; never waived: the kind's own unlock and the site decide those)."""
+        K = self.kind_bill.shape[0]
+        need = self._counts_need(stock, torch.arange(K, device=stock.device), self.bill_counts(stock, tech_done))
         need[:, :, self.bill_pole] += pole_need.clamp(min=0)
-        held = torch.where(self.bill_unobtainable(tech_done), stock.floor().clamp(min=0), torch.full_like(stock, float("inf")))
-        return torch.minimum(need, held.unsqueeze(1))
+        return need
+
+    def bill_waived(self, stock: torch.Tensor, tech_done: torch.Tensor, kind: torch.Tensor) -> torch.Tensor:
+        """[B, I]: the parts of the bill of ``kind`` [B] that a BUILD on this stock is NOT charged (bill v3): the bill less :meth:`bill_counts`, in the
+        item of the part (a chest that a container of another kind filled is not waived).  A backend that returns parts on a REMOVE keeps this per
+        standing cell, so that it returns what was charged and no more."""
+        out = torch.zeros(stock.shape[0], self.kind_bill.shape[1], device=stock.device)
+        if self.bill_wcols.numel():
+            rows = torch.arange(stock.shape[0], device=stock.device)
+            out[:, self.bill_wcols] = self.kind_bill[kind][:, self.bill_wcols] - self.bill_counts(stock, tech_done)[rows, kind]
+        return out
 
     def bill_feasible(self, stock: torch.Tensor, tech_done: torch.Tensor, pole_need: torch.Tensor) -> torch.Tensor:
         """[B, K] bool: the bill of the kind (machine, inserters, chests, poles) is in stock or hand-craftable, planned by :meth:`hand_plan`."""
@@ -1171,7 +1262,7 @@ class MacroCodec:
         (``connect_ok``) is the backend's and is not part of it."""
         tgt = target.unsqueeze(1)
         full = torch.zeros(target.shape[0], 1, self.spec.n_items, device=stock.device)
-        full.scatter_(2, self.connect_mover[tgt].unsqueeze(2), need.gather(1, tgt).unsqueeze(2))
+        full.scatter_(2, self.connect_mover[tgt].unsqueeze(2), need.gather(1, tgt).clamp(min=0).unsqueeze(2))  # (a negative report is no charge)
         ok, consume, extra, seconds = self._bill_plan(stock, tech_done, full, True)
         return ok[:, 0], consume[:, 0], extra[:, 0], seconds[:, 0]
 

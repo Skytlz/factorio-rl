@@ -941,8 +941,8 @@ JOB_PINS = {
     # remove and bill are jobs of the builder: the spec refuses them without builder_jobs (slice O, part 1), so these two are pinned WITH it
     # (the old pins of the refused combinations were remove alone 43d52d3b0f79 / 810 and bill alone 0117318ec593 / 810)
     "remove": ("c44ad37ce7cb", (61, 116, 47, 36, 319), 1045),
-    # bill v2 (second review, bug 1: v1 could not be played from the start inventory); v1, retired, was 8821ecb15967 (nothing was trained on it)
-    "bill": ("9d267b85af4b", (61, 116, 47, 36, 203), 929),
+    # bill v3 (third review, issue 6); v2 (second review, bug 1) was 9d267b85af4b and v1 8821ecb15967, both retired (nothing was trained on them)
+    "bill": ("1c4b6e11abcc", (61, 116, 47, 36, 203), 929),
     "builder_jobs": ("ef49674aaae2", (61, 116, 47, 36, 203), 929),
     "cliffs": ("3cd3ff0eaa05", (65, 123, 51, 39, 217), 862),
     "caps_off": ("28213734cd7e", (61, 116, 47, 36, 203), 810),
@@ -973,7 +973,7 @@ def test_the_eight_existing_fingerprints_and_sizes_are_what_they_were(spec):
 
 
 def test_the_job_settings_are_versioned_and_each_has_its_own_fingerprint_part(spec):
-    assert JOB_SETTINGS == {"remove": 1, "bill": 2, "builder_jobs": 1, "cliffs": 1, "caps_off": 1} and CONNECT_LAYOUT == 1
+    assert JOB_SETTINGS == {"remove": 1, "bill": 3, "builder_jobs": 1, "cliffs": 1, "caps_off": 1} and CONNECT_LAYOUT == 1
     assert JOB_FIELDS == ("pending_job", "connect_ok", "connect_need") and (PENDING_NONE, PENDING_HOUSEKEEPING) == (-1, -2)
     assert (DUR_ISSUE, DUR_CRAFT, DUR_BUILD) == (30, 30, 120)
     base = MacroSpec(spec.gd)
@@ -1211,7 +1211,9 @@ def test_the_bill_clause_changes_the_build_mask_both_ways(spec, bspec, bcodec):
     # (3) nothing built but raw material: the default refuses, the bill hand-crafts the cell (furnace from stone, inserters from plates, chests from wood)
     raw_stock = dict(stone=5, iron_plate=60, copper_plate=40, wood=4)
     assert not dc.action_mask(with_stock(dc, **raw_stock))[0, a_d] and bcodec.action_mask(with_stock(bcodec, **raw_stock))[0, a_b]
-    assert not bcodec.action_mask(with_stock(bcodec, **{**raw_stock, "copper_plate": 0}))[0, a_b]  # no copper: no circuits, no inserters
+    # (bill v3) no copper: no circuits, no inserters: the lab's bill is out of reach, the plate furnace (a bootstrap cell) is built with the inserters the hand can make (none)
+    assert not bcodec.action_mask(with_stock(bcodec, lab=1, wooden_chest=1, iron_plate=60, copper_plate=0))[0, bspec.build_slice.start + bspec.kind_index["lab"]]
+    assert bcodec.action_mask(with_stock(bcodec, **{**raw_stock, "copper_plate": 0}))[0, a_b]
     assert not bcodec.action_mask(with_stock(bcodec, **{**raw_stock, "wood": 3}))[0, a_b]  # a chest short (two wood each)
     # (4) poles are in the bill: a lab with pole_need 2 asks for two small poles, stocked or crafted
     kl = bspec.kind_index["lab"]
@@ -1240,9 +1242,12 @@ def test_the_bill_clause_changes_the_build_mask_both_ways(spec, bspec, bcodec):
     assert bcodec.action_mask(r4)[0, bspec.build_slice.start + ks]
 
 
-def reference_feasible(sp, hand_ok, stock, need):
-    """(bill v2) The parts of a bill that nothing can make (the inserter and the chest while their recipe is locked) count only as far as the stock holds them.
-    An independent hand planner: the items in an order where each comes after everything that needs it; an item is taken from stock
+def reference_feasible(sp, hand_ok, stock, need, bootstrap=False):
+    """(bill v3) An independent statement of the waiver rule (10.3) and an independent hand planner for the plan itself.  The rule: the parts of a bill that
+    nothing can make (the inserter and the chest while their recipe is locked) count only as far as the stock holds them; the chest role is filled by the
+    wooden chests in stock, then the iron chests, and the rest is crafted as wooden chests; a ``bootstrap`` cell (it makes a plate its inserters are made of)
+    is charged the most inserters, up to the above, that the planner covers together with the rest of its bill, the poles aside, which come on top.
+    The planner: the items in an order where each comes after everything that needs it; an item is taken from stock
     first and the rest is crafted by the hand recipe that makes it, whose ingredients join the needs.  No tensors, no levels."""
     gd = sp.gd
     rec = {}
@@ -1260,23 +1265,50 @@ def reference_feasible(sp, hand_ok, stock, need):
             order.append(n)
     for n in sp.items:
         visit(n)
-    req = {n: float(v) for n, v in need.items() if v > 0}
-    for n in ("inserter", "wooden-chest"):
-        if n in req and n not in rec:
-            req[n] = min(req[n], math.floor(stock.get(n, 0.0)))
-    ok = True
-    for n in reversed(order):  # parents first
-        q = req.get(n, 0.0)
-        deficit = q - min(q, stock.get(n, 0.0))
-        if deficit <= 1e-6:
-            continue
-        if n not in rec:
-            ok = False
-            continue
-        crafts = math.ceil(deficit / rec[n].products[n] - 1e-6)
-        for ing, a in rec[n].ingredients.items():
-            req[ing] = req.get(ing, 0.0) + crafts * a
-    return ok
+    poles = float(need.get("small-electric-pole", 0.0))
+    base = {n: float(v) for n, v in need.items() if v > 0 and n != "small-electric-pole"}
+
+    def plan(req):
+        req = dict(req)
+        ok = True
+        for n in reversed(order):  # parents first
+            q = req.get(n, 0.0)
+            deficit = q - min(q, stock.get(n, 0.0))
+            if deficit <= 1e-6:
+                continue
+            if n not in rec:
+                ok = False
+                continue
+            crafts = math.ceil(deficit / rec[n].products[n] - 1e-6)
+            for ing, a in rec[n].ingredients.items():
+                req[ing] = req.get(ing, 0.0) + crafts * a
+        return ok
+
+    def with_parts(n_ins):
+        req = {k: v for k, v in base.items() if k not in ("inserter", "wooden-chest")}
+        if n_ins:
+            req["inserter"] = n_ins
+        chests = base.get("wooden-chest", 0.0)
+        if "wooden-chest" not in rec:  # (the recipe is locked: only what the containers in stock cover)
+            chests = min(chests, math.floor(stock.get("wooden-chest", 0.0)) + math.floor(stock.get("iron-chest", 0.0)))
+        use_w = min(chests, math.floor(stock.get("wooden-chest", 0.0)))
+        use_i = min(chests - use_w, math.floor(stock.get("iron-chest", 0.0)))
+        if use_i:
+            req["iron-chest"] = use_i
+        if chests - use_i:
+            req["wooden-chest"] = chests - use_i
+        return req
+
+    n_ins = base.get("inserter", 0.0)
+    if "inserter" not in rec:
+        n_ins = min(n_ins, math.floor(stock.get("inserter", 0.0)))
+    elif bootstrap:
+        while n_ins > 0 and not plan(with_parts(n_ins)):
+            n_ins -= 1
+    req = with_parts(n_ins)
+    if poles > 0:
+        req["small-electric-pole"] = poles
+    return plan(req)
 
 
 @pytest.mark.parametrize("unlocked", [True, False])
@@ -1303,7 +1335,7 @@ def test_the_bill_clause_agrees_with_the_hand_planner_on_random_stocks(bspec, bc
         for k in range(s.n_kinds):
             need = dict(bill_of(s, s.kinds[k].name))
             need["small-electric-pole"] = need.get("small-electric-pole", 0.0) + float(pole_need[b, k])
-            want = reference_feasible(s, hand_ok[b], st, need)
+            want = reference_feasible(s, hand_ok[b], st, need, bootstrap=bool(s.bill_bootstrap[k].any()))
             assert bool(got[b, k]) == want, (b, s.kinds[k].name, need)
             n_true += want
     assert 100 < n_true < B * s.n_kinds - 100  # the sample has both answers, many times

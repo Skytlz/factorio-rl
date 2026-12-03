@@ -266,8 +266,9 @@ def byte_digest(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, **sim_kw
     return h.hexdigest()[:16]
 
 
-BYTE_CASES = ("default", "defence", "inserters", "research_switch", "defence+research_switch", "force", "belts",
-              "inserters+remove+bill+jobs", "belts+remove+bill+jobs")
+# (the two byte cases of the bill games were retired with bill v3, whose meaning changed: CLAUDE.md forbids new pinned byte digests, and the same
+# games are pinned by the portable layer below, ``test_the_game_of_every_job_setting_is_pinned``)
+BYTE_CASES = ("default", "defence", "inserters", "research_switch", "defence+research_switch", "force", "belts")
 
 
 @pytest.mark.parametrize("name", BYTE_CASES)
@@ -280,12 +281,8 @@ def test_the_full_byte_digest_of_the_game_holds_on_the_platform_that_recorded_it
     if {"platform": rec["platform"], "torch": rec["torch"]} != here:
         pytest.skip(f"the byte digests were recorded on {rec['platform']} with torch {rec['torch']}, this is {here['platform']} with torch {here['torch']}"
                     " (the portable layer of this file checks the same games)")
-    if name in ("inserters+remove+bill+jobs", "belts+remove+bill+jobs"):
-        sp = MacroSpec(spec.gd, logistics=name.split("+")[0], remove=True, bill=True, builder_jobs=True)
-        got = byte_digest(sp, duration_table=DurationTable.load(), all_fields=True)
-    else:
-        sp, rw = origin_case(spec, name)
-        got = byte_digest(sp, rw=rw)
+    sp, rw = origin_case(spec, name)
+    got = byte_digest(sp, rw=rw)
     assert got == rec["digests"][name]
 
 
@@ -662,13 +659,17 @@ def test_under_bill_a_build_takes_what_the_codec_plans_and_the_hand_crafts_lengt
             assert torch.equal(sim.stock, before) and float(sim.machines.sum()) == 0  # a failed job returns exactly what it took
         else:
             assert torch.equal(sim.stock, before - consume + gain) and float(sim.machines[0, k]) == 1.0  # the surplus of the crafts is the gain
-    # the mask and the simulator agree on a bill that is not complete: nothing to craft the inserters from
+    # the mask and the simulator agree on a bill that is not complete: nothing to craft the lab's inserter from (a plate furnace is a bootstrap cell
+    # under bill v3: with the same stock it is legal and takes its chests only)
     sim = lsim(sp, hand_table(), codec=codec)
-    sim.set_state(stock={"stone-furnace": 1, "iron-plate": 1, "wood": 40}, techs=list(sp.techs))
-    assert not bool(codec.action_mask(sim.raw())[0, sp.encode_action("build", FURNACE)])
+    sim.set_state(stock={"stone-furnace": 1, "lab": 1, "iron-plate": 1, "wood": 40}, techs=list(sp.techs))
+    assert not bool(codec.action_mask(sim.raw())[0, sp.encode_action("build", "lab")])
     before = sim.stock.clone()
-    step(sim, "build", FURNACE, check=False)
+    step(sim, "build", "lab", check=False)
     assert not bool(sim.last_valid[0]) and torch.equal(sim.stock, before) and not bool(sim.pend_active[0])
+    assert bool(codec.action_mask(sim.raw())[0, sp.encode_action("build", FURNACE)])
+    step(sim, "build", FURNACE)
+    assert bool(sim.pend_active[0]) and float(before[0, ix["wood"]] - sim.stock[0, ix["wood"]]) == 4.0 and float(sim.stock[0, ix["inserter"]]) == 0.0
     # the old clauses (machine + chest + poles) are gone under bill: a furnace and a chest in stock are not a bill
     sim.set_state(stock={"stone-furnace": 1, "wooden-chest": 2, "iron-plate": 0, "wood": 0})
     step(sim, "build", FURNACE, check=False)
