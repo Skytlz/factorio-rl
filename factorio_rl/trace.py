@@ -16,7 +16,7 @@ from typing import Any, Callable, NamedTuple
 import torch
 
 from .envs.macro_vec import MacroVecEnv
-from .spec import IDLE_CAUSES, JOB_SETTINGS, LOGISTICS_LAYOUT, LOGISTICS_SELECTABLE, RESOURCES, SKILL_RECORD, MacroSpec, RawObs
+from .spec import DUR_BUILD, DUR_CRAFT, IDLE_CAUSES, JOB_SETTINGS, LOGISTICS_LAYOUT, LOGISTICS_SELECTABLE, RESOURCES, SKILL_RECORD, MacroSpec, RawObs
 
 PolicyFn = Callable[[RawObs, torch.Tensor, torch.Tensor], torch.Tensor]  # (raw, mask, obs) -> actions [B]
 
@@ -51,6 +51,8 @@ VARIANT_AXES: tuple[VariantAxis, ...] = (
     VariantAxis("force_research", (False, True), lambda v: "force-research" if v else None),
     VariantAxis("force_launch", (False, True), lambda v: "force-launch" if v else None),
     VariantAxis("craft_cap", (False, True), lambda v: "craft-cap" if v else None),
+    # the timing variant (docs/MACRO_SPEC.md section 11): the default and the one tested value (a CRAFT decision of DUR_BUILD ticks)
+    VariantAxis("craft_ticks", (DUR_CRAFT, DUR_BUILD), lambda v: f"craft-ticks-{v}" if v != DUR_CRAFT else None),
 )
 
 # THE JOB SETTINGS (slice N, docs/MACRO_SPEC.md section 10): remove, bill, builder_jobs, cliffs, caps_off.  They are NOT rows of the table above (five
@@ -65,7 +67,7 @@ _VARIANTS: dict[int | None, tuple[Any, dict[str, MacroSpec]]] = {}  # id(game da
 
 def spec_variants(gd=None) -> dict[str, MacroSpec]:
     """Every MacroSpec a trace can have been recorded with, by fingerprint: the product of ``VARIANT_AXES`` (the default MDP, each
-    selectable ``logistics`` stage, with and without ``defence``, ``research_switch`` and each of the mask-only flags: 64 variants).  Built once per game data object (the
+    selectable ``logistics`` stage, with and without ``defence``, ``research_switch`` and each of the mask-only flags and each timing: 192 variants).  Built once per game data object (the
     default data when ``gd`` is None): a different ``gd`` gets its own variants, not the ones of the first call."""
     key = None if gd is None else id(gd)
     if key not in _VARIANTS:

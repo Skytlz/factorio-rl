@@ -110,6 +110,12 @@ Game time is `t = ticks since episode start / 60`.
 Start: stockpile = `START_ITEMS` (freeplay's `created_items` without the combat gear), no
 technology, nothing built.  An episode terminates when `launched`; `MacroVecEnv` truncates it
 after `EnvConfig.max_game_seconds` / `max_steps`.
+`EnvConfig.time_limit_terminal` and `EnvConfig.step_limit_terminal` make the respective limit a
+real end instead (terminated: no value is bootstrapped after it).  The second also appends the
+share of the decision budget used, decisions so far / `max_steps`, as the last observation
+feature (after the mask bits), so a policy trained with it needs the option and the
+`max_steps` of its training wherever it is played (`play.py --step-limit-terminal`).  Both
+were tested against the drift of `docs/PPO.md` section 12 and are not part of the recipe.
 
 ## 6. Ore, drill slots and what the simulator randomises
 
@@ -190,7 +196,10 @@ actions, observation 952 + mask 243.  Policies are not interchangeable between t
   (default 0; see docs/PPO.md) and, in any variant, `action_cost` per active decision - every
   action but WAIT and WAIT_LONG (default 0; `MacroCodec.action_cost`, added by `MacroVecEnv`,
   which knows the actions; part of the recipe of docs/PPO.md section 12 at 0.002).  Evaluation
-  envs leave both out so that returns stay comparable.
+  envs leave both out so that returns stay comparable.  `action_cost_final` with
+  `action_cost_ramp_start` / `action_cost_ramp_end` moves the cost linearly to another value
+  between two fractions of the training (`MacroCodec.set_progress`, called by the trainer;
+  tested, not part of the recipe).
 * **Real game**: `RealConfig(enemies=True)` - the map generator's default enemy bases,
   pollution, evolution and expansion on.  **Simulator**: `SimConfig.enemies` (default on for
   the defence spec; docs/SIM.md §12).
@@ -511,7 +520,7 @@ Specs (`spec.to_json()` for the mod; every key below only when its setting is se
 
 What waits for slice E and E3: reading `connect_ok`, `connect_need`, `pending_job` and `builder_busy` in `RealBackend._parse`/`raw()`, the mod's decoding of the `remove` and `connect` verbs, the bill taken from the stock by the executor, `caps_off` in `macro.lua`, the CLI flags of `scripts/play.py`, `eval_real.py` and `train_macro.py` for the settings, and `trace.VARIANT_AXES` rows (slice P) for `remove`, `bill`, `builder_jobs`, `cliffs`, `caps_off`.
 
-**Traces and resumes.**  The five job settings are not rows of `trace.VARIANT_AXES` (five more booleans would multiply the product of variants by 32).  `record_episode` writes the spec's flags into the trace's `meta["spec_flags"]` only when a job setting is set, and `trace.spec_for_fingerprint(fp, flags=...)` / `trace.spec_for_trace(tr)` rebuild the spec from them and REFUSE a trace whose flags do not give its fingerprint; `trace.JOB_SETTING_FLAGS` is the table the guard test accepts as "recorded in the header, not enumerated".  `belts` is a value of the logistics axis (96 variants).  `train_macro._base_of_forced` passes the job settings through, so a run with them plus the mask-only flags of section 11 can be resumed from a checkpoint with fewer of those flags.  The scripts that load a trace (`audit_trace.py`, `logi_eval.py`, `logi_compare.py`) call `spec_for_trace(tr)`; a header whose flags do not give its fingerprint is REFUSED (exit status 2), and `logi_compare` also requires the two sets to share `spec_flags`.
+**Traces and resumes.**  The five job settings are not rows of `trace.VARIANT_AXES` (five more booleans would multiply the product of variants by 32).  `record_episode` writes the spec's flags into the trace's `meta["spec_flags"]` only when a job setting is set, and `trace.spec_for_fingerprint(fp, flags=...)` / `trace.spec_for_trace(tr)` rebuild the spec from them and REFUSE a trace whose flags do not give its fingerprint; `trace.JOB_SETTING_FLAGS` is the table the guard test accepts as "recorded in the header, not enumerated".  `belts` is a value of the logistics axis (192 variants with the `craft_ticks` row of section 11: 30 and 120).  `train_macro._base_of_forced` passes the job settings through, so a run with them plus the mask-only flags of section 11 can be resumed from a checkpoint with fewer of those flags.  The scripts that load a trace (`audit_trace.py`, `logi_eval.py`, `logi_compare.py`) call `spec_for_trace(tr)`; a header whose flags do not give its fingerprint is REFUSED (exit status 2), and `logi_compare` also requires the two sets to share `spec_flags`.
 
 ### 10.9 Open questions of the settings
 
@@ -523,7 +532,7 @@ What waits for slice E and E3: reading `connect_ok`, `connect_need`, `pending_jo
 6. **The bill cannot be met from the start inventory (found by slice O, simulator, 4 seeds).**  The start stock is 1 wood, 8 iron plates, 1 burner drill and 1 stone furnace.  Under `bill` every BUILD of a furnace kind asks for 3 inserters and 2 wooden chests; the inserter needs the technology `electronics`, whose trigger is 10 copper plates produced, which only a furnace makes: the first furnace cannot be built, and a game that starts from the start stock stays at one burner drill for ever (the scripted strategist, 4 seeds, 20 game hours: 1 machine, 0 technologies; no policy can do better: the mask offers nothing else that makes copper).  The real backend does not have this loop because it never refuses a BUILD for a missing bill (it builds flat).  Until the owners decide (a start stock with the first bill, a bill of zero inserters for the entry furnace until `electronics`, or a flat first furnace), `bill` games need a seeded start (slice O's measurements use `set_state(stock={"inserter": 6, "wooden-chest": 4})`, the bill of the first two furnaces, in its measurement script only, and say so).  The reviewer's pick, **open, an owner question, not built**: in `MacroCodec.bill_need` an item whose hand recipe is not unlocked yet does not count until it is (`bill: v2`; early furnaces are fed by hand, as a player does); a burner-inserter bill is the more faithful later option.  The strategist meanwhile leaves a candidate whose bill stays incomplete for 90 s alone for 300 s (so it does not wait on it for ever), which does not remove the deadlock.
 7. **The spec's bill and the real job's differ** (slice O, from the code): the spec's v1 bill of `stone-furnace:iron-plate` is 1 furnace + 3 inserters + 2 wooden chests (one inserter for the ore, one for the plates, one for the fuel; a depot chest each for ingredients and products); the real backend's job takes the level task's inventory, 1 stone furnace + 2 inserters + 1 wooden chest (`level-4` of `micro_levels.py`; the depot chest of the cell is the arena's scenery chest, granted by the executor, `macro_skill.lua` `begin`; the level's inventory has no inserter beyond those two), and falls back to the flat build when it is not in stock.  They agree on the furnace and disagree by one inserter and one chest.  `docs/SCRIPTED_EXECUTOR.md` O says how the strategist bridges it.
 
-## 11. Mask-only variants: `force_research`, `force_launch`, `craft_cap`
+## 11. Mask-only variants: `force_research`, `force_launch`, `craft_cap`; the timing variant `craft_ticks`
 
 Three opt-in flags of `MacroSpec`, combinable with each other, with `defence` and with
 `research_switch`.  Each changes nothing but the mask: vocabularies, actions and reward stay
@@ -555,6 +564,16 @@ carries the flags).
   `force_research` + `force_launch` (the recipe): `ef959eda916d` peaceful, `91479358c4a4` with
   `research_switch`, `07ab34453fcf` with `defence`.  `summary()` shows `+force-research`,
   `+craft-cap`, `+force-launch`.
+* **`craft_ticks`** (`--craft-ticks N`; not a mask rule): the game ticks a CRAFT decision lasts,
+  30 by default.  The craft is queued and runs as before; only the time until the next decision
+  changes, in both backends (`MacroSpec.action_duration` is where each takes its durations from).
+  With 120, the duration of a BUILD, no decision but a RESEARCH start is shorter than two
+  seconds, so the half-second craft cannot serve as a filler that multiplies the decisions of a
+  game (`docs/PPO.md` section 12, finding 7: no run collapses with it, and the games are
+  slower).  Vocabularies, mask and observation are unchanged; the timing is another MDP, so any
+  value but 30 enters the fingerprint (`d1e413eae47d` for the recipe's flags with 120), and
+  `summary()` shows `craft-ticks=120`.  It is not one of the flags a checkpoint may be trained
+  on with.  `scripts/audit_trace.py` knows the values 30 and 120.
 * **Checkpoints**: a policy of the same MDP with fewer of these flags has the same network and
   observation, so `train_macro --resume ... --force-research` (or the others) trains it on with
   more of them (its new checkpoints carry the new fingerprint); any other mismatch is refused.

@@ -45,8 +45,26 @@ docs/MACRO_SPEC.md section 9); the scripted strategist does not support it. `--f
 force_launch=True)`, docs/MACRO_SPEC.md section 11). The first training recipe
 collapses when trained long enough; the current one is `--force-research --force-launch
 --max-steps 20000 --gamma 0.9995 --reward-cfg action_cost=0.002` without the stall rule
-(docs/PPO.md section 12, DESIGN.md section 7.6; `--craft-cap` is a tested, rejected variant);
+(docs/PPO.md section 12, DESIGN.md section 7.6; `--craft-cap` is a tested, rejected variant;
+about one run in three of the recipe still drifts, and `--craft-ticks 120`, a CRAFT decision as
+long as a BUILD, trades that collapse for slower games);
 `scripts/critic_check.py` and `scripts/advantage_check.py` diagnose a run. See README.md for the full set of script invocations.
+
+## Branches, pull requests and CI
+
+`master` is the only long-lived branch and changes reach it through pull requests: work on a short
+branch cut from `master`, push it, open a pull request, and merge when CI is green.  Do not commit
+to `master` directly and do not keep a branch alive across many days of work; unfinished work can
+merge behind an opt-in flag as long as the default MDP is unchanged.
+
+CI (`.github/workflows/ci.yml`) runs on every pull request and on `master`, on a GitHub runner
+without a GPU: `pytest -m "not factorio"` and `pytest -m factorio`, the second against the free
+headless Factorio server of the version pinned in the workflow (`FACTORIO_VERSION`, with its
+checksum).  That version is the one the fingerprints pinned in `tests/` belong to; after a game
+update, change the workflow and the fingerprints in the same pull request.  The few tests that
+need CUDA are skipped there, so run the suite on a GPU machine as well when the simulator or the
+scripted strategist changes.  A test must not depend on one machine's floating-point results
+(compare digests within a run, do not pin them) or on a Steam install.
 
 ## Architecture (the big picture)
 
@@ -74,7 +92,7 @@ tables and the crafting planner against the running game.
 
 **Checkpoints are tied to the spec.** `MacroSpec.fingerprint` hashes the vocabularies, the
 action count and the game version, plus each of the flags `research_switch`, `force_research`, `craft_cap` and `force_launch`
-that is set (the default spec's fingerprint is unchanged by them). PPO checkpoints store it and
+that is set and `craft_ticks` when it is not the default (the default spec's fingerprint is unchanged by them). PPO checkpoints store it and
 refuse to load against a different spec. Changing the vocabularies or the action set (including
 `--defence`) or the research-switching variant invalidates existing checkpoints; a checkpoint may
 be trained on with more of the mask-only flags (`force_research`, `craft_cap`, `force_launch`;

@@ -1,5 +1,7 @@
 # factorio-rl — a prototype RL agent that learns to play Factorio
 
+[![CI](https://github.com/Skytlz/factorio-rl/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Skytlz/factorio-rl/actions/workflows/ci.yml)
+
 A hierarchical reinforcement-learning agent for **Factorio 2.1 (base game)** whose goal is
 the game's own victory condition: launching a rocket.  It drives the real game through the
 [Lua API](https://lua-api.factorio.com/latest/) (headless server + a small bridge mod over
@@ -72,6 +74,10 @@ uv pip install --python .venv\Scripts\python.exe numpy gymnasium matplotlib tens
 .venv/bin/python -m pytest -m factorio              # starts headless Factorio servers
 ```
 
+Both run in CI for every pull request and on `master` (`.github/workflows/ci.yml`), on a runner
+without a GPU and against the free headless server of the game version pinned there.  Changes
+reach `master` through pull requests (CLAUDE.md, "Branches, pull requests and CI").
+
 Tests that pin the design to the real game: `tests/test_spec_vs_game.py` (every numeric table
 of the MDP equals the running game's prototypes), `tests/test_handcraft_vs_game.py` (the
 hand-crafting planner equals the game's crafting queue).
@@ -121,10 +127,12 @@ of the same network gets stuck.
 
 A training run repeats exactly (checked with seed 1), and what comes out depends on the seed.
 With the first recipe three of four runs lost their launches: seed 1 gives 95 % at 1.2e8 steps
-and lost it when trained on, seed 2 lost it before 1.2e8.  With the recipe above five of six
-runs kept their launches; after 2.0e8 steps they (five seeds, both MDPs) launch in 91 - 98 % of
-256 simulated games and decide every 4 - 6 game seconds, while seed 5 drifted into hand-crafting
-and ended at 62 % (DESIGN.md section 7.6).  Evaluate the
+and lost it when trained on, seed 2 lost it before 1.2e8.  With the recipe above five of seven
+runs kept their launches; after 2.0e8 steps they (four seeds, both MDPs) launch in 91 - 98 % of
+256 simulated games and decide every 4 - 6 game seconds, while seeds 5 and 6 drifted into
+hand-crafting and ended at 62 % and 29 % (DESIGN.md section 7.6).  Adding `--craft-ticks 120`
+(a hand-craft decision as long as a build) kept four of four runs from collapsing, at 65 - 89 %
+with slower games; a policy trained with it is played with the same option.  Evaluate the
 last checkpoint of a run before using it; the trainer also keeps `ckpt_best.pt`.  A policy must
 be played with the flags it was trained with (`--force-research --force-launch`, and
 `--research-switch` if used): the checkpoint's fingerprint refuses any other MDP.

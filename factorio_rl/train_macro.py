@@ -95,6 +95,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "at which machines stop producing it; stored in run.json and inherited on resume")
     g.add_argument("--force-launch", action=argparse.BooleanOptionalAction, default=S,
                    help="MacroSpec(force_launch=True): while a rocket is ready, LAUNCH is the only valid action")
+    g.add_argument("--craft-ticks", type=int, default=S, metavar="TICKS",
+                   help="MacroSpec(craft_ticks=TICKS): game ticks a CRAFT decision lasts (default 30; 120 = as long as a "
+                        "BUILD, so that no decision is a half-second filler); stored in run.json and inherited on resume")
     g.add_argument("--env-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="further EnvConfig fields, e.g. mask_in_obs=False")
     g.add_argument("--sim-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="fields of the simulator's config dataclass")
     g.add_argument("--reward-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="fields of RewardConfig, e.g. decision=0.002")
@@ -161,11 +164,13 @@ def build_env(settings: dict, num_envs: int, device: torch.device, seed: int, *,
     spec = MacroSpec(defence=bool(settings.get("defence", False)), research_switch=bool(settings.get("research_switch", False)),
                      logistics=None if logistics in (None, "none") else logistics,
                      force_research=bool(settings.get("force_research", False)), craft_cap=bool(settings.get("craft_cap", False)),
-                     force_launch=bool(settings.get("force_launch", False)))
+                     force_launch=bool(settings.get("force_launch", False)),
+                     **({"craft_ticks": int(settings["craft_ticks"])} if settings.get("craft_ticks") else {}))
     reward_kw = dict(settings.get("reward_cfg") or {})
     if evaluation:
         reward_kw.pop("decision", None)  # evaluation returns stay comparable between runs: the documented reward
-        reward_kw.pop("action_cost", None)
+        for k in ("action_cost", "action_cost_final", "action_cost_ramp_start", "action_cost_ramp_end"):
+            reward_kw.pop(k, None)
     from .spec import RewardConfig
 
     codec = MacroCodec(spec, device, _dataclass_from(RewardConfig, reward_kw, "RewardConfig") if reward_kw else None)
@@ -194,7 +199,7 @@ def _base_of_forced(env, ckpt_path: Path) -> bool:
             continue  # that is the env's own spec
         kw = {f: k for f, k in zip(on, keep)}
         base = MacroSpec(spec.gd, defence=spec.defence, research_switch=spec.research_switch,
-                         logistics=spec.logistics, **kw, **{n: getattr(spec, n) for n in JOB_SETTINGS})  # logistics changes the observation: never mask-only; the job settings change the MDP
+                         logistics=spec.logistics, craft_ticks=spec.craft_ticks, **kw, **{n: getattr(spec, n) for n in JOB_SETTINGS})  # logistics changes the observation: never mask-only; the job settings change the MDP
         if fp == base.fingerprint:
             print(f"note: {ckpt_path} was trained without {', '.join(f for f in on if not kw[f])} (spec {fp}); training on "
                   f"in {spec.fingerprint}", flush=True)
@@ -217,7 +222,9 @@ def macro_live_stats(trainer: PPO) -> dict[str, float]:
     if raw is None or not hasattr(raw, "tech_done"):
         return {}
     techs = raw.tech_done.sum(-1).float()
-    return {"live/techs_mean": float(techs.mean()), "live/techs_max": float(techs.max()),
+    codec = getattr(trainer.env, "codec", None)
+    extra = {"reward/action_cost": codec.cur_action_cost} if codec is not None and codec.rw.action_cost_final > 0 else {}
+    return {**extra, "live/techs_mean": float(techs.mean()), "live/techs_max": float(techs.max()),
             "live/machines_mean": float(raw.machines.sum(-1).float().mean()),
             "live/rocket_parts_max": float(raw.rocket_parts.max()), "live/game_hours_mean": float(raw.t.mean()) / 3600.0}
 
@@ -251,7 +258,7 @@ def main(argv: list[str] | None = None) -> dict:
     given = vars(build_parser().parse_args(argv))
     ppo_fields = {f.name for f in dataclasses.fields(PPOConfig)}
     run_keys = ("backend", "num_envs", "max_game_hours", "max_steps", "stall_minutes", "defence", "research_switch", "logistics",
-                "force_research", "craft_cap", "force_launch")
+                "force_research", "craft_cap", "force_launch", "craft_ticks")
 
     ckpt_path, saved = None, {}
     if given["resume"]:
@@ -337,7 +344,17 @@ def main(argv: list[str] | None = None) -> dict:
         (run_dir / "eval_log.json").write_text(json.dumps(eval_log, indent=1))
         return entry
 
+    codec = getattr(env, "codec", None)
+    ramp = codec is not None and codec.rw.action_cost_final > 0
+
+    def set_cost(tr: PPO) -> None:  # RewardConfig's action-cost schedule follows the training progress
+        if ramp:
+            codec.set_progress(tr.global_step / max(1, tr.cfg.total_steps))
+
+    set_cost(trainer)
+
     def callback(tr: PPO, row: dict):
+        set_cost(tr)
         if given["eval_interval"] > 0 and tr.update_idx % given["eval_interval"] == 0:
             run_eval(f"eval @ {tr.global_step}")
 
