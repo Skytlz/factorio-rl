@@ -11,11 +11,26 @@ Pure Python; no game, no router call per trip.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Optional
 
 from .clearing import as_clear, capsule_item, capsule_steps, clearing_steps, nearest_first
 from .steps import GridMetric, Infeasible, Params, Step, StraightMetric, Tile, Timeline, Unreachable
+
+VALIDATE_ENV = "FACTORIO_RL_VALIDATE_PLANS"   # when set (the tests' conftest sets it for the whole session), ``plan_job`` checks every plan it makes with ``validate_plan``
+VALIDATION: dict = {"plans": 0, "on_grid": 0, "mine_on_grid": 0, "throw_on_grid": 0, "failures": []}   # what that check has seen (reported by the conftest)
+
+
+class PlanInvalid(AssertionError):
+    """``plan_job`` made a plan that ``validate_plan`` refuses (only raised when ``VALIDATE_ENV`` is set)."""
+
+
+def chest_centre(tile, entity, gd) -> tuple:
+    """The centre of a chest, furnace or machine whose top-left tile is ``tile``: the tile plus half its footprint (``GameData.tile_sizes``; one tile
+    for ``entity`` None).  The reach to a chest is measured to this point, not to the tile's corner (issue 21, T4)."""
+    w, h = (gd.tile_sizes.get(entity) or (1, 1)) if entity else (1, 1)
+    return (float(tile[0]) + w / 2.0, float(tile[1]) + h / 2.0)
 
 JOB_KINDS = ("build", "connect", "remove", "haul", "refuel", "rebuild")   # the row classes of the simulator's duration table
 
@@ -105,6 +120,7 @@ class Store:
     router's ``Stock`` treats unlisted items); a mapping: exactly those counts, and a bill beyond them is ``Infeasible('stock')``."""
     tile: Tile
     contents: Optional[Mapping] = None
+    entity: Optional[str] = None      # the chest's prototype (its footprint centres the reach; None: one tile)
 
 
 @dataclass(frozen=True)
@@ -118,6 +134,7 @@ class Stop:
     take: Mapping = field(default_factory=dict)
     clearings: tuple = ()
     capsule_tiles: tuple = ()
+    entity: Optional[str] = None      # what stands at ``tile`` for ``give`` and ``take`` (a furnace, a chest): its footprint centres the reach; None: one tile
 
 
 @dataclass(frozen=True)
@@ -137,6 +154,7 @@ class JobSpec:
     return_home: Optional[bool] = None
     reorder: bool = False         # order each stop's placements nearest first (default: keep the order given)
     stop_order: str = "nearest"   # "nearest": stops visited nearest first from the stores (straight lines); "given": in the order of ``stops``
+    home_entity: Optional[str] = None   # what stands at ``home`` (None: a one-tile chest); ``Store.tile``, ``Stop.tile`` and ``home`` are TILE NUMBERS, the reach is to the footprint centre
 
     @classmethod
     def build(cls, site: Tile, placements, *, kind: str = "build", **kw) -> "JobSpec":
@@ -182,6 +200,8 @@ class JobPlan:
     ticks: int
     metric: object = None
     end_pos: Tile = (0.0, 0.0)     # where the character stands when the job ends (the next job starts here)
+    gd: object = None              # the game data and the grid the plan was made with (``validate_plan`` reads them when it is not given its own)
+    grid: object = None
 
     def total(self, kind: str, what: str = "ticks", track: str = "builder") -> float:
         return sum(getattr(s, what) for s in self.steps if s.kind == kind and s.track == track)
@@ -294,14 +314,14 @@ class _Crafts:
 class _Work:
     """The work left at one stop."""
 
-    def __init__(self, stop: Stop, idx: int, gd, params: Params, reorder: bool, origin: Tile):
+    def __init__(self, stop: Stop, idx: int, gd, params: Params, reorder: bool, origin: Tile, grid=None):
         self.stop, self.idx = stop, idx
-        self.x, self.y = float(stop.tile[0]), float(stop.tile[1])
+        self.x, self.y = chest_centre(stop.tile, stop.entity, gd)
         pl = list(stop.placements)
         self.pl = nearest_first(pl, origin) if reorder else pl
         self.give = {k: float(v) for k, v in stop.give.items() if v > 0}
         self.take = {k: float(v) for k, v in stop.take.items() if v > 0}
-        self.clears = [as_clear(c, gd, params) for c in stop.clearings]
+        self.clears = [as_clear(c, gd, params, grid) for c in stop.clearings]
         self.caps = [tuple(t) for t in stop.capsule_tiles]
         self.cleared, self.thrown = not self.clears, not self.caps
 
@@ -332,10 +352,12 @@ def _bump(d: dict, k: str, n: float) -> None:
 
 
 class _Planner:
-    def __init__(self, job: JobSpec, gd, params: Params, metric, codec):
+    def __init__(self, job: JobSpec, gd, params: Params, metric, codec, grid=None):
         self.job, self.gd, self.params, self.metric = job, gd, params, metric
+        self.grid = grid if grid is not None else getattr(metric, "grid", None)     # the extent of a multi-tile rock comes from it (T1)
+        self.home_c = chest_centre(job.home, job.home_entity, gd)
         self.inv = Inventory.for_character(gd, params)
-        stores = job.stores or (Store(job.home, None),)
+        stores = job.stores or (Store(job.home, None, job.home_entity),)
         self.stores = [{"store": st, "left": None if st.contents is None else {k: float(v) for k, v in st.contents.items()}} for st in stores]
         self.remove = job.kind == "remove"
         self.crafts: Optional[_Crafts] = None
@@ -475,12 +497,25 @@ class _Planner:
 
     # ---- the job
     def run(self) -> JobPlan:
+        reset = getattr(self.metric, "reset", None)
+        if reset is not None:
+            reset()
+        try:
+            return self._run()
+        finally:
+            if reset is not None:
+                reset()          # what the plan cleared (T6) is the plan's own: a metric shared by several jobs starts each on the grid as given
+
+    def _run(self) -> JobPlan:
         job, p, gd = self.job, self.params, self.gd
         if job.kind == "remove" and job.handcraft:
             raise ValueError("a remove job crafts nothing")
         start = job.start if job.start is not None else job.home
+        check_start = getattr(self.metric, "check_start", None)
+        if check_start is not None:
+            check_start(start)          # T5: a start outside the grid or on blocked ground is refused, not walked straight
         tl = Timeline(p, self.metric, start)
-        works = [_Work(s, i, gd, p, job.reorder, self.stores[0]["store"].tile) for i, s in enumerate(job.stops)]
+        works = [_Work(s, i, gd, p, job.reorder, self.stores[0]["store"].tile, self.grid) for i, s in enumerate(job.stops)]
         demand: dict = {}
         for w in works:
             for pl in w.pl:
@@ -513,11 +548,11 @@ class _Planner:
                 _bump(dump, i, v)
             if more or rh:
                 if dump or rh:
-                    tl.walk_to(job.home, p.chest_reach, note="to the stockpile")
+                    tl.walk_to(self.home_c, p.chest_reach, note="to the stockpile")
                 if dump:
                     first = True
                     for i, v in sorted(dump.items()):
-                        tl.add("give", p.transfer_ticks if first else 0, item=i, count=v, to=job.home, note="to the stockpile", reach=p.chest_reach)
+                        tl.add("give", p.transfer_ticks if first else 0, item=i, count=v, to=self.home_c, note="to the stockpile", reach=p.chest_reach)
                         first = False
             trips.append((k, loaded["taken"], tuple(a.w.idx for a in T.acts), t_start, tl.t))
             k += 1
@@ -530,7 +565,7 @@ class _Planner:
         tps = tuple(TripPlan(index=i, load=load, stops=st, peak_slots=peaks.get(i, 0), slots=self.inv.slots, t0=a, end=b,
                              walk_tiles=walks(i)[0], straight_tiles=walks(i)[1], return_walk_ticks=walks(i)[2])
                     for i, load, st, a, b in trips)
-        return JobPlan(job=job, params=p, steps=steps, trips=tps, ticks=tl.t, metric=self.metric, end_pos=tl.pos)
+        return JobPlan(job=job, params=p, steps=steps, trips=tps, ticks=tl.t, metric=self.metric, end_pos=tl.pos, gd=gd, grid=self.grid)
 
     def allocate(self, taken: dict, pos: Tile) -> list:
         """Split ``taken`` over the stores: nearest store first (straight lines).  Returns [(store index, {item: n})]; raises ``Infeasible('stock')``."""
@@ -577,10 +612,11 @@ class _Planner:
                                                                   self.stores[visits[q][0]]["store"].tile[1] - tl.pos[1]), visits[q][0]))
             si, items = visits.pop(j)
             st = self.stores[si]["store"]
-            tl.walk_to(st.tile, p.chest_reach, note="to a store")
+            sc = chest_centre(st.tile, st.entity, gd)
+            tl.walk_to(sc, p.chest_reach, note="to a store")
             first = True
             for item, n in sorted(items.items()):
-                tl.add("take", p.transfer_ticks if first else 0, item=item, count=n, to=st.tile, reach=p.chest_reach)
+                tl.add("take", p.transfer_ticks if first else 0, item=item, count=n, to=sc, reach=p.chest_reach)
                 first = False
         ready: dict = {}
         for item, (con, gain, secs) in vecs.items():
@@ -594,7 +630,7 @@ class _Planner:
         for a in T.acts:
             w = a.w
             if a.clear:
-                clearing_steps(tl, w.clears, gd, p, grid=getattr(self.metric, "grid", None))
+                clearing_steps(tl, w.clears, gd, p, grid=self.grid)
             if a.throw:
                 capsule_steps(tl, w.caps, gd, p)
             for pl in a.pl:
@@ -605,17 +641,17 @@ class _Planner:
                     use_crafted(pl.item, 1.0)
                     tl.add("place", p.place_ticks, item=pl.item, count=1, entity=pl.entity or pl.item, to=(pl.x, pl.y), reach=p.build_reach)
             if a.give:
-                tl.walk_to(w.stop.tile, p.chest_reach, note="to a chest")
+                tl.walk_to((w.x, w.y), p.chest_reach, note="to a chest")
                 first = True
                 for item, n in sorted(a.give.items()):
                     use_crafted(item, n)
-                    tl.add("give", p.transfer_ticks if first else 0, item=item, count=n, to=w.stop.tile, reach=p.chest_reach)
+                    tl.add("give", p.transfer_ticks if first else 0, item=item, count=n, to=(w.x, w.y), reach=p.chest_reach)
                     first = False
             if a.take:
-                tl.walk_to(w.stop.tile, p.chest_reach, note="to a chest")
+                tl.walk_to((w.x, w.y), p.chest_reach, note="to a chest")
                 first = True
                 for item, n in sorted(a.take.items()):
-                    tl.add("take", p.transfer_ticks if first else 0, item=item, count=n, to=w.stop.tile, note="pickup", reach=p.chest_reach)
+                    tl.add("take", p.transfer_ticks if first else 0, item=item, count=n, to=(w.x, w.y), note="pickup", reach=p.chest_reach)
                     first = False
         return {"taken": taken, "surplus": surplus}
 
@@ -651,50 +687,7 @@ def replay(steps, gd, params: Params, *, slots: Optional[int] = None):
         peaks[trip] = max(peaks.get(trip, 0), inv.used())
     return peaks, dict(inv.contents)
 
-def validate_plan(plan, *, tol: float = 1e-6) -> list:
-    """Independent check of a ``JobPlan``'s positions; returns the list of complaints (empty: fine).  Every walk ends within the reach it relied on of
-    its target (the distance the game measures, to the entity's centre) and, when the plan was made on a grid, on a walkable tile (never water,
-    cliff, rock, foreign ground); every ``place``, ``pick``, ``take``, ``give``, ``mine`` and ``throw`` is done from within its reach of the tile it works
-    on.  It reads the steps only (``Step.at``, ``to``, ``target``, ``reach``), none of the planner's helpers."""
-    errs = []
-    cost = getattr(plan.metric, "cost", None)
-    for i, s in enumerate(plan.steps):
-        if s.track != "builder" or s.kind not in ("walk", "place", "pick", "take", "give", "mine", "throw"):
-            continue
-        if s.reach <= 0:
-            errs.append(f"step {i} ({s.kind}): no reach recorded, so none can be checked")
-            continue
-        if s.kind == "walk" and s.target is None:
-            errs.append(f"step {i} ({s.note}): a walk with no target")
-            continue
-        if s.kind != "walk" and s.to is None:
-            errs.append(f"step {i} ({s.kind}): no tile recorded")
-            continue
-        if s.kind == "walk":
-            if s.target is not None and math.hypot(s.to[0] - s.target[0], s.to[1] - s.target[1]) > s.reach + tol:
-                errs.append(f"step {i} ({s.note}): the walk ends at {s.to}, {math.hypot(s.to[0] - s.target[0], s.to[1] - s.target[1]):.3f} from {s.target}, reach {s.reach}")
-            if cost is not None:
-                def ok(pt):          # on walkable ground: the tile it floors to, or (on a tile edge) any of the tiles that meet there
-                    ix, iy = int(math.floor(pt[0] + 1e-9)), int(math.floor(pt[1] + 1e-9))
-                    xs = [ix - 1, ix] if abs(pt[0] - round(pt[0])) < 1e-9 else [ix]
-                    ys = [iy - 1, iy] if abs(pt[1] - round(pt[1])) < 1e-9 else [iy]
-                    return any(0 <= x < cost.shape[1] and 0 <= y < cost.shape[0] and math.isfinite(cost[y, x]) for x in xs for y in ys)
-                if not ok(s.to):
-                    errs.append(f"step {i} ({s.note}): the builder is parked at {s.to}, which is not walkable ground")
-                if not ok(s.at):
-                    errs.append(f"step {i} ({s.note}): the walk starts at {s.at}, which is not walkable ground")
-                pts = list(s.via) or [s.at, s.to]
-                for p, q in zip(pts, pts[1:]):
-                    n = max(1, int(math.ceil(math.hypot(q[0] - p[0], q[1] - p[1]) / 0.25)))
-                    for k in range(1, n):
-                        m = (p[0] + (q[0] - p[0]) * k / n, p[1] + (q[1] - p[1]) * k / n)
-                        if not ok(m):
-                            errs.append(f"step {i} ({s.note}): the walk passes {m}, which is not walkable ground")
-                            break
-        elif s.to is not None and math.hypot(s.to[0] - s.at[0], s.to[1] - s.at[1]) > s.reach + tol:
-            errs.append(f"step {i} ({s.kind}): done from {s.at}, {math.hypot(s.to[0] - s.at[0], s.to[1] - s.at[1]):.3f} from {s.to}, reach {s.reach}")
-    return errs
-
+from .validate import validate_plan  # noqa: E402  (the independent check lives in validate.py; kept importable from here)
 
 # ---------------------------------------------------------------------------------------------------------------- entry points
 def plan_job(job: JobSpec, gd, *, params: Optional[Params] = None, metric=None, codec=None, grid=None) -> JobPlan:
@@ -706,7 +699,25 @@ def plan_job(job: JobSpec, gd, *, params: Optional[Params] = None, metric=None, 
     params = params or Params.load(gd)
     if metric is None:
         metric = GridMetric(grid, params) if grid is not None else StraightMetric(params.path_ratio)
-    return _Planner(job, gd, params, metric, codec).run()
+    plan = _Planner(job, gd, params, metric, codec, grid).run()
+    if os.environ.get(VALIDATE_ENV):
+        _self_check(plan)
+    return plan
+
+
+def _self_check(plan: JobPlan) -> None:
+    """The environment hook: validate the plan ``plan_job`` just made, count what was validated, and keep every failure where a broad ``except`` cannot
+    hide it (the conftest fails the session if ``VALIDATION['failures']`` is not empty)."""
+    errs = validate_plan(plan)
+    v = VALIDATION
+    v["plans"] += 1
+    if plan.grid is not None:
+        v["on_grid"] += 1
+        v["mine_on_grid"] += sum(1 for s in plan.steps if s.kind == "mine")
+        v["throw_on_grid"] += sum(1 for s in plan.steps if s.kind == "throw")
+    if errs:
+        v["failures"].append((plan.job.kind, errs[:5]))
+        raise PlanInvalid(f"plan_job made a plan that validate_plan refuses: {errs[:5]}")
 
 
 def duration(job: JobSpec, gd, *, params: Optional[Params] = None, metric=None, codec=None, grid=None) -> int:
@@ -737,6 +748,6 @@ def job_from_route(route, *, kind: str = "connect", home: Tile = (0.0, 0.0), gd=
         w, h = (gd.footprints.get(pc.entity, (1, 1)) if gd is not None else (1, 1))
         return float(pc.x) + w / 2.0, float(pc.y) + h / 2.0
     pl = tuple(Placement(item=pc.entity, x=centre(pc)[0], y=centre(pc)[1], entity=pc.entity) for pc in route.pieces)
-    first = centre(route.pieces[0]) if route.pieces else home
+    first = (float(route.pieces[0].x), float(route.pieces[0].y)) if route.pieces else home       # a tile number, like every Stop.tile
     return JobSpec(kind=kind, stops=(Stop(tile=first, placements=pl, clearings=tuple(route.clearings),
                                           capsule_tiles=tuple(route.capsules)),), home=home, **kw)

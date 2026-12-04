@@ -27,6 +27,7 @@ Nothing here reads, starts or needs the game.  Every number comes from the proto
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
 from collections import Counter
@@ -264,7 +265,8 @@ class _Spec:
     inputs: dict = field(default_factory=dict)    # item -> items per second at full speed
     outputs: dict = field(default_factory=dict)
     fuel: dict = field(default_factory=dict)      # item -> items per second
-    fluid_tiles: tuple = ()                       # tiles (relative to the anchor) outside the machine that a pipe will need
+    fluid_tiles: tuple = ()                       # tiles (relative to the anchor) outside the machine that a pipe will need (machine heading 0)
+    fluid_dirs: tuple = ()                        # the same for headings 0 to 3 of a square fluid machine (``fluid_dirs[0] == fluid_tiles``); () for no fluid ports
     drill: dict | None = None                     # {"vec": ..., "radius": ...}
     notes: tuple = ()
 
@@ -356,13 +358,19 @@ def _resolve(kind, kit: CellKit) -> _Spec:
         if not spec.inputs and not spec.outputs:
             raise NoCell("unsupported", f"{kind}: the recipe moves only fluids (slice Q)")
         if fluids:
-            tiles, w, h = [], m.tile_width, m.tile_height
-            for (px, py), d in pr.fluid_ports.get(mname, []):
-                for q in ((px, py), (px + (0, 1, 0, -1)[d], py + (-1, 0, 1, 0)[d])):  # the position itself and its outward neighbour
-                    t = (math.floor(w / 2 + q[0]), math.floor(h / 2 + q[1]))
-                    if (t[0] in (-1, w) and 0 <= t[1] < h) or (t[1] in (-1, h) and 0 <= t[0] < w):
-                        tiles.append(t)
-            spec.fluid_tiles = tuple(sorted(set(tiles)))
+            w, h = m.tile_width, m.tile_height
+            dirs = []
+            for md in range(4 if w == h else 1):         # the connections turn with the machine (issue 21, T10): a square machine may stand in any heading
+                tiles = []
+                for (px, py), d in pr.fluid_ports.get(mname, []):
+                    px, py = _rot((px, py), md)
+                    d = (d + md) % 4
+                    for q in ((px, py), (px + (0, 1, 0, -1)[d], py + (-1, 0, 1, 0)[d])):  # the position itself and its outward neighbour
+                        t = (math.floor(w / 2 + q[0]), math.floor(h / 2 + q[1]))
+                        if (t[0] in (-1, w) and 0 <= t[1] < h) or (t[1] in (-1, h) and 0 <= t[0] < w):
+                            tiles.append(t)
+                dirs.append(tuple(sorted(set(tiles))))
+            spec.fluid_tiles, spec.fluid_dirs = dirs[0], tuple(dirs)
             spec.notes = (f"fluid ports ({', '.join(fluids)}) are not laid out here; the tiles in front of the pipe connections are kept free",)
     else:
         raise NoCell("unsupported", f"{mname} ({pt}) is not a machine this module lays out")
@@ -758,14 +766,26 @@ def plan_cell(kind, site: Tile, ports: CellPorts | None = None, grid: WorldGrid 
                 drop = _vtile(ax, ay, spec.w, spec.h, spec.drill["vec"], md)
                 if (ports is not None and out_ports and drop not in out_ports) or (not out_ports and not ground.ok(*drop)) or drop in mtiles:
                     continue
+            cur = spec
             res = _eval(spec, kit, ground, grid, (ax, ay), md, mtiles, mprice, types, R, utilisation, fuel, mix, mode, chest, mover, cov, sup,
                         in_ports, out_ports, fuel_ports, free_power, best[1]["n_ent"] if best is not None else INF)
+            if isinstance(res, str) and spec.role != "miner":
+                first = res
+                for hd in range(1, len(spec.fluid_dirs)):          # a fluid machine whose ports are blocked in heading 0 may stand turned (T10); only tried where heading 0 fails
+                    cur = copy.copy(spec)
+                    cur.fluid_tiles = spec.fluid_dirs[hd]
+                    res = _eval(cur, kit, ground, grid, (ax, ay), hd, mtiles, mprice, types, R, utilisation, fuel, mix, mode, chest, mover, cov, sup,
+                                in_ports, out_ports, fuel_ports, free_power, best[1]["n_ent"] if best is not None else INF)
+                    if not isinstance(res, str):
+                        break
+                else:
+                    res = first
             if isinstance(res, str):
                 reason = res
                 continue
             key = (-round(res["u"], 9), res["n_ent"], round(res["price"], 6), max(abs(ax - site[0]), abs(ay - site[1])))
             if best is None or key < best[0]:
-                best = (key, res, (ax, ay))
+                best = (key, res, (ax, ay), cur)
         if best is not None and best[0][0] == -round(utilisation, 9) and best[0][2] == 0.0 and not best[1]["poles"]:
             break  # the first perfect anchor: full utilisation, nothing to clear, no pole needed
     if best is None:
@@ -777,7 +797,7 @@ def plan_cell(kind, site: Tile, ports: CellPorts | None = None, grid: WorldGrid 
     if any(st[i] < n for i, n in bill.items()):
         raise NoCell("stock", f"the cell needs {bill}, the stock holds {dict(stock or {})}", bill)
     tiles = {t for e in entities for t in e.tiles}
-    ftiles = {(anchor[0] + tx, anchor[1] + ty) for tx, ty in spec.fluid_tiles}   # the tiles in front of the pipe connections are part of the cell
+    ftiles = {(anchor[0] + tx, anchor[1] + ty) for tx, ty in best[3].fluid_tiles}   # the tiles in front of the pipe connections (of the heading chosen) are part of the cell
     reserved = set(tiles) | {s.tile for s in res["slots"]} | ftiles
     xs, ys = [t[0] for t in reserved], [t[1] for t in reserved]
     bbox = (min(xs), min(ys), max(xs), max(ys))
@@ -884,7 +904,7 @@ def _eval(spec, kit, ground, grid, anchor, md, mtiles, mprice, types, R, u0, fue
 def _entities(spec, kit, chosen, loads, chest, mode, anchor, md, drop, out_ports, ground, fuel):
     ax, ay = anchor
     cw, ch = kit.protos.containers[chest]
-    ents = [CellEntity(spec.machine, ax, ay, md if spec.role == "miner" else 0, "machine", spec.w, spec.h)]
+    ents = [CellEntity(spec.machine, ax, ay, md if (spec.role == "miner" or spec.fluid_dirs) else 0, "machine", spec.w, spec.h)]
     slots, extra, k = [], [], 0
     for role, lines in chosen.items():
         ld = loads[role]

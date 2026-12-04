@@ -60,6 +60,7 @@ def _game(tmp_path, tr, counters=None, jobs=None, name="t.jsonl"):
 
 
 def _cell(t_start=100.0, **kw):
+    kw.setdefault("items_spent", {})  # the simulator researches nothing: a job log that spends inserters needs the technology that unlocks them (audit_jobs_vs_trace, fourth review A3)
     return _job(t_start=t_start, t_end=t_start + 40.0, **kw)
 
 
@@ -442,7 +443,7 @@ def test_the_strongest_forgery_that_still_passes_hides_only_a_fraction_and_each_
     spec, tr = dflt
     tr = _v1(tr)  # the residual of the traces of version 1; version 2 holds consumption to the statistic (docs/LOGI_EVAL.md 5.1, test_audit_p3.py)
     good = _honest(tr, spec)
-    best = dict(prod=0.99, cons=0.83, ins=0.92, rem=0.90)
+    best = dict(prod=0.99, cons=0.83, ins=0.97, rem=0.90)  # ins 0.97: consumption may exceed what the daemon put in by 3 % since the fourth review (A4; it was the productivity allowance of 10 %, ins 0.92)
     assert audit_counters(spec, tr, _scaled(good, spec, **best)) == []
     for axis, worse in (("prod", 0.90), ("cons", 0.60), ("ins", 0.60), ("rem", 0.30)):
         probs = audit_counters(spec, tr, _scaled(good, spec, **{**best, axis: worse}))

@@ -27,7 +27,7 @@ def test_record_save_load_compare(tmp_path):
     p = tmp_path / "t.jsonl"
     tr.save(p)
     back = Trace.load(p)
-    assert back.actions == tr.actions and back.episode == tr.episode and back.meta == {"seed": 1, "snapshot_version": 2}
+    assert back.actions == tr.actions and back.episode == tr.episode and back.meta == {"seed": 1, "snapshot_version": 2, "audit_revision": 2}
     c = compare(tr, back)
     assert c["launched"] == (True, True) and c["end_t"] == (121.0, 121.0) and c["techs"] == []
     ts, vs = back.series("stock", "iron-plate")
@@ -288,6 +288,7 @@ def _v1(tr):
     import copy
     out = copy.deepcopy(tr)
     out.meta.pop("snapshot_version", None)
+    out.meta.pop("audit_revision", None)
     for s in [out.start] + [x["after"] for x in out.steps]:
         s.pop("consumed", None)
     return out
@@ -741,7 +742,7 @@ def test_counters_are_not_compared_with_a_stale_terminal_snapshot_but_earlier_di
     tr, path = _short_trace(tmp_path, spec, hours=0.6)
     assert tr.steps[-1]["final"] is True
     before = tr.steps[-2]["after"]["produced"].get("coal", 0.0)  # (an item with no recipe: the plates of a recipe would imply the ore they cost)
-    tr.steps[-1]["after"]["produced"]["coal"] = before + 10 * (before + 100.0)  # the last decision made far more than 10 %: a pumpjack's wait
+    tr.steps[-1]["after"]["produced"]["coal"] = before + 0.15 * (before + 100.0)  # the last decision made more than 10 % (a long wait; since the fourth review A5 the blind report is bounded by what the machines' rates allow, so not tenfold)
     good = _honest(tr, spec)  # honest counters of the REAL game, final report included
     assert audit_coverage(spec, tr, good) == []
     # the trace as the old recorder wrote it: the terminal snapshot repeats the step before it

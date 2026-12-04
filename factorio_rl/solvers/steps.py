@@ -64,6 +64,13 @@ def _probe_ore_ticks(gd, measured: Mapping, mining_speed: float) -> int:
     return _ceil(float(res.mining_time) / mining_speed * TICKS_PER_SECOND)
 
 
+def _box_sides(box) -> tuple:
+    """(shortest, longest) of the four half sides of a collision box [[x0, y0], [x1, y1]] around the entity's centre."""
+    (x0, y0), (x1, y1) = box
+    sides = [abs(x0), abs(x1), abs(y0), abs(y1)]
+    return (min(sides), max(sides))
+
+
 @dataclass(frozen=True)
 class Params:
     """Every number a step time needs.  ``Params.load(gd)`` reads them: measured ones from the data file, the character's from ``GameData``,
@@ -90,6 +97,13 @@ class Params:
     facts_hash: str = ""                                  # first 12 hex digits of the sha256 of the data file
     reach_margin: float = 0.0                             # **[designed]** a walk stops this far inside the reach (data file; 0 only for a Params built by hand)
     char_half_width: float = 0.0                          # GameData: half the character's collision box; a walk ends at least this far from blocked ground
+    box_half: Mapping = field(default_factory=dict)       # tree or rock prototype -> (shortest, longest) half side of its collision box (data file, from the dump)
+    probe_half: Mapping = field(default_factory=dict)     # reach class -> longest half side of the entity its measured reach was probed with (data file reach_probe)
+    reach_rule: str = "both"                              # "centre": the measured distance to the entity centre; "both": also the box reading (issue 21)
+
+    def __post_init__(self):
+        if self.reach_rule not in ("centre", "both"):
+            raise ValueError(f"reach_rule is 'centre' or 'both', not {self.reach_rule!r}")
 
     def header(self) -> dict:
         """Every parameter and the data file's hash: what the simulator's duration table records in its header."""
@@ -112,19 +126,33 @@ class Params:
                 source=f"{Path(path or DATA_FILE).name}: {m['source']}", rock_class=dict(d["rock_reach_class"]),
                 ore_extra_ticks=int(m["mining_ticks"]["ore_per_unit"]) - _probe_ore_ticks(gd, m, float(ch["mining_speed"])),
                 facts_hash=hashlib.sha256(Path(path or DATA_FILE).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12],
-                reach_margin=float(d["reach_margin"]), char_half_width=float(ch.get("collision_half_width", 0.0)))
+                reach_margin=float(d["reach_margin"]), char_half_width=float(ch.get("collision_half_width", 0.0)),
+                box_half={n: _box_sides(b) for n, b in f.get("collision_boxes", {}).get("boxes", {}).items()},
+                probe_half={c: _box_sides(f["collision_boxes"]["boxes"][n])[1] for c, n in f.get("reach_probe", {}).get("probed", {}).items()},
+                reach_rule=str(d.get("reach_rule", "both")))
+
         return replace(p, **override) if override else p
 
     def reach_of(self, proto: str, kind: str) -> float:
         """Reach to the centre of a tree or rock: a tree uses the tree figure; a rock uses the figure of its measured class, from the data
-        file's explicit ``rock_reach_class`` table (**[designed]** mapping); a rock that is not in the table raises ``Infeasible``."""
+        file's explicit ``rock_reach_class`` table (**[designed]** mapping); a rock that is not in the table raises ``Infeasible``.  With
+        ``reach_rule == "both"`` (issue 21) the figure is also safe under the box reading of the E0 probes: they measured the distance to the centre
+        of the entity they probed (``reach_probe``), so under that reading the character reaches a box at ``yes - a_probed`` (a_probed the probed box's
+        longest half side) and a position within ``yes - a_probed + b_proto`` of the centre of a prototype whose box has shortest half side b_proto is
+        within that of its box: reach = min(yes, yes - a_probed + b_proto)."""
         if kind == "tree":
-            return float(self.reach_entity["tree"])
-        cls = self.rock_class.get(proto)
-        if cls is None:
-            raise Infeasible("clearing", f"no measured reach class for the rock {proto!r}: add it to rock_reach_class in the data file")
-        return float(self.reach_entity[cls])
-
+            cls = "tree"
+        else:
+            cls = self.rock_class.get(proto)
+            if cls is None:
+                raise Infeasible("clearing", f"no measured reach class for the rock {proto!r}: add it to rock_reach_class in the data file")
+        base = float(self.reach_entity[cls])
+        if self.reach_rule != "both" or not self.box_half:      # a Params built by hand has no boxes: the centre figure
+            return base
+        lo_hi, a = self.box_half.get(proto), self.probe_half.get(cls)
+        if lo_hi is None or a is None:
+            raise Infeasible("clearing", f"no collision box or probed entity for {proto!r} (class {cls!r}): add it to the data file")
+        return min(base, base - float(a) + float(lo_hi[0]))
 
 @dataclass(frozen=True)
 class Step:
@@ -210,9 +238,27 @@ class StraightMetric:
 
     def along(self, a: Tile, b: Tile, s: float) -> Tile:
         """The point after ``s`` tiles of the walk from ``a`` to ``b``: with no grid the path is taken to run along the straight line."""
-        length = self.walk(a, b)
+        d = math.hypot(b[0] - a[0], b[1] - a[1])
+        length = max(self.walk(a, b), d)       # a ratio below 1 is a measurement spread: the builder cannot walk less than the straight line
         f = min(1.0, s / length) if length > 0 else 1.0
         return (a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1]))
+
+
+def _within_interval(p: Tile, q: Tile, centre: Tile, r: float) -> Optional[tuple]:
+    """The parameters (t_in, t_out) within [0, 1] between which the segment p to q is within ``r`` of ``centre``, or None."""
+    fx, fy = p[0] - centre[0], p[1] - centre[1]
+    c = fx * fx + fy * fy - r * r
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    a = dx * dx + dy * dy
+    if a <= 0.0:
+        return (0.0, 0.0) if c <= 0.0 else None
+    b = 2.0 * (fx * dx + fy * dy)
+    disc = b * b - 4.0 * a * c
+    if disc < 0.0:
+        return None
+    sq = math.sqrt(disc)
+    lo, hi = max((-b - sq) / (2.0 * a), 0.0), min((-b + sq) / (2.0 * a), 1.0)
+    return (lo, hi) if lo <= hi else None
 
 
 def _first_within(p: Tile, q: Tile, centre: Tile, r: float) -> Optional[float]:
@@ -258,10 +304,47 @@ class GridMetric:
         cost = np.where(blocked, np.inf, 1.0)
         cost[(t == int(Terrain.TREE)) & ~blocked] = float(params.tree_tile_cost)
         self.cost = cost
+        self.tree = (t == int(Terrain.TREE)) & ~blocked      # tiles the character may cross (weight) but not stand on (issue 21, T7)
+        self._cost0, self._tree0 = cost.copy(), self.tree.copy()
         self._cache: dict = {}
         self._acache: dict = {}
+        self._saved = None             # the caches of the uncleared grid while a plan has cleared tiles
         self.last_via: tuple = ()      # the polyline of the last ``approach``
         self.searches = 0
+
+    def clear(self, tiles) -> None:
+        """Tiles whose tree, rock or cliff has been mined or blown away become walkable for the walks that follow (issue 21, T6).  Only tiles that
+        were a tree, rock or cliff and carry no own pipe, pole or machine are freed.  ``reset`` undoes it; ``plan_job`` resets after every plan."""
+        g = self.grid
+        if self._saved is None:
+            self._saved = (self._cache, self._acache)
+        self._cache, self._acache = {}, {}
+        for x, y in tiles:
+            x, y = int(x), int(y)
+            if 0 <= x < g.W and 0 <= y < g.H and int(g.terrain[y, x]) in (int(Terrain.TREE), int(Terrain.ROCK), int(Terrain.CLIFF)) \
+                    and int(g.own[y, x]) not in (int(Own.PIPE), int(Own.PIPE_UG), int(Own.POLE), int(Own.OTHER)):
+                self.cost[y, x] = 1.0
+                self.tree[y, x] = False
+
+    def reset(self) -> None:
+        """Forget every ``clear``: the grid as it was given."""
+        if self._saved is not None:
+            self.cost[...] = self._cost0
+            self.tree[...] = self._tree0
+            self._cache, self._acache = self._saved
+            self._saved = None
+
+    def check_start(self, a: Tile) -> None:
+        """Refuse a start the character cannot be at (issue 21, T5): outside the grid, or on blocked ground (a tile edge counts as the walkable
+        tile that meets there, as in ``_start_tile``).  A start exactly on the grid's border is accepted: the first walk steps in by the
+        character's half width."""
+        g = self.grid
+        x, y = float(a[0]), float(a[1])
+        if not (math.isfinite(x) and math.isfinite(y)) or x < 0.0 or y < 0.0 or x > g.W or y > g.H:
+            raise Unreachable(f"the start {(x, y)} is outside the grid (0..{g.W} by 0..{g.H})")
+        ta = self._start_tile(a)
+        if not math.isfinite(self.cost[ta[1], ta[0]]):
+            raise Unreachable(f"the start {(x, y)} is on blocked ground (tile {ta}: water, cliff, rock, a foreign structure or one of our own pipes, poles or machines)")
 
     def _tile(self, p: Tile) -> tuple:
         return (min(max(int(math.floor(p[0] + 1e-9)), 0), self.grid.W - 1), min(max(int(math.floor(p[1] + 1e-9)), 0), self.grid.H - 1))
@@ -334,7 +417,7 @@ class GridMetric:
             if i == 0 and clamped:   # never stop on that first step (its points can be nearer the edge than the character's width) unless its end is within reach
                 t = 1.0 if math.hypot(q[0] - tx, q[1] - ty) <= r else None
             else:
-                t = _first_within(p, q, (tx, ty), r)
+                t = self._first_standable(p, q, (tx, ty), r)
             if t is not None:
                 e = (p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]))
                 self.last_via = tuple(pts[:i + 1]) + (e,)
@@ -342,6 +425,34 @@ class GridMetric:
             walked += seg
         self.last_via = tuple(pts)
         return walked, pts[-1]
+
+    def _first_standable(self, p: Tile, q: Tile, centre: Tile, r: float) -> Optional[float]:
+        """The first parameter t of the segment p to q at which the character is within ``r`` of ``centre`` AND stands on a tile that is not a tree
+        (issue 21, T7: the path may cross a tree tile at a weight, the builder stops beside it), or None."""
+        iv = _within_interval(p, q, centre, r)
+        if iv is None:
+            return None
+        lo, hi = iv
+        g = self.grid
+
+        def stand(t: float) -> bool:
+            x, y = p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])
+            ix, iy = int(math.floor(x)), int(math.floor(y))
+            return not (0 <= ix < g.W and 0 <= iy < g.H and self.tree[iy, ix])
+        cuts = {lo, hi}
+        for a0, da in ((p[0], q[0] - p[0]), (p[1], q[1] - p[1])):      # where the segment leaves one tile for the next
+            if da != 0.0:
+                for k in range(int(math.floor(min(a0, a0 + da))) + 1, int(math.floor(max(a0, a0 + da))) + 1):
+                    t = (k - a0) / da
+                    if lo < t < hi:
+                        cuts.add(t)
+        ts = sorted(cuts)
+        if len(ts) == 1:
+            return lo if stand(lo) else None
+        for t0, t1 in zip(ts, ts[1:]):
+            if stand((t0 + t1) / 2.0):
+                return min(t0 if t0 <= lo else t0 + 1e-6, hi)
+        return None
 
     def _start_tile(self, a: Tile) -> tuple:
         """The tile a walk starts in.  ``_tile`` floors, so a start ON a tile edge (a whole-number coordinate: homes and stores are such points) belongs to
@@ -443,6 +554,7 @@ class GridMetric:
         self.searches += 1
         w, h = x1 - x0 + 1, y1 - y0 + 1
         sub = self.cost[y0:y1 + 1, x0:x1 + 1].tolist()
+        trees = self.tree[y0:y1 + 1, x0:x1 + 1].tolist() if circle is not None else None
         inf = math.inf
         start, goal = (a[0] - x0, a[1] - y0), (b[0] - x0, b[1] - y0)
         best = [inf] * (w * h)       # penalised cost
@@ -464,8 +576,8 @@ class GridMetric:
             def hfun(x, y):
                 return max(0.0, math.hypot(max(x - cx, 0.0, cx - x - 1.0), max(y - cy, 0.0, cy - y - 1.0)) - cr)
 
-            def is_goal(x, y):      # the tile less the character's half width on every side must reach within r
-                return math.hypot(max(x + chw - cx, 0.0, cx - (x + 1.0 - chw)), max(y + chw - cy, 0.0, cy - (y + 1.0 - chw))) <= cr - _GOAL_SLACK
+            def is_goal(x, y):      # the tile less the character's half width on every side must reach within r; and the character can stand there
+                return not trees[y][x] and math.hypot(max(x + chw - cx, 0.0, cx - (x + 1.0 - chw)), max(y + chw - cy, 0.0, cy - (y + 1.0 - chw))) <= cr - _GOAL_SLACK
         heap = [(hfun(*start), 0.0, start[0], start[1])]
         while heap:
             f, gc, x, y = heapq.heappop(heap)
@@ -517,17 +629,22 @@ class Timeline:
         self.t += int(ticks)
         return s
 
-    def walk_to(self, target: Tile, reach: float = 0.0, note: str = "") -> int:
+    def walk_to(self, target: Tile, reach: Optional[float] = None, note: str = "") -> int:
         """Walk until the builder stands within ``reach`` of ``target`` (a point; the distance is to the entity's centre, **[measured]**), and no further.
         A metric with ``approach`` (the grid) does the whole job: the shortest walk over tile centres that ends within ``reach`` less
         ``Params.reach_margin``, from the real position, on walkable ground.  Any other metric: ``length - reach`` of its own length, along its
-        ``along`` (the straight line when it has none)."""
+        ``along`` (the straight line when it has none).  ``reach`` None is the builder's own reach (``Params.build_reach``); 0 means walk onto
+        the point, which a grid walk cannot do (the target is usually a blocked tile): that is a ``ValueError`` there, not an ``Unreachable``."""
+        if reach is None:
+            reach = self.params.build_reach
         tx, ty = float(target[0]), float(target[1])
         d = math.hypot(tx - self.pos[0], ty - self.pos[1])
         if d <= reach + 1e-9:
             return 0
         approach = getattr(self.metric, "approach", None)
         if approach is not None:
+            if reach <= 0.0:
+                raise ValueError("walk_to on a grid needs a positive reach (the target tile is blocked or occupied); pass the reach of the work, or leave it out for the build reach")
             m = self.params.reach_margin
             walk, new = approach(self.pos, (tx, ty), reach - m if reach > 2 * m else reach, self.params.char_half_width)
             new = (float(new[0]), float(new[1]))
@@ -537,7 +654,7 @@ class Timeline:
         else:
             via = ()
             length = self.metric.walk(self.pos, (tx, ty))
-            walk = max(0.0, length - reach)
+            walk = max(0.0, max(length, d) - reach)     # never less than the straight line to the edge of the reach (a ratio below 1 is a measurement spread)
             if walk <= 1e-9:
                 return 0
             along = getattr(self.metric, "along", None)
@@ -545,7 +662,7 @@ class Timeline:
                 new = along(self.pos, (tx, ty), walk)
                 new = (float(new[0]), float(new[1]))
             else:                      # a metric that only measures: the straight line by the fraction walked
-                frac = min(1.0, walk / length) if length > 0 else 1.0
+                frac = min(1.0, walk / max(length, d)) if max(length, d) > 0 else 1.0
                 new = (self.pos[0] + frac * (tx - self.pos[0]), self.pos[1] + frac * (ty - self.pos[1]))
         ticks = walk_ticks(walk, self.params)
         self.add("walk", ticks, to=new, tiles=walk, note=note, target=(tx, ty), reach=float(reach), via=via)

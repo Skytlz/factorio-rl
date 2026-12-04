@@ -45,7 +45,7 @@ from .. import paths
 from .cells import CellKit, CellPlan, PortSlot
 from .costs import INF, Mover, Stock
 from .grid import DIRV, Own, Terrain, WorldGrid
-from .router import Clearing, NoRoute, Piece, Route, default_search_cap, find_pole_line, find_route, validate_route
+from .router import Clearing, NoRoute, Piece, Route, default_search_cap, fair_first_share, fair_later_count, find_pole_line, find_route, validate_route
 
 Tile = tuple  # (x, y) in grid coordinates
 DATA_DIR = Path(__file__).with_name("data")
@@ -546,8 +546,14 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
     prepared, cut = {}, {}        # candidate -> (chests to lift, source tile, sink tile); candidate -> the ``search_cap`` of its last search
     queue, rnd, gave, cut_lb, skipped_lb = cands_left, 0, {}, {}, []
     guar = max(_SLICE0, budget[0] // (2 * max(1, min(len(queue), _MAX_ROUTES))))     # every candidate's first search is guaranteed this many units
+    def _alive(e):         # a waiting or coming candidate that can still be searched and could still win
+        return cands[e[2]].p not in dead and not (best is not None and e[0] > best[0][0] + 1e-9)
     while queue and budget[0] > 0:
         waiting, ran = [], False
+        run_set = None
+        if rnd > 0:       # later rounds: the waiting candidates that can usefully run get the rest, in order of the lower bound (a lone one gets all of it)
+            live = [e for e in queue if _alive(e)]
+            run_set = {e[2] for e in live[:fair_later_count(budget[0], [gave.get(e[2], 0) for e in live])]}
         for pos, entry in enumerate(queue):
             lb, key, ci = entry
             if best is not None and lb > best[0][0] + 1e-9:
@@ -557,7 +563,9 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
                 continue
             if ci not in prepared:
                 if n >= _MAX_ROUTES:
-                    skipped_lb.append(lb)       # never searched: it counts against ``proven``
+                    if not skipped_lb:
+                        errors.append(NoRoute("search_cap", f"more than {_MAX_ROUTES} candidates: the ones past the limit were never searched (no verdict about them)"))
+                    skipped_lb.append(lb)       # never searched: it counts against ``proven``, and without a plan it is a ``search_cap``, not a verdict
                     continue
                 pch, perr = _end_ok(world, cd.p)
                 cch, cerr = _end_ok(world, cd.c) if cd.kind == "run" else (None, None)
@@ -576,11 +584,16 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
             if budget[0] <= 0:
                 waiting.append(entry)
                 continue
-            if rnd == 0:     # first pass, in order of the lower bound: a quarter of what is left once the guarantee of every later candidate is set aside (never less than the guarantee)
-                a = min(budget[0], max(guar, (budget[0] - guar * max(0, min(len(queue) - pos - 1, _MAX_ROUTES - n))) // 4))
-            else:            # later rounds: an equal share of what is left; a search starts again, so it must get at least twice its last share to be worth running
-                a = budget[0] // max(1, len(queue))
-                if a < 2 * gave.get(ci, 0) or a <= 0:
+            if rnd == 0:     # first pass, in order of the lower bound: a quarter of what is left once the guarantee of every later candidate is set aside (never less than the guarantee);
+                # the last one takes what the waiting ones could not use (``fair_first_share``)
+                later = min(sum(1 for e in queue[pos + 1:] if _alive(e)), max(0, _MAX_ROUTES - n))
+                a = fair_first_share(budget[0], guar, later, sum(2 * gave.get(e[2], 0) for e in waiting))
+            else:            # later rounds: what is left is shared by the waiting candidates that can use it (a search starts again, so it needs more than it had)
+                if ci not in run_set:
+                    waiting.append(entry)
+                    continue
+                a = budget[0] // max(1, sum(1 for e in queue[pos:] if e[2] in run_set and cands[e[2]].p not in dead))
+                if a <= gave.get(ci, 0) or a <= 0:
                     waiting.append(entry)
                     continue
             ran = True
@@ -613,7 +626,7 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
             if best is None or k < best[0]:
                 best = (k, cd, route, pch, cch)
         queue, rnd = waiting, rnd + 1
-        if rnd >= 2 and not ran:
+        if not ran:
             break
     errors.extend(cut[ci] for ci in sorted(cut))     # a candidate that is still waiting when the budget is gone: no verdict (search_cap)
     if best is None:
@@ -761,12 +774,21 @@ def plan_connect(world: ConnectWorld, target: str, *, stock: Mapping | None = No
     ``budget``: the router work units the plan may use (default the router's ``SEARCH_BUDGET``, 1 000 000; ``connect_masks`` passes ``MASK_BUDGET``).  The
     plan is deterministic: candidates are compared by route cost, then by (producer cell, producer slot, kind, consumer cell, consumer slot, sink tile).
     ``masks``: the ``ConnectMasks`` of this very world and stock; a target they called ok returns THE plan that made it ok (the executor should pass them: the
-    mask and the execution then agree by construction, not by a second search that happens to find the same)."""
+    mask and the execution then agree by construction, not by a second search that happens to find the same) when that plan is ``proven``.  A mask plan
+    that is NOT proven (a cheaper candidate was cut by the small mask budget: ``ConnectPlan.proven`` False) is planned again here with this call's budget (the
+    execution-time one: ``budget``, default the router's 1 000 000) and the cheaper of the two is returned (the mask plan on a tie, and when the new search finds nothing or
+    is cut), so with ``masks=`` the execution is never worse than the mask's plan, and a mask that said ok always gets a plan."""
     gd = world.kit.gd
     if masks is not None:
         reused = masks.plan_for(world, target, stock)
         if reused is not None:
-            return reused
+            if reused.proven:
+                return reused
+            try:
+                better = plan_connect(world, target, stock=stock, fluid_solver=fluid_solver, budget=budget)
+            except NoConnect:
+                return reused
+            return better if better.cost < reused.cost - 1e-9 else reused
     try:
         if target == POWER:
             return _plan_power(world, stock)
@@ -807,8 +829,10 @@ def apply_connect(world: ConnectWorld, plan: ConnectPlan) -> ConnectWorld:
 def connect_masks(world: ConnectWorld, targets: Sequence[str], *, stock: Mapping | None = None, fluid_solver: Callable | None = None) -> ConnectMasks:
     """``connect_ok`` and ``connect_need`` for every target: plan each one from the current world; ``ok`` exactly when a plan exists, ``need`` its
     ``mover_count`` (pieces of the mover entity).  Each target gets ``MASK_BUDGET`` router work units, so a call costs 46 x 50 000 units at most; a target whose
-    search runs out is masked out (``codes[t] == "search_cap"``): conservative, the policy cannot choose what only a longer search finds, and planning the chosen
-    target again at execution time (``plan_connect`` default budget) is never worse.  The plans are kept (``plans``) so the chosen target is not planned twice: ``ConnectMasks.plan_for(world, target, stock)`` returns the stored plan when the world and the stock are
+    search runs out is masked out (``codes[t] == "search_cap"``): conservative, the policy cannot choose what only a longer search finds.  Planning the chosen
+    target again with ``plan_connect(world, t)`` (default budget) usually finds the same plan or a cheaper one, but nothing forces it; the executor should call
+    ``plan_connect(world, t, masks=m)``: a PROVEN mask plan is reused as it is, an UNPROVEN one (a cheaper candidate was cut) is planned again with the larger budget and
+    the cheaper of the two is used, the mask plan being the fallback, so "mask ok" implies "execution ok" and the execution is never dearer than the mask's plan.  The plans are kept (``plans``) so the chosen target is not planned twice: ``ConnectMasks.plan_for(world, target, stock)`` returns the stored plan when the world and the stock are
     the ones of the mask call (``world_key`` / ``stock_key``), and the executor should call ``plan_connect(..., masks=m)`` so that "mask ok" implies
     "execution ok" holds by construction, not by two searches agreeing."""
     t0 = time.perf_counter()

@@ -937,7 +937,7 @@ about 2 000 in a game that launches).  The earlier account (iron drills that run
 the machine count, `DESIGN.md` section 7.6) is not what these traces show.  Two causes:
 
 * **Too few wells are known (5 of the 7).**  The executor widens its oil search ring by ring and
-  stops at the first ring with `min_wells` = 3 wells.  Maps 100, 7016, 7020, 7022 and 7024 then
+  stopped at the first ring with `min_wells` = 3 wells (the executor's default then; it is 8 now).  Maps 100, 7016, 7020, 7022 and 7024 then
   have 3 or 4 wells, the policy builds a pumpjack on each and has none left, and the yield of a
   well decays in the game (map 100: 147 000 crude oil per hour early, 53 000 at the end; the
   simulator keeps the yield constant).  Told to look until it knows 8 wells, the executor finds 13
@@ -955,7 +955,7 @@ per ore placed before the pumpjacks, as a factory has them by then; `runs/pole_s
 
 | quantity | p10 / median / p90 |
 |---|---|
-| wells known to the executor | 4 / 8 / 21 (10 of 48 maps have 4 or fewer) |
+| wells known to the executor (measured at `min_wells` 3) | 4 / 8 / 21 (10 of 48 maps have 4 or fewer) |
 | oil fields per map | 1 on 17 maps, 2 on 22, 3 on 8, 4 on 1 |
 | wells of the first field | 1 / 4 / 10 (fewer than 3 on 14 maps) |
 | pole line to the first field | 6 / 27 / 70, at most 84 |
@@ -972,7 +972,7 @@ per ore placed before the pumpjacks, as a factory has them by then; `runs/pole_s
   and 96.9 % of 256 simulated games; the old policy scores 92.6 % in that simulator (97.3 % with
   one field), so the simulator reproduces the failure less often than the game shows it.
 * *A wider oil search* (`--min-wells 8` on `play.py` and `eval_real.py`; the executor's
-  `min_wells`).
+  `min_wells`, 3 by default then, 8 since issue 18).
 * *A stock cap of 200 for electric poles* (an experiment: `cap_base` of the pole items raised for
   the run; it is a change to the default game and is not part of this code).
 
