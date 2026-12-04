@@ -34,6 +34,7 @@ import hashlib
 import json
 import math
 import warnings
+from types import SimpleNamespace
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import NormalDist
@@ -41,7 +42,7 @@ from statistics import NormalDist
 import numpy as np
 import torch
 
-from ..spec import BILL_ITEMS, DUR_BUILD
+from ..spec import BILL_ITEMS, DUR_BUILD, MacroSpec
 
 FORMAT = "factorio-durations/1"
 NQ = 33  # knots of every quantile function
@@ -53,6 +54,7 @@ DEFAULT_MIN_JOBS = 30  # [designed] floor under which a bucket borrows (the para
 MAX_TICKS = 10 ** 9  # [designed] the longest job a table may hold (193 days of game time; the longest game here is 2e6 ticks).  Above ~9.2e18 the
 # float32 -> int64 conversion of the simulator wraps to the smallest integer and ``clamp(min=1)`` made such a job last ONE tick (issue 24, D8)
 PRIOR_FILE = Path(__file__).with_name("data") / "duration_prior.json"
+PRIOR_SUCCESSES_KEY = "pool_successes_from_prior"  # header field of a table fitted with ``prior_successes``: the hash of the prior it may read
 
 
 class DurationError(ValueError):
@@ -182,6 +184,19 @@ class Row:
             raise DurationError(f"{where}: return_share must be in [0, 1], not {s!r}")
 
 
+_GAME_NAMES: dict = {}
+
+
+def _game_names(gd) -> set:
+    """Every row name the game data allows: the pooled row, the job classes, the kinds and roles of the largest variant (``defence``)
+    and the prior's roles."""
+    if id(gd) not in _GAME_NAMES:
+        full = MacroSpec(gd, defence=True)
+        _GAME_NAMES[id(gd)] = ({POOLED, *JOB_CLASSES, *(k.name for k in full.kinds), *(f"role:{k.role}" for k in full.kinds),
+                                *(f"role:{r}" for r in PRIOR_ROLES)}, gd)  # (gd kept: an id is reused once its object is gone)
+    return _GAME_NAMES[id(gd)][0]
+
+
 @dataclass
 class DurationTable:
     label: str  # "prior" | "measured"
@@ -218,13 +233,16 @@ class DurationTable:
         for name, row in self.rows.items():
             row.validate(self.n_buckets, f"row {name!r}")
 
-    def check_names(self, spec) -> None:
-        """A row names the pooled row, a job class, a kind of the spec or ``role:<role>`` of a role of the spec (or of the prior): a row
-        for anything else would never be read (a typo, or a log of another spec), and a table that says so silently is refused."""
-        names = {POOLED, *JOB_CLASSES, *(k.name for k in spec.kinds), *(f"role:{k.role}" for k in spec.kinds), *(f"role:{r}" for r in PRIOR_ROLES)}
-        unknown = sorted(set(self.rows) - names)
+    def check_names(self, spec) -> list[str]:
+        """A row names the pooled row, a job class, or a kind or ``role:<role>`` of the GAME DATA (the kinds of every variant of the spec: a
+        turret build of a defence game is a kind).  A name that is none of these is a typo and refused; a row for a kind this spec's variant
+        lacks is accepted, never read, and returned (``report["unused_rows"]``)."""
+        game = _game_names(spec.gd)
+        unknown = sorted(set(self.rows) - game)
         if unknown:
-            raise DurationError(f"rows {unknown} are no kind, role or job class of the spec")
+            raise DurationError(f"rows {unknown} are no kind, role or job class of the game data")
+        mine = {POOLED, *JOB_CLASSES, *(k.name for k in spec.kinds), *(f"role:{k.role}" for k in spec.kinds)}
+        return sorted(set(self.rows) - mine)
 
     def to_dict(self) -> dict:
         d = {"format": FORMAT, "label": self.label, "header": self.header, "min_jobs": int(self.min_jobs), "n_quantiles": NQ,
@@ -350,12 +368,33 @@ def connect_run_class(spent: dict) -> str:
 CONNECT_MOVERS = {BILL_ITEMS["belt"]: "belt", BILL_ITEMS["pipe"]: "pipe", BILL_ITEMS["pole"]: "power"}  # mover item -> its target class
 
 
+STANDIN = "standin"  # the executor value of a record that has no ``executor`` field: the stand-in executor's
+
+
+def select_executor(records: list[dict], executor: str | None = None) -> tuple[list[dict], str]:
+    """The records of ONE executor (the ``executor`` field of a job record; absent = ``STANDIN``) and its name.  Real walking and mining
+    are not the stand-in's durations, and pooling them would fit a distribution that neither executor has: a log with more than one value is
+    an error that names them, unless ``executor`` says which to fit."""
+    found = sorted({str(r.get("executor", STANDIN)) for r in records})
+    if executor is None:
+        if len(found) > 1:
+            raise DurationError(f"the log mixes executors {found}: select one (--executor) rather than pool their durations")
+        executor = found[0] if found else STANDIN
+    sel = [r for r in records if str(r.get("executor", STANDIN)) == executor]
+    if not sel:
+        raise DurationError(f"no record of executor {executor!r} in the log (found {found})")
+    return sel, executor
+
+
 def fit_table(records: list[dict], *, n_buckets: int = 6, min_jobs: int = DEFAULT_MIN_JOBS, machine_hours: float | None = None,
-              header: dict | None = None) -> DurationTable:
+              header: dict | None = None, prior_successes: bool = False) -> DurationTable:
     """Fit a measured table from parsed ``logi-job/2`` records (``trace.load_jobs``).  A record may carry ``job_type`` (one of
     ``JOB_CLASSES``; absent = ``build``).  ``machine_hours``: machine-hours of the games behind the log, the exposure that turns
     the housekeeping job counts into arrival rates (without it those rates stay ``None``, and the simulator draws no housekeeping).
     Fields of a record that this function does not read are ignored (docs/SIM.md section 14.2 says where per-phase durations enter).
+    ``prior_successes`` (the degraded mode of ``--prior-successes``): the table may be bound even where its pooled row has no bucket with
+    ``min_jobs`` jobs that connected; the success durations of the pool are then the shipped prior's, and the header names the prior's hash
+    (``PRIOR_SUCCESSES_KEY``).  Without it such a table is refused at binding.
 
     Statuses: ``ticks_q`` is the quantile function of the jobs that ended ``connected``, ``ticks_q_fail`` that of the others
     (``partial``, ``failed``, ``entity_destroyed``, ``character_died``), because a failed job is not a short successful one.  A bucket
@@ -377,10 +416,15 @@ def fit_table(records: list[dict], *, n_buckets: int = 6, min_jobs: int = DEFAUL
         raise DurationError(f"unknown job types {sorted(bad)}")
     if all(r["status"] == "timeout" for r in records):
         raise DurationError("every job timed out")
-    # the buckets are quantiles of the machine counts of EVERY job (a job that timed out stood somewhere too)
-    m_all = np.array([r["machines_at_start"] for r in records], np.float64)
+    # the buckets are quantiles of the machine counts of the jobs that FINISHED (timeouts at far larger counts would crowd the duration buckets:
+    # at 80 % timeouts the 6 buckets of a log of every job left the finished jobs 2), plus at most two edges above the finished ones for the
+    # region where the jobs time out (the lowest machine count of a timeout above them, and the median of those)
+    m_all = np.array([r["machines_at_start"] for r in records if r["status"] != "timeout"], np.float64)
     edges = np.unique(np.quantile(m_all, np.arange(1, n_buckets) / n_buckets))
     edges = edges[(edges > m_all.min())] if len(edges) else edges  # a bucket below the minimum would be empty
+    above = np.array([r["machines_at_start"] for r in records if r["status"] == "timeout" and r["machines_at_start"] > m_all.max()], np.float64)
+    if len(above):
+        edges = np.unique(np.concatenate([edges, [above.min(), np.median(above)]]))
     nb = len(edges) + 1
     qs = np.linspace(0.0, 1.0, NQ)
     bucket_of = lambda recs: np.searchsorted(edges, [r["machines_at_start"] for r in recs], side="right")
@@ -448,7 +492,10 @@ def fit_table(records: list[dict], *, n_buckets: int = 6, min_jobs: int = DEFAUL
             rows[cls] = make(sel, cls)
     if POOLED not in rows:
         raise DurationError("the log has no build job that finished: the pooled row cannot be fitted")
-    t = DurationTable("measured", dict(header or {}), edges, rows, min_jobs)
+    hdr = dict(header or {})
+    if prior_successes:
+        hdr[PRIOR_SUCCESSES_KEY] = DurationTable.load().hash
+    t = DurationTable("measured", hdr, edges, rows, min_jobs)
     t.hash = t.to_dict()["hash"]
     return t
 
@@ -478,14 +525,23 @@ class BoundDurations:
 
     def __init__(self, table: DurationTable, spec, device):
         table.validate()  # first: a table built in memory has not been through ``from_dict`` (a table without the pooled row is its error)
-        table.check_names(spec)
+        unused = table.check_names(spec)
         K, I, nb = spec.n_kinds, spec.n_items, table.n_buckets
         R = K + len(JOB_CLASSES)
         self.table, self.K, self.R, self.nb = table, K, R, nb
         self.report = {"kind_rows": 0, "role_rows": 0, "pooled_rows": 0, "class_rows_missing": [], "row_fallbacks": [],
                        "borrowed_buckets": 0, "return_share_assumed": False, "housekeeping_rate_missing": [],
-                       "borrowed": {q: 0 for q in self.QUANTITIES}, "row_fallbacks_by": {q: [] for q in self.QUANTITIES}}
+                       "borrowed": {q: 0 for q in self.QUANTITIES}, "row_fallbacks_by": {q: [] for q in self.QUANTITIES},
+                       "unused_rows": unused, "prior_successes": None}
         pooled, mj = table.rows[POOLED], table.min_jobs
+        prior_ns = None  # the degraded mode: the pool has no bucket of successes and the table says it may read the prior's (fit_table)
+        if table.header.get(PRIOR_SUCCESSES_KEY) is not None and not self._populated(pooled, mj).any():
+            prior = DurationTable.load()
+            if prior.hash != table.header[PRIOR_SUCCESSES_KEY]:
+                raise DurationError(f"the table reads the success durations of the prior {table.header[PRIOR_SUCCESSES_KEY]!r}, the shipped one is {prior.hash}")
+            lower = np.concatenate([[0.0], np.asarray(table.bucket_edges, np.float64)])  # the prior bucket of the lowest machine count of each
+            prior_ns = SimpleNamespace(ticks_q=prior.rows[POOLED].ticks_q[np.searchsorted(prior.bucket_edges, lower, side="right")])
+            self.report["prior_successes"] = prior.hash
 
         def pick(names: list[str]) -> tuple[Row, str]:
             for n in names:
@@ -512,17 +568,26 @@ class BoundDurations:
         for r, (own, name) in enumerate(resolved):
             same = own is pooled  # (a kind or class without a row of its own already got the pooled row: nothing to fall back to)
 
-            def source(pop_of):
+            def source(pop_of, thin=False):
                 """(row, [nb] source bucket of every bucket, read from the pooled row?) of a quantity, or None: the own row where it has a
-                bucket with ``min_jobs`` of the quantity's count, else the pooled row."""
+                bucket with ``min_jobs`` of the quantity's count, else the pooled row; in the degraded mode (``prior_ns``) a pool with no such
+                bucket lends its thinnest measured one (any job), and the draw is counted as borrowed."""
                 p = pop_of(own, mj)
                 if p is not None and p.any():
                     return own, self._nearest(p), False
                 p = None if same else pop_of(pooled, mj)
-                return None if p is None or not p.any() else (pooled, self._nearest(p), True)
+                if p is not None and p.any():
+                    return pooled, self._nearest(p), True
+                if thin and prior_ns is not None:
+                    p = pop_of(pooled, 1)
+                    if p is not None and p.any():
+                        return pooled, self._nearest(p), True
+                return None
 
             cell = lambda s: s[2] | (s[1] != ar)  # the buckets of a source that read another bucket or another row
-            ss, rs, pl = source(self._populated), source(self._p_populated), source(self._plc_populated)
+            ss, rs, pl = source(self._populated), source(self._p_populated, True), source(self._plc_populated, True)
+            if ss is None and prior_ns is not None:
+                ss = (prior_ns, ar, True)
             if ss is None or rs is None or pl is None:  # (the pooled row's success durations stand on the most jobs of a row: no source, no bucket)
                 raise DurationError(f"row {name!r} and the pooled row have no bucket with {mj} jobs that connected")
             # success durations: from a source that HAS successes (never the failure durations of a neighbour that never connected); the

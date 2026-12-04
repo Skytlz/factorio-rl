@@ -449,3 +449,131 @@ def test_property_random_logs_bind_each_quantity_from_its_own_population(lspec):
                     assert float(f.min()) >= lo - 1e-3 and float(f.max()) <= hi + 1e-3, where
                 checked += 1
     assert skipped <= 12 and checked > 2000 and own_rates > 300 and thin_rates > 300, (skipped, checked, own_rates, thin_rates)
+
+
+# ============================================================================= review of dc77c76: the rate source against the placements source
+def test_review_the_partial_share_follows_the_rate_source_not_the_placements_source(lspec):
+    """A bucket of 50 jobs of which 40 timed out has its OWN rate (50 jobs of any outcome) but only 10 jobs behind its placements: its p_partial
+    is its own share over the 50 (0.1) while its placements are the neighbour's.  (A ``ppart`` read from the placements source gave 0.2.)"""
+    a = jobs(DRILL, 0, ok=5, partial=5, cut=40, ok_ticks=111, bad_ticks=11, placements=1)
+    b = jobs(DRILL, 500, ok=60, bad=20, partial=20, ok_ticks=222, bad_ticks=22, placements=7)
+    f = jobs(FURNACE, 0, 300, 100, ok_ticks=999, bad_ticks=99, placements=3) + jobs(FURNACE, 500, 300, 100, ok_ticks=999, bad_ticks=99, placements=3)
+    t = fit_table(a + b + f, n_buckets=2, min_jobs=30)
+    assert t.bucket_edges.tolist() == [500.0] and t.rows[DRILL].n_jobs.tolist() == [10, 100]
+    bd = bind(t, lspec)
+    k = lspec.kind_index[DRILL]
+    assert bd.ppart[k].tolist() == pytest.approx([5 / 50, 20 / 100])  # its own share in bucket 0, not the neighbour's 0.2
+    assert bd.pok[k].tolist() == pytest.approx([5 / 50, 60 / 100])
+    assert bd.plc[k].tolist() == [7.0, 7.0]  # the placements are the neighbour's: 10 jobs are too few
+    assert bd.borrowed_by["rate"][k].tolist() == [False, False] and bd.borrowed_by["placements"][k].tolist() == [True, False]
+
+
+# ============================================================================= review: the degraded mode, names of the game data, bucket edges
+def test_review_names_of_the_game_data_are_accepted_for_a_variant_the_spec_lacks_and_listed_unused(spec, lspec):
+    turret = next(k.name for k in MacroSpec(spec.gd, defence=True).kinds if k.name not in lspec.kind_index)
+    t = good_table(lspec)
+    t.rows[turret] = copy.deepcopy(t.rows["*"])  # the turret builds of a defence game, bound to the default variant
+    b = bind(t, lspec)
+    assert b.report["unused_rows"] == [turret]
+    assert bind(good_table(lspec), lspec).report["unused_rows"] == []
+    t.rows["gun-turret:typo"] = copy.deepcopy(t.rows["*"])  # a name that is no kind of the game data at all
+    with pytest.raises(DurationError, match="typo"):
+        bind(t, lspec)
+
+
+def test_review_a_pool_without_successes_binds_only_in_the_degraded_mode_and_says_so(lspec):
+    prior = DurationTable.load()
+    log = jobs(FURNACE, 5, 8, 2) + jobs(DRILL, 5, 3, 7)  # 20 jobs, 11 connected: min_jobs 30 is met by nothing
+    with pytest.raises(DurationError, match="no bucket"):
+        bind(fit_table(log, n_buckets=1, min_jobs=30), lspec)
+    t = fit_table(log, n_buckets=1, min_jobs=30, prior_successes=True)
+    assert t.header[D.PRIOR_SUCCESSES_KEY] == prior.hash == "812b17de7b3c"
+    b = bind(t, lspec)
+    k = lspec.kind_index[FURNACE]
+    assert b.report["prior_successes"] == prior.hash
+    assert torch.equal(b.tq[k, 0], torch.as_tensor(prior.rows["*"].ticks_q[0], dtype=torch.float32))  # the prior's pooled successes (bucket of 0 machines)
+    assert float(b.pok[k, 0]) == pytest.approx(11 / 20)  # the rate is the pool's measured, thin as it is
+    for q in ("success_ticks", "rate", "placements"):
+        assert bool(b.borrowed_by[q][k, 0]), q
+    assert bool(b.borrowed[k, 0]) and b.report["borrowed"]["success_ticks"] > 0
+    t.header[D.PRIOR_SUCCESSES_KEY] = "000000000000"  # a prior that is not the shipped one
+    with pytest.raises(DurationError, match="prior"):
+        bind(t, lspec)
+    ok = fit_table(jobs(FURNACE, 5, 80, 40) + jobs(DRILL, 5, 80, 40), n_buckets=1, min_jobs=30, prior_successes=True)  # a pool that has them
+    assert bind(ok, lspec).report["prior_successes"] is None and not bool(bind(ok, lspec).borrowed.any())
+
+
+def test_review_the_fit_script_binds_before_it_writes_and_the_flag_is_the_only_way_round(tmp_path):
+    import importlib.util
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    sp1 = importlib.util.spec_from_file_location("fit_durations_r", root / "scripts" / "fit_durations.py")
+    script = importlib.util.module_from_spec(sp1)
+    sp1.loader.exec_module(script)
+    sp2 = importlib.util.spec_from_file_location("test_sim_durations_r", root / "tests" / "test_sim_durations.py")
+    td = importlib.util.module_from_spec(sp2)
+    sp2.loader.exec_module(td)
+    td.write_jobs(tmp_path / "early.jobs.jsonl", td.synth_records(10, seed=2))  # tonight's first log: 10 jobs
+    out = tmp_path / "t.json"
+    args = [str(tmp_path / "early.jobs.jsonl"), "--out", str(out), "--buckets", "1", "--min-jobs", "30", "--specs", "inserters"]
+    assert script.main(args) == 2 and not out.exists()  # refused at fit time, nothing written
+    assert script.main(args + ["--prior-successes"]) == 0
+    t = DurationTable.load(out)
+    assert t.header[D.PRIOR_SUCCESSES_KEY] == DurationTable.load().hash
+
+
+def edge_log(frac, n=600, seed=0):
+    """The reviewer's log: finished jobs at 1 to 49 machines, timeouts at 100 to 300, ``frac`` of the jobs timing out."""
+    g = np.random.default_rng(seed)
+    return [{"kind": FURNACE, "machines_at_start": int(g.integers(100, 301)), "status": "timeout", "ticks": 10 ** 6, "placements": 4,
+             "items_spent": {}, "job_eta": None} if g.random() < frac else
+            {"kind": FURNACE, "machines_at_start": int(g.integers(1, 50)), "status": "connected", "ticks": 600, "placements": 4,
+             "items_spent": {}, "job_eta": None} for _ in range(n)]
+
+
+def test_review_timeouts_do_not_crowd_the_duration_buckets():
+    """Edges over every job (the first version) left the finished jobs 5, 4 and 2 of 6 buckets at 20, 50 and 80 % timeouts; the edges of the
+    finished jobs plus at most two above them leave them all 6 (docs/SIM.md 14.2)."""
+    for frac, before_want in ((0.2, 5), (0.5, 4), (0.8, 2)):
+        recs = edge_log(frac)
+        fin = np.array([r["machines_at_start"] for r in recs if r["status"] != "timeout"], float)
+        m_all = np.array([r["machines_at_start"] for r in recs], float)
+        old = np.unique(np.quantile(m_all, np.arange(1, 6) / 6))
+        old = old[old > m_all.min()]
+        occupied = lambda e: int((np.bincount(np.searchsorted(e, fin, side="right"), minlength=len(e) + 1) > 0).sum())
+        assert occupied(old) == before_want, frac
+        t = fit_table(recs, n_buckets=6, min_jobs=30)
+        assert occupied(t.bucket_edges) == 6 and len(t.bucket_edges) <= 5 + 2, frac
+        to = np.array([r["machines_at_start"] for r in recs if r["status"] == "timeout"])
+        assert (np.searchsorted(t.bucket_edges, to, side="right") >= 6).all()  # the timeouts sit in the (at most two) buckets above the finished ones
+        assert int(t.rows["*"].n_timeout.sum()) == len(to)
+
+
+def test_review_the_fit_never_pools_two_executors(tmp_path):
+    import importlib.util
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    sp1 = importlib.util.spec_from_file_location("fit_durations_x", root / "scripts" / "fit_durations.py")
+    script = importlib.util.module_from_spec(sp1)
+    sp1.loader.exec_module(script)
+    sp2 = importlib.util.spec_from_file_location("test_sim_durations_x", root / "tests" / "test_sim_durations.py")
+    td = importlib.util.module_from_spec(sp2)
+    sp2.loader.exec_module(td)
+    recs = td.synth_records(600, seed=3)
+    for i, r in enumerate(recs):  # the real builder's records carry the executor and per-phase ticks (fields the fit ignores)
+        if i % 2:
+            r.update(executor="e3", phases=[{"name": "walk", "planned_ticks": 10, "actual_ticks": 12}])
+    td.write_jobs(tmp_path / "mixed.jobs.jsonl", recs)
+    out = tmp_path / "t.json"
+    base = [str(tmp_path / "mixed.jobs.jsonl"), "--out", str(out), "--buckets", "2", "--min-jobs", "20", "--specs", "inserters"]
+    assert script.main(base) == 2 and not out.exists()  # a log of two executors is refused, not pooled
+    with pytest.raises(DurationError, match=r"\['e3', 'standin'\]"):
+        D.select_executor(recs)
+    assert script.main(base + ["--executor", "e3"]) == 0
+    t = DurationTable.load(out)
+    assert t.header["executor"] == "e3" and t.header["n_jobs"] == 300
+    assert script.main(base + ["--executor", "standin"]) == 0 and DurationTable.load(out).header["executor"] == "standin"
+    assert script.main(base + ["--executor", "e9"]) == 2  # none of it in the log
+    td.write_jobs(tmp_path / "old.jobs.jsonl", td.synth_records(600, seed=3))  # records without the field: one executor, the stand-in
+    assert script.main([str(tmp_path / "old.jobs.jsonl"), "--out", str(out), "--buckets", "2", "--min-jobs", "20", "--specs", "inserters"]) == 0
+    assert DurationTable.load(out).header["executor"] == "standin"

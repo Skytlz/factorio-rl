@@ -872,7 +872,8 @@ a duration of a quantile function at most `MAX_TICKS` = 10^9 ticks (193 days of 
 that conversion wraps to the smallest integer, which `clamp(min=1)` turned into a job of ONE tick: refused, issue 24 D8), `n_jobs`, `n_ticks` and
 `n_timeout` of the shape `[buckets]` and >= 0 with `n_ticks <= n_jobs`; `bucket_edges` a list of finite numbers, strictly ascending (a scalar, a string
 or a nested list is a `DurationError`, not a `TypeError`), `min_jobs` a whole number >= 1 (0 would call every empty bucket populated); every row named
-for the pooled row, a job class, a kind of the spec or `role:<role>` (a row for a kind the spec lacks would never be read: refused at binding).
+for the pooled row, a job class, or a kind or `role:<role>` of the GAME DATA (a typo is refused; a row for a kind this spec's variant lacks, such as the
+turret builds of a defence game bound to the default spec, is accepted, never read, and listed in `report["unused_rows"]`).
 A NaN passed every `< 0` / `> 1` test before.
 
 ### 14.2 The table: data with a hash
@@ -882,7 +883,16 @@ canonical JSON without the key; a file edited by hand fails to load).  Header: w
 executor parameters, piece table, job count); `label` is `prior` or `measured` and is printed with the hash.  Per row and bucket:
 `ticks_q` (33 knots, minimum to maximum), `p_success` (share of jobs that ended `connected`), `placements_mean`, `items_mean` per item,
 `n_jobs`, an optional `eta_q` (carried for the evaluation, not drawn); per row `rate_per_machine_hour` (housekeeping only; `null`
-until the exposure is known) and `return_share` (`remove` only).  `bucket_edges` are quantiles of the `machines_at_start` of every job of the log (a job that timed out stood somewhere too).
+until the exposure is known) and `return_share` (`remove` only).  `bucket_edges` are quantiles of the `machines_at_start` of the jobs that FINISHED, plus at most two edges above them for the region where jobs time
+out (the lowest machine count of a timeout above every finished job, and the median of those).  Edges over every job let timeouts at large machine
+counts crowd the duration buckets out (first version of this fix); the check, 600 jobs, finished at 1 to 49 machines, timeouts at 100 to 300, 6 buckets,
+seeded (`tests/test_durations_table.py`), counting the buckets that hold a finished job:
+
+| share of timeouts | edges over every job | edges of the finished jobs + at most two above |
+|---|---|---|
+| 20 % | 5 of 6 | 6 (of 8: the two above hold only timeouts) |
+| 50 % | 4 of 6 | 6 (of 8) |
+| 80 % | 2 of 6 | 6 (of 8) |
 
 **Statuses in the fit.**  A job that `timeout`s has no duration in the table (its ticks are the cap) and no placements or items; it is
 counted in `n_timeout`, it counts against `p_success` and `p_partial` (it did not connect: a row that mostly times out is not reliable),
@@ -919,13 +929,28 @@ pooled `*` row of the builds (never for the items of a class row: the bills of b
 | placements `placements_mean`, items `items_mean` | the jobs that ended: `n_jobs` (a timeout has none) | as the rate; a class row without such a bucket has no items (the simulator then draws the run, 14.12) |
 | `rate_per_machine_hour`, `return_share` | the row itself | never |
 
-A table is refused at binding when the pool has no bucket with `min_jobs` jobs that connected (there is no success duration to lend).  The report
+A table is refused at binding when the pool has no bucket with `min_jobs` jobs that connected (there is no success duration to lend), unless it
+was fitted in the **degraded mode** (`fit_table(prior_successes=True)`, `scripts/fit_durations.py --prior-successes`, for the first real logs, which
+are this case): its header then names the shipped prior's hash (`pool_successes_from_prior`, which must be the shipped one), the success durations of the
+pool are the prior's pooled ones (the prior bucket of each bucket's lowest machine count), the pool's rate, failure durations and placements are its
+thinnest measured buckets, and every draw that used any of it is counted as borrowed and `report["prior_successes"]` names the hash.  Where the pool has
+a bucket of successes the field is inert.  The fit script binds the table to the job specs (`--specs`, default inserters, full, belts) BEFORE it writes
+it, prints what each borrows, and fails with the bind error (exit 2, no file) where training would refuse it.  **Old table files** are read without a
+version bump: `n_ticks` counts the jobs behind `ticks_q` and, in a file fitted before this rule (where it held the failed jobs' ticks if none
+connected), the successes are `n_ticks` where `p_success > 0` and 0 where it is 0; a row without `n_ticks` uses `n_jobs` for both durations.  The only
+bindings that change are the ones that were the bug (a bucket that borrowed success durations from a neighbour that never connected, failure durations
+borrowed on the success count, a row of timeouts bound to the pool's rate); a table whose buckets were all populated binds as before.  The report
 of a bound table says, per quantity, how many (row, bucket) cells read another bucket or another row (`report["borrowed"]`), which rows read a quantity
 wholly from the pool (`report["row_fallbacks_by"]`; `row_fallbacks` is their union) and `borrowed_by[q]` the cells as tensors; a success duration counts as
 borrowed only where a job can connect (`p_success > 0`) and a failure duration only where it can fail (`p_success < 1`), and the union is what
 `borrowed_draws` counts per draw.  A kind with no row of its own at all is bound to the pool by design and is not a borrower (it is listed in
 `report["pooled_rows"]`); a row that exists and is too thin to stand is.  The prior counts nothing: every quantity is populated, nothing is borrowed, and it
 binds bit for bit as before (every bound array of three job specs compared with master `acbae1d`; the digest is pinned by a test).
+
+**One executor per table.**  A job record may carry `executor` (absent = `standin`, the stand-in executor's); the real builder's durations (real
+walking and mining) are not the stand-in's, so `scripts/fit_durations.py` fits the records of ONE value (`select_executor`), refuses a log with more
+than one and names them (exit 2, no file), takes `--executor VALUE` to choose, and writes the chosen value into the header (`header["executor"]`) and
+prints it.
 
 **Per-phase durations (open, not built).**  `fit_table` reads only the fields it names and ignores the rest of a record (a test adds `phases` and
 `planned_ticks` fields and gets the same table).  When the builder's records carry planned-against-actual ticks per phase (walk, craft, place), they enter
@@ -1098,8 +1123,9 @@ slice D2 fixes (MINE while busy, REMOVE of a drill, `working`, the table's rows)
 platform-gated pin of `tests/test_scripted_jobs.py` is gone: those decisions change with the CPU's vector kernels); only the same-run guard
 remains, that the job settings left off do not change them.  Every defence mutation of the table rests on the one `defence+attack`
 game.  The `repaired` counter of the threat model is observed by `defence+attack`, whose random start stocks 0 to 79 of every item, repair packs
-included: its 16 envs use hundreds of them (393 by the fourth review's count, 418 by `sim.consumed` at the end of the game here); no other reference game
-does, and which mutations of the repair rule the game catches is the co-owner's layer (issue 25).  The changes of the job
+included: over its 16 envs the repair-pack stock falls from 611 to 217.8, so 393.2 is the NET drop; the packs consumed (`sim.consumed`, exactly
+`threat.repaired` / 600 hp) are 418.5, and the 25.3 difference are packs made during the game.  No other reference game observes it, and which
+mutations of the repair rule the game catches is the co-owner's layer (issue 25).  The changes of the job
 path (a removed drill taking 1/(n+1) of the reach, the MINE gate, the housekeeping rate) are checked by unit tests only.
 
 **What the origin games never do, and the two games that do (slice D3, issue 14).**  The nine origin and job games of 16 random envs for 90
