@@ -296,3 +296,68 @@ def test_p11_clear_trees_does_not_take_the_tree_on_tile_0_0_for_a_job_without_an
     m.clear_trees((-1,), at=(5.5, 5.5))
     assert m.trees.index_near(0.5, 0.5, 1e-3) is not None and m.trees.standing[m.trees.index_near(0.5, 0.5, 1e-3)]
     assert m.trees.index_near(5.5, 5.5, 1e-3) is None, 'the tree at the given point is taken'
+
+
+# ------------------------------------------------------------------------------------------------------------------ V3
+def _retarget_walk(plan, k, via_mid, P):
+    """The k-th walk of the plan with its polyline replaced by start -> via_mid... -> its own end (tiles and ticks charged for it)."""
+    from factorio_rl.solvers.steps import walk_ticks
+    S = list(plan.steps)
+    s = S[k]
+    pts = (tuple(s.via[0]), *[tuple(p) for p in via_mid], tuple(s.via[-1]))
+    length = sum(math.dist(p, q) for p, q in zip(pts, pts[1:]))
+    S[k] = dataclasses.replace(s, via=pts, tiles=length, ticks=walk_ticks(length, P))
+    return dataclasses.replace(plan, steps=tuple(S))
+
+
+def test_v3_the_first_walk_is_excused_only_for_the_trees_the_start_stands_in(gd, P):
+    """A mutant that excuses the first walk from every tree passed all tests: a first walk that goes through a tree that is not at the start is refused."""
+    g = put_trees(open_grid(60, 30), [(15.5, 18.5)])
+    job = dataclasses.replace(JobSpec.build((30.5, 10.5), [Placement("wooden-chest", 30.5, 10.5)], home=(5, 10)), return_home=False)
+    plan = plan_job(job, gd, grid=g)
+    k = next(i for i, s in enumerate(plan.steps) if s.kind == "walk")
+    forged = _retarget_walk(plan, k, [(15.5, 18.5)], P)
+    errs = validate_plan(forged, job=job, grid=g, gd=gd, slots=P.slots, charges=None)
+    assert any("passes through the standing tree" in e for e in errs), errs
+
+
+def test_v3_the_builder_may_not_stand_inside_the_box_of_the_entity_it_places(gd, P):
+    g = open_grid(60, 20)
+    job = JobSpec.build((30.5, 10.5), [Placement("wooden-chest", 30.5, 10.5)], home=(5, 10))
+    plan = plan_job(job, gd, grid=g)
+    k = max(i for i, s in enumerate(plan.steps) if s.kind == "walk" and i < next(j for j, t in enumerate(plan.steps) if t.kind == "place"))
+    S = list(plan.steps)
+    s = S[k]
+    S[k] = dataclasses.replace(s, to=(30.5, 10.5), via=(*[tuple(p) for p in s.via[:-1]], (30.5, 10.5)), tiles=0.0)
+    S[k] = dataclasses.replace(S[k], tiles=sum(math.dist(p, q) for p, q in zip(S[k].via, S[k].via[1:])), ticks=s.ticks + 400)
+    errs = validate_plan(dataclasses.replace(plan, steps=tuple(S)), job=job, grid=g, gd=gd, slots=P.slots, charges=None)
+    assert any("inside the box of the wooden-chest it places" in e for e in errs), errs
+
+
+def test_v3_a_mine_charged_fewer_ticks_than_its_mining_time_is_refused(gd, P):
+    g = put_trees(open_grid(60, 20), [(30.5, 10.5)])
+    job = JobSpec.build((30.5, 10.5), [Placement("wooden-chest", 30.5, 10.5)], home=(5, 10))
+    plan = plan_job(job, gd, grid=g)
+    forged = dataclasses.replace(plan, steps=tuple(dataclasses.replace(s, ticks=5) if s.kind == "mine" else s for s in plan.steps))
+    errs = validate_plan(forged, job=job, grid=g, gd=gd, slots=P.slots, charges=None)
+    assert any("its mining time is" in e for e in errs), errs
+
+
+# ------------------------------------------------------------------------------------------------------------------ P11 (_refine)
+_REFINE_TREES = [(3.7985, 9.0254), (9.3122, 8.9019), (12.6136, 11.5451), (5.8446, 2.8178), (4.231, 10.9631), (12.6198, 1.7521), (10.5819, 1.142), (14.3774, 3.731), (10.3518, 7.4871), (11.9688, 10.6583), (5.7065, 7.8898), (13.8966, 4.5047), (2.1947, 12.4927), (14.0672, 10.2255), (14.0339, 14.6157), (13.0338, 9.8594), (14.1173, 11.8069), (12.1128, 3.3085), (2.9712, 7.6648), (10.4497, 10.2206), (7.1031, 8.3795), (3.1367, 7.4116), (7.7911, 7.9027), (12.2969, 2.2381), (9.3788, 13.4595), (14.1075, 10.5526), (6.5453, 6.7526), (3.545, 11.3574), (5.9754, 11.2266), (13.6641, 7.9324), (3.8147, 1.4403), (10.3048, 9.7805), (14.4267, 3.0302), (1.7411, 12.4021), (6.1273, 13.5145), (11.8089, 6.7353), (1.3487, 11.2402), (9.9719, 1.1371), (7.5298, 7.8794), (8.4081, 13.8628), (7.0408, 12.4297), (4.4319, 10.2159), (13.8271, 3.167), (10.3452, 12.3213), (5.2025, 5.8999), (12.6064, 2.696), (8.3408, 13.147), (6.2313, 9.4345)]
+
+
+def _refine_cost(P, hw, refine):
+    g = put_trees(open_grid(16, 16), _REFINE_TREES)
+    m = GridMetric(g, P)
+    if not refine:
+        m._refine = lambda res, *args, **kw: res          # the search without its second pass
+    walked, end = m.approach((2.1224, 13.079), (12.8071, 1.6698), 1.0, hw)
+    return walked / P.walk_speed + 66 * len(m.last_mines)
+
+
+def test_p11_the_refinement_pass_finds_a_cheaper_way_that_the_first_search_misses(gd, P):
+    """The search charges a tree once per run of moves; the second pass (``_refine``) searches again with the trees the best way mines free of charge.  On
+    this forest (found by a random search) it saves 5 ticks; a planner without it fails here, and nothing else in the suite noticed the missing pass."""
+    hw = float(P.char_half_width)
+    assert _refine_cost(P, hw, True) < _refine_cost(P, hw, False) - 1.0
