@@ -118,6 +118,7 @@ local function dist(a, b) return math.sqrt((a[1] - b[1]) ^ 2 + (a[2] - b[2]) ^ 2
 --- flat build.
 function skill.setup(S, spec)
   S.job, S.job_id, S.job_log, S.job_stats = nil, 0, {}, { started = 0, blocked = 0, flat = 0, depots = 0 }
+  S.real_banked_in, S.real_banked_out = {}, {} -- the same, kept apart in what the cells delivered and what they took out (evidence report)
   S.real_banked, S.real_cells = {}, 0 -- real_moves of cells that are gone, and how many cells ever stood (docs/EXECUTOR.md 14.3)
   S.task, enc, geo_cache = nil, nil, {}
   local T = S.cfg.job_task
@@ -347,25 +348,41 @@ function skill.real_of(S, m)
   if not c then return nil end
   local e = m.e
   if e and e.valid then
+    local rin, rout = skill.real_parts(S, m)
+    local out = {}
+    for name, n in pairs(rin) do out[name] = n end
+    for name, n in pairs(rout) do out[name] = (out[name] or 0) + n end
+    c.real_snap, c.real_snap_in, c.real_snap_out = out, rin, rout
+  end
+  return c.real_snap
+end
+
+--- The same count split in what the cell's inserters delivered INTO the machine and what they took OUT of it, and assigning nothing (a read for the
+--- evidence report: whether it is taken must not change what the counters later say).  A machine that is gone gives the last split `real_of` stored.
+function skill.real_parts(S, m)
+  local c = m.cell
+  if not c then return {}, {} end
+  local e = m.e
+  if e and e.valid then
     local r = prototypes.recipe[S.kinds[m.k].recipe]
     local fin = e.products_finished
     local started = fin + (e.is_crafting() and 1 or 0)
     local inp, outp = e.get_inventory(defines.inventory.crafter_input), e.get_inventory(defines.inventory.crafter_output)
-    local out = {}
+    local rin, rout = {}, {}
     for _, ing in ipairs(r.ingredients) do
       if ing.type == "item" then
-        out[ing.name] = (out[ing.name] or 0) + started * ing.amount + (inp and inp.get_item_count(ing.name) or 0)
+        rin[ing.name] = (rin[ing.name] or 0) + started * ing.amount + (inp and inp.get_item_count(ing.name) or 0)
       end
     end
     for _, p in ipairs(r.products) do
       if p.type == "item" then
         local amt = (p.amount or ((p.amount_min + p.amount_max) / 2)) * (p.probability or 1)
-        out[p.name] = max(0, (out[p.name] or 0) + fin * amt - (outp and outp.get_item_count(p.name) or 0))
+        rout[p.name] = max(0, fin * amt - (outp and outp.get_item_count(p.name) or 0))
       end
     end
-    c.real_snap = out
+    return rin, rout
   end
-  return c.real_snap
+  return c.real_snap_in or {}, c.real_snap_out or {}
 end
 
 --- A cell leaves the registry: its last counts are kept.
@@ -375,6 +392,26 @@ function skill.bank_real(S, m)
   local r = skill.real_of(S, m)
   c.banked = true
   for name, n in pairs(r or {}) do S.real_banked[name] = (S.real_banked[name] or 0) + n end
+  for name, n in pairs(c.real_snap_in or {}) do S.real_banked_in[name] = (S.real_banked_in[name] or 0) + n end
+  for name, n in pairs(c.real_snap_out or {}) do S.real_banked_out[name] = (S.real_banked_out[name] or 0) + n end
+end
+
+--- What the cells delivered into their machines and took out of them, cumulative, per item: the cells that are gone (banked, kept apart in and out) and the
+--- ones that stand or are dead but not yet banked (their last split).  Assigns nothing.
+function skill.real_split(S)
+  local rin, rout = {}, {}
+  for name, n in pairs(S.real_banked_in or {}) do rin[name] = n end
+  for name, n in pairs(S.real_banked_out or {}) do rout[name] = n end
+  for _, K in ipairs(S.kinds) do
+    for _, m in ipairs(K.recs) do
+      if m.cell and not m.cell.banked and not m.dead then
+        local i, o = skill.real_parts(S, m)
+        for name, n in pairs(i) do rin[name] = (rin[name] or 0) + n end
+        for name, n in pairs(o) do rout[name] = (rout[name] or 0) + n end
+      end
+    end
+  end
+  return rin, rout
 end
 
 --- Cumulative real moves of all cells: those gone and those standing.

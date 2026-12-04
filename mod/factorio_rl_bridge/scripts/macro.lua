@@ -25,6 +25,7 @@ local logistics = require("scripts.macro_logistics")
 local defence = require("scripts.macro_defence")
 local skill = require("scripts.macro_skill")
 local builder = require("scripts.macro_builder")
+local mlog = require("scripts.macro_log")
 
 local macro = {}
 
@@ -214,6 +215,7 @@ local function reset(req)
     job_kinds = {}, depot_service = spec.logistics ~= nil and spec.logistics ~= false, depot_hub = false, couriers = 1,
     stock_is_character = true,
   }
+  S.mlog = req.record and mlog.start(S) or nil -- the mod's own chained log of the game (play.py asks for it when it records a trace)
   for i, it in ipairs(spec.items) do
     S.items[i] = it.name
     S.is_fluid[it.name] = it.fluid
@@ -1425,6 +1427,7 @@ bridge.register("macro_step", function(req)
   local S = state()
   if game.ticks_to_run > 0 then error("macro_step: the previous step is still running") end
   local ok, err = apply(S, req.v, req.arg)
+  if S.mlog then mlog.write(S, S.mlog, { k = "action", v = req.v, arg = req.arg, ok = ok and true or false }) end
   local ticks = tonumber(req.ticks) or 0
   if not ok and req.fail_ticks then ticks = tonumber(req.fail_ticks) or ticks end
   if ticks > 0 then
@@ -1553,7 +1556,11 @@ end)
 --- per fluid.  The audit's removal floor and fluid balance used bounds (stack size x machines, the boxes' volume); this is the measurement.  `lua_version` is the
 --- tag of THIS report's format, written by the Lua itself (Python stamps snapshot_version and audit_revision; the mod did not tag anything).  Read-only: it changes no
 --- game state and no bookkeeping, so the default game's actions, masks, observations and rewards cannot differ.
-local EVIDENCE_VERSION = 1
+-- The evidence report (docs/LOGI_EVAL.md 5.6): what the machines hold and what the cells moved, MEASURED.  Bump EVIDENCE_VERSION whenever the table's
+-- format changes: the trace reader refuses a version it does not know.  Read-only: nothing here assigns to the game state or to `storage`
+-- (whether it is called must not change what the counters say).  While a log is kept (`S.mlog`, macro_reset's `record`) the report is also
+-- written to the mod's own chained log, beside the actions.
+local EVIDENCE_VERSION = 2
 bridge.register("macro_evidence", function(req)
   local S = state()
   local held, held_fluid, n_m = {}, {}, 0
@@ -1570,38 +1577,45 @@ bridge.register("macro_evidence", function(req)
       end
     end
   end
-  -- what the cells' own movers (inserters, belts, pipes of the job cells) have moved, cumulative, per item: the count the counters report as `real_moves`
-  local real = (S.real_cells or 0) > 0 and skill.real_moves(S) or {}
-  -- the same count split in what the cells delivered INTO their machines and what they took OUT (same formulas as skill.real_of; the cells that are gone are
-  -- only kept merged, so their share is added to both sides: an upper bound on each)
-  local real_in, real_out = {}, {}
-  for name, n in pairs(S.real_banked or {}) do real_in[name], real_out[name] = n, n end
+  -- what the cells' own movers (inserters, belts, pipes of the job cells) have moved, cumulative, per item, split in what they delivered INTO their
+  -- machines and what they took OUT (`real` = the sum: the number the counters report as `real_moves`; skill.real_split assigns nothing)
+  local real, real_in, real_out = {}, {}, {}
+  if (S.real_cells or 0) > 0 then
+    real_in, real_out = skill.real_split(S)
+    for name, n in pairs(real_in) do real[name] = n end
+    for name, n in pairs(real_out) do real[name] = (real[name] or 0) + n end
+  end
+  local res = { lua_version = EVIDENCE_VERSION, t = (game.tick - S.tick0) / 60, held = held, held_fluid = held_fluid, real = real, real_in = real_in, real_out = real_out, machines = n_m }
+  if S.mlog then
+    local rec = { k = "evidence" }
+    for k, v in pairs(res) do rec[k] = v end
+    mlog.write(S, S.mlog, rec)
+  end
+  return res
+end)
+--- Write the mod's waiting log lines to the file (called by the Python side before it reads the log at the end of a game; changes nothing in the game).
+bridge.register("macro_log_flush", function(req)
+  local S = state()
+  if S.mlog then mlog.flush(S.mlog) end
+  return { lines = S.mlog and S.mlog.n or 0 }
+end)
+
+--- TEST ONLY (tests and tools/ that check what happens when a real cell is lost): destroy the machine of the first standing cell.  `raise`: the engine's
+--- destroy event is raised (the mod banks the cell's real moves at once, as when enemies kill it); without it the entity is just gone and the record
+--- finds out later (a cell that is dead but not yet banked).
+bridge.register("macro_test_kill_cell", function(req)
+  local S = state()
   for _, K in ipairs(S.kinds) do
     for _, m in ipairs(K.recs) do
-      local e = m.e
-      if m.cell and not m.cell.banked and not m.dead and e and e.valid then
-        local r = prototypes.recipe[K.recipe]
-        if r then
-          local fin = e.products_finished
-          local started = fin + (e.is_crafting() and 1 or 0)
-          local inp, outp = e.get_inventory(defines.inventory.crafter_input), e.get_inventory(defines.inventory.crafter_output)
-          for _, ing in ipairs(r.ingredients) do
-            if ing.type == "item" then
-              real_in[ing.name] = (real_in[ing.name] or 0) + started * ing.amount + (inp and inp.get_item_count(ing.name) or 0)
-            end
-          end
-          for _, p in ipairs(r.products) do
-            if p.type == "item" then
-              local amt = (p.amount or ((p.amount_min + p.amount_max) / 2)) * (p.probability or 1)
-              real_out[p.name] = (real_out[p.name] or 0) + math.max(0, fin * amt - (outp and outp.get_item_count(p.name) or 0))
-            end
-          end
-        end
+      if m.cell and not m.dead and m.e and m.e.valid then
+        m.e.destroy({ raise_destroy = req.raise and true or false })
+        return { kind = K.name, tick = game.tick }
       end
     end
   end
-  return { lua_version = EVIDENCE_VERSION, t = (game.tick - S.tick0) / 60, held = held, held_fluid = held_fluid, real = real, real_in = real_in, real_out = real_out, machines = n_m }
+  return { kind = nil }
 end)
+
 --- Measured features of the logistics variant that the planner and the entities know (RawObs.idle_cause, site_dist, ore_dist,
 --- water_dist, base_extent, entities_per_pack; docs/MACRO_SPEC.md section 10).  0 means "none" for a distance.
 local IDLE_OF = {}
