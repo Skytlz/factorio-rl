@@ -1351,8 +1351,8 @@ def test_the_bill_clause_agrees_with_the_hand_planner_on_random_stocks(bspec, bc
     machines = (torch.rand(B, s.n_kinds, generator=g) < 0.08).float()  # standing cells: a few, of every kind
     tech = torch.full((B, s.n_techs), unlocked)
     hand_ok = bcodec.hand_unlocked(tech).numpy()
-    got = bcodec.bill_feasible(stock, tech, machines, pole_need).numpy()
-    counts = bcodec.bill_counts(stock, tech, machines, pole_need)  # [B, K, W] (inserter, chest), against the reference's joint choice
+    got = bcodec.bill_feasible(stock, tech, machines=machines, pole_need=pole_need).numpy()
+    counts = bcodec.bill_counts(stock, tech, machines=machines, pole_need=pole_need)  # [B, K, W] (inserter, chest), against the reference's joint choice
     n_true = 0
     for b in range(B):
         st = {s.items[i]: float(stock[b, i]) for i in range(s.n_items) if stock[b, i] > 0}
@@ -1377,8 +1377,8 @@ def test_build_execute_plans_the_bill_with_the_planner_of_the_mask(bspec, bcodec
         raw.stock[0, s.item_index[n]] = a
     for n, a in (("stone", 5.0), ("iron-plate", 60.0), ("copper-plate", 40.0), ("wood", 4.0)):  # raw material
         raw.stock[1, s.item_index[n]] = a
-    ok, consume, gain, secs = c.build_execute(raw.stock, raw.tech_done, kk, raw.pole_need, raw.machines)
-    assert ok.tolist() == [True, True] == c.bill_feasible(raw.stock, raw.tech_done, raw.machines, raw.pole_need)[:, k].tolist()
+    ok, consume, gain, secs = c.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines)
+    assert ok.tolist() == [True, True] == c.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[:, k].tolist()
     assert (consume <= raw.stock + 1e-5).all() and (secs >= 0).all()
     # all in stock: exactly the bill leaves, nothing is crafted, nothing returns
     want = torch.zeros(s.n_items)
@@ -1390,10 +1390,10 @@ def test_build_execute_plans_the_bill_with_the_planner_of_the_mask(bspec, bcodec
     assert consume[1, s.item_index["wood"]] == 4 and consume[1, s.item_index["iron-plate"]] > 0 and consume[1, s.item_index["copper-plate"]] > 0
     # what cannot be made is not ok: the machine (a plate furnace is built with the chests the wood covers, v3)
     raw.stock[1, s.item_index["stone"]] = 4
-    assert not c.build_execute(raw.stock, raw.tech_done, kk, raw.pole_need, raw.machines)[0][1]
+    assert not c.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines)[0][1]
     raw.stock[1, s.item_index["stone"]] = 5
     raw.stock[1, s.item_index["wood"]] = 0  # no wood: the chests are iron chests of the plates (the plate furnace is a bootstrap cell of the chest role)
-    assert c.build_execute(raw.stock, raw.tech_done, kk, raw.pole_need, raw.machines)[0][1]
+    assert c.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines)[0][1]
 
 
 def test_the_bill_clause_is_off_without_the_setting_and_the_table_is_always_there(spec):

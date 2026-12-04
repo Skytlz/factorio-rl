@@ -854,8 +854,8 @@ class FactorySim:
         plan = None
         if self.spec.bill:  # the bill of the cell (docs/MACRO_SPEC.md 10.3), planned by the codec as its mask does, replaces the three stock clauses
             whole = self.whole_stock()
-            plan = codec.build_execute(whole, self.tech_done, k, self._pole_need(), self.machines)
-            waived = codec.bill_waived(whole, self.tech_done, k, self._pole_need(), self.machines)  # (on the stock and the machines the plan saw)
+            plan = codec.build_execute(whole, self.tech_done, k, pole_need=self._pole_need(), machines=self.machines)
+            waived = codec.bill_waived(whole, self.tech_done, k, pole_need=self._pole_need(), machines=self.machines)  # (on the stock and the machines the plan saw)
             clause = plan[0]
         else:
             clause = have & (~needs_chest | chest_have.any(1)) & ((npole <= 0) | pole_have.any(1))
