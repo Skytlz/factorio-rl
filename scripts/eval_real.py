@@ -50,6 +50,8 @@ def main() -> int:
     ap.add_argument("--force-launch", action="store_true", help="MacroSpec(force_launch=True) (policies trained with --force-launch)")
     ap.add_argument("--job-materials", action="store_true",
                     help="--policy scripted with --logistics inserters: the strategist crafts a furnace cell's bill so that furnace BUILDs run as jobs (opt-in; docs/EXECUTOR.md 14.4)")
+    ap.add_argument("--min-wells", type=int, default=0,
+                    help="the executor widens its oil search until it knows this many wells (0: its default, 3)")
     ap.add_argument("--craft-ticks", type=int, default=None, metavar="TICKS",
                     help="MacroSpec(craft_ticks=TICKS) (policies trained with --craft-ticks)")
     ap.add_argument("--step-limit-terminal", action="store_true",
@@ -100,6 +102,8 @@ def main() -> int:
                 cmd.append("--step-limit-terminal")
             if a.craft_ticks is not None:
                 cmd += ["--craft-ticks", str(a.craft_ticks)]
+            if a.min_wells:
+                cmd += ["--min-wells", str(a.min_wells)]
             log = open(ROOT / "runs" / "play" / f"{name}.log", "w")
             running[seed] = (subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT), inst, time.time())
         time.sleep(1.0)
@@ -133,7 +137,7 @@ def main() -> int:
     out = ROOT / "runs" / f"eval_real_{a.tag}.json"
     out.write_text(json.dumps({"policy": a.policy, "enemies": a.enemies, "max_hours": a.max_hours, "max_steps": a.max_steps,
                                 **{k: getattr(a, k) for k in ("defence", "research_switch", "logistics", "force_research", "craft_cap", "force_launch",
-                                                       "step_limit_terminal", "craft_ticks")},
+                                                       "step_limit_terminal", "craft_ticks", "min_wells")},
                                 "episodes": rows}, indent=1))
 
     print(f"\n{a.policy} on {len(seeds)} real maps  ({time.time() - t0:.0f}s wall, {a.parallel} servers in parallel)")
