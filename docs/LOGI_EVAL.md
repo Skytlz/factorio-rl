@@ -693,15 +693,18 @@ oil, 25 030 sulfuric acid, 12 315 lubricant).  Two new bounds, both from the gam
   game's 0.40 / 0.50 is not in this corpus: **run the audit on it**), and 0.25 leaves their margin.  A forger at the floor still hides 75 % of each fluid's moves (table below); what that does to the virtual
   share is the residual of 5.1, re-measured here.  Crude oil is held to the **full** floor (0.98): only pumpjacks make it, they stand at the wells, nothing there uses it (`pumpjack_only_fluids`), so no direct
   pass exists.
-* **Evidence `lua_version` 3 measures the segments** (`links` in `macro_evidence`): per fluid, the fluid segments (`get_fluid_segment_id` of each fluid box with a filter, split by `production_type`) that
-  join a machine making the fluid to a machine using it, with the kinds and counts on both sides.  `fluid_link_cum` integrates what those segments could pass (the lesser of makers' and users' rates, from the
-  spec) over the snapshots; a version 3 game with links is held to the full 0.98 floor less that amount, and the pair check uses it instead of the machine-pair cap.  The reader knows **lua versions 2 and 3,
-  each with its own rules**: the 18 log-consistent games recorded by the mod of lua 2 still audit (no links: the 0.25 floor).  What the executor needs the day it builds pipes (CONNECT with pipes): the segments
-  are measured per fluid box by id, so a pipe network that joins a maker to a user shows as a link and credits its direct passing; the game has **no flow statistic for a pipe**, so the credit is the rates of the
-  machines at its ends, a bound and not a measurement, and the executor must report what its pipes carried (the "should report real fluid moves" follow-up of section 8) to be credited as a real move.
+* **Evidence `lua_version` 3 records the fluid segments** (`links` in `macro_evidence`: per fluid, the segments, from `get_fluid_segment_id` of each fluid box with a filter, split by `production_type`, that
+  would join a machine making the fluid to a machine using it).  **The audit does not use them yet** (`FLUID_LINKS_TRUSTED` = False).  A live probe on instance 30 (probe scripts in the pull request notes) found that
+  pipes have segment ids (adjacent pipes share one, a far pipe has another, and storage tanks have their own), but `has_fluid_segment` / `get_fluid_segment_id` give **no segment for the fluid boxes of a chemical
+  plant or a refinery**, with a ring of pipes around the plant or without, so a machine-to-machine join cannot be seen this way and an empty `links` would refuse a game whose machines passed a fluid on directly.
+  The code that would use them (`fluid_link_cum`: the full 0.98 floor less what the joined segments could pass, and the pair check from the links) is written and tested with the switch on; it goes on when a
+  game shows a join (for instance through `neighbours` of the machines).  The reader knows **lua versions 2 and 3, each with its own rules**: the 18 log-consistent games recorded by the mod of lua 2 still
+  audit.  **What the executor needs the day it builds pipes (CONNECT with pipes):** the daemon's counters would then move less than the statistics (the pipe carries the rest); the 0.25 floor tolerates
+  75 % of that, a larger share needs the executor to report what its pipes carried as a real fluid move (the "should report real fluid moves" follow-up of section 8) and the audit to credit it; the game has no
+  flow statistic for a pipe, so that report is a count of what entered and left the machines at the pipe's ends (the mod's `real_in` / `real_out` for fluids), not a measurement of the pipe.
 
 Hidden fluid moves of the forger who lowers every side together (`tests/forger_p3.py`, `forge(..., new_floors=False)`), by genuine oil game: before = the audit of master (exit 0 on all), after = this slice
-(refused on all); and what the forger at the new floors still hides:
+(refused on all); and what the forger at the new floors still hides (the fresh game `a5_oil`, lua 3, 8 h, played with the final mod: exit 0, the all-hiding forger refused, the forger at 0.25 passes):
 
 | game | hours | all sides hidden: crude / gas / light / heavy / acid / lubricant (items) | audit before -> after | at the floor (hidden): crude / gas / light / heavy / acid / lubricant |
 |---|---|---|---|---|
