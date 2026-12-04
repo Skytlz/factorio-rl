@@ -501,3 +501,183 @@ def test_the_log_of_the_builder_starts_empty_in_a_new_episode(game):
 def test_the_executors_effective_min_wells_is_reported(backend):
     """Issue 44 E6: play.py puts this value in the trace meta (``min_wells``); the mod's default is 8 whether or not a script has the option."""
     assert backend.info(0)["min_wells"] == 8
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ issue 44, review of the fixes
+def poles_at(inst, x, y):
+    return int(inst.lua(f"rcon.print(#game.surfaces.nauvis.find_entities_filtered{{name = 'small-electric-pole', force = 'player', position = {{{x}, {y}}}, radius = 1.2}})"))
+
+
+def far_start(be, dx=60):
+    """The character 60 tiles from the planned site (a walk of about 240 ticks, of which the BUILD itself passes 120), the site's hint."""
+    inst = be.instances[0]
+    prep = inst.call("macro_builder_prepare", kind=KIND, items=[])
+    teleport_char(inst, prep["hint"][0] + dx, prep["hint"][1])
+    return prep["hint"]
+
+
+def corrupt_plans(be, how):
+    """Every plan that the builder sends is replaced, in the same tick, by a corrupted copy."""
+    import copy
+    inst = be.instances[0]
+    real = be._builder.prepare
+
+    def prepare(i, kind, env=0):
+        out = real(i, kind, env)
+        plan = copy.deepcopy(be._builder.last_plan)
+        if plan is not None:
+            how(plan)
+            i.call("macro_builder_plan", kind=kind, plan=plan)
+        return out
+    be._builder.prepare = prepare
+    return real
+
+
+def _steps_string(p):
+    p["steps"] = "x"
+
+
+def _ticks_string(p):
+    next(s for s in p["steps"] if s["k"] == "place")["ticks"] = "abc"
+
+
+def _bill_string(p):
+    p["bill"] = "everything"
+
+
+@pytest.mark.factorio
+@pytest.mark.parametrize("how", [_steps_string, _ticks_string, _bill_string], ids=["steps_string", "ticks_string", "bill_string"])
+def test_a_malformed_plan_is_a_flat_build_with_a_counted_reason_and_nothing_is_lost(game, how):
+    """Review of issue 44: a plan with the wrong shape raised inside ``begin`` (after the bill was taken in two of the cases), came back as a BridgeError of macro_step and
+    stopped the game loop.  Its shape is checked before anything is taken: the BUILD is the flat one with the reason counted, the items are conserved, the game goes on
+    and the next job runs."""
+    be = game
+    inst = be.instances[0]
+    s0, e0 = parts(be)
+    real = corrupt_plans(be, how)
+    try:
+        be.do(0, "build", KIND)          # must not raise
+    finally:
+        be._builder.prepare = real
+    s1, e1 = parts(be)
+    for n in PARTS:
+        assert s0[n] - s1[n] == e1[n] - e0[n], (n, s0, s1, e0, e1)
+    assert be.info(0)["tick"] > 0
+    why = (be.job_stats[0] or {}).get("flat_why") or {}
+    assert any(k.startswith("malformed plan") for k in why), why
+    be.cheat(0, items=CELL_ITEMS)
+    seen = len(be.job_records[0])
+    be.do(0, "build", KIND)
+    assert until_job_ends(be, seen)["status"] == "connected"
+
+
+@pytest.mark.factorio
+def test_a_job_that_fails_inside_a_walk_still_has_every_tick_in_a_phase(game):
+    """Review of issue 44: a step that failed was dropped from ``actual`` entirely (0 against 400 and 0 against 149 ticks on the old code)."""
+    be = game
+    inst = be.instances[0]
+    far_start(be)
+    seen = len(be.job_records[0])
+    be.do(0, "build", KIND)
+    run_until_step(be, "walk", min_age=10, max_age=200)
+    teleport_by(inst, 12, 0)
+    rec = until_job_ends(be, seen)
+    assert rec["status"] == "failed" and "displaced" in str(rec.get("fail_reason")), (rec["status"], rec.get("fail_reason"))
+    assert rec["actual"].get("walk", 0) >= 10 and sum(rec["actual"].values()) == rec["builder_ticks"], (rec["actual"], rec["builder_ticks"])
+
+
+@pytest.mark.factorio
+def test_a_pole_killed_while_a_job_walks_is_healed_only_after_the_job(game):
+    """Issue 44 E1: heal_poles places poles and teleports the character off the spot; it waits while a builder job walks.  A pole of the network is killed in the middle of
+    a long walk: it is not rebuilt while the job runs, and it is rebuilt after."""
+    be = game
+    inst = be.instances[0]
+    pos = lua_json(inst, "local e = game.surfaces.nauvis.find_entities_filtered{name = 'small-electric-pole', force = 'player'}[1]; return {e.position.x, e.position.y}")
+    assert pos
+    far_start(be)
+    seen = len(be.job_records[0])
+    be.do(0, "build", KIND)
+    run_until_step(be, "walk", min_age=5, max_age=200)
+    inst.lua(f"game.surfaces.nauvis.find_entities_filtered{{name = 'small-electric-pole', force = 'player', position = {{{pos[0]}, {pos[1]}}}, radius = 0.5}}[1].destroy{{raise_destroy = true}}")
+    assert poles_at(inst, *pos) == 0
+    during = []
+    for _ in range(80):
+        if current_step(be)["phase"] != "exec":      # the gate holds while the job is in its exec phase (walking, mining, placing); the measuring that follows is not
+            break
+        advance(be, 10)
+        during.append(poles_at(inst, *pos))
+    rec = until_job_ends(be, seen)
+    assert rec["status"] == "connected" and len(during) >= 5 and max(during) == 0, (rec["status"], during)
+    for _ in range(40):
+        advance(be, 60)
+        if poles_at(inst, *pos) == 1:
+            break
+    assert poles_at(inst, *pos) == 1
+
+
+@pytest.mark.factorio
+def test_a_walk_that_slides_along_a_tree_without_getting_nearer_is_a_stall_and_the_tree_is_mined(game):
+    """Review of issue 44: a walk that moves (more than 0.02 tiles per tick) but not towards its waypoint never counted as stalled and timed out ('planned for 53 ticks,
+    not done in 400').  A tree planted on the middle of the first walk after the plan: the walk stalls, the unstick mines the tree and the job connects."""
+    be = game
+    inst = be.instances[0]
+    prep = inst.call("macro_builder_prepare", kind=KIND, items=[])
+    teleport_char(inst, prep["hint"][0] + 18, prep["hint"][1] + 2)
+    real = be._builder.prepare
+    planted = {}
+
+    def prepare(i, kind, env=0):
+        out = real(i, kind, env)
+        w = next(s for s in be._builder.last_plan["steps"] if s["k"] == "walk")
+        via = w["via"]
+        v = via[len(via) // 2] if len(via) > 2 else [(via[0][0] + via[-1][0]) / 2, (via[0][1] + via[-1][1]) / 2]
+        px, py = math.floor(v[0]) + 0.5, math.floor(v[1]) + 0.5
+        planted["at"] = (px, py)
+        i.lua(f"game.surfaces.nauvis.create_entity{{name = 'tree-01', position = {{{px}, {py}}}}}")
+        return out
+    be._builder.prepare = prepare
+    try:
+        be.do(0, "build", KIND)
+    finally:
+        be._builder.prepare = real
+    rec = until_job_ends(be)
+    assert rec["status"] == "connected", (rec["status"], rec.get("fail_reason"))
+    assert (rec.get("unstuck", 0) + rec.get("reactive", 0)) >= 1, (rec.get("unstuck"), rec.get("reactive"), planted)
+    assert sum(rec["actual"].values()) == rec["builder_ticks"]
+
+
+def drills(inst):
+    return sorted((round(p[0], 1), round(p[1], 1)) for p in lua_json(inst, "local r = {} for _, e in pairs(game.surfaces.nauvis.find_entities_filtered{name = 'burner-mining-drill', force = 'player'}) do r[#r + 1] = {e.position.x, e.position.y} end return r"))
+
+
+@pytest.mark.factorio
+def test_a_drill_with_no_ore_left_is_moved_only_after_the_job(game):
+    """Issue 44 E1: relocate_drill prepares a site and teleports the character off it; it waits while a builder job walks.  A drill is built, its ore is taken away by
+    script in the middle of a long walk, and it stays where it is until the job has ended; afterwards the executor moves or picks it up."""
+    be = game
+    inst = be.instances[0]
+    be.cheat(0, items={"burner-mining-drill": 1, "coal": 50})
+    be.do(0, "build", "burner-mining-drill:iron-ore")
+    d0 = drills(inst)
+    assert len(d0) == 1, d0
+    be.cheat(0, items={"small-electric-pole": 20, **CELL_ITEMS})
+    far_start(be)
+    seen = len(be.job_records[0])
+    be.do(0, "build", KIND)
+    assert be.info(0)["job"], (be.last_refused[0], be.job_stats[0])
+    run_until_step(be, "walk", min_age=5, max_age=200)
+    x, y = d0[0]
+    inst.lua(f"for _, r in pairs(game.surfaces.nauvis.find_entities_filtered{{type = 'resource', area = {{{{{x} - 2.5, {y} - 2.5}}, {{{x} + 2.5, {y} + 2.5}}}}}}) do r.destroy() end")
+    during = []
+    for _ in range(80):
+        if current_step(be)["phase"] != "exec":      # the gate holds while the job is in its exec phase (walking, mining, placing); the measuring that follows is not
+            break
+        advance(be, 10)
+        during.append(drills(inst))
+    rec = until_job_ends(be, seen)
+    assert rec["status"] == "connected" and len(during) >= 5 and all(d == d0 for d in during), (rec["status"], d0, during[-3:])
+    for _ in range(60):
+        advance(be, 60)
+        if drills(inst) != d0:
+            break
+    assert drills(inst) != d0, (d0, drills(inst))

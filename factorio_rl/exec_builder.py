@@ -147,7 +147,15 @@ class RealBuilder:
         sv = _solvers()
         t0 = time.perf_counter()
         rec: dict = {"kind": kind}
-        prep = inst.call("macro_builder_prepare", timeout=self.T_PREPARE, kind=kind, items=self.bill_items(kind))
+        from .instance import BridgeError
+        try:
+            prep = inst.call("macro_builder_prepare", timeout=self.T_PREPARE, kind=kind, items=self.bill_items(kind))
+        except BridgeError as e:   # the op ran into a Lua error: a counted planning error, the BUILD is the mod's own (no plan was sent)
+            rec.update(ok=False, why=f"BridgeError in macro_builder_prepare: {str(e).splitlines()[0][:200]}", error=True, plan_s=round(time.perf_counter() - t0, 3))
+            self.last_plan = None
+            self.logs.setdefault(int(env), []).append(rec)
+            self._count(self.counts, rec)
+            return rec
         if prep.get("tol") and not self.lua_tol:
             self.lua_tol = dict(prep["tol"])
         if not prep.get("ok"):
@@ -162,10 +170,17 @@ class RealBuilder:
             rec.update(ok=False, why=f"{type(e).__name__}: {e}", error=True)
         rec["plan_s"] = round(time.perf_counter() - t0, 3)
         self.last_plan = rec.get("lua_plan")
-        if rec["ok"]:
-            inst.call("macro_builder_plan", timeout=self.T_PLAN, kind=kind, plan=rec.pop("lua_plan"))
-        else:
-            inst.call("macro_builder_plan", timeout=self.T_PLAN, kind=kind, fail=("planning error: " if rec.get("error") else "") + rec["why"])
+        try:
+            if rec["ok"]:
+                inst.call("macro_builder_plan", timeout=self.T_PLAN, kind=kind, plan=rec.pop("lua_plan"))
+            else:
+                inst.call("macro_builder_plan", timeout=self.T_PLAN, kind=kind, fail=("planning error: " if rec.get("error") else "") + rec["why"])
+        except BridgeError as e:   # the mod could not take the plan: counted, and the reason is sent instead (the BUILD is then the flat one)
+            rec.update(ok=False, why=f"BridgeError in macro_builder_plan: {str(e).splitlines()[0][:200]}", error=True)
+            try:
+                inst.call("macro_builder_plan", timeout=self.T_PLAN, kind=kind, fail="planning error: " + rec["why"])
+            except BridgeError:
+                pass
         rec.pop("lua_plan", None)
         self.logs.setdefault(int(env), []).append(rec)
         self._count(self.counts, rec)

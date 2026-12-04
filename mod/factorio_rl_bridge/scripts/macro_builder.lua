@@ -248,7 +248,7 @@ init_step = function(S, J, st)
   local c, B, ex = S.char, S.builder, J.ex
   local p = c.position
   if st.k == "walk" then
-    st.wp, st.stall, st.walked = 1, 0, 0
+    st.wp, st.stall, st.walked, st.still, st.noprog, st.bestd, st.bestwp = 1, 0, 0, 0, 0, 1e9, 0
     st.last = { p.x, p.y }
     st.limit = ceil((st.ticks or 0) * B.walk_slack + B.walk_slack_ticks)
     if not st.via or #st.via == 0 then return fail(S, J, "walk step " .. ex.i .. " has no path") end
@@ -364,7 +364,16 @@ step_tick = function(S, J, st)
     st.walked = st.walked + moved
     J.walk_tiles = J.walk_tiles + moved
     st.last = { p.x, p.y }
-    if moved < 0.02 then st.stall = st.stall + 1 else st.stall = 0 end
+    -- a stall is a character that does not move, or one that moves (slides along a tree) without getting nearer to its waypoint for as long
+    if moved < 0.02 then st.still = st.still + 1 else st.still = 0 end
+    local wnow = st.via[st.wp] or st.via[#st.via]
+    local dw = dist(p.x, p.y, wnow[1], wnow[2])
+    if st.bestwp ~= st.wp or dw < st.bestd - 0.05 then
+      st.bestwp, st.bestd, st.noprog = st.wp, dw, 0
+    else
+      st.noprog = st.noprog + 1
+    end
+    st.stall = st.still > st.noprog and st.still or st.noprog
     if st.stall >= B.stall_ticks and (st.unstuck or 0) < B.unstick_tries and (J.unstuck or 0) < B.unstick_max then
       -- stuck on a tree or a rock that the grid's tile did not show (a collision box is not a tile): do what a player does, mine what is in the way
       local w = st.via[st.wp] or st.via[#st.via]
@@ -582,12 +591,58 @@ end
 
 --- BUILD of job kind `K` under the real builder (macro.lua do_build, after the builder was found idle).  -> true | nil, why (nil: no job
 --- starts and the BUILD is the flat build of the default game, which flat_build_time declares; `why` is counted in job_stats.flat_why).
+local STEP_KINDS = { walk = true, mine = true, place = true, take = true, give = true, wait = true }
+local function isnum(v) return type(v) == "number" end
+local function ispoint(v) return type(v) == "table" and isnum(v[1]) and isnum(v[2]) end
+
+--- The shape of a plan from Python, checked BEFORE anything is taken or committed: a malformed one is a flat build with a counted reason, never a Lua error
+--- in the middle of begin (after the bill was taken) or on a tick.  -> nil, or the text of what is wrong.
+local function check_plan(pl)
+  if type(pl) ~= "table" then return "the plan is not a table" end
+  if type(pl.bill) ~= "table" then return "the bill is not a table" end
+  for name, n in pairs(pl.bill) do
+    if type(name) ~= "string" or not isnum(n) then return "a bill entry is not an item name and a number" end
+  end
+  for _, key in ipairs{ "hint", "rect" } do
+    local v = pl[key]
+    if type(v) ~= "table" then return key .. " is not a table" end
+    for i = 1, 4 do
+      if not isnum(v[i]) then return key .. " does not hold four numbers" end
+    end
+  end
+  if pl.store_dist ~= nil and not isnum(pl.store_dist) then return "store_dist is not a number" end
+  if type(pl.steps) ~= "table" then return "the steps are not a list" end
+  local n = 0
+  for i, st in ipairs(pl.steps) do
+    n = i
+    if type(st) ~= "table" then return "step " .. i .. " is not a table" end
+    if not STEP_KINDS[st.k] then return "step " .. i .. " has an unknown kind" end
+    if st.ticks ~= nil and not isnum(st.ticks) then return "step " .. i .. " has ticks that are not a number" end
+    if st.k == "walk" then
+      if type(st.via) ~= "table" or #st.via < 1 then return "walk step " .. i .. " has no waypoints" end
+      for _, w in ipairs(st.via) do
+        if not ispoint(w) then return "walk step " .. i .. " has a waypoint that is not a point" end
+      end
+    elseif st.k == "mine" or st.k == "place" then
+      if not (isnum(st.x) and isnum(st.y)) then return st.k .. " step " .. i .. " has no numeric position" end
+      if type(st.name) ~= "string" then return st.k .. " step " .. i .. " has no entity name" end
+      if st.d ~= nil and not isnum(st.d) then return "step " .. i .. " has a direction that is not a number" end
+    end
+  end
+  local cnt = 0
+  for _ in pairs(pl.steps) do cnt = cnt + 1 end
+  if cnt ~= n then return "the steps are not a plain list" end
+  return nil
+end
+
 function builder.begin(S, K, k)
   local bp = S.builder_plan
   S.builder_plan = nil
   -- the plan is for this BUILD when it was made a moment ago (the game idles between the bridge's calls, a few ticks can pass)
   if not (bp and bp.tick <= game.tick and game.tick - bp.tick <= 60 and bp.kind == K.name) then return flat_reason(S, "no plan was made for this BUILD") end
   if bp.fail then return flat_reason(S, bp.fail) end
+  local malformed = check_plan(bp.plan)
+  if malformed then return flat_reason(S, "malformed plan: " .. malformed) end
   local P, pl, inv = S.P, bp.plan, S.inv
   builder.hooks.refresh_plans(S)
   local cache = S.site_cache[K.cell_key]

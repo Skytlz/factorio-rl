@@ -284,3 +284,23 @@ def test_the_solver_stack_is_not_imported_until_a_builder_is_made():
             "bad = [m for m in sys.modules if m.startswith('factorio_rl.solvers')]; assert not bad, bad")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=str(paths.PROJECT_ROOT))
     assert out.returncode == 0, out.stderr[-600:]
+
+
+@pytest.mark.parametrize("op", ["macro_builder_prepare", "macro_builder_plan"])
+def test_a_bridge_error_of_a_builder_op_is_a_counted_planning_error_not_a_crash(spec, op):
+    """Review of issue 44: the mod's own Lua error in a builder op reaches Python as a BridgeError; prepare counts it and the game goes on."""
+    from factorio_rl.instance import BridgeError
+
+    class Bad(FakeGame):
+        n = 0
+
+        def call(self, name, **kw):
+            if name == op and (op == "macro_builder_prepare" or "plan" in kw):
+                raise BridgeError(f"bridge error for op='{name}': boom")
+            return super().call(name, **kw)
+    g = Bad(open_map(), [130, 220, 135, 226], [120.0, 215.0], [120.0, 215.0],
+            own=[("small-electric-pole", "electric-pole", 118, 215, 118, 215, 0)], stock={"stone-furnace": 5, "inserter": 5, "wooden-chest": 5, "small-electric-pole": 5})
+    rb = RealBuilder(spec, BuilderConfig())
+    rec = rb.prepare(g, KIND)
+    assert rec["ok"] is False and rec["error"] is True and "BridgeError" in rec["why"]
+    assert rb.summary()["errors"]
