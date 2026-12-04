@@ -40,6 +40,10 @@ local DEFAULTS = {
   mine_slack = 4.0, mine_slack_ticks = 300,
   displaced = 3.0,     -- a jump of the character by more than this in one tick is a teleport (a flat build moved it)
   side_tries = 2,      -- steps aside when the character stands where a placement goes
+  unstick_tries = 4, unstick_max = 12, unstick_radius = 2.5,  -- a stalled walk mines the tree or rock in its way (per walk, per job, how near)
+  reactive_max = 12,   -- trees and rocks mined because the game said they stand where an entity goes (not in the plan), per job
+  adjust_ticks = 60,   -- an adjust walk (a step of under two tiles) is given up after this many ticks
+  adjust_max = 1.5,    -- a placement this far beyond the reach gets a short walk of its own instead of failing the job
 }
 
 local function dist(ax, ay, bx, by) return sqrt((ax - bx) ^ 2 + (ay - by) ^ 2) end
@@ -120,7 +124,7 @@ skill.hooks.record = function(S, J)
   local out = { executor = "e3", planned = J.planned, actual = J.actual, counts = J.nsteps, steplog = J.steplog,
                 builder_ticks = (J.t_builder_end or game.tick) - J.t0, return_walk_ticks = J.home_ticks or 0,
                 walk_straight_tiles = J.planned and J.planned.walk_straight_tiles or 0, stuck = J.stuck, steps_done = J.ex.i - (J.ex.cur and 1 or 0),
-                steps_planned = #J.ex.steps, side_steps = J.side_steps or 0 }
+                steps_planned = #J.ex.steps, side_steps = J.side_steps or 0, adjust_steps = J.adjust_steps or 0, unstuck = J.unstuck or 0, unstuck_log = J.unstuck_log, stuck_near = J.stuck_near, reactive = J.reactive or 0, adjust_timeouts = J.adjust_timeouts or 0 }
   return out
 end
 
@@ -240,6 +244,18 @@ init_step = function(S, J, st)
       st.gone = true -- the tree or rock is not there any more: what the step is for has happened
       return
     end
+    if not c.can_reach_entity(e) and (st.appr or 0) < 2 then
+      -- the plan's walk ended where the solver's reach says (tile centres, a margin), the game's reach to this entity is not met: walk up to it
+      st.appr = (st.appr or 0) + 1
+      local d = dist(p.x, p.y, e.position.x, e.position.y)
+      local f = max(0, (d - 1.8) / d)
+      table.insert(ex.steps, ex.i, { k = "walk", ph = "walk", ticks = 0, via = { { p.x, p.y }, { p.x + (e.position.x - p.x) * f, p.y + (e.position.y - p.y) * f } },
+                                     adjust = true })
+      ex.i = ex.i - 1
+      ex.cur = nil
+      J.adjust_steps = (J.adjust_steps or 0) + 1
+      return "again"
+    end
     if not c.can_reach_entity(e) then
       return fail(S, J, string.format("the character cannot reach the %s at (%.1f, %.1f) from (%.2f, %.2f): %.2f tiles", st.name, e.position.x,
                                       e.position.y, p.x, p.y, dist(p.x, p.y, e.position.x, e.position.y)))
@@ -268,11 +284,42 @@ init_step = function(S, J, st)
     end
     local d = dist(p.x, p.y, st.x, st.y)
     if d > B.reach then
+      -- the solver measures from the tile centre of where a walk ends (and keeps `reach_margin` inside the reach), the character stands where it stands: a
+      -- placement that is a little out of reach gets a short walk of its own (recorded as an adjust step, J.adjust_steps), a far one fails the job
+      if d <= B.reach + B.adjust_max and (st.adj or 0) < 2 then
+        st.adj = (st.adj or 0) + 1
+        local f = (d - (B.reach - 0.8)) / d
+        local to = { p.x + (st.x - p.x) * f, p.y + (st.y - p.y) * f }
+        table.insert(ex.steps, ex.i, { k = "walk", ph = "walk", ticks = 0, via = { { p.x, p.y }, to }, adjust = true })
+        ex.i = ex.i - 1
+        ex.cur = nil
+        J.adjust_steps = (J.adjust_steps or 0) + 1
+        return "again"
+      end
       return fail(S, J, string.format("out of the builder's reach: the %s at (%.1f, %.1f) is %.2f tiles from (%.2f, %.2f), the reach is %.1f", st.name, st.x, st.y, d, p.x, p.y, B.reach))
     end
     if (J.hold[st.item] or 0) < 1 then return fail(S, J, "no " .. st.item .. " left in the job's hands") end
     local dir = (st.d and st.d >= 0) and DIRS[st.d + 1] or D.north
     if not skill.legal(S, st.name, { st.x, st.y }, dir) then
+      -- a tree or rock whose collision box reaches into the tile (the grid knows tiles, the game boxes): mine what stands in the way, as a player would
+      local blockers = {}
+      for _, f in ipairs(S.surface.find_entities_filtered{ area = { { st.x - hw - 1, st.y - hh - 1 }, { st.x + hw + 1, st.y + hh + 1 } },
+                                                           type = { "tree", "simple-entity" } }) do
+        local bb = f.bounding_box
+        if bb.left_top.x < st.x + hw and bb.right_bottom.x > st.x - hw and bb.left_top.y < st.y + hh and bb.right_bottom.y > st.y - hh then
+          blockers[#blockers + 1] = f
+        end
+      end
+      if #blockers > 0 and (J.reactive or 0) + #blockers <= B.reactive_max then
+        table.sort(blockers, function(a, b) return dist(a.position.x, a.position.y, p.x, p.y) < dist(b.position.x, b.position.y, p.x, p.y) end)
+        for n, f in ipairs(blockers) do
+          table.insert(ex.steps, ex.i + n - 1, { k = "mine", ph = "clear", ticks = 0, x = f.position.x, y = f.position.y, name = f.name, note = "in the way", reactive = true })
+        end
+        J.reactive = (J.reactive or 0) + #blockers
+        ex.i = ex.i - 1
+        ex.cur = nil
+        return "again"
+      end
       J.invalid = J.invalid + 1
       return fail(S, J, string.format("the game refuses %s at (%.1f, %.1f)", st.name, st.x, st.y))
     end
@@ -294,11 +341,49 @@ step_tick = function(S, J, st)
     J.walk_tiles = J.walk_tiles + moved
     st.last = { p.x, p.y }
     if moved < 0.02 then st.stall = st.stall + 1 else st.stall = 0 end
+    if st.stall >= B.stall_ticks and (st.unstuck or 0) < B.unstick_tries and (J.unstuck or 0) < B.unstick_max then
+      -- stuck on a tree or a rock that the grid's tile did not show (a collision box is not a tile): do what a player does, mine what is in the way
+      local w = st.via[st.wp] or st.via[#st.via]
+      local hx, hy = w[1] - p.x, w[2] - p.y
+      local found = S.surface.find_entities_filtered{ position = { p.x, p.y }, radius = B.unstick_radius, type = { "tree", "simple-entity" } }
+      local e, best = nil, 1e9
+      for _, f in ipairs(found) do
+        local dx, dy = f.position.x - p.x, f.position.y - p.y
+        local d = sqrt(dx * dx + dy * dy)
+        if d < best and (dx * hx + dy * hy) > -0.2 * d * sqrt(hx * hx + hy * hy) then e, best = f, d end -- not behind the character
+      end
+      if e then
+        st.unstuck = (st.unstuck or 0) + 1
+        J.unstuck = (J.unstuck or 0) + 1
+        J.unstuck_log = J.unstuck_log or {}
+        J.unstuck_log[#J.unstuck_log + 1] = { p.x, p.y, e.name, e.position.x, e.position.y }
+        local rest = { { p.x, p.y } }
+        for i = st.wp, #st.via do rest[#rest + 1] = st.via[i] end
+        st.via = rest
+        local ex = J.ex
+        table.insert(ex.steps, ex.i, { k = "mine", ph = "clear", ticks = 0, x = e.position.x, y = e.position.y, name = e.name, note = "unstick", unstick = true })
+        ex.i = ex.i - 1
+        return "again"
+      end
+    end
     if st.stall >= B.stall_ticks then
       local w = st.via[st.wp] or st.via[#st.via]
       J.stuck = { p.x, p.y, w[1], w[2], now - st.t0 }
+      J.stuck_near = {} -- what stands within 2 tiles of the character: the solver's grid and the game's boxes disagree somewhere here
+      for _, f in ipairs(S.surface.find_entities_filtered{ position = { p.x, p.y }, radius = 2 }) do
+        if f ~= c and #J.stuck_near < 8 then
+          local bb = f.bounding_box
+          J.stuck_near[#J.stuck_near + 1] = { f.name, f.type, floor(bb.left_top.x * 100) / 100, floor(bb.left_top.y * 100) / 100,
+                                              floor(bb.right_bottom.x * 100) / 100, floor(bb.right_bottom.y * 100) / 100 }
+        end
+      end
       return fail(S, J, string.format("stuck at (%.2f, %.2f) for %d ticks, %d tiles into a walk to (%.1f, %.1f) (waypoint %d of %d at (%.2f, %.2f))",
                                       p.x, p.y, st.stall, floor(st.walked), st.via[#st.via][1], st.via[#st.via][2], st.wp, #st.via, w[1], w[2]))
+    end
+    if st.adjust and now - st.t0 > B.adjust_ticks then -- a short walk to get within reach: whether it did is the next step's check (reach), not this one's
+      stop_all(c)
+      J.adjust_timeouts = (J.adjust_timeouts or 0) + 1
+      return "done"
     end
     if now - st.t0 > st.limit then
       J.stuck = { p.x, p.y, st.via[#st.via][1], st.via[#st.via][2], now - st.t0 }
@@ -365,7 +450,8 @@ local function complete(S, J, st)
   end
   ex.left = ex.left - (st.ticks or 0)
   if #J.steplog < 60 then
-    J.steplog[#J.steplog + 1] = { ex.i, st.k, st.ticks or 0, actual, st.note, st.k == "walk" and floor(st.walked * 100) / 100 or nil }
+    J.steplog[#J.steplog + 1] = { ex.i, st.k, st.ticks or 0, actual, st.note or (st.adjust and "adjust") or (st.side and "side") or st.k,
+                                  st.k == "walk" and floor(st.walked * 100) / 100 or nil }
   end
 end
 
@@ -414,6 +500,8 @@ on_tick = function()
       if S.job ~= J or J.phase ~= "exec" then return end
       if r == "done" then
         complete(S, J, st)
+        ex.cur = nil
+      elseif r == "again" then
         ex.cur = nil
       else
         return

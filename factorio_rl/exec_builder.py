@@ -39,7 +39,9 @@ class BuilderConfig:
     fuel: str = "free"
     mode: str = "depot"
     power: str = "network"
-    tree_tile_cost: float | None = None      # override of the walking weight of a tree tile (inf: never walk through a tree)
+    tree_walk: str = "avoid"                 # "avoid": plan the walks around trees (a tree's tile is blocked), and through them only when that finds no way;
+                                             # "weighted": the solver's designed weight of a tree tile.  The real character cannot walk through a tree.
+    tree_tile_cost: float | None = None      # override of the walking weight of a tree tile for the "weighted" plan
     lua: dict = field(default_factory=dict)  # overrides of the mod's tolerances (macro_builder.lua DEFAULTS)
 
 
@@ -52,6 +54,7 @@ class RealBuilder:
         self.kit = kit or CellKit.load()
         over = {"tree_tile_cost": self.cfg.tree_tile_cost} if self.cfg.tree_tile_cost is not None else {}
         self.params = Params.load(self.gd, **over)
+        self.params_avoid = Params.load(self.gd, tree_tile_cost=float("inf"))
         self.log: list = []          # one dict per prepared BUILD: what was planned, or why not
         self.last_plan: dict | None = None   # the plan of the last prepared BUILD, as sent to the mod
 
@@ -108,7 +111,10 @@ class RealBuilder:
         if w > MAX_SIDE or h > MAX_SIDE:
             return {"ok": False, "why": f"the site, the home and the character do not fit in a {MAX_SIDE} x {MAX_SIDE} window ({w} x {h})"}
         grid = read_world(inst, x0, y0, w, h)
-        rec: dict = {"window": [x0, y0, w, h], "hint": hint}
+        import numpy as np
+        from .solvers.grid import Terrain
+        counts = np.bincount(grid.terrain.ravel(), minlength=len(Terrain))
+        rec: dict = {"window": [x0, y0, w, h], "hint": hint, "tiles": {Terrain(i).name: int(c) for i, c in enumerate(counts) if c}}
         from .spec import BILL_ITEMS
         site = (hint[0] - x0, hint[1] - y0)
         cp = plan_cell(kind, site, None, grid, None, kit=kit, mode=cfg.mode, radius=cfg.radius, fuel=cfg.fuel, power=cfg.power,
@@ -126,8 +132,17 @@ class RealBuilder:
         hm = (float(home[0]) - x0, float(home[1]) - y0)
         st = (float(char[0]) - x0, float(char[1]) - y0)
         job = JobSpec(kind="build", stops=(Stop(tile=centre, placements=placements, clearings=tuple(clears)),), home=hm, start=st)
-        metric = GridMetric(grid, p)
-        jp = plan_job(job, gd, params=p, metric=metric, grid=grid)
+        attempts = ([("avoid", self.params_avoid)] if cfg.tree_walk == "avoid" else []) + [("weighted", self.params)]
+        jp, last = None, None
+        for how, pw in attempts:
+            try:
+                jp = plan_job(job, gd, params=pw, metric=GridMetric(grid, pw), grid=grid)
+                rec["tree_walk"] = how
+                break
+            except Unreachable as e:
+                last = e
+        if jp is None:
+            raise last
         errs = validate_plan(jp)
         if errs:
             return {"ok": False, "why": "validate_plan: " + "; ".join(errs[:3])}

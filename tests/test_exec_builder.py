@@ -119,6 +119,19 @@ def test_a_busy_builder_or_a_flat_kind_is_left_to_the_mod(spec):
     assert rec["skipped"] and not g.sent
 
 
+def test_the_job_record_passes_the_builders_extras_through_and_only_then(spec):
+    from factorio_rl.skills import job_record
+    raw = {"job": 3, "kind": KIND, "t_start": 10.0, "t_end": 40.0, "ticks": 1800, "anchor": [4.0, 5.0], "anchor_dist": 6.0, "store_dist": 6.0, "machines_at_start": 2,
+           "walk_ticks": 40, "walk_tiles": 6.0, "trips": 1, "placements": 5, "removed": 0, "invalid": 0, "status": "connected"}
+    plain = job_record(spec, raw)
+    assert not {"executor", "planned", "actual", "steplog"} & set(plain)           # an R1 record is as it was
+    extra = {"executor": "e3", "planned": {"ticks": 212, "phases": {"walk": 12, "place": 150, "other": 30}}, "actual": {"walk": 20, "place": 150, "other": 30},
+             "counts": {"walk": 1, "place": 5}, "steplog": [[1, "take", 30, 30, "take"]], "builder_ticks": 219, "adjust_steps": 2, "unstuck": 0}
+    rec = job_record(spec, {**raw, **extra})
+    assert all(rec[k] == v for k, v in extra.items())
+    assert {k: v for k, v in rec.items() if k not in extra} == plain                # nothing else changes
+
+
 def test_the_lua_config_carries_the_specs_bill(spec):
     cfg = RealBuilder(spec).cfg_for_lua()
     assert cfg["bills"][KIND] == {"stone-furnace": 1.0, "inserter": 2.0, "wooden-chest": 2.0}
