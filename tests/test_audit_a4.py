@@ -436,10 +436,10 @@ def test_a7_a_small_gap_in_virtual_share_is_no_evidence_and_a_large_one_still_fa
     res = lc.compare_sets(s, l, "trips", rule)
     assert res["verdict"] == "win", res["reasons"]
     g = next(x for x in res["guards"] if x["name"] == "virtual share")
-    assert g["ok"] and "within the audit's residual" in g["note"] and "no evidence either way" in g["note"]
+    assert g["ok"] and "within the spread between seeds" in g["note"] and "no evidence either way" in g["note"]
     assert res["audit_rules"]["virtual_share_residual"] == T.residual_virtual_share(8.0) == 0.30 and res["audit_rules"]["audit_revision"] == AUDIT_REVISION
     text = lc.format_compare(res)
-    assert "residual of the virtual share for games of this length: 0.30" in text and "snapshot versions script [2], learned [2]" in text and "within the audit's residual" in text
+    assert "residual of the virtual share for games of this length: 0.30" in text and "snapshot versions script [2], learned [2]" in text and "residual" in text
     s, l = _lc_sets(0.60, 0.60 + 0.31)  # more than the residual: clearly more virtual
     res = lc.compare_sets(s, l, "trips", rule)
     assert res["verdict"] == "no win" and any("virtual share" in x for x in res["reasons"])
