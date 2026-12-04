@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from factorio_rl.spec import MacroSpec
-from factorio_rl.trace import JOBS_FORMAT_3
+from factorio_rl.trace import AUDIT_REVISION, JOBS_FORMAT_3
 
 _spec = importlib.util.spec_from_file_location("logi_compare", Path(__file__).resolve().parent.parent / "scripts" / "logi_compare.py")
 lc = importlib.util.module_from_spec(_spec)
@@ -39,7 +39,7 @@ def _game(name, map_, rng, *, p_ok=0.85, ticks=2400.0, spent=4, walk=300, hk=3, 
         jobs += [{**jobs[0], "job": 100 + i, "job_type": ("haul", "refuel", "rebuild")[i % 3], "ticks": 500.0, "walk_ticks": 200, "status": "connected", "job_eta": 0.9}
                  for i in range(hk)]
     return {"name": name, "map": map_, "enemies": enemies, "policy": policy, "pieces": dict(pieces or SCRIPTED), "jobs": jobs, "game_ticks": 3.6e5,
-            "factory_eta": {"w600": eta[0], "w3600": eta[1]}, "idle": {"no_ingredients": idle, "output_full": 0.02}, "virtual_share": vshare, "audit": audit, "rules_version": 2,
+            "factory_eta": {"w600": eta[0], "w3600": eta[1]}, "idle": {"no_ingredients": idle, "output_full": 0.02}, "virtual_share": vshare, "audit": audit, "rules_version": 2, "audit_revision": AUDIT_REVISION,
             "fingerprint": fingerprint, "executor_step": step, "caps_off": False, "no_repairs": False, "entities_per_pack": entities, "survival_h": survival,
             "milestones": dict(milestones or MILESTONES), "builds_refused": {"builds": 100, "refused": refused}}
 
@@ -52,12 +52,12 @@ def _sets(script_kw=None, learned_kw=None, maps=MAPS, games=2, seed=0, piece="tr
     return s, l
 
 
-RULE = lc.Rule(boots=400)  # the same rule with fewer replicates (the tests run in seconds); every other number is the rule's
+RULE = lc.Rule(boots=400, min_jobs=200)  # the same rule with fewer replicates (the tests run in seconds) and the floor of 200 jobs these small games meet; the rule's own floor is 800 (the ledger decision of 2026-12-03: ``test_a7_the_floor_is_800_jobs``)
 
 
 def test_the_rules_numbers_are_parameters_with_the_designed_defaults():
     r = lc.Rule()
-    assert (r.min_jobs, r.min_maps, r.min_games, r.margin, r.wilson_margin, r.cost_margin, r.eta_floor, r.conf) == (200, 8, 2, 0.05, 0.02, 0.20, 0.1, 0.95)
+    assert (r.min_jobs, r.min_maps, r.min_games, r.margin, r.wilson_margin, r.cost_margin, r.eta_floor, r.conf) == (800, 8, 2, 0.05, 0.02, 0.20, 0.1, 0.95)
     assert (r.spent_tol, r.failed_tol, r.job_eta_floor, r.spread_k) == (1.05, 0.02, 0.05, 1.0)
     s, l = _sets(maps=MAPS[:4])
     assert lc.compare_sets(s, l, "trips", RULE)["verdict"] == "no verdict"  # 4 maps
@@ -261,7 +261,7 @@ def test_the_script_refuses_an_unreadable_set_and_gives_exit_codes_by_verdict(tm
     monkeypatch.setattr(lc, "load_for_compare", lambda p: (s if Path(p).parent.name == "script" else l)[int(Path(p).stem)])
     out = tmp_path / "res.json"
     args = ["--piece", "trips", "--script", *[str(tmp_path / "script" / f"{i}.jsonl") for i in range(16)],
-            "--learned", *[str(tmp_path / "learned" / f"{i}.jsonl") for i in range(16)], "--boots", "300", "--json", str(out)]
+            "--learned", *[str(tmp_path / "learned" / f"{i}.jsonl") for i in range(16)], "--boots", "300", "--min-jobs", "200", "--json", str(out)]
     monkeypatch.setattr(sys, "argv", ["logi_compare.py", *args])
     assert lc.main() == 0 and "VERDICT: WIN" in capsys.readouterr().out and json.loads(out.read_text())["verdict"] == "win"
     monkeypatch.setattr(sys, "argv", ["logi_compare.py", *args, "--min-maps", "9"])
