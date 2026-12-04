@@ -9,10 +9,10 @@
 --   evidence  {k, tick, t, lua_version, held, held_fluid, real, real_in, real_out, machines}   one per macro_evidence call
 --   job_start {k, tick, t, job, kind}                           (format 2) a skill job began
 --   job       {k, tick, t, job, kind, status, t_start, t_end, rh}  (format 2; rh from 3) it ended: the same job, kind, status and times as its record in X.jobs.jsonl; rh = sha256 of the record's canonical text (macro_skill.lua canon_job)
---   job_skill {k, tick, t, job, skill_hash}                     (format 3) the skill identity the executor reported for that job (macro_job_skills)
+--   job_skill {k, tick, t, job, skill_hash, window, level}       (format 3; window and level from format 4) the identity the executor reported for that job (macro_job_skills)
 local mlog = {}
 
-mlog.FORMAT = 3  -- 2: job_start / job lines (fifth review, A3); 3: the job line carries rh (hash of the whole job record) and a job_skill line follows each job (review of issue 40, fix 2); the reader accepts 1 and 2 too
+mlog.FORMAT = 4  -- 4: the job hash covers machine_status too and job_skill carries window and level (confirmation review of issue 40, fix 3); 2: job_start / job lines (fifth review, A3); 3: the job line carries rh (hash of the whole job record) and a job_skill line follows each job (review of issue 40, fix 2); the reader accepts 1 and 2 too
 mlog.FILE = "macro_log.jsonl"
 local ZERO = string.rep("0", 64)
 

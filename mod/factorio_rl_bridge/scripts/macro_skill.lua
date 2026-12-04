@@ -121,6 +121,7 @@ function skill.setup(S, spec)
   S.job, S.job_id, S.job_log, S.job_stats = nil, 0, {}, { started = 0, blocked = 0, flat = 0, depots = 0 }
   S.real_banked_in, S.real_banked_out = {}, {} -- the same, kept apart in what the cells delivered and what they took out (evidence report)
   S.real_banked, S.real_cells = {}, 0 -- real_moves of cells that are gone, and how many cells ever stood (docs/EXECUTOR.md 14.3)
+  S.direct_banked, S.direct_banked_un = {}, {} -- the fluid joined consumers that are gone could have taken from their makers (macro.lua bank_direct; evidence `direct`)
   S.task, enc, geo_cache = nil, nil, {}
   local T = S.cfg.job_task
   if not (spec.logistics and type(T) == "table" and prototypes.entity["inserter"] and #S.chest_priority > 0) then return end
@@ -307,9 +308,13 @@ local function canon_job(rec)
   local an, cl = rec.anchor or {}, rec.clearing or {}
   local fl = rec.flow == nil and "-" or jnum(rec.flow)
   local ws = rec.window_s == nil and "-" or jnum(rec.window_s)
+  local ms = {}
+  for name in pairs(rec.machine_status or {}) do ms[#ms + 1] = tostring(name) end
+  table.sort(ms)
+  for i, name in ipairs(ms) do ms[i] = name .. ":" .. jnum(rec.machine_status[name]) end -- (log format 4: the machine status shares the record carries)
   return table.concat({ jnum(rec.job), tostring(rec.kind), tostring(rec.status), tostring(rec.fail_reason or ""), jnum(rec.t_start), jnum(rec.t_end), jnum(rec.ticks),
     jnum(an[1]), jnum(an[2]), jnum(rec.anchor_dist), jnum(rec.store_dist), jnum(rec.machines_at_start), jnum(rec.walk_ticks), jnum(rec.walk_tiles), jnum(rec.trips),
-    jnum(rec.placements), jnum(rec.removed), jnum(rec.invalid), table.concat(sp, ","), jnum(cl.trees), jnum(cl.rocks), fl, ws, jnum(rec.actions) }, "|")
+    jnum(rec.placements), jnum(rec.removed), jnum(rec.invalid), table.concat(sp, ","), jnum(cl.trees), jnum(cl.rocks), fl, ws, jnum(rec.actions), #ms > 0 and table.concat(ms, ",") or "-" }, "|")
 end
 
 local function finish(S, J, status, reason)
@@ -343,6 +348,10 @@ local function finish(S, J, status, reason)
     for key, v in pairs(extra) do rec[key] = v end
   end
   S.job_log[#S.job_log + 1] = rec
+  if S.mlog and not J.start_logged then -- the real builder (macro_builder.lua) starts its jobs itself and writes no job_start: the start is logged here, with the end, from the job's own record (review of issue 40, confirmation fix 1)
+    mlog.write(S, S.mlog, { k = "job_start", job = J.id, kind = J.K.name })
+    J.start_logged = true
+  end
   if S.mlog then mlog.write(S, S.mlog, { k = "job", job = rec.job, kind = rec.kind, status = rec.status, t_start = rec.t_start, t_end = rec.t_end, rh = mlog.sha256(canon_job(rec)) }) end -- the mod's own witness of the job log (fifth review, A3)
   S.job = nil
 end
@@ -512,7 +521,10 @@ function skill.begin(S, K, k, site, poles, pole_item, cleared0)
   -- flat BUILDs the strategist makes while the job runs (review 2, bug 8)
   J.clearing = { trees = P.cleared.trees - cleared0.trees, rocks = P.cleared.rocks - cleared0.rocks }
   S.job = J
-  if S.mlog then mlog.write(S, S.mlog, { k = "job_start", job = J.id, kind = J.K.name }) end
+  if S.mlog then
+    mlog.write(S, S.mlog, { k = "job_start", job = J.id, kind = J.K.name })
+    J.start_logged = true
+  end
   S.job_stats.started = S.job_stats.started + 1
   return true
 end
@@ -850,7 +862,7 @@ bridge.register("macro_job_skills", function(req)
   if not S then error("macro: no episode") end
   local n = 0
   for _, e in ipairs(type(req.skills) == "table" and req.skills or {}) do
-    if S.mlog then mlog.write(S, S.mlog, { k = "job_skill", job = e.job, skill_hash = tostring(e.hash) }) end
+    if S.mlog then mlog.write(S, S.mlog, { k = "job_skill", job = e.job, skill_hash = tostring(e.hash), window = tonumber(e.window), level = tonumber(e.level) }) end
     n = n + 1
   end
   return { n = n }
