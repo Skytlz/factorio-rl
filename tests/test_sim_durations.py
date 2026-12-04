@@ -716,15 +716,13 @@ def test_under_bill_remove_pays_its_share_of_the_bill_whole_and_the_silo_is_neve
     k, ix = sp.kind_index[FURNACE], sp.item_index
     bill = sp.kind_bill[k]
     assert bill[ix["stone-furnace"]] == 1 and bill[ix["inserter"]] == 2 and bill[ix["wooden-chest"]] == 2  # hand-worked in docs/MACRO_SPEC.md 10.3 (bill v2)
-    for unlocked in (True, False):  # bill v2: before the inserter's recipe is unlocked a BUILD charged no inserter, so a REMOVE returns none
+    for unlocked in (True, False):  # a cell that set_state placed counts as charged in full, whatever the technologies are
         for ret in (1.0, 0.5, 0.7):
             sim = lsim(sp, hand_table(ticks=(500.0, 500.0), ret=ret), n=1)
             sim.set_state(machines={FURNACE: 2}, stock={n: 0.0 for n in sp.items}, **({"techs": list(sp.techs)} if unlocked else {}))
             step(sim, "remove", FURNACE)
             step(sim, "wait", n=2)
             want = np.floor(ret * bill + 1e-4)  # whole items: floor of each item's share
-            if not unlocked:
-                want[ix["inserter"]] = 0.0
             assert sim.stock[0].tolist() == want.tolist() and float(sim.machines[0, k]) == 1.0, (unlocked, ret)
     # without ``bill`` the machine's item alone comes back (a BUILD without it takes nothing else of the cell): nothing is minted
     sim = lsim(rspec, hand_table(ticks=(500.0, 500.0), ret=1.0), n=1)
@@ -774,6 +772,128 @@ def test_under_bill_a_build_takes_what_the_codec_plans_and_the_hand_crafts_lengt
     sim.set_state(stock={"stone-furnace": 1, "wooden-chest": 2, "iron-plate": 0, "wood": 0})
     step(sim, "build", FURNACE, check=False)
     assert not bool(sim.last_valid[0])
+
+
+def _furnace_game(sp, table, **stock):
+    """One env with nothing but the given stock and no technology: a furnace cell's inserters cannot be obtained (bill v2)."""
+    sim = lsim(sp, table, n=1)
+    sim.set_state(stock={**{n: 0.0 for n in sp.items}, **{n.replace("_", "-"): float(v) for n, v in stock.items()}})
+    assert bool(sim.codec.bill_unobtainable(sim.tech_done)[0, sp.item_index["inserter"]])
+    return sim
+
+
+def test_under_bill_a_remove_returns_what_the_build_was_charged_whatever_the_technologies_are_by_then(fullspec):
+    """Bill v2 charges a BUILD no inserter while none can be had.  The refund used to be decided by the technologies at the time of the
+    REMOVE: cells built before ``electronics`` and removed after it returned two inserters each that nobody had paid (30 cells: 60,
+    with no iron or copper spent), and a cell charged one inserter returned none before the technology.  The simulator now keeps what
+    each kind's standing cells were not charged (``FactorySim.unpaid``) and leaves exactly that out of the refund."""
+    sp = fullspec
+    k, ix = sp.kind_index[FURNACE], sp.item_index
+    have = lambda sim, n: float(sim.stock[0, ix[n]])
+    table = hand_table(ticks=(100.0, 100.0), ret=1.0)
+    # three cells built with no inserter to be had: none charged, and none returned after the technology either
+    sim = _furnace_game(sp, table, stone_furnace=3, wood=40)
+    for _ in range(3):
+        step(sim, "build", FURNACE), step(sim, "wait")
+    assert float(sim.machines[0, k]) == 3 and have(sim, "inserter") == 0 and have(sim, "wood") == 40 - 3 * 4
+    assert sim.unpaid[0, k].tolist() == [6.0 if int(c) == ix["inserter"] else 0.0 for c in sim.waiv_cols]
+    sim.set_state(techs=["electronics"])
+    assert not bool(sim.codec.bill_unobtainable(sim.tech_done)[0, ix["inserter"]])
+    for _ in range(3):
+        step(sim, "remove", FURNACE), step(sim, "wait")
+    assert float(sim.machines[0, k]) == 0 and have(sim, "inserter") == 0  # (it was 6)
+    assert have(sim, "stone-furnace") == 3 and have(sim, "wooden-chest") == 6 and float(sim.unpaid.sum()) == 0
+    assert float(sim.produced[0, ix["inserter"]]) == 0  # nothing in the stock that was neither there at the start nor produced
+    # one inserter in stock: the BUILD takes it, and the REMOVE returns it before the technology as after it (it returned 0 and 2)
+    for tech_first in (False, True):
+        sim = _furnace_game(sp, table, stone_furnace=1, wood=40, inserter=1)
+        step(sim, "build", FURNACE), step(sim, "wait")
+        assert have(sim, "inserter") == 0
+        if tech_first:
+            sim.set_state(techs=["electronics"])
+        step(sim, "remove", FURNACE), step(sim, "wait")
+        assert have(sim, "inserter") == 1 and float(sim.unpaid.sum()) == 0, tech_first
+    # an uncharged cell and a charged one of the same kind: the uncharged parts go first, the two REMOVEs return two inserters in all
+    sim = _furnace_game(sp, table, stone_furnace=2, wood=40)
+    step(sim, "build", FURNACE), step(sim, "wait")
+    sim.set_state(techs=["electronics"], stock={"inserter": 2})
+    step(sim, "build", FURNACE), step(sim, "wait")
+    assert float(sim.machines[0, k]) == 2 and have(sim, "inserter") == 0
+    step(sim, "remove", FURNACE), step(sim, "wait")
+    assert have(sim, "inserter") == 0
+    step(sim, "remove", FURNACE), step(sim, "wait")
+    assert have(sim, "inserter") == 2 and float(sim.machines[0, k]) == 0
+    # the share: floor(share x what was charged), per item
+    sim = _furnace_game(sp, hand_table(ticks=(100.0, 100.0), ret=0.5), stone_furnace=1, wood=40, inserter=1)
+    step(sim, "build", FURNACE), step(sim, "wait")
+    step(sim, "remove", FURNACE), step(sim, "wait")
+    assert have(sim, "inserter") == 0 and have(sim, "wooden-chest") == 1  # floor(0.5 x 1) and floor(0.5 x 2)
+
+
+def test_what_a_cell_was_not_charged_is_kept_with_the_cell(fullspec):
+    """A BUILD that fails leaves nothing behind, a reset clears the record, and cells the enemy destroys take theirs with them."""
+    sp = fullspec
+    k, ix = sp.kind_index[FURNACE], sp.item_index
+    ins = int((sim_cols := lsim(sp, hand_table()).waiv_cols).tolist().index(ix["inserter"]))
+    assert sorted(sp.items[int(c)] for c in sim_cols) == ["inserter", "wooden-chest"]
+    sim = _furnace_game(sp, hand_table(ticks=(100.0, 100.0), p=0.0), stone_furnace=1, wood=40)
+    step(sim, "build", FURNACE), step(sim, "wait")
+    assert float(sim.machines[0, k]) == 0 and float(sim.unpaid.sum()) == 0 and float(sim.stock[0, ix["stone-furnace"]]) == 1  # the bill is back
+    sim = _furnace_game(sp, hand_table(ticks=(100.0, 100.0)), stone_furnace=3, wood=40)
+    for _ in range(3):
+        step(sim, "build", FURNACE), step(sim, "wait")
+    assert float(sim.unpaid[0, k, ins]) == 6
+    sim.machines[0, k] = 1.0  # two cells are destroyed
+    step(sim, "wait")
+    assert float(sim.unpaid[0, k, ins]) == 2
+    sim.reset()
+    assert float(sim.unpaid.sum()) == 0 and float(sim.pend_waived.sum()) == 0
+
+
+def test_random_builds_and_removes_never_mint_or_lose_an_inserter(fullspec):
+    """24 random games of BUILD, REMOVE and WAIT on the three stone-furnace cells, with a few inserters in stock, no way to make one, and
+    the technology that unlocks the recipe arriving in the middle: the stock never holds more inserters than at the start, and once
+    every cell is removed again (share 1) it holds exactly as many."""
+    sp = fullspec
+    codec = MacroCodec(sp)
+    ix, n = sp.item_index, 24
+    kinds = [sp.kind_index[f"stone-furnace:{r}"] for r in ("iron-plate", "copper-plate", "stone-brick")]
+    sim = lsim(sp, hand_table(ticks=(100.0, 900.0), p=0.7, ret=1.0), n=n, seed=5, codec=codec, cfg=SimConfig())
+    g = torch.Generator().manual_seed(11)
+    start = torch.randint(0, 6, (n,), generator=g).float()
+    sim.set_state(stock={name: 0.0 for name in sp.items})
+    sim.set_state(stock={"stone-furnace": 30.0, "wood": 600.0})
+    sim.S[:, sim.sXI][:, ix["inserter"]] = start
+    sim.S[:, sim.POOL0:sim.PAD] = 0.0  # no ore: no furnace ever runs, so no copper plate and no technology by itself
+    env = MacroVecEnv(sim, codec, EnvConfig(max_steps=10**9, max_game_seconds=1e12))
+    env._raw = sim.raw()
+    env._state = codec.init_state(env._raw)
+    obs, mask = env._observe()
+    keep = torch.zeros(sp.n_actions, dtype=torch.bool)
+    keep[sp.A_WAIT] = True
+    for kk in kinds:
+        keep[sp.build_slice.start + kk] = keep[sp.remove_slice.start + kk] = True
+    removes = 0
+    for t in range(240):
+        if t == 100:
+            sim.set_state(techs=["electronics"])
+            env._raw = sim.raw()
+            obs, mask = env._observe()
+        if t >= 200:  # only REMOVE and WAIT from here on, until nothing stands
+            keep[sp.build_slice] = False
+        m = mask & keep
+        a = torch.multinomial(m.float(), 1, generator=g)[:, 0]
+        removes += int(((a >= sp.remove_slice.start) & (a < sp.remove_slice.stop)).sum())
+        obs, mask, reward, done, info = env.step(a)
+        assert bool(sim.last_valid.all())
+        assert bool((sim.stock[:, ix["inserter"]] <= start + 1e-6).all()), t
+    for _ in range(80):  # every env removes what is left (a remove can fail its draw: it is tried again)
+        m = mask & keep
+        a = torch.where(m[:, sp.remove_slice].any(1), sp.remove_slice.start + m[:, sp.remove_slice].float().argmax(1), torch.full((n,), sp.A_WAIT))
+        obs, mask, reward, done, info = env.step(a)
+    assert removes > 100 and float(sim.machines[:, kinds].sum()) == 0 and not bool(sim.pend_active.any())
+    assert sim.stock[:, ix["inserter"]].tolist() == start.tolist()
+    assert float(sim.unpaid.sum()) == 0
 
 
 def test_randomized_games_conserve_items_exactly(fullspec):

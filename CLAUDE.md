@@ -80,8 +80,9 @@ Ownership (proposed by Skytlz 2026-12-02; Yunushan to confirm, `docs/LEDGER.md`,
 | PPO and the training recipe, the simulator core, real-game evaluation on Linux | Skytlz |
 | `factorio_rl/spec.py`, `docs/MACRO_SPEC.md`, `DESIGN.md`, `CLAUDE.md` | shared |
 
-- A change to a shared file needs the other owner's review before it merges. New MDP variants are opt-in flags, added through the one variant
-  table, with a fingerprint part only when set; the default spec never changes without both owners agreeing.
+- A change to a shared file needs the other owner's review before it merges. New MDP variants are opt-in flags with a fingerprint part
+  only when set, registered where a trace can find them: a row in `trace.VARIANT_AXES`, or for a job setting an entry in `spec.JOB_SETTINGS`
+  (a test in `tests/test_trace.py` fails for a `MacroSpec` flag that is in neither); the default spec never changes without both owners agreeing.
 - Flags are reversible: an opt-in flag needs no up-front design discussion; changes to the default game and to shared files are discussed first.
 - Before working in the other owner's area, open an issue first.
 - An owner question comes with a recommendation, and the recommendation stands unless the other owner objects.
@@ -91,7 +92,9 @@ Platform facts both sides rely on:
 
 - The simulator reference tests are exact on integers and tolerant on floats; the full-byte digests run only on the platform that recorded them, and new tests must not add pinned byte digests (compare digests within a run) (`docs/LEDGER.md`, 2026-12-03).
 - With `defence` on, simulator games are not reproducible game by game across platforms; compare them as statistics only (`docs/LEDGER.md`, 2026-12-03).
-- A macro game and a micro game must not share an instance id in one worktree (see `tests/test_skill_job_e7.py`).
+- A macro game and a micro game may use the same instance id one after the other, never at the same time: the directory has one owner
+  (flock), and the launcher removes the mod links, junctions or marked copies that another mod set left in it, since the game loads every
+  mod it finds there and both mods define `/rl` (`tests/test_instance.py` runs both on one id in turn).
 - On Windows `factorio_rl/instance.py:_link_mod_windows` links the mods as a symlink if allowed, else a junction, else a marked copy; code that touches the links must handle all three.
 
 ## Architecture (the big picture)
@@ -134,7 +137,8 @@ Each instance gets a private write dir `.instances/instNN` (flock-guarded, one P
 with its mods symlinked from `mod/`. RCON is bound to 127.0.0.1, and the user's `~/.factorio`
 is never touched. Stepping is synchronous: the mod keeps `game.tick_paused = true`, a step
 applies the action and then sets `game.ticks_to_run = n`, and Python polls until the ticks have
-run. Instance-id ranges: 10–29 macro backend, 30–49 micro env, 60-69 slice D control runs, 90+ tests (99 = data dump).
+run. Instance-id ranges: 10–29 macro backend (its game tests use 20–23), 30–49 micro env (the scripts default to 30–33, its game tests
+use 40–49), 60-69 slice D control runs, 90–97 the other game tests, 99 the data dump.
 
 **The bridge mod** (`mod/factorio_rl_bridge`): `control.lua` loads modules from `scripts/` as
 `event_handler` libs. Each RPC op is registered with `bridge.register("op", fn)` and called as
