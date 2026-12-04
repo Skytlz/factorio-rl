@@ -986,6 +986,12 @@ def test_train_macro_job_settings_are_options_of_the_run(tmp_path, monkeypatch, 
     with pytest.warns(UserWarning, match="duration table"):
         train_macro.main(["--resume", str(tmp_path / "own"), "--duration-table", str(PRIOR_FILE), "--total-steps", "192", *common])
     assert "warning: resume" in capsys.readouterr().out and run("own")["job_meta"]["duration_table"]["hash"] == prior.hash
+    # ... and the run says that it is a result of both tables, from which step on
+    assert "job_meta_history" not in run("jobs") and "job_meta_history" not in run("plain")  # no swap, no key
+    hist = run("own")["job_meta_history"]
+    assert [(h["from_step"], h["job_meta"]["duration_table"]["hash"]) for h in hist] == [(0, doc["hash"]), (128, prior.hash)]
+    train_macro.main(["--resume", str(tmp_path / "own"), "--total-steps", "256", *common])  # a later resume without a swap keeps it
+    assert run("own")["job_meta_history"] == hist
     # the table is loaded once per run, for the training and the evaluation env alike
     loads = []
     real_load = DurationTable.load.__func__
@@ -998,5 +1004,5 @@ def test_train_macro_job_settings_are_options_of_the_run(tmp_path, monkeypatch, 
     meta = run("own")
     meta.pop("job_meta")
     (tmp_path / "own" / "run.json").write_text(json.dumps(meta))
-    train_macro.main(["--resume", str(tmp_path / "own"), "--total-steps", "256", *common])
+    train_macro.main(["--resume", str(tmp_path / "own"), "--total-steps", "320", *common])
     assert "the duration table cannot be compared" in capsys.readouterr().out

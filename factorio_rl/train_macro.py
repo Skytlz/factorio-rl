@@ -395,6 +395,15 @@ def main(argv: list[str] | None = None) -> dict:
     run_json = {"settings": settings, "ppo": dataclasses.asdict(cfg), "device": str(device), "argv": list(sys.argv if argv is None else argv)}
     if table is not None:  # only then: a default run.json has no new key.  The table is simulator data, not in the fingerprint
         run_json["job_meta"] = job_meta or env.backend.job_meta()  # FactorySim.job_meta(): table hash, label, job ranges
+    history = saved.get("job_meta_history") if ckpt_path is not None else None  # carried over by every later resume
+    if table is not None and ckpt_path is not None and saved.get("job_meta") is not None:
+        from .sim.durations import mismatch_warnings
+
+        if mismatch_warnings(saved["job_meta"], run_json["job_meta"]):  # a swapped table: the run is a result of both
+            history = (history or [{"from_step": 0, "job_meta": saved["job_meta"]}]) + \
+                      [{"from_step": trainer.global_step, "job_meta": run_json["job_meta"]}]
+    if history:
+        run_json["job_meta_history"] = history
     (run_dir / "run.json").write_text(json.dumps(run_json, indent=1, sort_keys=True))
     info = trainer.describe()
     print(f"run {run_dir} | env {info['env']} x{info['num_envs']} obs {info['obs_dim']} actions {info['n_actions']} "
