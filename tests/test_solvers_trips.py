@@ -500,10 +500,12 @@ def test_new_log_fields_and_trip_walks(gd, P):
 def test_unknown_rock_is_refused_and_known_ones_map_to_a_measured_class(gd, P):
     centre = Params.load(gd, reach_rule="centre")                  # the measured "yes" to the centre of each class
     assert centre.reach_of("big-sand-rock", "rock") == centre.reach_of("big-rock", "rock") == 3.5 and centre.reach_of("huge-rock", "rock") == 4.0
-    # the default also stands within the box reading: less the longest minus the shortest half side of the box of the dump (huge rock 1.5 - 1.1, big rock 1.0 - 0.9, big sand rock square)
+    # the default also stands within the box reading: min(yes, yes - a_probed + b_proto) with the probed entity of the class (big-rock 1.0, huge-rock 1.5, a 0.4 tree)
+    # and the prototype's own shortest half side (huge rock 1.1, big rock 0.9, big sand rock 0.75, dry tree 0.2)
     assert P.reach_rule == "both"
-    assert P.reach_of("huge-rock", "rock") == pytest.approx(4.0 - 0.4) and P.reach_of("big-rock", "rock") == pytest.approx(3.5 - 0.1)
-    assert P.reach_of("big-sand-rock", "rock") == 3.5 and P.reach_of("tree-01", "tree") == 3.0
+    assert P.reach_of("huge-rock", "rock") == pytest.approx(4.0 - 1.5 + 1.1) and P.reach_of("big-rock", "rock") == pytest.approx(3.5 - 1.0 + 0.9)
+    assert P.reach_of("big-sand-rock", "rock") == pytest.approx(3.5 - 1.0 + 0.75)         # 3.25: the box of the sand rock is smaller than the probed big rock's
+    assert P.reach_of("tree-01", "tree") == 3.0 and P.reach_of("dry-tree", "tree") == pytest.approx(3.0 - 0.4 + 0.2)
     with pytest.raises(Infeasible):
         P.reach_of("mystery-rock", "rock")
 
@@ -1309,41 +1311,153 @@ def test_t9_walk_to_has_a_sensible_default_reach_and_never_ends_outside_it_witho
 
 
 # ---------------------------------------------------------------------------------------------------------------- the two readings of the reach
-def test_both_readings_of_the_reach_hold_at_every_mining_position_of_a_fuzz(gd):
-    """The planner's default stands where the centre rule AND the box reading (from the dump's collision boxes, whichever side the E0 probes came from)
-    are met.  Box reach lower bound = measured yes less the longest half side; distance to the box from the position, worked here by hand."""
-    boxes = load_facts()["collision_boxes"]["boxes"]
-    yes = load_facts()["measured"]["reach_to_entity_centre_yes_no"]
-    cls = {"big-rock": "big-rock", "huge-rock": "huge-rock", "big-sand-rock": "big-rock"}
+def _dump_boxes():
+    import json
+    raw = json.load(open(paths.GAMEDATA_CACHE / "data-raw-dump.json", encoding="utf-8"))
+    return lambda n: [list(map(float, q)) for q in (raw["tree"].get(n) or raw["simple-entity"][n])["collision_box"][:2]]     # noqa: E731
+
+
+def _half(box):
+    (x0, y0), (x1, y1) = box
+    sides = [abs(x0), abs(x1), abs(y0), abs(y1)]
+    return min(sides), max(sides)
+
+
+def test_the_reach_of_every_tree_and_rock_is_safe_under_both_readings_worked_from_the_dump(gd):
+    """Worked here from the dump alone (boxes of every clearable, the probed entity of each class from the data file): the safe reach is
+    min(yes, yes - a_probed + b_proto); under the box reading a position at that centre distance, on any side, is within yes - a_probed of the box (what the E0
+    probe proved the game accepts), and within the game's own rule found by the probe of 2026-12-04 (distance to the box at most reach_resource_distance)."""
+    box_of = _dump_boxes()
+    f = load_facts()
+    yes = f["measured"]["reach_to_entity_centre_yes_no"]
+    probed = f["reach_probe"]["probed"]
+    P = Params.load(gd)
+    rr = float(gd.character["reach_resource_distance"])
+    assert set(f["collision_boxes"]["boxes"]) == set(gd.clearables)                       # every tree and rock has its box in the file
+    seen = set()
+    for name, info in gd.clearables.items():
+        kind = info["kind"]
+        cls = "tree" if kind == "tree" else f["designed"]["rock_reach_class"][name]
+        b = _half(box_of(name))[0]
+        a = _half(box_of(probed[cls]))[1]
+        want = min(yes[cls][0], yes[cls][0] - a + b)
+        assert P.reach_of(name, kind) == pytest.approx(want), name
+        assert f["collision_boxes"]["boxes"][name] == box_of(name)                           # the data file's box is the dump's
+        # the worst side: along the shortest half side the box is b nearer than the centre
+        assert P.reach_of(name, kind) - b <= yes[cls][0] - a + 1e-9, name
+        assert P.reach_of(name, kind) - b <= rr + 1e-9, name                                  # and within the game's measured rule (2.7 to the box)
+        seen.add(cls)
+    assert seen == {"tree", "big-rock", "huge-rock"}
+    assert P.reach_of("big-sand-rock", "rock") < 3.5            # the case the first version got wrong: a small box in the big-rock class
+
+
+def test_the_reach_of_every_mining_position_of_a_fuzz_holds_under_both_readings(gd):
+    box_of = _dump_boxes()
+    f = load_facts()
+    yes = f["measured"]["reach_to_entity_centre_yes_no"]
+    probed = f["reach_probe"]["probed"]
     seen = 0
     for g, plan in _fuzz_jobs(gd, 150, seed=5):
         for s in kinds(plan, "mine"):
-            if s.entity not in boxes:
-                continue
-            (x0, y0), (x1, y1) = boxes[s.entity]
-            hmax = max(abs(x0), abs(x1), abs(y0), abs(y1))
+            cls = "tree" if gd.clearables[s.entity]["kind"] == "tree" else f["designed"]["rock_reach_class"][s.entity]
+            (x0, y0), (x1, y1) = box_of(s.entity)
             dx = max(x0 - (s.at[0] - s.to[0]), 0.0, (s.at[0] - s.to[0]) - x1)
             dy = max(y0 - (s.at[1] - s.to[1]), 0.0, (s.at[1] - s.to[1]) - y1)
-            assert math.hypot(s.at[0] - s.to[0], s.at[1] - s.to[1]) <= yes[cls[s.entity]][0]
-            assert math.hypot(dx, dy) <= yes[cls[s.entity]][0] - hmax + 1e-6
+            assert math.hypot(s.at[0] - s.to[0], s.at[1] - s.to[1]) <= yes[cls][0] + 1e-6
+            assert math.hypot(dx, dy) <= yes[cls][0] - _half(box_of(probed[cls]))[1] + 1e-6
             seen += 1
     assert seen >= 30
 
 
 def test_the_centre_rule_is_still_available_and_the_collision_boxes_are_the_dumps(gd):
-    import json
-    from factorio_rl import paths
-    raw = json.load(open(paths.GAMEDATA_CACHE / "data-raw-dump.json", encoding="utf-8"))
-    proto = lambda n: raw["tree"].get(n) or raw["simple-entity"][n]      # noqa: E731
+    box_of = _dump_boxes()
     boxes = load_facts()["collision_boxes"]["boxes"]
-    for name, box in boxes.items():
-        assert [list(p) for p in proto(name)["collision_box"][:2]] == box
-    for name in gd.clearables:                              # a prototype with no entry must have a square box around its position (no slack)
-        if name not in boxes:
-            (x0, y0), (x1, y1) = proto(name)["collision_box"][:2]
-            assert max(abs(x0), abs(x1), abs(y0), abs(y1)) == min(abs(x0), abs(x1), abs(y0), abs(y1)), name
-    assert Params.load(gd).box_slack("dry-tree") == pytest.approx(0.6) and Params.load(gd).box_slack("tree-01") == 0.0
+    for name in gd.clearables:
+        assert boxes[name] == box_of(name)
     c = Params.load(gd, reach_rule="centre")
-    assert c.reach_of("huge-rock", "rock") == 4.0
+    assert c.reach_of("huge-rock", "rock") == 4.0 and c.reach_of("dry-tree", "tree") == 3.0
     with pytest.raises(ValueError):
         Params.load(gd, reach_rule="nearest")
+
+
+# ---------------------------------------------------------------------------------------------------------------- the review of issue 21: validator gaps
+def test_the_validator_computes_its_reach_from_the_probe_and_the_boxes_without_params(gd):
+    """validate._mine_reach reads the data file and works the bound itself; a Params with a wrong reach table changes nothing."""
+    from factorio_rl.solvers.validate import _mine_reach
+    f = load_facts()
+    box_of = _dump_boxes()
+    yes = f["measured"]["reach_to_entity_centre_yes_no"]
+    for name, info in gd.clearables.items():
+        cls = "tree" if info["kind"] == "tree" else f["designed"]["rock_reach_class"][name]
+        a = _half(box_of(f["reach_probe"]["probed"][cls]))[1]
+        assert _mine_reach(name, info["kind"], f, "both") == pytest.approx(min(yes[cls][0], yes[cls][0] - a + _half(box_of(name))[0])), name
+        assert _mine_reach(name, info["kind"], f, "centre") == yes[cls][0]
+    assert _mine_reach("big-sand-rock", "rock", f, "both") == pytest.approx(3.25)      # not 3.5: the validator catches what the planner's first formula got wrong
+    assert _mine_reach("mystery-rock", "rock", f, "both") is None
+
+
+def test_a_sand_rock_mined_from_3_4_tiles_is_refused_by_the_validator(gd):
+    g = _world(50, 20)
+    g.names = ("tree-01", "big-sand-rock", "huge-rock")
+    eid = _put(g, 25, 10, 2, 2, "big")                      # a 2 x 2 rock of the prototype index 1: big-sand-rock
+    c = Clearing(entity_id=eid, x=25, y=10, proto="big-sand-rock", seconds=4.0, yields=())
+    plan = plan_job(JobSpec.build((25.5, 10.5), [Placement(FURN, 25.5, 10.5)], home=(2.0, 10.0), clearings=(c,)), gd, grid=g)
+    assert validate_plan(plan) == []
+    m = next(k for k, s in enumerate(plan.steps) if s.kind == "mine")
+    i = max(k for k in range(m) if plan.steps[k].kind == "walk")
+    mine, w = plan.steps[m], plan.steps[i]
+    cx, cy = mine.to
+    far = (cx - 3.4, cy)                                     # 3.4 from the centre: inside the E0 'yes' 3.5, outside the safe 3.25
+    errs = validate_plan(_with(_with(plan, i, to=far, via=(w.at, far), tiles=far[0] - w.at[0]), m, at=far))
+    assert any("mined from" in e and "the reach is 3.25" in e for e in errs)
+
+
+def test_forgery_9_a_placement_moved_before_the_take_of_its_items_is_refused(forged):
+    g, plan, _ = forged
+    t = next(k for k, s in enumerate(plan.steps) if s.kind == "take")
+    p = next(k for k, s in enumerate(plan.steps) if s.kind == "place")
+    errs = validate_plan(_with(plan, t, t0=plan.steps[p].t0 + 5))
+    assert any("replaying the plan in time order" in e for e in errs)
+
+
+def test_forgery_10_a_take_from_a_store_that_holds_nothing_is_refused(gd):
+    g = _river()
+    job = JobSpec.build((30.0, 20.0), [Placement(FURN, 30.0, 20.0)], home=(2.0, 20.0), stores=(Store((2, 20), {FURN: 1}),))
+    plan = plan_job(job, gd, grid=g)
+    assert validate_plan(plan) == [] and kinds(plan, "take")
+    empty = _replace(job, stores=(Store((2, 20), {}),))
+    assert any("holds no (or no more)" in e for e in validate_plan(plan, job=empty))
+    two = _replace(job, stores=(Store((2, 20), {FURN: 1}), Store((2, 20), {FURN: 0})))
+    assert validate_plan(plan, job=two) == []                # a second chest at the same place does not matter while the first has it
+
+
+def test_forgery_11_a_clearing_that_is_not_on_the_grid_and_a_capsule_tile_that_is_not_a_cliff_are_refused(gd):
+    g, plan = _tree_job(gd)
+    g2 = g.copy()
+    g2.terrain[10, 25] = int(Terrain.GRASS) if hasattr(Terrain, "GRASS") else 0           # the tree is not there in the world the validator is given
+    errs = validate_plan(plan, grid=g2)
+    assert any("not a tree on the grid" in e for e in errs)
+    ex = gd.cliff["explosive"]
+    w = _world(50, 20)
+    w.terrain[10, 25] = int(Terrain.CLIFF)
+    job = JobSpec(kind="connect", stops=(Stop(tile=(25, 10), capsule_tiles=((25, 10),)),), home=(2, 10), stores=(Store((2, 10), {ex: 1}),))
+    cp = plan_job(job, gd, grid=w)
+    assert validate_plan(cp) == [] and kinds(cp, "throw")
+    w2 = w.copy()
+    w2.terrain[10, 25] = 0
+    assert any("is not a cliff on the grid" in e for e in validate_plan(cp, grid=w2))
+
+
+def test_the_first_walk_exemption_applies_only_where_the_start_box_overlaps_blocked_ground(gd):
+    g = _world(40, 20)
+    g.terrain[10, 5] = int(Terrain.WATER)                    # one pond tile (5, 10)
+    job = JobSpec.build((30.5, 10.5), [Placement(FURN, 30.5, 10.5)], home=(4.5, 10.5), start=(4.5, 10.5))
+    plan = plan_job(job, gd, grid=g)
+    i = next(k for k, s in enumerate(plan.steps) if s.kind == "walk")
+    w = plan.steps[i]
+    into = (5.1, 10.5)                                       # 0.6 from the start, 0.1 into the water; the start's own box (4.3..4.7) is clear
+    errs = validate_plan(_with(plan, i, to=into, via=(w.at, into)))
+    assert any("overlaps blocked ground" in e for e in errs)
+    near = _replace(job, start=(4.9, 10.5))                  # a start whose own box (4.7..5.1) overlaps the pond: the first step in is not blamed
+    p2 = plan_job(near, gd, grid=g)
+    assert validate_plan(p2) == []

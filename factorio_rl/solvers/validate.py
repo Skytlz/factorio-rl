@@ -16,6 +16,13 @@ measured "yes" distances for trees and rocks).  Against that it checks every bui
 * the work: every placement, pick-up, chest visit, mining and throw is done from within the reach the data allows of the position it really has, the
   work done is the work the job asked for (each placement once, each clearing once).
 
+* the order and the inventory: the plan is replayed in time order through ``trips.replay`` (a simulator of the steps: it shares the ``Inventory`` class and
+  none of the planner's choices): nothing is placed, given or thrown before it is held, the slots are never exceeded; a take must come from a chest that
+  holds the item (a store with a ``contents`` mapping, a stop's ``take``);
+* the world the job names: each clearing is on trees (a tree) or rocks (a rock) of the grid, each capsule tile is a cliff of the grid;
+* the reach to a tree or rock: ``_mine_reach`` works it from the data file's measured "yes" of the class, the entity that class was probed with and the dump's
+  boxes (``reach_probe``, ``collision_boxes``), never from ``Params``.
+
 ``Step.reach``, ``Step.target``, ``Step.to`` of the plan are only read where they are the plan's claim about what it did (``to`` of a step is the position
 it claims for the work; it is compared with the derived one).  ``Params`` is not read except for the choice of reading of the reach
 (``Params.reach_rule``, passed as ``reach_rule``).  The one thing it cannot know without the grid is the extent of a multi-tile rock: a plan with no
@@ -107,23 +114,31 @@ def _clear_info(c, grid):
     return c.proto, (float(c.x) + 0.5, float(c.y) + 0.5), ((int(c.x), int(c.y)),)
 
 
+def _half_sides(box) -> tuple:
+    """(shortest, longest) of the four half sides of a collision box [[x0, y0], [x1, y1]] around the entity's position."""
+    (x0, y0), (x1, y1) = box
+    sides = [abs(x0), abs(x1), abs(y0), abs(y1)]
+    return min(sides), max(sides)
+
+
 def _mine_reach(proto: str, kind: str, facts: dict, rule: str) -> Optional[float]:
-    """The reach the data allows to a tree or rock: the measured 'yes' distance (to the centre) of its class, less, under the box reading, the longest minus
-    the shortest half side of its collision box (``rule`` "both").  None for a rock with no class."""
+    """The centre distance the data allows for mining a tree or rock.  Centre reading: the measured 'yes' of its class.  Box reading (``rule``
+    "both", which also holds the centre reading): the E0 probes measured the distance to the centre of the entity they probed (``reach_probe``:
+    one entity per class, the boxes are the dump's), so the character reaches a box at yes - a_probed (a_probed the probed box's longest half side), and a
+    point within yes - a_probed + b_proto of the centre of a prototype whose box has shortest half side b_proto is within that of its box:
+    min(yes, yes - a_probed + b_proto).  None for a rock with no class, a prototype with no box or a class with no probed entity."""
     yes = facts["measured"]["reach_to_entity_centre_yes_no"]
-    if kind == "tree":
-        base = float(yes["tree"][0])
-    else:
-        cls = facts["designed"]["rock_reach_class"].get(proto)
-        if cls is None:
-            return None
-        base = float(yes[cls][0])
-    if rule == "both":
-        box = facts.get("collision_boxes", {}).get("boxes", {}).get(proto)
-        if box:
-            sides = [abs(box[0][0]), abs(box[1][0]), abs(box[0][1]), abs(box[1][1])]
-            base -= max(sides) - min(sides)
-    return base
+    cls = "tree" if kind == "tree" else facts["designed"]["rock_reach_class"].get(proto)
+    if cls is None:
+        return None
+    base = float(yes[cls][0])
+    if rule != "both":
+        return base
+    boxes = facts["collision_boxes"]["boxes"]
+    probed = facts.get("reach_probe", {}).get("probed", {}).get(cls)
+    if proto not in boxes or probed not in boxes:
+        return None
+    return min(base, base - _half_sides(boxes[probed])[1] + _half_sides(boxes[proto])[0])
 
 
 def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[str] = None, tol: float = 1e-6) -> list:
@@ -150,14 +165,31 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
     placements = [(pl.item, (float(pl.x), float(pl.y))) for st in job.stops for pl in st.placements]
     clears = [_clear_info(c, grid) for st in job.stops for c in st.clearings]
     capsules = [(float(x) + 0.5, float(y) + 0.5) for st in job.stops for (x, y) in st.capsule_tiles]
+    job_capsule_tiles = [(int(x), int(y)) for st in job.stops for (x, y) in st.capsule_tiles]
     chests = [footprint_centre(s.tile, getattr(s, "entity", None), gd) for s in (job.stores or ())]
     chests.append(footprint_centre(job.home, getattr(job, "home_entity", None), gd))
     chests += [footprint_centre(st.tile, getattr(st, "entity", None), gd) for st in job.stops if st.give or st.take]
     left_pl, left_cl, left_cap = list(placements), list(clears), list(capsules)
+    holders = [{"c": footprint_centre(s.tile, getattr(s, "entity", None), gd), "left": None if s.contents is None else dict(s.contents)} for s in (job.stores or ())]
+    if not job.stores:                                       # no store listed: the stockpile at home holds what is asked for
+        holders.append({"c": footprint_centre(job.home, getattr(job, "home_entity", None), gd), "left": None})
+    holders += [{"c": footprint_centre(st.tile, getattr(st, "entity", None), gd), "left": dict(st.take)} for st in job.stops if st.take]
     kind_pl = "pick" if job.kind == "remove" else "place"
 
     if ground is not None and not ground.start_ok(*start):
         errs.append(f"the job starts at {start}, which is outside the grid or on blocked ground")
+    start_overlaps = ground is not None and not bool(ground.box_free(np.array([start[0]]), np.array([start[1]]), hw)[0])
+    if ground is not None:                                   # what the job clears and blasts must be there: trees and rocks, cliffs
+        g = ground.grid
+        for proto, c, tiles in clears:
+            want = (Terrain.TREE,) if gd.clearables.get(proto, {}).get("kind") == "tree" else (Terrain.ROCK,)
+            for (tx, ty) in tiles:
+                if not (0 <= tx < g.W and 0 <= ty < g.H) or int(g.terrain[ty, tx]) not in [int(w) for w in want]:
+                    errs.append(f"the clearing of {proto} at {c}: tile ({tx}, {ty}) is not a {'tree' if want[0] == Terrain.TREE else 'rock'} on the grid")
+                    break
+        for (cx, cy) in job_capsule_tiles:
+            if not (0 <= cx < g.W and 0 <= cy < g.H) or int(g.terrain[cy, cx]) != int(Terrain.CLIFF):
+                errs.append(f"the capsule tile ({cx}, {cy}) is not a cliff on the grid")
 
     cur, t_end, first_walk = start, 0, True
     builder = [(i, s) for i, s in enumerate(plan.steps) if s.track == "builder"]
@@ -186,7 +218,7 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
                     f = np.arange(n + 1) / n
                     xs, ys = p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1])
                     ok = ground.box_free(xs, ys, hw)
-                    if first_walk and k == 0 and _dist(pts[0], start) < tol:
+                    if first_walk and k == 0 and start_overlaps and _dist(pts[0], start) < tol:
                         ok |= np.hypot(xs - p[0], ys - p[1]) <= 3.0 * hw      # the first step in from a start nearer blocked ground than the character is wide
                     if not ok.all():
                         j = int(np.argmin(ok))
@@ -220,6 +252,15 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
         elif s.kind in ("take", "give"):
             if not any(_dist(c, s.to) <= tol for c in chests):
                 errs.append(f"step {i} ({s.kind}): at {s.to}, which is the centre of no store, stop or the home of the job")
+            elif s.kind == "take":
+                near = [h for h in holders if _dist(h["c"], s.to) <= tol]
+                for h in near:
+                    if h["left"] is None or h["left"].get(s.item, 0.0) >= s.count - 1e-6:
+                        if h["left"] is not None:
+                            h["left"][s.item] = h["left"].get(s.item, 0.0) - s.count
+                        break
+                else:
+                    errs.append(f"step {i} (take): {s.count:g} {s.item} from the chest at {s.to}, which holds no (or no more) {s.item}")
             if _dist(cur, s.to) > reach_r + tol:
                 errs.append(f"step {i} ({s.kind}): done from {_dist(cur, s.to):.3f} tiles from {s.to}, the reach is {reach_r}")
         elif s.kind == "mine":
@@ -254,6 +295,11 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
                 errs.append(f"step {i} (throw): the game data has no capsule range")
             elif _dist(cur, s.to) > rng + tol:
                 errs.append(f"step {i} (throw): thrown from {_dist(cur, s.to):.3f} tiles, the range is {rng}")
+    try:                                                     # order and inventory: nothing is used before it is held, the slots are never exceeded
+        from .trips import InventoryError, replay           # noqa: PLC0415  (a simulator of the plan; shares the Inventory class and nothing of the planner's choices)
+        replay(plan.steps, gd, plan.params)
+    except InventoryError as e:
+        errs.append(f"replaying the plan in time order: {e}")
     if t_end != plan.ticks and builder:
         errs.append(f"the builder's steps end at tick {t_end}, the plan says {plan.ticks}")
     for item, pt in left_pl:

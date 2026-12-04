@@ -97,7 +97,8 @@ class Params:
     facts_hash: str = ""                                  # first 12 hex digits of the sha256 of the data file
     reach_margin: float = 0.0                             # **[designed]** a walk stops this far inside the reach (data file; 0 only for a Params built by hand)
     char_half_width: float = 0.0                          # GameData: half the character's collision box; a walk ends at least this far from blocked ground
-    box_half: Mapping = field(default_factory=dict)       # rock prototype -> (shortest, longest) half side of its collision box (data file, from the dump)
+    box_half: Mapping = field(default_factory=dict)       # tree or rock prototype -> (shortest, longest) half side of its collision box (data file, from the dump)
+    probe_half: Mapping = field(default_factory=dict)     # reach class -> longest half side of the entity its measured reach was probed with (data file reach_probe)
     reach_rule: str = "both"                              # "centre": the measured distance to the entity centre; "both": also the box reading (issue 21)
 
     def __post_init__(self):
@@ -127,30 +128,31 @@ class Params:
                 facts_hash=hashlib.sha256(Path(path or DATA_FILE).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12],
                 reach_margin=float(d["reach_margin"]), char_half_width=float(ch.get("collision_half_width", 0.0)),
                 box_half={n: _box_sides(b) for n, b in f.get("collision_boxes", {}).get("boxes", {}).items()},
+                probe_half={c: _box_sides(f["collision_boxes"]["boxes"][n])[1] for c, n in f.get("reach_probe", {}).get("probed", {}).items()},
                 reach_rule=str(d.get("reach_rule", "both")))
 
         return replace(p, **override) if override else p
 
-    def box_slack(self, proto: str) -> float:
-        """What the box reading takes off the centre reach of ``proto``: the longest minus the shortest half side of its collision box (0 for a prototype
-        with a square box or none in the data file).  The probes came from one unknown side: the box reach is at least d_yes less the longest half side,
-        and a point within (that + the shortest half side) of the centre is within it whatever side it is on."""
-        lo_hi = self.box_half.get(proto)
-        return float(lo_hi[1] - lo_hi[0]) if lo_hi else 0.0
-
     def reach_of(self, proto: str, kind: str) -> float:
         """Reach to the centre of a tree or rock: a tree uses the tree figure; a rock uses the figure of its measured class, from the data
         file's explicit ``rock_reach_class`` table (**[designed]** mapping); a rock that is not in the table raises ``Infeasible``.  With
-        ``reach_rule == "both"`` the box slack is taken off, so the builder stands within reach under either reading (issue 21)."""
+        ``reach_rule == "both"`` (issue 21) the figure is also safe under the box reading of the E0 probes: they measured the distance to the centre
+        of the entity they probed (``reach_probe``), so under that reading the character reaches a box at ``yes - a_probed`` (a_probed the probed box's
+        longest half side) and a position within ``yes - a_probed + b_proto`` of the centre of a prototype whose box has shortest half side b_proto is
+        within that of its box: reach = min(yes, yes - a_probed + b_proto)."""
         if kind == "tree":
-            base = float(self.reach_entity["tree"])
+            cls = "tree"
         else:
             cls = self.rock_class.get(proto)
             if cls is None:
                 raise Infeasible("clearing", f"no measured reach class for the rock {proto!r}: add it to rock_reach_class in the data file")
-            base = float(self.reach_entity[cls])
-        return base - self.box_slack(proto) if self.reach_rule == "both" else base
-
+        base = float(self.reach_entity[cls])
+        if self.reach_rule != "both" or not self.box_half:      # a Params built by hand has no boxes: the centre figure
+            return base
+        lo_hi, a = self.box_half.get(proto), self.probe_half.get(cls)
+        if lo_hi is None or a is None:
+            raise Infeasible("clearing", f"no collision box or probed entity for {proto!r} (class {cls!r}): add it to the data file")
+        return min(base, base - float(a) + float(lo_hi[0]))
 
 @dataclass(frozen=True)
 class Step:

@@ -24,9 +24,49 @@
     "nothing_respawns_by_itself": true
   },
   "collision_boxes": {
-    "source": "factorio_rl/gamedata/cache/data-raw-dump.json, Factorio 2.1.25: the collision_box of every clearable (tree or rock) whose box is not a square around its position (a test compares them with the dump and checks that every other clearable has a square one)",
-    "note": "read by Params.load for the box reading of the reach (issue 21): the probes measured the distance to the entity CENTRE; if the game measures to the nearest point of the collision box, a rock approached along its short side is reachable only to d_yes - (longest half side - shortest half side) from its centre. A prototype with no entry has a square box around its position and no such slack.",
-    "boxes": {"huge-rock": [[-1.5, -1.1], [1.5, 1.1]], "big-rock": [[-1.0, -0.9], [1.0, 1.0]], "dry-tree": [[-0.4, -0.8], [0.4, 0.2]]}
+    "source": "factorio_rl/gamedata/cache/data-raw-dump.json, Factorio 2.1.25: the collision_box of EVERY clearable (tree or rock) of GameData.clearables, as the dump gives it (a test compares each with the dump and checks the table is complete)",
+    "note": "read by Params.load and, separately, by solvers/validate.py (issue 21): the safe reach to a tree or rock is worked from the measured 'yes' of its class, the box of the entity that class was probed with (reach_probe) and the shortest half side of the prototype's own box.",
+    "boxes": {
+      "big-rock": [[-1.0, -0.9], [1.0, 1.0]],
+      "big-sand-rock": [[-0.75, -0.75], [0.75, 0.75]],
+      "dead-dry-hairy-tree": [[-0.6, -0.6], [0.6, 0.6]],
+      "dead-grey-trunk": [[-0.6, -0.6], [0.6, 0.6]],
+      "dead-tree-desert": [[-0.6, -0.6], [0.6, 0.6]],
+      "dry-hairy-tree": [[-0.6, -0.6], [0.6, 0.6]],
+      "dry-tree": [[-0.4, -0.8], [0.4, 0.2]],
+      "huge-rock": [[-1.5, -1.1], [1.5, 1.1]],
+      "tree-01": [[-0.4, -0.4], [0.4, 0.4]],
+      "tree-02": [[-0.4, -0.4], [0.4, 0.4]],
+      "tree-02-red": [[-0.4, -0.4], [0.4, 0.4]],
+      "tree-03": [[-0.4, -0.4], [0.4, 0.4]],
+      "tree-04": [[-0.4, -0.4], [0.4, 0.4]],
+      "tree-05": [[-0.4, -0.4], [0.4, 0.4]],
+      "tree-06": [[-0.4, -0.4], [0.4, 0.4]],
+      "tree-06-brown": [[-0.4, -0.4], [0.4, 0.4]],
+      "tree-07": [[-0.4, -0.4], [0.4, 0.4]],
+      "tree-08": [[-0.4, -0.4], [0.4, 0.4]],
+      "tree-08-brown": [[-0.4, -0.4], [0.4, 0.4]],
+      "tree-08-red": [[-0.4, -0.4], [0.4, 0.4]],
+      "tree-09": [[-0.4, -0.4], [0.4, 0.4]],
+      "tree-09-brown": [[-0.4, -0.4], [0.4, 0.4]],
+      "tree-09-red": [[-0.4, -0.4], [0.4, 0.4]]
+    }
+  },
+  "reach_probe": {
+    "source": "tests/test_probes_real.py::test_probe_can_reach_entity (E0, seed 1234) read with tests/test_probe_reach_box.py (issue 21 follow-up, game probe of 2026-12-04)",
+    "direction": "+x: the E0 probe teleported the character to (entity.x + d, entity.y); a row counts only when the character stood within 0.05 of the asked distance",
+    "probed": {"tree": "tree-01", "big-rock": "big-rock", "huge-rock": "huge-rock"},
+    "probed_note": "the class of each measured bracket and the entity probed with it. [inferred]: the E0 log did not keep the prototype name. tree-01 stands for the trees with a 0.4 square box (every tree of the dump but the 0.6 ones and dry-tree): a 0.6 tree would have been reachable at the measured 'no' 3.2 (its threshold is 3.3). big-rock and huge-rock: the brackets fit only those prototypes (big-sand-rock's threshold 3.45 is below the measured yes 3.5)",
+    "rule": "min(yes_class, yes_class - a_probed + b_proto): a_probed the longest half side of the probed entity's box, b_proto the shortest half side of the prototype's own box. Under the box reading the E0 yes means a box distance of at most yes - a_probed, and a point within (that + b_proto) of the centre of any box is within that of the box"
+  },
+  "measured_box": {
+    "source": "tests/test_probe_reach_box.py, Factorio 2.1.25 headless, 2026-12-04, map seed 1234, one entity of each of the 23 tree and rock prototypes on open ground, eight compass rays, steps of 0.05 of a tile, LuaControl.can_reach_entity; summary in docs/SOLVER_TRIPS.md section 10",
+    "finding": "can_reach_entity of a tree or rock is true exactly when the distance from the character's position to the entity's collision box is at most reach_resource_distance (GameData: character.reach_resource_distance, 2.7): along a ray the threshold centre distance is 2.7 + h(direction), h the box's extent in that direction",
+    "prototypes": 23,
+    "rays": 184,
+    "yes_minus_threshold_range": [-0.0484, -0.0007],
+    "no_minus_threshold_range": [0.0014, 0.0500],
+    "note": "yes_minus_threshold_range: farthest reachable distance on a ray less (2.7 + h), over all 184 rays; the second range is the nearest unreachable one. Both lie inside the 0.05 step. The solver keeps the conservative rule above; the exact rule would give 3.1 for a 0.4 tree, 3.6 for big-rock, 3.8 for huge-rock, 3.45 for big-sand-rock, 2.9 for dry-tree"
   },
   "dump": {
     "source": "factorio_rl/gamedata/cache/data-raw-dump.json, Factorio 2.1.25, through GameData (never read by the code; these are the check values of tests/test_solvers_trips.py)",
@@ -45,7 +85,7 @@
     "reach_used_note": "the reach the planner stands at: the measured 'yes' (for chests the dump's reach_distance 10, below the measured yes 10.25); a distance the character did reach, so no walk is under-charged",
     "rock_reach_class": {"big-rock": "big-rock", "big-sand-rock": "big-rock", "huge-rock": "huge-rock"},
     "reach_rule": "both",
-    "reach_rule_note": "which reading of the measured reach a walk satisfies (issue 21): 'centre' stands within the measured distance of the entity centre; 'both' also stands where the box reading would be met whatever side the probes came from (d_yes less the box's long-short half-side difference). Both readings fit the five brackets; the game probe that settles it is in docs/SOLVER_TRIPS.md",
+    "reach_rule_note": "which reading of the measured reach a walk satisfies (issue 21): 'centre' stands within the measured distance of the entity centre; 'both' (default) also stands where the box reading holds, with the bound of reach_probe. The game probe of 2026-12-04 found the box reading true (measured_box); the default stays the conservative rule",
     "rock_reach_class_note": "rock prototype -> measured class; a rock not listed is an error (the reach of an unmeasured prototype is not guessed)",
     "place_ticks": 30,
     "place_ticks_note": "game time charged for one placement or pick-up (docs/SCRIPTED_EXECUTOR.md open question 2: the game charges none inside reach, E2 charges 30)",
