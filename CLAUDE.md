@@ -90,7 +90,7 @@ Ownership (proposed by Skytlz 2026-12-02; Yunushan to confirm, `docs/LEDGER.md`,
 
 Platform facts both sides rely on:
 
-- The simulator reference tests are exact on integers and tolerant on floats; the full-byte digests run only on the platform that recorded them, and new tests must not add pinned byte digests (compare digests within a run) (`docs/LEDGER.md`, 2026-12-03).
+- The simulator reference tests are exact on integers and tolerant on floats; they pin no byte digests (those changed with the platform and the thread count, issue 14), and new tests must not add any (compare digests within a run) (`docs/LEDGER.md`, 2026-12-03).
 - With `defence` on, simulator games are not reproducible game by game across platforms; compare them as statistics only (`docs/LEDGER.md`, 2026-12-03).
 - A macro game and a micro game may use the same instance id one after the other, never at the same time: the directory has one owner
   (flock), and the launcher removes the mod links, junctions or marked copies that another mod set left in it, since the game loads every

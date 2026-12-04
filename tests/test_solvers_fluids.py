@@ -867,3 +867,94 @@ def test_the_fluid_validator_shares_no_helper_with_the_planners(gd, data, monkey
     assert any("no source" in e or "water" in e for e in validate_fluid_plan(g, bad, data, gd))
     wrong_bill = dataclasses.replace(plan, bill={"boiler": 99})
     assert any("bill" in e for e in validate_fluid_plan(g, wrong_bill, data, gd))
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ slice H4 (issue 10)
+def test_every_pipe_run_of_a_plan_draws_on_one_router_budget(gd, data, monkeypatch):
+    """Issue 10: ``_connect`` gave each run its own 1 000 000 units, so a plan's worst case was candidates x several seconds.  Now the plan has ONE budget:
+    each candidate's search gets a share of it (a quarter of what is left in the first pass), never more than the plan's whole budget."""
+    import factorio_rl.solvers.fluids as F
+    seen, real = [], F.find_route
+
+    def spy(*a, **k):
+        seen.append(k["max_nodes"][0])
+        return real(*a, **k)
+    monkeypatch.setattr(F, "find_route", spy)
+    g = sea(70, 50, "W")
+    plan_power(g, data, gd, engines=2, near=(35, 25))
+    assert len(seen) >= 6 and all(0 < x <= F.SEARCH_BUDGET // 4 for x in seen)
+    seen.clear()
+    plan_power(g, data, gd, engines=2, near=(35, 25), params=FluidParams(search_budget=40_000))
+    assert len(seen) >= 6 and all(0 < x <= 10_000 for x in seen)
+    assert dataclasses.replace(FluidParams(), search_budget=5) == FluidParams(search_budget=5)
+
+
+def _wall_map(seed):
+    """The 70 x 44 map of the starvation hunt (``_builds/h4/fstarve.py``): sea on the west, random water walls and ponds."""
+    rng = random.Random(seed)
+    W, H = 70, 44
+    g = WorldGrid.empty(W, H)
+    g.terrain[:, 0:6] = int(Terrain.WATER)
+    for _ in range(rng.randint(3, 7)):
+        if rng.random() < 0.5:
+            x, y0, L = rng.randrange(14, W - 3), rng.randrange(0, H - 10), rng.randint(14, 36)
+            g.terrain[y0:y0 + L, x] = int(Terrain.WATER)
+        else:
+            y, x0, L = rng.randrange(3, H - 3), rng.randrange(8, W - 20), rng.randint(14, 36)
+            g.terrain[y, x0:x0 + L] = int(Terrain.WATER)
+    for _ in range(rng.randint(0, 3)):
+        x, y = rng.randrange(10, W - 4), rng.randrange(2, H - 4)
+        g.terrain[y:y + 3, x:x + 3] = int(Terrain.WATER)
+    return g, (rng.randrange(10, W - 5), rng.randrange(4, H - 4))
+
+
+def test_one_hard_candidate_does_not_starve_the_other_candidates_of_a_power_plan(gd, data):
+    """Issue 11 in the fluid planners (review of slice H4): the candidates of ``plan_power`` shared one budget one after the other, so the first one that ran out took
+    all of it and every later one got ``search_cap`` at once, although an easy one existed.  On this map (seed 13 of the hunt) a plan with a budget of 300 units
+    failed with ``search_cap`` before; now each candidate gets its share, a plan is found, and it says that it is not proven (a cut candidate could be cheaper).  With
+    the budget of 6 000 the answer is proven and is the cheapest one, the same as with the default budget."""
+    g, near = _wall_map(13)
+    tight = plan_power(g, data, gd, engines=2, near=near, params=FluidParams(search_budget=300))
+    ok(g, tight, data, gd)
+    assert tight.proven is False
+    wide = plan_power(g, data, gd, engines=2, near=near, params=FluidParams(search_budget=6_000))
+    full = plan_power(g, data, gd, engines=2, near=near)
+    assert wide.proven and full.proven and wide.cost == full.cost <= tight.cost
+    assert wide.placements == full.placements
+
+
+def test_a_plan_that_finds_all_its_candidates_is_proven_and_independent_of_the_budget(gd, data):
+    g = sea(70, 50, "W")
+    a = plan_power(g, data, gd, engines=2, near=(35, 25))
+    b = plan_power(g, data, gd, engines=2, near=(35, 25), params=FluidParams(search_budget=40_000))
+    assert a.proven and b.proven and a.placements == b.placements and a.cost == b.cost
+
+
+@pytest.mark.parametrize("n", [5, 15, 40])
+def test_an_easy_candidate_behind_any_number_of_hard_ones_is_found_and_the_result_grows_with_the_budget(n):
+    """Re-review of slice H4: the quarter rule gave candidate k about B x (3/4)^k / 4, so after about 15 hard candidates an easy one got nothing.  Every candidate now has a
+    guaranteed first share of budget / (2 x candidates).  N hard candidates (a search that eats whatever it is given) before one easy route that needs 11 909 units, as in the
+    reviewer's case: found with a budget of 2.2 x (N + 1) x that, the same on a second call, and a larger budget finds at least what a smaller one did."""
+    import factorio_rl.solvers.fluids as F
+    from factorio_rl.solvers.router import NoRoute
+    need = 11_909
+
+    class Route:
+        cost = 1.0
+
+    def run(item, p2):
+        b = p2._budget
+        if item == "easy" and b[0] >= need:
+            b[0] -= need
+            return Route()
+        b[0] = 0
+        raise NoRoute("search_cap", "cut")
+
+    def go(budget):
+        params = F._with_budget(FluidParams(search_budget=budget))
+        res, errs, cut = F._fair(params, ["hard"] * n + ["easy"], run, cost_of=lambda it, r: r.cost, lb_of=lambda it: 0.0)
+        return sorted(res), sorted(cut), params._budget[0]
+    budget = int(2.2 * (n + 1) * need)
+    got = go(budget)
+    assert got[0] == [n] and go(budget) == got
+    assert set(go(budget // 4)[0]) <= set(got[0]) <= set(go(budget * 4)[0])

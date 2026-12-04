@@ -843,8 +843,10 @@ Counters: `hk_backlog_ticks` (14.3), `occ_ticks` (builder time committed to jobs
 `builder_busy_share()` = `occ_ticks / tick`, clipped to 1 (a job's ticks count when it starts).
 
 **Draws.**  A separate CPU generator, `Generator().manual_seed(seed ^ 0x6A6F62)`, so the maps' stream (`_gen`) is not shifted.  Every
-step draws `torch.rand(B, 6)` for every env whether or not it builds: columns 0 duration, 1 success, 2 housekeeping arrival, 3 housekeeping
-kind, 4 its start in the step, 5 its duration.  The generator is shared by the batch and `torch.poisson` (14.3) takes a number of
+step draws `torch.rand(B, 6)` for every env whether or not it builds: column 0 is the duration, column 1 the success.  Columns 2 to 5
+(once the housekeeping arrival, its kind, its start and its duration) are still drawn, so that the stream keeps its length, and no longer
+read: housekeeping takes its own numbers from the same generator after them (`torch.poisson` for the number of arrivals, `torch.rand(B, 16)`
+for the class and the length of each, 14.3).  The generator is shared by the batch and `torch.poisson` (14.3) takes a number of
 values from it that depends on the machine counts, so what an env draws at a step depends on the earlier steps AND on the machines of the
 other envs (checked: env 0's draws from the third step on differ when env 1 has 400 furnaces instead of 5).  The same seed and the same
 actions repeat exactly; a draw is not a function of (step, env) alone (the first review of slice D2 found this section saying it was).  `reset` draws `[n, 2]`
@@ -857,17 +859,25 @@ class row stands in as the pooled one and is listed in `report`; a missing house
 `torch.bucketize(machines.sum(1), edges, right=True)` (the number of edges at or below the machine count, all kinds together, as
 `machines_at_start` of the log).  Duration = `quantile_at(ticks_q[row, bucket], u0) * job_time_scale`, rounded, at least 1 tick:
 linear interpolation between the 33 knots at `u0 x 32` (a gather and a lerp).  Success = `u1 < p_success[row, bucket] x
-job_success_scale`.  A bucket with fewer than `min_jobs` jobs borrows from the nearest populated bucket of its row (the lower one on a
-tie), a row with none from the pooled row; `borrowed_draws` counts the draws that used a borrowed bucket, `report["borrowed_buckets"]`
-the buckets.  A bucket counts as populated when `n_jobs >= min_jobs` and, in a fitted table, `n_ticks >= min_jobs` too (`n_ticks`: the
-jobs behind `ticks_q`, which are the connected ones: 100 jobs of which 3 connected make a quantile function of 3 samples).
+job_success_scale`.  What a bucket borrows depends on what it lacks.  Its durations (`ticks_q`, `ticks_q_fail`), placements and items need `min_jobs` jobs
+behind the quantile function: `n_jobs >= min_jobs` and, in a fitted table, `n_ticks >= min_jobs` too (`n_ticks`: the jobs behind `ticks_q`,
+which are the connected ones: 100 jobs of which 3 connected make a quantile function of 3 samples).  Its `p_success` and `p_partial` are
+shares of ALL the jobs of the bucket, the timed-out ones too, so they stand on their own once `n_jobs + n_timeout >= min_jobs`: a kind that
+mostly fails keeps its measured failure rate and borrows only its ticks (before slice D3 it borrowed the rate with the quantiles: a drill
+row of 100 jobs per bucket with 5 connected fitted 0.05, bound the pooled row's 0.7625, and 74.8 % of 2 000 simulated builds succeeded;
+a `connect` row of 25 connected runs and 200 timeouts fitted 0.111 and bound 1.0).  A bucket short of either borrows that part from the
+nearest populated bucket of its row (the lower one on a tie), a row with no bucket of that kind from the pooled row (the row's own
+success shares are kept if any of its buckets has `min_jobs` jobs of any outcome); `borrowed_draws` counts the draws that used a
+borrowed part, `report["borrowed_buckets"]` the buckets.
 What a class row says about itself is its own even where its durations are borrowed from the pooled row: a housekeeping row with 21 jobs
 and a measured rate of 5 per machine-hour draws at rate 5 (it drew none, the pooled row having no rate), a `remove` row with 21 jobs and
 `return_share` 0.5 pays half (it paid all).  The `items_mean` of the pooled BUILD row is never used for a job class that has no usable
 row of its own: its bills are no run of belts (`connect` falls back to the drawn route, 14.12).  Every row is validated when the table
-is read AND when it is bound (`Row.validate`): finite numbers, `return_share` in [0, 1] (above 1 a remove would mint items),
-`rate_per_machine_hour` >= 0 (a negative rate crashed the first step's Poisson draw), `p_partial` in [0, 1], `n_jobs` >= 0; a NaN passed
-every `< 0` / `> 1` test before.
+is read AND when it is bound (`Row.validate`, `DurationTable.validate`): finite numbers, `return_share` in [0, 1] (above 1 a remove would
+mint items), `rate_per_machine_hour` >= 0 (a negative rate crashed the first step's Poisson draw), `p_success` and `p_partial` in [0, 1],
+every quantile function of the shape `[buckets, 33]`, non-decreasing and (but `eta_q`) >= 0, `n_jobs`, `n_ticks` and `n_timeout` of the
+shape `[buckets]` and >= 0; `bucket_edges` finite and strictly ascending, `min_jobs` a whole number >= 1 (0 would call every empty bucket
+populated).  A NaN passed every `< 0` / `> 1` test before.
 
 ### 14.2 The table: data with a hash
 
@@ -883,7 +893,14 @@ counted in `n_timeout`, it counts against `p_success` and `p_partial` (it did no
 and it is an arrival of a housekeeping rate.  Jobs that ended `connected` give `ticks_q`; the others (`partial`, `failed`,
 `entity_destroyed`, `character_died`) give `ticks_q_fail`, because a failed job is not a short successful one; a job draws from the failed
 quantiles when its success draw fails.  `p_success` = connected / (all jobs of the bucket, the timed-out ones too).  `n_jobs` counts the
-jobs that did not time out, `n_ticks` those behind `ticks_q`.  `partial` is kept as `p_partial` and the simulator counts it as not
+jobs that did not time out, `n_ticks` those behind `ticks_q`.  In the `connect` row `items_mean` is the mean pieces of the runs of the
+item's own target class that use it (a record names no target, so the class is read from what the run spent: a run that spent belts is
+a belt run, one that spent pipes a pipe run, one that spent only poles a power run): 180 belt runs that put up 2 poles and 20 power runs
+of 12 fit 12 poles for a power run (the mean over the runs that spend poles was 3), and a bucket without a power run has 0 poles, so the
+simulator draws that run (14.12).  A run that did not connect is never classed as a power run: a belt run that failed after putting up its poles
+looks like one and would pull the pole count down, so the pole figure comes from connected runs alone.  The proper fix is for the `logi-job`
+record of a `connect` job to carry its target (a `target` field: the CONNECT target name, an item or `power`, as `MacroSpec.connect_items`
+names it; `trace.py`, the mod and `fit_table` would read it); until then the class is inferred from the bill.  `partial` is kept as `p_partial` and the simulator counts it as not
 connected (its bill returns); a partial machine is not modelled.  Open: the cap as a (censored) failed duration was tried and left out,
 it makes the top knot of every failed quantile function the cap itself; the owner decides.  In the `connect` row `items_mean[item]` is
 the mean over the runs that USE the item (180 belt runs and 20 pipe runs of 20 pipes fit `pipe = 20`; the mean over all 200 jobs was 2).
@@ -1002,28 +1019,43 @@ origin commit `6026e5f`, before slice M) and for `research_switch`, `defence+res
    * *Integer state, exact.*  One sha256 over the mask of every step, the done flags, the chosen actions and every integer or boolean
      field of `RawObs`.  It agrees byte for byte between Windows (torch 2.11) and Linux (torch 2.15) and with both origin checkouts: the
      game is float32 adds and compares, and since an action is drawn from the mask a different flag sends the game elsewhere.
-   * *Floats, at every step, to `rtol` 3e-7.*  The observations, rewards and float `RawObs` fields as their sum over the batch at EVERY
-     step (10 significant digits in the file), compared at `rtol = 3e-7` plus 3e-8 of the series' scale.  Measured between the two
-     platforms: at most 1.7e-7 of a value and 1.0e-8 of the scale.  Mutations of the default path were run by hand and fail every case that
-     exercises them: one recipe rate x 1.0001 (the iron-plate furnace), the `working` clamp of boilers and generators 1.0 -> 0.9999, a
-     counter 0.1 % high, a threshold of the build clause; and of the job path: the refund's floor, one tick on every draw.  (An earlier
-     version of this section compared every 15th step at 1e-5 and let the first two through.)
-2. **Byte for byte (only where it was recorded).**  The digest of every float byte of the game of the previous version of the test
-   (actions by `torch.multinomial`; `b79682e9de793083` for the default, `2d09260075d72868` defence, `244051d961915117` inserters,
-   `91fb41bbf1abb9af` research_switch, `ae63402af19c2fae` defence+research_switch, `02df35782990ff23` force, `76368b3772acbcdd` belts,
-   `cb249917bb72ff22` and `0dd6c42514e86266` for the two job settings) is asserted when `sys.platform` and the torch version are those
-   recorded in the file (Windows, 2.11.0+cu128) and skipped, with that reason, anywhere else.  Those digests hash the observations
-   with all but the three fields of slice N for the origin cases (`all_fields` off) and with every field for the job cases; a digest that
-   one reads off the same function with `all_fields` on is another number (`bea91c4297841bde` for the default).
+   * *Floats, at every step, to `rtol` 6e-7.*  The observations, rewards and float `RawObs` fields as their sum over the batch at EVERY
+     step (10 significant digits in the file), compared at `rtol = 6e-7` plus 6e-8 of the series' scale.  Measured between Windows and
+     Linux: at most 1.7e-7 of a value and 1.0e-8 of the scale; the worst share of the tolerance that any series of the 11 reference games uses
+     (1.0 is the edge of a pass; slice D3, `tolerance_share` in the test file): Windows CPU with AVX-512 0.0015 (the 10 digits of the
+     file), Windows with the generic kernels (`ATEN_CPU_CAPABILITY=default`) 0.03, Linux CPU (torch 2.15, AVX-512) 0.25, CUDA (RTX 4080) 0.46
+     with the reward at most 0.37.  The reward is a difference of potentials, so its noise scales with the potential and not with the reward of a step:
+     its tolerance is a share (`REWARD_ATOL` 1e-7) of the progress the series pays (the sum of its positive terms plus the time
+     potential), taken from the reference.  (With the old rule, a share of the largest reward, `defence+research_switch` failed on CUDA at
+     step 38 by 13 times the tolerance with the integer layer equal.)  `raw.stock` is the stock rounded down to whole items, and a stock of
+     4e4 has a float32 spacing of 0.004: another implementation can put one on the other side of a whole number (one unit in 657 381 at
+     step 74 of `late-start` on CUDA), so its tolerance is two whole items (`STOCK_FLIPS` = 2), not a part in 1e7 of the sum.  What the games catch (mutations made in memory
+     in slice D3 and run on the 11 games; the table of 28 is below): any rate change down to x1.00001 is caught by all 11; the `working`
+     clamp of the generators 1.0 -> 0.9999 by all 11, that of the boilers by 7 (not by `inserters`, `belts` and the two job games); reward
+     coefficients: research x1.001 by 3 games (`force`, `late-start`, `belts+remove+bill+jobs`) and x1.003 by 4, time cost x1.001 by 10, rocket
+     part x1.001 by 6, machine lost x1.001 by 1 (`defence+attack`), an action cost + 1e-4 by 1 (`force`); the time cost x1.0001, a change of
+     1e-8 per second, by none.  Catching smaller reward errors needs each reward term compared on its own, and `MacroVecEnv.step` does not
+     give the terms back (`MacroCodec.step_state` does): that would be a change to `macro_vec.py` or a second shaping state in the test.
+     (An earlier version of this section compared every 15th step at 1e-5 and let the first two through.)
+2. **No byte-for-byte layer.**  There was one (a sha256 of every float byte, asserted where `sys.platform` and the torch version were those
+   recorded): it is gone, with its nine digests, because the bytes of a float32 game also depend on the number of threads and on the CPU's
+   vector width.  On one Linux machine the defence game gave `55242ac9deb5a2d1` with 1, 4, 8, 9 or 12 threads and `07c1d7cb3f2c03a1` with 16, and
+   the default game `3e99e4ff088d18fa` normally and `cbd39a9fbff11a36` with `ATEN_CPU_CAPABILITY=default`, the simulator unchanged (on the
+   Windows PC of the recording the scripted defence game of `tests/test_scripted_jobs.py` is the same with 1, 4, 8 and 16 threads, 7458 and 8208
+   decisions, and with `ATEN_CPU_CAPABILITY=default` it is not: 7292 and 8208, first difference at decision 5354): a PC
+   with another thread count would have failed nine tests for nothing (issue 14; `CLAUDE.md`: new tests must not pin byte digests).  What
+   protects "the default path is unchanged" now is layer 1, the origin games recorded from the origin checkouts, and the comparisons
+   WITHIN one run (a table-less simulator against `duration_table=None`, an opt-in set to `False` against the default spec), which need no
+   recorded number.
 
-Where each half of the reference was recorded: the origin cases on Windows (torch 2.11.0+cu128) from archives of `6026e5f` and `12e48ca`
-(checked: the series of the current tree are bit for bit those of the origin archives on that machine), the two job cases on Linux
-(torch 2.15.0+cu132) from this implementation (`python tests/test_sim_durations.py --record-jobs`, which records on the platform it
-runs on and says so in `meta`).  The job cases are equal to Windows to 1e-8 of the scale.
+Where each half of the reference was recorded (`meta` of the file says so): the origin cases on Windows (torch 2.11.0+cu128) from archives
+of `6026e5f` and `12e48ca` (checked: the series of the current tree are bit for bit those of the origin archives on that machine), the
+two job cases from this implementation by `python tests/test_sim_durations.py --record-jobs` (`meta.job_cases_recorded_on`), the two
+games below by `--record-new` on Windows, CPU, float32 (`meta.new_cases_recorded_on`).  All eleven pass on Linux with the CPU build of torch.
 
 The digests of the first version of this section hashed every float byte and a game picked by `torch.multinomial`, so they held on the
-machine that recorded them and failed on Linux (finding 9 of the second review of the branch); they were replaced, not dropped: the
-same games, the same origin checkouts, a portable layer that is as strict as the noise allows, and the byte layer where it can hold.
+machine that recorded them and failed on Linux (finding 9 of the second review of the branch); they were replaced by a portable layer, and
+the byte layer that stayed for the recording platform was dropped in slice D3 (above).
 Same-process references need no recorded number and are in the file too: the simulator built with `duration_table=None` plays the same
 bits as the default, and the default spec written with every opt-in set to `False` is the same spec and plays the same bits.  The spec
 fingerprints are the origin's (`55897a13be6c`, `b6eec2a0d3cf`, `cf2b31eaa26b`; the other six of `docs/MACRO_SPEC.md` are untouched because
@@ -1035,17 +1067,73 @@ fingerprints are the origin's (`55897a13be6c`, `b6eec2a0d3cf`, `cf2b31eaa26b`; t
 pin this implementation (`inserters+remove+bill+jobs`, `belts+remove+bill+jobs`, stub prior `812b17de7b3c`) with the same layers.  The
 slice D2 fixes (MINE while busy, REMOVE of a drill, `working`, the table's rows) do not move them: those paths are not in the seeded games.
 
-**Known limit of these tests**: no seeded game of the reference completes a research, so a change of the completion threshold of a
-technology (`fin` in `_finish`) moves nothing in them; the same holds for any path the 16 random envs do not reach in 90 steps.  The
-default simulator's research completion is covered by `tests/test_sim.py`, not by the reference.
+**Known limits of the reference (slice D3).**  The scripted defence strategist's decisions are no longer pinned to a recording (the
+platform-gated pin of `tests/test_scripted_jobs.py` is gone: those decisions change with the CPU's vector kernels); only the same-run guard
+remains, that the job settings left off do not change them.  Every defence mutation of the table rests on the one `defence+attack`
+game.  The `repaired` counter of the threat model is observed by no reference game (no game stocks repair packs).  The changes of the job
+path (a removed drill taking 1/(n+1) of the reach, the MINE gate, the housekeeping rate) are checked by unit tests only.
+
+**What the origin games never do, and the two games that do (slice D3, issue 14).**  The nine origin and job games of 16 random envs for 90
+steps complete no research and no lab works at all in the default and research-switch cases (doubling the lab speed passed those two),
+no rocket is ready and nothing launches, neither defence game meets an attacker (`kills` and `losses` stay 0, so `floor(wound + 0.5)`,
+doubled machine damage and turrets that kill nothing passed), 39 of 61 item caps never bind and no ore reach runs dry.  Two reference
+games built with `set_state` alone (`late-start`, `defence+attack` in `tests/test_sim_durations.py`; `trace(init=, prefer=, per_step=)`)
+cover most of it:
+
+* `late-start` (default spec): every technology but two done, 6 to 15 labs, a silo, 30 to 95 rocket parts and the ingredients for the rest,
+  power; a quarter of the envs have their drills' reach nearly spent, another quarter their stock at 97 % of every cap and another a
+  poor patch (30 ore a slot) for the drills the game builds.  The strategist
+  of the game chooses with probability 1/2 among the valid research, launch and long-wait actions.  Its recorded counts (exact, in the file as `events`) are 5 launches and 17 research completions; its 16 envs last 200 decisions.
+* `defence+attack` (defence spec): 0 to 8 gun turrets and 0 to 2 flamethrowers, ammunition and fluids, an attack of 0 to 5 000 pollution
+  worth at the start and two more at steps 15 and 30 (`set_state(attack=...)`).  Its batch sums end at about 4 800 kills and 1 800 machines
+  lost.
+
+Which changes the reference games catch, before and after (slice D3: 28 deliberate changes of the simulator, made in memory over the
+source of `factory_sim.py` and `threat.py` and played on the nine games that existed and on the eleven that exist; the games that
+fail, out of nine and out of eleven; 0 means missed):
+
+| change | caught by (of 9) before | caught by (of 11) after |
+|---|---|---|
+| lab speed x2 | 7 | 9 |
+| research-speed bonus dropped | 7 | 8 |
+| launch threshold 100 -> 90 | 0 | 1 |
+| research needs 1 more unit | 0 | 1 |
+| trigger tech 3 items early | 9 | 10 |
+| machine speed x1.01 | 9 | 11 |
+| machine speed x1.00001 | 9 | 11 |
+| electric draw x1.01 | 9 | 11 |
+| fuel burn x1.01 | 9 | 11 |
+| cap iron-plate x0.5 | 0 | 2 |
+| cap stone-brick x0.5 | 0 | 2 |
+| cap electronic-circuit x0.5 | 0 | 1 |
+| cap firearm-magazine x0.5 | 7 | 8 |
+| cap rocket-fuel x0.5 | 0 | 1 |
+| BUILD ore reach x0.9 | 0 | 1 |
+| drills draw 1% more ore from reach | 0 | 1 |
+| power needs no offshore pump | 6 | 7 |
+| hand-craft gain x0.99 | 9 | 11 |
+| labs at work reported x0.5 | 7 | 9 |
+| wound rounding floor(w + 0.5) | 0 | 1 |
+| machine damage x2 | 0 | 1 |
+| gun turrets shoot nothing | 0 | 1 |
+| kills counted x0.9 | 0 | 1 |
+| turret target share x0.5 | 0 | 1 |
+| pollution x1.01 | 2 | 3 |
+| ammo moved to turrets rounds up | 2 | 3 |
+| fight damage x1.01 | 0 | 1 |
+| destroyed silo keeps its rocket | 0 | 1 |
+
+Caught: 13 of 28 before, 28 of 28 after.  The run without a change fails none.  The changes of the job path
+(a removed drill taking 1/(n+1) of the reach, the MINE gate, the housekeeping rate x 1.01) are not among them: they have unit tests of
+their own in the same file.  An attack that destroys a silo is covered by one env of four of `defence+attack`.
+
 
 ### 14.7 The seam to slice N (closed by slice M2)
 
 Slice N (merged, `docs/MACRO_SPEC.md` section 10) owns `spec.py` and the mask; slice M2 made the simulator speak its contract.  What the
 simulator reads, directly (no `getattr` with a default, no stand-in spec): `spec.builder_jobs`, `spec.remove`, `spec.bill`,
 `spec.connect`, `spec.remove_slice`, `spec.connect_slice`, `spec.decode_action`, `spec.kind_bill`, `spec.kind_removable`,
-`spec.connect_items`, `spec.connect_mover`; from the codec `build_execute`, `caps`, `connect_mover`, and `_bill_plan` (the planner
-that `connect_feasible` calls; see 14.12 for why it is not public yet).
+`spec.connect_items`, `spec.connect_mover`; from the codec `build_execute`, `connect_execute`, `caps` and `connect_mover`.
 
 1. **BUILD's issue time** is `spec.action_durations`: `DUR_ISSUE` (30 ticks) under `builder_jobs`; the job runs beside it.
 2. **The mask**: the codec clears MINE, BUILD, REMOVE and CONNECT while `raw.builder_busy > 0`; the simulator rechecks "the builder is
@@ -1121,7 +1209,8 @@ The actions mix differs between the columns (the mask changes what is played), s
 ### 14.10 Tests
 
 `tests/test_sim_durations.py` (slice M2 moved it onto the settings of slice N; no skips): bit-identity of the default simulator to the origin
-(seven specs, 14.6; the integer state exactly, the floats to 1e-5, on any platform), the eight fingerprints; the table file (hash, tampered and decreasing quantiles refused, the prior regenerates, `place_ticks` is
+(seven specs, 14.6; the integer state exactly, the floats to 6e-7 of the series' scale, on any platform), the two late-start and
+defended reference games, the reward's tolerance by the scale of its potential, the eight fingerprints; the table file (hash, tampered and decreasing quantiles refused, the prior regenerates, `place_ticks` is
 `spec.DUR_BUILD`, interpolation exact at the knots); borrowing (nearest bucket, pooled row, exact edge, counted draws); sampled
 durations equal the quantile function; the machine appears at the due time, `builder_busy` equals `pend_due - t`, a second build is
 refused; failed draws return the bill; REMOVE (whole-item refund, empty kind refused, a machine destroyed meanwhile); CONNECT;
@@ -1160,8 +1249,8 @@ about the geometry is simulated; two numbers are produced, in the form slice N's
   ranges are `SimConfig.connect_tiles = (8.0, 89.0)` (the 89 is the farthest patch in `slot_survey`; 8 is a guess) and
   `connect_spread = (0.5, 2.0)`, both **[designed]**, not fitted.  The draw `cn_u [B, C]` is made at `reset` from its own generator
   (`seed ^ 0x636F6E`), so it never moves the job stream (the draws of 14.2 are the same with and without belts).
-* **The charge**: `codec._bill_plan(whole, tech_done, need, True)`, the planner `connect_feasible` calls, so the mask and the charge
-  cannot disagree; whatever the stock lacks of the mover is hand-crafted (14.13).  A failed job returns the consumption, and the hand
+* **The charge**: `codec.connect_execute(whole, tech_done, target, need)`, which plans with the same `_bill_plan` that `connect_feasible`
+  calls, so the mask and the charge cannot disagree; whatever the stock lacks of the mover is hand-crafted (14.13).  A failed job returns the consumption, and the hand
   crafts are undone with it.
 * **Effect**: a counter (`connected`), nothing else.  The run does not change the job's duration (only a table row does).  What a
   connection moves in the factory is not in the simulator (belts are a later wave).
@@ -1193,9 +1282,8 @@ outside (`scripted.py` repeats a 120 s cap) must read `codec.caps` too.
 * **Closed by slice M2**: mid-step completion (14.1), `pending_job`, the CONNECT fields and charge in pieces of the mover (14.12), the
   bill by the codec's plan (14.13), the REMOVE refund as a share of the bill (14.4), the job path gated on `builder_jobs`, the `getattr`
   seam replaced by the spec's attributes, `caps_off` (14.14).
-* **The codec has no public `connect_execute`.**  The simulator charges a CONNECT with `codec._bill_plan(...)`, the planner
-  `connect_feasible` calls, so the mask and the charge cannot disagree; a public `MacroCodec.connect_execute(stock, tech_done, target, need)`
-  (the analogue of `build_execute`) would let the real backend and the simulator share it by name.
+* **`connect_execute` is public** (`MacroCodec.connect_execute(stock, tech_done, target, need)`, the analogue of `build_execute`): the
+  simulator charges a CONNECT with it, and the real backend can share it by name.
 * **Checkpoint metadata and header wiring** (`job_meta()` into the checkpoint, `warn_on_mismatch` on load, the hash in every header): a
   small follow-up slice after the owner's fix-training-collapse merge lands (`agent/ppo.py` and `train_macro.py` are not this slice's files).
 * The backlog is not an observation; whether the strategist should see it is for the variant's observation (N).

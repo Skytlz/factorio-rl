@@ -23,7 +23,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv  # noqa: E402
 from factorio_rl.spec import LOGISTICS_SELECTABLE, MacroCodec, MacroSpec  # noqa: E402
-from factorio_rl.trace import record_episode  # noqa: E402
+from factorio_rl.trace import SIDECAR_SUFFIXES, record_episode, sidecar_path  # noqa: E402
 
 
 def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Namespace):
@@ -87,7 +87,8 @@ def main() -> int:
                          "--research-switch; not for --policy scripted, which does not know it)")
     ap.add_argument("--logistics", choices=LOGISTICS_SELECTABLE, default=None,
                     help="use the logistics MDP, MacroSpec(logistics=...) (needed for policies trained with --logistics; "
-                         "docs/MACRO_SPEC.md section 10: with the real backend the measured features are all zero for now)")
+                         "docs/MACRO_SPEC.md section 10: which of the measured features are filled depends on the backend and on "
+                         "RealConfig.measure_logistics (this script sets it with the real backend); the others read zero, which means 'not measured')")
     ap.add_argument("--force-research", action="store_true",
                     help="use the MDP in which idle laboratories must start a research that can run, MacroSpec("
                          "force_research=True) (needed for policies trained with --force-research)")
@@ -109,6 +110,8 @@ def main() -> int:
                          "BUILDs run as jobs (docs/SCRIPTED_EXECUTOR.md 8, O).  Off by default: not yet shown to launch in 20 h games (docs/EXECUTOR.md 14.4)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
+    if a.name is not None and (not a.name or a.name in (".", "..") or any(c in a.name for c in "/\\:") or ".." in a.name):  # the name builds the trace path and the sidecar names that are deleted before the run
+        ap.error(f"--name {a.name!r} must be a plain file name: no path separator, no '..'")
     if a.job_materials and not (a.backend == "real" and a.logistics == "inserters" and a.policy == "scripted"):
         ap.error("--job-materials needs --backend real --logistics inserters --policy scripted (the simulator's jobs are the spec's builder_jobs)")
     if a.research_switch and a.policy == "scripted":
@@ -129,6 +132,11 @@ def main() -> int:
     policy = make_policy(a.policy, spec, env, a)
     name = a.name or f"{a.backend}_{a.policy.split(':')[0]}_s{a.seed}"
     out = Path("runs/play") / f"{name}.jsonl"
+    stale = [p for p in (sidecar_path(out, s) for s in SIDECAR_SUFFIXES) if p.exists()]
+    for p in stale:  # a game of this name that ran before left these: nothing of it may be read with the new trace (a leftover X.jobs.jsonl: issue 13)
+        p.unlink()
+    if stale:
+        print(f"removed the files of an earlier game of this name: {', '.join(p.name for p in stale)}", flush=True)
 
     t0 = time.time()
     last = [t0]
@@ -207,13 +215,13 @@ def main() -> int:
         if a.logistics:  # the executor step and its pieces (docs/SCRIPTED_EXECUTOR.md 7.2: R1, slice E); nothing for the default game
             from factorio_rl.trace import scripted_pieces
 
-            if a.backend == "real":  # the simulator has no executor: nothing there is a step of it
-                tr.meta["executor_step"] = "R1"
             if a.job_materials:
                 tr.meta["job_materials"] = True
-            # every piece is scripted, and the cell skill is the oracle stub (oracle_skill_stub), unless a job of the game recorded another ``skill_hash``
-            game_jobs = (backend.job_archive[0][-1] if backend.job_archive[0] else backend.job_records[0]) if a.backend == "real" else []
-            tr.meta["pieces"] = scripted_pieces(game_jobs)
+            if a.backend == "real":  # the simulator has no executor: nothing there is a step of it, and no piece table (its jobs are the spec's builder_jobs)
+                tr.meta["executor_step"] = "R1"
+                # every piece is scripted, and the cell skill is the oracle stub (oracle_skill_stub), unless a job of the game recorded another ``skill_hash``
+                game_jobs = backend.job_archive[0][-1] if backend.job_archive[0] else backend.job_records[0]
+                tr.meta["pieces"] = scripted_pieces(game_jobs)
         if a.backend == "real":  # the backend takes a last counters report when the game ends (RealBackend._close_game_records / episode_counters): the audit may demand it within 1 s
             tr.meta["final_report_forced"] = True
         if a.backend == "real" and a.logistics:  # how many furnace BUILDs ran as jobs and how many fell back to the flat build
