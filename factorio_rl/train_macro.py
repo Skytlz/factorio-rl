@@ -154,8 +154,9 @@ def _duration_table(settings: dict):
         raise SystemExit(f"--duration-table {path or '(the shipped prior)'}: {e}") from e
 
 
-def build_env(settings: dict, num_envs: int, device: torch.device, seed: int, *, evaluation: bool = False):
-    """Create the vector env described by ``settings`` (the resolved run settings)."""
+def build_env(settings: dict, num_envs: int, device: torch.device, seed: int, *, evaluation: bool = False, duration_table=None):
+    """Create the vector env described by ``settings`` (the resolved run settings).  ``duration_table``: the table of a builder_jobs run
+    (``main`` loads it once for all its envs; loaded here from the settings when not given)."""
     backend = settings["backend"]
     if backend in TOY_BACKENDS:
         from .agent import toy_envs
@@ -205,7 +206,7 @@ def build_env(settings: dict, num_envs: int, device: torch.device, seed: int, *,
         if not any(jobs.values()):
             raise
         raise SystemExit(f"invalid combination of {', '.join('--' + n.replace('_', '-') for n in jobs if jobs[n])}: {e}") from e
-    table = _duration_table(settings)
+    table = duration_table if duration_table is not None else _duration_table(settings)
     reward_kw = dict(settings.get("reward_cfg") or {})
     if evaluation:
         reward_kw.pop("decision", None)  # evaluation returns stay comparable between runs: the documented reward
@@ -216,6 +217,24 @@ def build_env(settings: dict, num_envs: int, device: torch.device, seed: int, *,
     codec = MacroCodec(spec, device, _dataclass_from(RewardConfig, reward_kw, "RewardConfig") if reward_kw else None)
     sim = factory_sim.FactorySim(spec, num_envs, device, sim_cfg, seed, **({"duration_table": table} if table is not None else {}))
     return MacroVecEnv(sim, codec, env_cfg)
+
+
+def _check_job_meta(saved: dict | None, env, table, where: str) -> dict | None:
+    """The job model of ``env`` (``FactorySim.job_meta()``: duration table, its prior-successes marker, the job ranges) or None without a
+    table; a resumed or evaluated run is compared with the one in its run.json.  A difference is a warning, not an error (the table is
+    simulator data, not part of the spec fingerprint: durations.mismatch_warnings), so that a policy can be evaluated on another table."""
+    if table is None:
+        return None
+    from .sim.durations import warn_on_mismatch
+
+    meta = env.backend.job_meta()
+    if saved is None:
+        print(f"note: {where}: no job model recorded in its run.json (a run from before it was stored, or from another driver); "
+              f"the duration table cannot be compared", flush=True)
+    else:
+        for m in warn_on_mismatch(saved, meta, where):
+            print(f"warning: {where}: {m}", flush=True)
+    return meta
 
 
 MASK_ONLY_FLAGS = ("force_research", "craft_cap", "force_launch")  # MacroSpec flags that change nothing but the mask
@@ -317,15 +336,13 @@ def main(argv: list[str] | None = None) -> dict:
     for k in ("env_cfg", "sim_cfg", "reward_cfg"):
         if k in given:
             settings[k] = {**(settings.get(k) or {}), **_kv(given[k])}
+    if "duration_table" in given:
+        settings["duration_table"] = str(Path(given["duration_table"]).resolve())  # absolute: a resume may start in another directory
     if "duration_table" in given and not settings.get("builder_jobs"):
         raise SystemExit("--duration-table is the duration table of --builder-jobs: without --builder-jobs the simulator has none")
     if not settings.get("builder_jobs"):
         settings.pop("duration_table", None)  # the table of a resumed builder_jobs run does not outlive that setting
     table = _duration_table(settings)
-    if table is not None and (saved.get("duration_table_meta") or {}).get("hash", table.meta()["hash"]) != table.meta()["hash"]:
-        was, now = saved["duration_table_meta"], table.meta()
-        raise ValueError(f"checkpoint {ckpt_path} was trained with the duration table {was.get('label')} {was['hash']}, "
-                         f"the environment has {now['label']} {now['hash']} (--duration-table)")
     cfg_dict = dataclasses.asdict(PPOConfig())
     cfg_dict.update(saved.get("ppo", {}))
     if ckpt_path is not None and not saved:
@@ -342,10 +359,13 @@ def main(argv: list[str] | None = None) -> dict:
     # ---- evaluation only
     if given["eval_only"]:
         n_eval = given["eval_episodes"]
-        env = build_env(settings, given["eval_envs"] or min(settings["num_envs"], n_eval), device, cfg.seed + 10_000, evaluation=True)
+        env = build_env(settings, given["eval_envs"] or min(settings["num_envs"], n_eval), device, cfg.seed + 10_000, evaluation=True,
+                         duration_table=table)
         policy = Policy.load(ckpt_path, device, spec=getattr(env, "spec", None), seed=cfg.seed)
+        meta = _check_job_meta(saved.get("job_meta"), env, table, f"eval {ckpt_path}")
         results = run_evaluation(env, policy, n_eval, given["eval_mode"], tag=f"eval {ckpt_path}")
-        out = {"checkpoint": str(ckpt_path), "global_step": policy.meta.get("global_step"), **results}
+        out = {"checkpoint": str(ckpt_path), "global_step": policy.meta.get("global_step"), **results,
+               **({"job_meta": meta} if meta is not None else {})}  # the abstraction the result was measured under
         (ckpt_path.parent / "eval.json").write_text(json.dumps(out, indent=1))
         env.close()
         return {"eval": {m: r["summary"] for m, r in results.items()}, "episodes": {m: r["episodes"] for m, r in results.items()}}
@@ -357,11 +377,13 @@ def main(argv: list[str] | None = None) -> dict:
         run_dir = ckpt_path.parent
     else:
         run_dir = Path(given["runs_dir"]) / f"{settings['backend']}_{time.strftime('%Y%m%d_%H%M%S')}"
-    env = build_env(settings, settings["num_envs"], device, cfg.seed)
+    env = build_env(settings, settings["num_envs"], device, cfg.seed, duration_table=table)
+    job_meta = None
     trainer = PPO(env, cfg, run_dir=run_dir, action_groups=macro_action_groups(env), stats_hook=macro_live_stats,
                   tensorboard=not given["no_tensorboard"])
     if ckpt_path is not None:
         trainer.load(ckpt_path, strict_spec=not _base_of_forced(env, ckpt_path))
+        job_meta = _check_job_meta(saved.get("job_meta"), env, table, f"resume {ckpt_path}")
         print(f"resumed {ckpt_path} at step {trainer.global_step} (update {trainer.update_idx})", flush=True)
         if trainer.global_step >= cfg.total_steps:
             print(f"nothing to do: --total-steps {cfg.total_steps} is not beyond the checkpoint's {trainer.global_step} steps", flush=True)
@@ -371,8 +393,8 @@ def main(argv: list[str] | None = None) -> dict:
             print(f"warm-up: {n} rollouts of {cfg.rollout_len} decisions per env without learning ({time.time() - t0:.0f} s)", flush=True)
     run_dir.mkdir(parents=True, exist_ok=True)
     run_json = {"settings": settings, "ppo": dataclasses.asdict(cfg), "device": str(device), "argv": list(sys.argv if argv is None else argv)}
-    if table is not None:
-        run_json["duration_table_meta"] = table.meta()  # hash, label (and pool_successes_from_prior): the table is simulator data, not in the fingerprint
+    if table is not None:  # only then: a default run.json has no new key.  The table is simulator data, not in the fingerprint
+        run_json["job_meta"] = job_meta or env.backend.job_meta()  # FactorySim.job_meta(): table hash, label, job ranges
     (run_dir / "run.json").write_text(json.dumps(run_json, indent=1, sort_keys=True))
     info = trainer.describe()
     print(f"run {run_dir} | env {info['env']} x{info['num_envs']} obs {info['obs_dim']} actions {info['n_actions']} "
@@ -386,7 +408,7 @@ def main(argv: list[str] | None = None) -> dict:
         n_eval = given["eval_episodes"]
         if eval_env is None:
             eval_env = build_env(settings, given["eval_envs"] or min(settings["num_envs"], n_eval), device,
-                                 cfg.seed + 10_000, evaluation=True)
+                                 cfg.seed + 10_000, evaluation=True, duration_table=table)
         results = run_evaluation(eval_env, trainer.policy, n_eval, given["eval_mode"], tag=tag)
         entry = {"steps": trainer.global_step, "update": trainer.update_idx, **{m: r["summary"] for m, r in results.items()}}
         eval_log.append(entry)

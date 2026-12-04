@@ -155,7 +155,7 @@ The job settings of docs/MACRO_SPEC.md section 10.1 are options of `train_macro.
 `--builder-jobs` (BUILD is a job of the builder with a duration from a table), `--remove`, `--bill`
 (both need `--builder-jobs`), `--cliffs`, `--caps-off`, and `--duration-table PATH` (default: the shipped
 prior; only with `--builder-jobs`).  Each has its own fingerprint, is stored in `run.json` and inherited on
-resume, and a checkpoint of another setting or another duration table is refused (docs/PPO.md section 5).
+resume, and a checkpoint of another setting is refused, another duration table is warned about (docs/PPO.md section 5).
 A run with `--builder-jobs` is a simulator result with virtual logistics and, without a measured
 `--duration-table`, with the prior table, which is a designed guess.
 
