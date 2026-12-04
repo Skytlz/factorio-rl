@@ -956,7 +956,7 @@ def test_forgery_1_a_walk_charged_zero_ticks_is_refused(forged):
 def test_forgery_2_a_walk_charged_minus_300_ticks_is_refused(forged):
     g, plan, i = forged
     errs = validate_plan(_with(plan, i, ticks=-300))
-    assert any("charged -300 ticks" in e for e in errs) and any("step model of the data file charges" in e for e in errs)
+    assert any("charged -300 ticks" in e for e in errs) and any("step model of this planner charges" in e for e in errs)
 
 
 def test_forgery_3_a_via_elsewhere_on_the_map_is_refused(forged):

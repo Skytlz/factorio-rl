@@ -788,7 +788,7 @@ def replay(steps, gd, params: Params, *, slots: Optional[int] = None):
         peaks[trip] = max(peaks.get(trip, 0), inv.used())
     return peaks, dict(inv.contents)
 
-from .validate import validate_plan  # noqa: E402  (the independent check lives in validate.py; kept importable from here)
+from .validate import charges_of, validate_plan  # noqa: E402  (the independent check lives in validate.py; kept importable from here)
 
 # ---------------------------------------------------------------------------------------------------------------- entry points
 def plan_job(job: JobSpec, gd, *, params: Optional[Params] = None, metric=None, codec=None, grid=None) -> JobPlan:
@@ -809,25 +809,14 @@ def plan_job(job: JobSpec, gd, *, params: Optional[Params] = None, metric=None, 
             raise
         plan = _Planner(job, gd, params, metric, codec, grid, reserve=1).run()
     if os.environ.get(VALIDATE_ENV):
-        _self_check(plan)
+        _self_check(plan, params)
     return plan
 
 
-def _charges_are_the_data(plan: JobPlan) -> bool:
-    """Was the plan made with the data file's charges (walking speed, ticks of a placement, a transfer, a throw, mining speed)?  A sensitivity run or a test that
-    overrides them is validated for everything but the size of the charges, which the validator reads from the data file only."""
-    try:
-        d = Params.load(plan.gd)
-    except Exception:
-        return True
-    p = plan.params
-    return all(getattr(p, k) == getattr(d, k) for k in ("walk_speed", "follow_factor", "place_ticks", "transfer_ticks", "throw_settle_ticks", "throw_cooldown_ticks", "mining_speed"))
-
-
-def _self_check(plan: JobPlan) -> None:
+def _self_check(plan: JobPlan, params: Params) -> None:
     """The environment hook: validate the plan ``plan_job`` just made, count what was validated, and keep every failure where a broad ``except`` cannot
     hide it (the conftest fails the session if ``VALIDATION['failures']`` is not empty)."""
-    errs = validate_plan(plan, slots=plan.params.slots, charges=_charges_are_the_data(plan))
+    errs = validate_plan(plan, slots=params.slots, charges=charges_of(params))   # what the caller gave the planner, not what the plan says
     v = VALIDATION
     v["plans"] += 1
     if plan.grid is not None:

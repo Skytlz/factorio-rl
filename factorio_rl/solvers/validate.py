@@ -10,13 +10,14 @@ numbers, boxes, the reach probe) and the job, and derives on its own:
 * which tiles are blocked, and which the plan's own mining and capsule throws free, in time order (a throw frees the cliff tiles within the capsule's
   blast radius of the tile it hits; a placed solid is a box the character may not enter);
 * the reach, speeds and charges: the walk speed and follow factor, ``place_ticks``, ``transfer_ticks``, the throw's cooldown and settling, the mining
-  speed and each prototype's mining time and yield, all from the data file and the dump (``charges=False`` skips only the size of the charges for a plan
-  made on purpose with others).
+  speed and each prototype's mining time and yield, all from the data file and the dump; a caller that planned with other charges on purpose passes them
+  as ``charges=charges_of(params)`` (the parameters it gave the planner, never the plan's own header), and no mode skips a check.
 
 Against that it checks every builder step of the plan:
 
-* the timeline: steps follow each other without gaps; a walk is charged at least ``ceil(length / 0.1484375 * follow_factor)`` ticks (the step model's
-  exact charge, no tolerance), a placement or pick-up ``place_ticks``, the first transfer of a chest visit ``transfer_ticks``, a throw its cooldown and
+* the timeline: steps follow each other without gaps; a walk passes two checks: the ACCOUNTING check of this planner's step model (at least
+  ``ceil(length / 0.1484375 * follow_factor)`` ticks, the designed follow factor 1.0; it is arithmetic, not physics, and a plan that charges more is not
+  refused) and the PHYSICAL floor, always on (at least length / the fastest measured speed * the lowest measured follow factor, 0.96, ticks), a placement or pick-up ``place_ticks``, the first transfer of a chest visit ``transfer_ticks``, a throw its cooldown and
   settling, a mine step its mining time, and a mine step gains what the prototype yields;
 * the position: every step starts where the one before ended (the first where the job starts), a walk's polyline starts at its ``at`` and ends at its ``to``;
 * the ground: every point of every walk, with the character's box around it, overlaps no blocked tile, no standing tree's box, no entity the plan
@@ -24,7 +25,7 @@ Against that it checks every builder step of the plan:
 * the work: every placement, pick-up, chest visit, mining and throw is done from within the reach the data allows of the position it really has, each
   placement and clearing once, each capsule tile thrown at;
 * the job (issue 42, T2): every bill item taken from a store that holds it, within its reach; every delivery of a refuel job made; every pick-up of a
-  haul job made; the return to the stockpile when the job requires it, with nothing held but the wood of trees mined on the way;
+  haul job made; the return to the stockpile when the job requires it, with nothing held but the wood of the mines that are no clearing of the job (decided from the job and the grid, never from a step's note);
 * the order and the inventory: the validator's own replay (a small inventory of its own, not ``trips.replay``) in time order: nothing is placed, given
   or thrown before it is held, the slots are never exceeded;
 * the reach to a tree or rock: ``_mine_reach`` works it from the data file's measured "yes" of the class, the entity that class was probed with and the dump's
@@ -240,7 +241,21 @@ def _data(gd, facts) -> dict:
             "place_ticks": int(d["place_ticks"]), "transfer_ticks": int(d["transfer_ticks"]), "settle": int(d["throw_settle_ticks"]),
             "cooldown": int(math.ceil(float(cliff.get("cooldown_ticks", 0.0)))), "return_home": bool(d["return_home"]),
             "build_r": float(ch["build_distance"]), "reach_r": float(ch["reach_distance"]), "mining_speed": float(ch["mining_speed"]),
-            "slots": int(ch["inventory_size"]) - int(d["reserve_slots"]), "rule": str(d.get("reach_rule", "both"))}
+            "slots": int(ch["inventory_size"]) - int(d["reserve_slots"]), "rule": str(d.get("reach_rule", "both")),
+            # the physical floor of a walk: the fastest speed measured (straight or diagonal) and the low end of the measured follow range
+            "v_fast": max(float(m["walk_tiles_per_tick_straight"]), float(m.get("walk_tiles_per_tick_diagonal", 0.0))),
+            "follow_lo": float(min(m.get("follow_path_ticks_over_path_per_speed", [d["follow_factor"]])))}
+
+
+CHARGE_KEYS = ("walk_speed", "follow_factor", "place_ticks", "transfer_ticks", "throw_settle_ticks", "throw_cooldown_ticks", "mining_speed")
+_CHARGE_TO_D = {"walk_speed": "v_straight", "follow_factor": "follow", "place_ticks": "place_ticks", "transfer_ticks": "transfer_ticks",
+                "throw_settle_ticks": "settle", "throw_cooldown_ticks": "cooldown", "mining_speed": "mining_speed"}
+
+
+def charges_of(params) -> dict:
+    """The charges a CALLER gave the planner (the header parameters it passed in ``Params``), as the mapping ``validate_plan(charges=...)`` takes.  Read the
+    parameters the caller passed to ``plan_job``, never the ones recorded in a plan: the validator must not trust the plan about what it should have been charged."""
+    return {k: getattr(params, k) for k in CHARGE_KEYS}
 
 
 def _replay(steps, gd, slots: int) -> tuple:
@@ -312,11 +327,11 @@ def _mine_reach(proto: str, kind: str, facts: dict, rule: str) -> Optional[float
     return min(base, base - _half_sides(boxes[probed])[1] + _half_sides(boxes[proto])[0])
 
 
-def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[str] = None, slots: Optional[int] = None, charges: bool = True,
+def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[str] = None, slots: Optional[int] = None, charges: Optional[dict] = None,
                   tol: float = 1e-6) -> list:
     """Check ``plan`` against the world, the game data and the job on their own (see the module doc); returns the complaints (empty: fine).
     ``grid`` defaults to the grid the plan was made on, ``gd`` to the game data it was made with, ``job`` to ``plan.job``; ``reach_rule`` to the data file's
-    (``designed.reach_rule``); ``slots`` can only tighten the inventory the data gives (a plan made for a smaller one); ``charges`` False skips only the size of the charges (a plan made with other ticks than the data file's: a sensitivity run).
+    (``designed.reach_rule``); ``slots`` can only tighten the inventory the data gives (a plan made for a smaller one); ``charges`` (``charges_of(params)``: what the caller gave the planner) replaces the data file's size of a charge, for a run made on purpose with others; the checks themselves are never off.
     Nothing is read from ``plan.params``.  A
     plan made with no grid has no ground to check, only its timeline, positions, charges and reaches."""
     errs: list = []
@@ -327,6 +342,10 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
         return ["validate_plan needs the game data (pass gd=, or plan with plan_job, which records it)"]
     facts = load_facts()
     D = _data(gd, facts)
+    for k, v in (charges or {}).items():
+        if k not in _CHARGE_TO_D:
+            raise ValueError(f"unknown charge {k!r}; one of {CHARGE_KEYS}")
+        D[_CHARGE_TO_D[k]] = int(v) if k.endswith("_ticks") else float(v)
     rule = reach_rule or D["rule"]
     ch = gd.character
     hw = D["hw"]
@@ -356,6 +375,7 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
     chests.append(home_c)
     chests += [footprint_centre(st.tile, getattr(st, "entity", None), gd) for st in job.stops if st.give or st.take]
     left_pl, left_cl, left_cap = list(placements), list(clears), list(capsules)
+    way_wood: dict = {}
     needed_cliff = set()                                     # cliff tiles under the job's placements: capsules beyond the listed ones may blow them
     if grid is not None:
         for st in job.stops:
@@ -405,8 +425,11 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
             if s.ticks <= 0 and length > 1e-9:
                 errs.append(f"step {i} ({s.note}): a walk of {length:.3f} tiles is charged {s.ticks} ticks")
             least = int(math.ceil(length / D["v_straight"] * D["follow"] - 1e-9)) if length > 1e-9 else 0
-            if charges and s.ticks < least:
-                errs.append(f"step {i} ({s.note}): {length:.3f} tiles are charged {s.ticks} ticks, the step model of the data file charges {least} (speed {D['v_straight']:.7f} tiles per tick)")
+            if s.ticks < least:                 # the accounting check: this planner's step model (docs/SOLVER_TRIPS.md section 12), not physics
+                errs.append(f"step {i} ({s.note}): {length:.3f} tiles are charged {s.ticks} ticks, the step model of this planner charges {least} (speed {D['v_straight']:.7f} tiles per tick, follow {D['follow']})")
+            floor = length / D["v_fast"] * D["follow_lo"]
+            if length > 1e-9 and s.ticks + 1e-9 < floor:      # the physical floor, always on: no walk is faster than the fastest measured speed times the low follow factor
+                errs.append(f"step {i} ({s.note}): {length:.3f} tiles in {s.ticks} ticks is faster than the character can walk (at least {floor:.1f} ticks)")
             if s.tiles < length - 1e-6:
                 errs.append(f"step {i} ({s.note}): the walk is recorded as {s.tiles:.3f} tiles but its polyline is {length:.3f}")
             if ground is not None:
@@ -445,7 +468,7 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
         if ground is not None and _dist(cur, start) > tol and ground.inside(cur):
             errs.append(f"step {i} ({s.kind}): the builder stands at {cur}, inside the box of a standing tree")
         if s.kind in ("place", "pick"):
-            if charges and s.ticks < D["place_ticks"]:
+            if s.ticks < D["place_ticks"]:
                 errs.append(f"step {i} ({s.kind}): charged {s.ticks} ticks, the data file charges {D['place_ticks']} for a placement")
             if s.kind != kind_pl:
                 errs.append(f"step {i}: a {s.kind} in a {job.kind} job")
@@ -484,7 +507,7 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
                 errs.append(f"step {i} ({s.kind}): done from {_dist(cur, s.to):.3f} tiles from {s.to}, the reach is {need}")
         elif s.kind in ("take", "give"):
             same_visit = prev is not None and prev.kind in ("take", "give") and prev.to is not None and _dist(prev.to, s.to) <= tol
-            if charges and not same_visit and s.ticks < D["transfer_ticks"]:
+            if not same_visit and s.ticks < D["transfer_ticks"]:
                 errs.append(f"step {i} ({s.kind}): the first transfer of a chest visit is charged {s.ticks} ticks, the data file charges {D['transfer_ticks']}")
             if not any(_dist(c, s.to) <= tol for c in chests):
                 errs.append(f"step {i} ({s.kind}): at {s.to}, which is the centre of no store, stop or the home of the job")
@@ -515,8 +538,12 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
             else:
                 if m is not None:
                     proto, centre, tiles = left_cl.pop(m)
-                else:                                              # a tree the walk had to take out of its way: any standing tree of the grid
+                else:                                              # a tree the walk had to take out of its way: any standing tree of the grid that is no clearing of the job
                     proto, centre, tiles = s.entity, ground.t_pos[extra], ()
+                    for item, n in s.gain:
+                        way_wood[item] = way_wood.get(item, 0.0) + n
+                    if s.note == 'a tree in the way':
+                        pass
                 kind = gd.clearables[proto]["kind"]
                 need = _mine_reach(proto, kind, facts, rule)
                 if need is None:
@@ -525,7 +552,7 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
                     if _dist(cur, centre) > need + tol:
                         errs.append(f"step {i} (mine): {proto} mined from {_dist(cur, centre):.3f} tiles from its centre {centre}, the reach is {need}")
                     least = int(math.ceil(float(gd.clearables[proto]["mining_time"]) / D["mining_speed"] * 60.0 - 1e-9))
-                    if charges and s.ticks < least:
+                    if s.ticks < least:
                         errs.append(f"step {i} (mine): {proto} mined in {s.ticks} ticks, its mining time is {least}")
                 got = {item: n for item, n in s.gain}
                 want = _yields(gd, proto)
@@ -538,7 +565,7 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
                         ground.standing[hit] = False
         elif s.kind == "throw":
             least = D["cooldown"] + D["settle"]
-            if charges and s.ticks < least:
+            if s.ticks < least:
                 errs.append(f"step {i} (throw): charged {s.ticks} ticks, the cooldown and settling of the data are {least}")
             m = next((k for k, c in enumerate(left_cap) if _dist(c, s.to) <= tol), None)
             tile = (int(math.floor(s.to[0])), int(math.floor(s.to[1])))
@@ -579,11 +606,7 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
     if rh and worked:                                         # the job returns to the stockpile: it ends within reach of it, with nothing left in the hands
         if _dist(cur, home_c) > reach_r + tol:
             errs.append(f"the job returns to the stockpile but ends at {cur}, {_dist(cur, home_c):.3f} tiles from {home_c}, the reach is {reach_r}")
-        wood = {}                                          # what a walk's own mining took on the way is not a delivery: it stays in the hands
-        for _, s in builder:
-            if s.kind == "mine" and s.note == "a tree in the way":
-                for item, n in s.gain:
-                    wood[item] = wood.get(item, 0.0) + n
+        wood = way_wood                                    # what the plan took out of its way (a mine that is no clearing of the job; no label is read) stays in the hands
         left = {item: n for item, n in held.items() if n > wood.get(item, 0.0) + 1e-6}
         if left:
             errs.append(f"the job returns to the stockpile but ends holding {sorted(left.items())}")

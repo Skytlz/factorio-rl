@@ -21,7 +21,7 @@ from .solvers import Terrain
 from .solvers.cells import CellKit, NoCell, validate_cell, plan_cell
 from .solvers.clearing import as_clear
 from .solvers.steps import GridMetric, Infeasible, Params, Unreachable
-from .solvers.trips import JobSpec, Placement, Stop, _charges_are_the_data, plan_job, validate_plan
+from .solvers.trips import JobSpec, Placement, Stop, charges_of, plan_job, validate_plan
 
 BUILDER_HASH = "solver:e3"       # what the job records name as the builder's skill
 PHASE = {"walk": "walk", "mine": "clear", "throw": "clear", "place": "place"}
@@ -165,7 +165,7 @@ class RealBuilder:
         jp = plan_job(job, gd, params=self.params, metric=GridMetric(grid, self.params), grid=grid)   # trees are boxes; the ones in the way are mined (Unreachable only where no way exists)
         rec["tree_walk"] = cfg.tree_walk
         rec["mined_on_the_way"] = sum(1 for s in jp.steps if s.kind == "mine" and s.note == "a tree in the way")
-        errs = validate_plan(jp, slots=jp.params.slots, charges=_charges_are_the_data(jp))   # a plan made with other charges (a test's place_ticks) is checked for all but their size
+        errs = validate_plan(jp, slots=self.params.slots, charges=charges_of(self.params))   # against the charges this builder gave the planner (BuilderConfig place_ticks and the rest)
         if errs:
             return {"ok": False, "why": "validate_plan: " + "; ".join(errs[:3])}
         steps, ip = [], 0
