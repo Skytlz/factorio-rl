@@ -11,45 +11,6 @@ from pathlib import Path
 
 from .instance import FactorioInstance
 
-_DUMP = r"""
-local R = %d
-local s = game.surfaces.nauvis
-local f = game.forces.player
-local c = f.get_spawn_position(s)
-local area = {{c.x - R, c.y - R}, {c.x + R, c.y + R}}
-local out = {center = {c.x, c.y}, radius = R, tick = game.tick, entities = {}, res = {}, wells = {}, water = {}, trees = {}}
-for _, e in ipairs(s.find_entities_filtered{area = area, force = f}) do
-  if e.type ~= "character" then
-    local b = e.bounding_box
-    out.entities[#out.entities + 1] = {e.name, e.type, b.left_top.x, b.left_top.y, b.right_bottom.x, b.right_bottom.y}
-  end
-end
-local CELL = 4
-for _, name in ipairs({"iron-ore", "copper-ore", "coal", "stone"}) do
-  local cells, list = {}, {}
-  for _, e in ipairs(s.find_entities_filtered{area = area, type = "resource", name = name}) do
-    local k = math.floor(e.position.x / CELL) .. "," .. math.floor(e.position.y / CELL)
-    if not cells[k] then cells[k] = true; list[#list + 1] = {math.floor(e.position.x / CELL) * CELL, math.floor(e.position.y / CELL) * CELL} end
-  end
-  out.res[name] = list
-end
-for _, e in ipairs(s.find_entities_filtered{area = area, type = "resource", name = "crude-oil"}) do
-  out.wells[#out.wells + 1] = {e.position.x, e.position.y}
-end
-local seen = {}
-for _, t in ipairs(s.find_tiles_filtered{area = area, collision_mask = "water_tile"}) do
-  local k = math.floor(t.position.x / CELL) .. "," .. math.floor(t.position.y / CELL)
-  if not seen[k] then seen[k] = true; out.water[#out.water + 1] = {math.floor(t.position.x / CELL) * CELL, math.floor(t.position.y / CELL) * CELL} end
-end
-out.cell = CELL
-out.nests = {}
-for _, e in ipairs(s.find_entities_filtered{area = area, force = "enemy", type = {"unit-spawner", "turret"}}) do
-  out.nests[#out.nests + 1] = {e.position.x, e.position.y}
-end
-out.enemy_units = s.count_entities_filtered{area = area, force = "enemy", type = "unit"}
-rcon.print(helpers.table_to_json(out))
-"""
-
 # colour by prototype type (falls back to grey)
 _COLORS = {
     "mining-drill": "#b5651d", "furnace": "#d9480f", "assembling-machine": "#1c7ed6", "lab": "#ae3ec9",
