@@ -1402,7 +1402,7 @@ builder.hooks.refresh_plans = refresh_plans
 --- BEFORE it acts; `audit_modlog` refuses the evidence of a game whose log has one.  Executor protocol (macro_step, macro_reset, macro_jobs,
 --- macro_job_step, macro_builder_prepare, macro_builder_plan) is not a cheat and is not logged here: macro_step has its own "action" line, the others are
 --- audited by their own files (X.jobs.jsonl).  The read-only ops (ping, info, macro_obs, macro_info, macro_counters, macro_evidence, macro_log_flush,
---- macro_logi, macro_threat, macro_world, macro_world_dump, macro_job_obs) write nothing.
+--- macro_logi, macro_threat, macro_world, macro_world_dump, macro_job_obs, macro_direct_scan) write nothing.
 local function note_op(S, name, extra)
   if not S.mlog then return end
   local rec = { k = "op", op = name }
@@ -1583,34 +1583,94 @@ end)
 -- format changes: the trace reader refuses a version it does not know.  Read-only: nothing here assigns to the game state or to `storage`
 -- (whether it is called must not change what the counters say).  While a log is kept (`S.mlog`, macro_reset's `record`) the report is also
 -- written to the mod's own chained log, beside the actions.
-local EVIDENCE_VERSION = 3 -- 3: `links` (which machines' fluid boxes share a fluid segment, fifth review A1); 2 had none
+-- Fluid that machines pass on to each other without any mover (review of issue 40, fix 3).  A machine's OUTPUT box of fluid F whose connection meets the INPUT box of F of a crafting
+-- machine C (LuaEntity.get_fluid_box_neighbours(i): the entity and its box index; get_fluid_filter and get_fluid_box_prototype(i).production_type give the fluid and the side): C can
+-- take F from that maker with no daemon move.  direct[F] is then the most such consumers consumed of F: for each joined consumer C (once), (products_finished + 1) x the amount of F in the
+-- ingredients of C's recipe (the +1: a craft in progress has taken its ingredients).  A neighbour that is not a crafting machine (a pipe, a tank, a pump, a boiler), or whose box is
+-- input-output, could carry F anywhere, so F is listed in direct_unmeasured and the audit holds it to the unmeasured floor.  The registry holds the machines the daemon knows; a consumer
+-- lost and rebuilt starts its products_finished again (the audit takes the largest value over the snapshots).
+--- The side of fluid box `i` of entity `e`: "input" or "output" (or "input-output", "none").  LuaEntity.get_fluid_box_prototype gives an ARRAY of prototypes for a crafting machine
+--- (a live probe found `production_type` absent from it), so the first element is read then.
+local function box_side(e, i)
+  local proto = e.get_fluid_box_prototype(i)
+  if type(proto) == "table" then proto = proto[1] end
+  return proto and proto.production_type
+end
+
+local function direct_scan(ents)
+  local direct, direct_unmeasured, joined = {}, {}, {}
+  for _, e in ipairs(ents) do
+    if e.valid and e.fluids_count and e.fluids_count > 0 then
+      for i = 1, e.fluids_count do
+      local ok, f, pt = pcall(function()
+        local flt = e.get_fluid_filter(i)
+        if not flt then return nil end
+        return flt.name, box_side(e, i)
+      end)
+      if ok and f and pt == "output" then
+        local okn, nbs = pcall(function() return e.get_fluid_box_neighbours(i) end)
+        for _, nb in ipairs(okn and nbs or {}) do
+          local c, j = nb.entity, nb.index
+          if c and c.valid then
+            local okc, cf, cpt, rec = pcall(function()
+              local flt2 = c.get_fluid_filter(j)
+              return flt2 and flt2.name, box_side(c, j), c.get_recipe()
+            end)
+            if not okc or cf == nil then
+              if okc == false or c.type == "pipe" or c.type == "pipe-to-ground" or c.type == "storage-tank" or c.type == "pump" then direct_unmeasured[f] = true end
+            elseif cf == f then
+              if cpt == "input" and rec then
+                local key = f .. ":" .. tostring(c.unit_number)
+                if not joined[key] then
+                  joined[key] = true
+                  local amount = 0
+                  for _, ing in ipairs(rec.ingredients) do
+                    if ing.type == "fluid" and ing.name == f then amount = amount + ing.amount end
+                  end
+                  direct[f] = (direct[f] or 0) + ((c.products_finished or 0) + 1) * amount
+                end
+              elseif cpt ~= "output" then
+                direct_unmeasured[f] = true -- a consumer without a recipe (boiler, engine) or an input-output box: nothing says how much it took
+              end
+            end
+          else
+            direct_unmeasured[f] = true
+          end
+        end
+      end
+      end
+    end
+  end
+  local l = {}
+  for f in pairs(direct_unmeasured) do l[#l + 1] = f end
+  table.sort(l)
+  return direct, l
+end
+
+--- READ-ONLY (a test op): the same scan over the machines standing within 1 tile of these positions (tests place two machines with joined fluid boxes by script and read what the evidence would say).
+bridge.register("macro_direct_scan", function(req)
+  local ents = {}
+  for _, pos in ipairs(req.positions or {}) do
+    for _, e in ipairs(game.surfaces[1].find_entities_filtered{ position = pos, radius = 1 }) do
+      if e.type == "assembling-machine" then ents[#ents + 1] = e end
+    end
+  end
+  local direct, un = direct_scan(ents)
+  return { direct = direct, direct_unmeasured = un }
+end)
+
+local EVIDENCE_VERSION = 4 -- 4: `direct` / `direct_unmeasured` (the fluid that machines joined directly could pass, review of issue 40 fix 3: no `links`); 3 had `links` (fluid segment ids: unusable for machines); 2 had none
 bridge.register("macro_evidence", function(req)
   local S = state()
   local held, held_fluid, n_m = {}, {}, 0
-  local segs = {} -- [fluid][segment id] = { m = { kind = n }, u = { kind = n } }: machines whose OUTPUT / INPUT box of the fluid is in that fluid segment
+  local ents = {}
+
   for _, K in ipairs(S.kinds) do
     for _, m in ipairs(K.recs) do
       local e = m.e
       if e and e.valid then
         n_m = n_m + 1
-        if e.fluids_count and e.fluids_count > 0 then
-          for i = 1, e.fluids_count do
-            local ok, f, pt, sid = pcall(function()
-              local flt = e.get_fluid_filter(i)
-              local proto = e.get_fluid_box_prototype(i)
-              if not (flt and proto) then return nil end
-              return flt.name, proto.production_type, e.get_fluid_segment_id(i)
-            end)
-            if ok and f and sid and (pt == "input" or pt == "output") then
-              local per = segs[f]
-              if not per then per = {}; segs[f] = per end
-              local seg = per[sid]
-              if not seg then seg = { m = {}, u = {} }; per[sid] = seg end
-              local side = pt == "output" and seg.m or seg.u
-              side[K.name] = (side[K.name] or 0) + 1
-            end
-          end
-        end
+        ents[#ents + 1] = e
         local inv = m.out or m.chest
         if inv and inv.valid then
           for _, st in ipairs(inv.get_contents()) do held[st.name] = (held[st.name] or 0) + st.count end
@@ -1627,17 +1687,8 @@ bridge.register("macro_evidence", function(req)
     for name, n in pairs(real_in) do real[name] = n end
     for name, n in pairs(real_out) do real[name] = (real[name] or 0) + n end
   end
-  -- the fluid segments that join a machine making a fluid to a machine using it: what could pass between machines without the daemon (adjacent machines, pipes)
-  local links = {}
-  for f, per in pairs(segs) do
-    for _, seg in pairs(per) do
-      if next(seg.m) and next(seg.u) then
-        links[f] = links[f] or {}
-        links[f][#links[f] + 1] = { m = seg.m, u = seg.u }
-      end
-    end
-  end
-  local res = { lua_version = EVIDENCE_VERSION, t = (game.tick - S.tick0) / 60, held = held, held_fluid = held_fluid, real = real, real_in = real_in, real_out = real_out, machines = n_m, links = links }
+  local direct, direct_unmeasured = direct_scan(ents)
+  local res = { lua_version = EVIDENCE_VERSION, t = (game.tick - S.tick0) / 60, held = held, held_fluid = held_fluid, real = real, real_in = real_in, real_out = real_out, machines = n_m, direct = direct, direct_unmeasured = direct_unmeasured }
   if S.mlog then
     local rec = { k = "evidence" }
     for k, v in pairs(res) do rec[k] = v end
