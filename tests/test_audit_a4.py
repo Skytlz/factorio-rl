@@ -695,3 +695,39 @@ def test_move_aside_collision_missing_sidecars_and_a_file_held_open(tmp_path, mo
     monkeypatch.undo()
     assert trace.exists() and T.sidecar_path(trace, ".counters.jsonl").exists() and T.sidecar_path(trace, ".jobs.jsonl").exists()  # everything is still where it was
     assert not (runs / "replaced" / "g.Y").exists()
+
+
+def test_a_cell_whose_earlier_game_cannot_be_moved_aside_is_missing_and_no_game_starts(tmp_path, monkeypatch):
+    args = SimpleNamespace(seeds=[100, 200], enemies="off", lock_file=None, tag="t", instance=0)
+    monkeypatch.setattr(le, "ROOT", tmp_path)
+    monkeypatch.setattr(le, "play_cmd", lambda *a, **k: ["play"])
+    def locked(path):
+        raise PermissionError(13, "in use")
+    monkeypatch.setattr(le, "move_aside", locked)
+    def no_game(*a, **k):
+        raise AssertionError("a game was started over an earlier one")
+    monkeypatch.setattr(le.subprocess, "Popen", no_game)
+    missing = []
+    assert le.run_set(args, missing) == []
+    assert [m.split(":")[0] for m in missing] == ["logi_t_off_s100", "logi_t_off_s200"] and all("not run" in m for m in missing)
+
+
+def test_audit_trace_exits_3_for_a_real_game_with_a_job_log_and_no_techs_key(logi, tmp_path, capsys):
+    spec, tr = logi
+    counters = _honest(tr, spec)
+    job = _cell(100.0, format="logi-job/3", job_type="build", items_spent={})
+    def run(with_key):
+        t = copy.deepcopy(tr)
+        t.backend = "real"
+        for s in _snaps(t):
+            if with_key:
+                s["techs"] = list(s.get("techs") or [])
+            else:
+                s.pop("techs", None)
+        _, path = _game(tmp_path, t, counters, [job], name=f"k{int(with_key)}.jsonl")
+        code = _audit_main(path)
+        return code, capsys.readouterr().out
+    code, out = run(False)
+    assert code == 3 and "UNAUDITED" in out and "techs" in out
+    code, out = run(True)
+    assert code != 3 and "no `techs`" not in out

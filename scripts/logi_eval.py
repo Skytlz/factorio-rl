@@ -1127,6 +1127,8 @@ def run_set(a: argparse.Namespace, missing: list[str] | None = None) -> list[Pat
             move_aside(path)  # nothing of an earlier game may be mistaken for this one: the trace and its sidecars move together to runs/play/replaced/ (fourth review A9)
         except OSError as e:
             print(f"[{time.strftime('%H:%M:%S')}] {name}: NOT RUN: {e}", flush=True)
+            if missing is not None:
+                missing.append(f"{name}: not run: {e}")  # a hole in the set: the exit status is 2
             continue
         keeper = LockKeeper(lock, f"slice G logi_eval {name}") if lock else None
         if keeper:

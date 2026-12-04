@@ -138,7 +138,7 @@ def main() -> int:
             used = end["stock"].get(item, 0.0) + placed.get(item, 0.0)
             if used > got + 1e-6:
                 excess.append((item, used, got))
-        done = set(final["techs"])
+        done = set(final.get("techs", []))  # a trace without the key is not a traceback: the job-log rules then call it UNAUDITED (jobs_evidence_missing)
         need = {p: sum(float(spec.tech_packs[t, spec.item_index[p]] * spec.tech_cost[t]) for t in range(spec.n_techs) if spec.techs[t] in done)
                 for p in spec.science_packs}
         made = {p: end["produced"].get(p, 0.0) for p in spec.science_packs}
