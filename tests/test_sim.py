@@ -978,6 +978,75 @@ def test_reset_only_touches_the_given_envs(spec):
     assert torch.equal(sim.S[keep], twin.S[keep]) and torch.equal(sim.working[keep], twin.working[keep])
 
 
+def test_oil_fields_give_the_first_pumpjack_of_every_field_a_pole_line_of_its_own(spec, codec):
+    """SimConfig.oil_fields (scripts/pole_survey.py): on real maps the wells lie in several fields.  The default is one field (every
+    pumpjack after the first costs one pole, as before); with the surveyed mix the wells are split among 1 to 4 fields and the first
+    pumpjack of each takes that field's line.  A policy that never met a second line stops at one or two pumpjacks in the real game."""
+    from factorio_rl.sim.factory_sim import SURVEYED_OIL_FIELDS
+
+    k, oil = spec.kind_index["pumpjack:crude-oil"], RESOURCES.index("crude-oil")
+    pole = spec.item_index["small-electric-pole"]
+
+    def needs(sim, env):
+        out = []
+        for _ in range(int(sim.slots[env, oil])):
+            out.append(int(sim._pole_need()[env, k]))
+            sim.machines[env, k] += 1
+            sim.electrified[env, oil] = True  # (as a BUILD does)
+        return out
+
+    # the default: one field, and nothing else is drawn (the same map as before for the same seed)
+    one, explicit = make(spec, 64, seed=3, cfg=SimConfig()), make(spec, 64, seed=3, cfg=SimConfig(oil_fields=(1.0,)))
+    assert torch.equal(one.S, explicit.S) and torch.equal(one.pole_len, explicit.pole_len)
+    assert needs(one, 0) == [int(one.pole_len[0, oil])] + [1] * (int(one.slots[0, oil]) - 1)
+    # the surveyed mix
+    cfg = SimConfig(oil_fields=SURVEYED_OIL_FIELDS)
+    sim = make(spec, 4096, seed=1, cfg=cfg)
+    wells = sim.slots[:, oil]
+    fields = (sim.oil_cum < wells.unsqueeze(1)).sum(1) + 1
+    for n, p in enumerate(SURVEYED_OIL_FIELDS, 1):
+        assert float((fields == n).float().mean()) == pytest.approx(p, abs=0.03)
+    assert bool((sim.oil_cum[:, 0] >= 1).all()) and bool((sim.oil_cum[:, 1:] >= sim.oil_cum[:, :-1]).all()) and bool((sim.oil_cum[:, -1] == wells).all())
+    assert torch.equal(sim.oil_line[:, 0], sim.pole_len[:, oil])
+    lo, hi = cfg.oil_field_line
+    assert float(sim.oil_line[:, 1:].min()) == lo and float(sim.oil_line[:, 1:].max()) == hi
+    # the other ranges are sampled as without the fields (the fields take their own draws)
+    assert torch.equal(sim.slots, make(spec, 4096, seed=1, cfg=SimConfig()).slots)
+    for want in (2, 3):
+        e = int(torch.nonzero(fields == want)[0])
+        cum, line = [int(c) for c in sim.oil_cum[e, :want]], [int(x) for x in sim.oil_line[e, :want]]
+        expect = [line[sum(c <= i for c in cum)] if i == 0 or i in cum else 1 for i in range(int(wells[e]))]
+        assert needs(sim, e) == expect and expect.count(1) == int(wells[e]) - want
+    # a field whose line is paid stays paid when the enemy destroys its pumpjacks
+    e = int(torch.nonzero(fields == 2)[0])
+    sim.machines[e, k] = float(sim.oil_cum[e, 0]) + 1  # one pumpjack in the second field
+    assert int(sim._pole_need()[e, k]) == 1
+    sim.machines[e, k] = 0
+    assert int(sim._pole_need()[e, k]) == 1 and float(sim.oil_paid[e]) == 2
+    sim.reset(torch.tensor([e]))
+    assert float(sim.oil_paid[e]) == 0 and int(sim._pole_need()[e, k]) == int(sim.pole_len[e, oil])
+    # played: the first pumpjack of the second field takes its line from the stock, and is masked while the stock is short of it
+    det = make(spec, 1, cfg=SimConfig.deterministic(oil_fields=SURVEYED_OIL_FIELDS))  # the likeliest count (2), an even split, the middle line
+    w, line2 = int(det.slots[0, oil]), int(det.oil_line[0, 1])
+    assert det.oil_cum[0].tolist() == [round(w / 2), w, w, w] and line2 == round(sum(cfg.oil_field_line) / 2)
+    det.set_state(techs=all_techs(spec), stock={"pumpjack": 20, "small-electric-pole": int(det.pole_len[0, oil]) + round(w / 2) - 1 + line2 - 1, "coal": 500},
+                  machines=POWER)
+    for i in range(round(w / 2)):
+        act(det, "build", "pumpjack:crude-oil")
+    a = spec.encode_action("build", "pumpjack:crude-oil")
+    left = float(det.stock[0, pole])
+    assert int(det._pole_need()[0, k]) == line2 and left < line2 and not bool(codec.action_mask(det.raw())[0, a])
+    act(det, "build", "pumpjack:crude-oil", check=False)
+    assert not bool(det.last_valid[0]) and float(det.machines[0, k]) == round(w / 2) and float(det.stock[0, pole]) == left
+    det.set_state(stock={"small-electric-pole": line2 + 3})
+    assert bool(codec.action_mask(det.raw())[0, a])
+    act(det, "build", "pumpjack:crude-oil")
+    assert float(det.stock[0, pole]) == 3 and int(det._pole_need()[0, k]) == 1
+    for bad in ((0.5, 0.4), (), (1.2, -0.2)):
+        with pytest.raises(ValueError):
+            make(spec, 1, cfg=SimConfig(oil_fields=bad))
+
+
 def test_domain_randomisation_ranges_and_deterministic_preset(spec):
     cfg = SimConfig()
     sim = make(spec, 512, seed=1, cfg=cfg)

@@ -122,6 +122,10 @@ hand-crafting planner equals the game's crafting queue).
 .venv/bin/python scripts/micro_train.py --minutes 3 --model grid
 ```
 
+`--min-wells 8` (on `play.py` and `eval_real.py`) makes the executor look for oil until it knows eight
+wells.  With its default of three, about one real map in five has too little oil for the trained
+policies (docs/PPO.md section 13).
+
 Trained policies are stochastic and must be sampled (the default of `play.py`); the arg-max
 of the same network gets stuck.
 

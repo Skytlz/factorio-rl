@@ -807,8 +807,8 @@ evaluation at 200 M still gives 91.4 %), the games take 7.8 - 9.5 game hours whe
 learn the end-game later (50 % of the training games at 116 M and 110 M against 102 M for
 `sim_slots_v1`; seed 3 at 101 M, research switching at 73 M).  In the real game the seed-2 policy launched on 5 of the 8 maps
 under the logistics abstraction (median 6.7 game hours; two maps ended on the 20 000 decisions
-with about 10 500 machines, stalled at rocket-silo after the iron drills of one map ran dry
-and dropped out of the machine count - a gap between simulator and game; DESIGN.md section 7.6).
+with about 10 500 machines, stalled at rocket-silo for want of oil products: their pumpjacks
+were blocked by a pole line, section 13).
 
 **5. The critic misjudges actions, and lambda 0.95 lets it decide.**  At its best checkpoint
 (157 M) seed 5 still built 6 - 12 inserter assemblers per game, but they stood idle for two
@@ -920,3 +920,78 @@ variant, not part of the recipe.  `step_limit_terminal` and the cost schedule ar
 were tested and are not part of it either.  What the search has not found is the force that
 moves a policy along the flat directions; lambda, the learning rate, the cost and the limits
 each change which runs drift, not whether a run in three does.
+
+## 13. The real game: why maps failed, and what it took
+
+Everything here is the real game under the logistics abstraction (virtual logistics, enemies off,
+at most 14 game hours and 20 000 decisions, one game per map and policy).  The policy is the
+seed-2 policy of the recipe of section 12 (`runs/sim_ac_s2`) unless another is named.
+
+**The failures are not the training collapse and not dry drills.**  On `master` after the merge
+(`5b242da`) the policy again launches on 5 of the 8 standard maps, the same three failing
+(`runs/eval_real_baseline_1203_ac_s2.json`), and on 12 of 16 maps that nothing had used before
+(seeds 7000 - 7030, `runs/eval_real_heldout_1203_ac_s2.json`).  All seven failed games stall on
+oil: the late science packs and the rocket parts starve while iron plates pile up (68 000 -
+122 000 in stock at the end), and the policy answers with more machines (8 000 - 12 000 against
+about 2 000 in a game that launches).  The earlier account (iron drills that run dry and leave
+the machine count, `DESIGN.md` section 7.6) is not what these traces show.  Two causes:
+
+* **Too few wells are known (5 of the 7).**  The executor widens its oil search ring by ring and
+  stops at the first ring with `min_wells` = 3 wells.  Maps 100, 7016, 7020, 7022 and 7024 then
+  have 3 or 4 wells, the policy builds a pumpjack on each and has none left, and the yield of a
+  well decays in the game (map 100: 147 000 crude oil per hour early, 53 000 at the end; the
+  simulator keeps the yield constant).  Told to look until it knows 8 wells, the executor finds 13
+  - 24 on the same maps, the next field 38 - 93 poles away.
+* **The next pumpjack needs a pole line the stock never holds (2 of the 7).**  The wells of a map
+  lie in several fields.  On map 200 the first field has one well and the next pumpjack needs
+  113 small poles; on map 500 the third needs 85.  Machines stop making an item at its stock cap,
+  50 for a pole, so `BUILD(pumpjack)` stays masked: map 200 has one pumpjack from hour 1 to hour
+  9.2 with 15 wells free and 471 pumpjack items crafted and waiting.  In the simulator every
+  pumpjack after the first costs one pole, and the observation clamps `pole_need` at 40, so the
+  policy has never met a second line.
+
+**The survey** (`scripts/pole_survey.py`, 48 fresh maps, seeds 3000 - 3094; 30 electric drills
+per ore placed before the pumpjacks, as a factory has them by then; `runs/pole_survey.json`):
+
+| quantity | p10 / median / p90 |
+|---|---|
+| wells known to the executor | 4 / 8 / 21 (10 of 48 maps have 4 or fewer) |
+| oil fields per map | 1 on 17 maps, 2 on 22, 3 on 8, 4 on 1 |
+| wells of the first field | 1 / 4 / 10 (fewer than 3 on 14 maps) |
+| pole line to the first field | 6 / 27 / 70, at most 84 |
+| pole line to a later field | 27 / 47 / 105, at most 168 |
+| poles of a pumpjack inside a field | 1.6 on average |
+| later drill placements on an ore that need a new line | 67 of about 5 600 |
+
+**What was tried.**
+
+* *Oil fields in the simulator* (`SimConfig.oil_fields`, opt-in; `docs/SIM.md` section 4): the
+  wells of an episode are split among 1 - 4 fields with the surveyed probabilities and the first
+  pumpjack of each field takes that field's line.  Four runs of the recipe from scratch with
+  `--sim-cfg "oil_fields=(0.35,0.46,0.17,0.02)"` (`runs/sim_oilf_s*`) launch in 93.0, 85.2, 97.7
+  and 96.9 % of 256 simulated games; the old policy scores 92.6 % in that simulator (97.3 % with
+  one field), so the simulator reproduces the failure less often than the game shows it.
+* *A wider oil search* (`--min-wells 8` on `play.py` and `eval_real.py`; the executor's
+  `min_wells`).
+* *A stock cap of 200 for electric poles* (an experiment: `cap_base` of the pole items raised for
+  the run; it is a change to the default game and is not part of this code).
+
+| policy | oil search | pole cap | standard 8 | held-out 16 | all 24 | median hours of a launch |
+|---|---|---|---|---|---|---|
+| recipe, seed 2 | 3 wells (default) | 50 | 5 | 12 | 17 | 6.4 |
+| recipe, seed 2 | 8 wells | 50 | 6 | 16 | 22 | 7.1 |
+| oil fields, seed 3 | 8 wells | 50 | 7 | 15 | 22 | 7.3 |
+| recipe, seed 2 | 8 wells | 200 | 8 | 16 | **24** | 6.6 |
+| oil fields, seed 3 | 8 wells | 200 | 8 | 16 | **24** | 7.6 |
+
+(`runs/eval_real_wells8_1203_*.json`, `runs/eval_real_polecap_1203_*.json`.)  The wider search
+fixes every oil-poor map and changes no other game.  The policy trained with oil fields launches
+on map 200, where it saves poles for three hours and then builds eight pumpjacks, but fails on
+maps 500 and 7000 with two pumpjacks and about 50 poles: it learned to save for a later line in
+some games only.  With the pole cap at 200 both policies have 9 - 11 pumpjacks within two hours
+on every map that failed, and launch on all 24.  The old checkpoint needs no retraining.
+
+So the failures were two rules of the abstraction, not the policy.  Raising the pole cap and
+making the wider search the default are changes to the default game (the cap is `spec.py`, and
+the simulator's reference games change with it); they are proposed separately.  24 of 24 is one
+checkpoint per policy on 24 maps: it says these two causes are gone, not that every map launches.
