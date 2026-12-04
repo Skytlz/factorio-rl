@@ -23,7 +23,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv  # noqa: E402
 from factorio_rl.spec import LOGISTICS_SELECTABLE, MacroCodec, MacroSpec  # noqa: E402
-from factorio_rl.trace import SIDECAR_SUFFIXES, record_episode, sidecar_path  # noqa: E402
+from factorio_rl.trace import SIDECAR_SUFFIXES, move_aside, record_episode, sidecar_path  # noqa: E402
 
 
 def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Namespace):
@@ -33,6 +33,7 @@ def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Name
         return FactorySim(spec, 1, codec.device, None, seed=a.seed)
     if kind == "real":
         from factorio_rl.envs.real_backend import RealBackend, RealConfig
+        from factorio_rl.exec_builder import BuilderConfig
 
         executor = {"disable_pollution": not a.enemies}
         if a.ore_radius:
@@ -40,7 +41,8 @@ def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Name
         if a.min_wells:
             executor["min_wells"] = a.min_wells
         return RealBackend(spec, 1, instance_ids=[a.instance], seed=a.seed,
-                           cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics)))
+                           cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics),
+                                          builder=(BuilderConfig(place_ticks=getattr(a, "place_ticks", None)) if getattr(a, "real_builder", False) else None)))
     raise ValueError(kind)
 
 
@@ -83,7 +85,7 @@ def main() -> int:
     ap.add_argument("--sample", action="store_true", help=argparse.SUPPRESS)  # kept for compatibility: sampling is the default
     ap.add_argument("--name", default=None)
     ap.add_argument("--min-wells", type=int, default=0,
-                    help="real backend: the executor widens its oil search until it knows this many wells (0: its default, 3; "
+                    help="real backend: the executor widens its oil search until it knows this many wells (0: its default, 8; "
                          "docs/PPO.md section 13)")
     ap.add_argument("--ore-radius", type=int, default=0, help="real backend: override the executor's ore survey radius (0: its default, which widens by itself)")
     ap.add_argument("--defence", action="store_true", help="use the defence MDP, MacroSpec(defence=True) (needed for policies trained with --defence)")
@@ -113,8 +115,17 @@ def main() -> int:
     ap.add_argument("--job-materials", action="store_true",
                     help="real backend, --logistics inserters, --policy scripted: the strategist crafts a furnace cell's bill and waits for the builder, so that furnace "
                          "BUILDs run as jobs (docs/SCRIPTED_EXECUTOR.md 8, O).  Off by default: not yet shown to launch in 20 h games (docs/EXECUTOR.md 14.4)")
+    ap.add_argument("--real-builder", action="store_true",
+                    help="real backend, with --job-materials: a furnace cell's BUILD is built by the character walking, mining and placing it, from a plan of the "
+                         "cell and trip solvers on the map around the site (docs/EXECUTOR.md 15, slice E3).  Off by default: the R1 job")
+    ap.add_argument("--place-ticks", type=int, default=None, metavar="TICKS",
+                    help="with --real-builder: game ticks a placement is charged (a header parameter; default: the data file's designed value, 30)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
+    if a.place_ticks is not None and not a.real_builder:
+        ap.error("--place-ticks needs --real-builder")
+    if a.real_builder and not a.job_materials:
+        ap.error("--real-builder needs --job-materials (the jobs it builds are the furnace cells' BUILDs)")
     if a.craft_ticks is not None and a.craft_ticks < 1:  # as train_macro.py: 0 is not a way to say "the default"
         ap.error(f"--craft-ticks must be at least 1, got {a.craft_ticks} (leave the option out for the default)")
     if a.name is not None and (not a.name or a.name in (".", "..") or any(c in a.name for c in "/\\:") or ".." in a.name):  # the name builds the trace path and the sidecar names that are deleted before the run
@@ -139,11 +150,14 @@ def main() -> int:
     policy = make_policy(a.policy, spec, env, a)
     name = a.name or f"{a.backend}_{a.policy.split(':')[0]}_s{a.seed}"
     out = Path("runs/play") / f"{name}.jsonl"
-    stale = [p for p in (sidecar_path(out, s) for s in SIDECAR_SUFFIXES) if p.exists()]
-    for p in stale:  # a game of this name that ran before left these: nothing of it may be read with the new trace (a leftover X.jobs.jsonl: issue 13)
-        p.unlink()
+    # a game of this name that ran before left its trace and these files: nothing of it may be read with the new trace (a leftover X.jobs.jsonl: issue 13), and its
+    # TRACE must not stay either (it would audit as a game without counters: fourth review A9).  All of them move, together, to runs/play/replaced/<name>.<UTC time>/.
+    try:
+        stale = move_aside(out)
+    except OSError as e:  # a file of the earlier game is held open by another process: nothing was moved, and no game starts over it
+        raise SystemExit(f"play.py: {e}")
     if stale:
-        print(f"removed the files of an earlier game of this name: {', '.join(p.name for p in stale)}", flush=True)
+        print(f"removed the files of an earlier game of this name (moved together to {out.parent / 'replaced'}): {', '.join(p.name for p in stale)}", flush=True)
 
     t0 = time.time()
     last = [t0]
@@ -224,6 +238,10 @@ def main() -> int:
 
             if a.job_materials:
                 tr.meta["job_materials"] = True
+            if getattr(a, "real_builder", False):
+                # slice E3: still executor_step R1 below (no virtual scope is dropped), the furnace cells' jobs are physical.  The settings of the builder and what its
+                # planning did (prepared, planned, refused by reason, errors apart) for the tools that read the trace
+                tr.meta["real_builder"] = {**backend._builder.settings(), "planning": backend._builder.summary()}
             if a.backend == "real":  # the simulator has no executor: nothing there is a step of it, and no piece table (its jobs are the spec's builder_jobs)
                 tr.meta["executor_step"] = "R1"
                 # every piece is scripted, and the cell skill is the oracle stub (oracle_skill_stub), unless a job of the game recorded another ``skill_hash``

@@ -13,15 +13,17 @@ import copy
 
 from factorio_rl.flow import hand_flows
 from factorio_rl.spec import START_ITEMS
-from factorio_rl.trace import (CONSUMED_STAT_LOWER, COUNT_ABS, FLUID_COUNTED_MIN, FLUID_REMOVED_MIN, PRODUCED_LOWER, PRODUCED_UPPER, REMOVED_MARGIN,
-                               REMOVED_LOWER, _ingredient_needs, _RealCapacity, terminal_is_stale)
+from factorio_rl.trace import (CONSERVATION_UPPER, CONSUMED_LOWER, CONSUMED_STAT_LOWER, COUNT_ABS, PRODUCED_LOWER, PRODUCED_UPPER, REMOVED_MARGIN,
+                               REMOVED_LOWER, _direct_cap, _ingredient_needs, _RealCapacity, terminal_is_stale)
 
 FEED = ("ingredients", "fuel", "lab_packs", "depot_hauling")
 SINK = ("products", "drill_output", "ingredients", "fuel")
 EPS = 1e-6
 
 
-def forge(spec, tr, honest, jobs=None, *, rules: str = "new", rocks_claim: float = 0.0, use_real: bool = True, hide_fluids: bool = True) -> list[dict]:
+def forge(spec, tr, honest, jobs=None, *, rules: str = "new", rocks_claim: float = 0.0, use_real: bool = True, hide_fluids: bool = True, terms: dict | None = None,
+          recipe_floor: bool = True) -> list[dict]:
+    """``terms`` (a dict, optional): filled with the last report's terms per item (what the removal floor is made of), for the residual tables of docs/LOGI_EVAL.md."""
     assert rules in ("old", "new")
     new = rules == "new"
     stale = terminal_is_stale(tr)
@@ -92,12 +94,11 @@ def forge(spec, tr, honest, jobs=None, *, rules: str = "new", rocks_claim: float
             pp[it] = max(pp[it], prev.get(it, {}).get("produced", 0.0))
         for it in spec.items:
             ii = spec.item_index[it]
+            want = sum(r * max(0.0, pp[spec.items[x]] - hm_hi.get(spec.items[x], 0.0)) for x, r in needs.get(ii, ())) / (1 + PRODUCED_UPPER)
+            floor = CONSUMED_LOWER * want - COUNT_ABS if (recipe_floor or not use_stat) else 0.0  # the recipes: what the machines' products need (the old audit's only floor, fuel and fluids not in it; version 2 keeps it as a second bound; ``recipe_floor=False``: master's version 2, which dropped it)
             if use_stat:
                 clo = min(float(lo_s["consumed"].get(it, 0.0)), float(hi_s["consumed"].get(it, 0.0)))
-                floor = CONSUMED_STAT_LOWER * clo - COUNT_ABS
-            else:  # the recipes: what the machines' products need (the old audit's only floor, fuel and fluids not in it)
-                want = sum(r * max(0.0, pp[spec.items[x]] - hm_hi.get(spec.items[x], 0.0)) for x, r in needs.get(ii, ())) / (1 + PRODUCED_UPPER)
-                floor = 0.9 * want - COUNT_ABS
+                floor = max(floor, CONSUMED_STAT_LOWER * clo - COUNT_ABS)
             if it in need:
                 floor = max(floor, 0.9 * need[it] - COUNT_ABS)
             pc[it] = max(0.0, floor, prev.get(it, {}).get("consumed", 0.0))
@@ -123,17 +124,26 @@ def forge(spec, tr, honest, jobs=None, *, rules: str = "new", rocks_claim: float
             cr_in = min(rmv, (1 + PRODUCED_UPPER) * float(cin[ii]) + slack_in)
             cr_out = min(rmv, (1 + PRODUCED_UPPER) * float(cout[ii]) + slack_out)
             hc = hc_hi.get(it, 0.0)
-            if fluid:
-                di = max(0.0, (pci - hc - COUNT_ABS) * FLUID_COUNTED_MIN) + EPS if (use_stat and hide_fluids) else (pci if not hide_fluids else 0.0)
-                dr = max(0.0, FLUID_REMOVED_MIN * (ppi - hm_hi.get(it, 0.0)) - COUNT_ABS) + EPS if (use_stat and hide_fluids and it in made) else (ppi if not hide_fluids else 0.0)
+            if fluid:  # version 2 bounds a fluid by the balance only (plus the direct-pass cap): everything both sides could pass directly is hidden, together
+                if use_stat and hide_fluids:
+                    pair = _direct_cap(spec, kind_names, mach_max, ii, t) if have_machines else None
+                    dd = min(ppi, pci)
+                    if pair is not None:
+                        dd = min(dd, pair * (1 + PRODUCED_UPPER) + COUNT_ABS - EPS)
+                    di, dr = max(0.0, pci - dd) + EPS, max(0.0, ppi - dd) + EPS
+                else:
+                    di = pci if not hide_fluids else 0.0
+                    dr = ppi if not hide_fluids else 0.0
             else:
-                di = max(0.0, (pci - hc - COUNT_ABS) / (1 + PRODUCED_UPPER) - cr_in) + EPS
+                di = max(0.0, (pci - hc - COUNT_ABS) / (1 + (CONSERVATION_UPPER if new else PRODUCED_UPPER)) - cr_in) + EPS
                 left = ppi - hm_hi.get(it, 0.0) - cr_out - rocks_ok * rock_max.get(it, 0.0)
                 dr = 0.0
                 if it in made:
                     if have_machines:
                         held = sum(mach_max.get(kind_names[k], 0.0) for k in makers[ii]) * float(spec.gd.items[it].stack_size)
                         dr = (REMOVED_MARGIN if new else 0.90) * (left - held) - COUNT_ABS  # master: 0.90
+                        if terms is not None:
+                            terms[it] = {"produced": ppi, "hand": hm_hi.get(it, 0.0), "cells_out": cr_out, "rocks": rocks_ok * rock_max.get(it, 0.0), "held": held, "left": left}
                     else:
                         dr = REMOVED_LOWER * left - COUNT_ABS
                     dr = max(0.0, dr) + EPS

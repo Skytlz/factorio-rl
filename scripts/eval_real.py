@@ -51,7 +51,7 @@ def main() -> int:
     ap.add_argument("--job-materials", action="store_true",
                     help="--policy scripted with --logistics inserters: the strategist crafts a furnace cell's bill so that furnace BUILDs run as jobs (opt-in; docs/EXECUTOR.md 14.4)")
     ap.add_argument("--min-wells", type=int, default=0,
-                    help="the executor widens its oil search until it knows this many wells (0: its default, 3)")
+                    help="the executor widens its oil search until it knows this many wells (0: its default, 8)")
     ap.add_argument("--craft-ticks", type=int, default=None, metavar="TICKS",
                     help="MacroSpec(craft_ticks=TICKS) (policies trained with --craft-ticks)")
     ap.add_argument("--step-limit-terminal", action="store_true",

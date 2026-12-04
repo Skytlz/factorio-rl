@@ -171,6 +171,7 @@ end
 function skill.busy_seconds(S)
   local J = S.job
   if not J then return 0 end
+  if J.ex and skill.hooks.busy then return skill.hooks.busy(S, J) / 60 end -- the real builder (macro_builder.lua): the plan's ticks left
   local left = (S.task.steps - J.used) * S.cfg.place_ticks + S.cfg.measure_ticks
   local ticks
   if J.phase == "walk" then
@@ -305,17 +306,22 @@ local function finish(S, J, status, reason)
   end
   if J.m and status ~= "entity_destroyed" then skill.count_rebuilt(S, J) end -- the cell stands: it replaces a lost one, if there is one
   give_back(S, J)
+  if skill.hooks.cleanup then skill.hooks.cleanup(S, J) end -- the real builder: stop walking, free the blocks the job reserved
   local t_end = game.tick
   local rec = {
     job = J.id, kind = J.K.name, t_start = (J.t0 - S.tick0) / 60, t_end = (t_end - S.tick0) / 60, ticks = t_end - J.t0,
-    anchor = { J.site.fp[1], J.site.fp[2] }, anchor_dist = J.anchor_dist, store_dist = 0, machines_at_start = J.machines_at_start,
-    walk_ticks = J.walk_ticks, walk_tiles = J.walk_tiles, trips = 0, placements = J.placements, removed = J.removed,
+    anchor = { J.site.fp[1], J.site.fp[2] }, anchor_dist = J.anchor_dist, store_dist = J.store_dist or 0, machines_at_start = J.machines_at_start,
+    walk_ticks = J.walk_ticks, walk_tiles = J.walk_tiles, trips = J.trips or 0, placements = J.placements, removed = J.removed,
     invalid = J.invalid, items_spent = net_spent(J),
     clearing = J.clearing,
     status = status, fail_reason = reason, flow = J.flow, window_s = J.window_s, product = J.product, machine_status = J.machine_status,
     actions = J.used,
   }
   if J.m and J.m.cell then J.m.cell.job = nil end
+  local extra = skill.hooks.record and skill.hooks.record(S, J) -- the real builder: planned against actual ticks per phase
+  if extra then
+    for key, v in pairs(extra) do rec[key] = v end
+  end
   S.job_log[#S.job_log + 1] = rec
   S.job = nil
 end
@@ -461,7 +467,8 @@ local function to_measure(S, J)
   -- the window: the configured one, or three crafts of the machine when its cycle is long (a steel furnace makes nothing in 20 s)
   local K = J.K
   J.due = J.t_measure + max(S.cfg.measure_ticks, K.rate > 0 and ceil(3 * 60 / K.rate) or 0)
-  J.finished0 = J.m.e.products_finished
+  J.finished0 = nil -- sampled when the window starts (J.t_measure can lie after game.tick, see advance)
+  if J.t_measure <= game.tick then J.finished0 = J.m.e.products_finished end
 end
 
 --- The job's daemon step (macro.on_period, every `period` ticks): the walk ends, the measurement window ends.
@@ -472,6 +479,9 @@ function skill.advance(S)
   local now = game.tick
   if now - J.t0 > S.cfg.job_timeout then
     return finish(S, J, "timeout", "the job took longer than " .. S.cfg.job_timeout .. " ticks")
+  end
+  if J.phase == "measure" and J.finished0 == nil and now >= J.t_measure and J.m and J.m.e.valid then
+    J.finished0 = J.m.e.products_finished
   end
   if now < J.due then return end
   if J.phase == "walk" then
@@ -491,7 +501,7 @@ function skill.advance(S)
       J.product = J.product or p.name
     end
     J.window_s = (now - J.t_measure) / 60
-    J.flow = (m.e.products_finished - J.finished0) * amount / J.window_s
+    J.flow = (m.e.products_finished - (J.finished0 or m.e.products_finished)) * amount / J.window_s
     J.machine_status = { [status_name(m.e)] = 1 }
     local powered = true
     for _, part in ipairs(m.cell.parts) do
@@ -645,6 +655,9 @@ function skill.step(S, req)
 end
 
 
+skill.legal = legal -- for the real builder (macro_builder.lua)
+skill.to_measure = to_measure
+
 -- ------------------------------------------------------------------ ops
 --- What the skill sees: the arena's observation of the window of the running job, as the game reports it.  The mod returns the raw
 --- facts (plane writes of planes.lua, one row of free anchors per mask class, the tiles of what the job placed, the bill, the goal
@@ -739,9 +752,11 @@ bridge.register("macro_job_obs", function(req)
       blocked[#blocked + 1] = (inside and not wet) and 0 or 1
     end
   end
-  for _, r in pairs(S.surface.find_entities_filtered{ area = area, name = T.resource }) do
-    local x, y = floor(r.position.x) - J.wx, floor(r.position.y) - J.wy
-    if x >= 0 and y >= 0 and x < W and y < W then ore[#ore + 1] = { x, y, r.amount } end
+  if T.resource then -- a task without a resource has no ore (a nil name would drop the filter and list every entity)
+    for _, r in pairs(S.surface.find_entities_filtered{ area = area, name = T.resource }) do
+      local x, y = floor(r.position.x) - J.wx, floor(r.position.y) - J.wy
+      if x >= 0 and y >= 0 and x < W and y < W then ore[#ore + 1] = { x, y, r.amount } end
+    end
   end
   local dp = J.depot.position
   return { active = true, phase = J.phase, now = game.tick, clock = J.clock or J.due, used = J.used, steps = T.steps, job = J.id,
@@ -766,7 +781,8 @@ bridge.register("macro_jobs", function(req)
   local st = S.job_stats or {}
   return { n = #(S.job_log or {}), new = new, busy = skill.busy_seconds(S), running = S.job ~= nil,
            phase = S.job and S.job.phase or "", clock = S.job and (S.job.clock or S.job.due) or 0, now = game.tick,
-           started = st.started or 0, blocked = st.blocked or 0, flat = st.flat or 0, depots = st.depots or 0 }
+           started = st.started or 0, blocked = st.blocked or 0, flat = st.flat or 0, depots = st.depots or 0,
+           builder = st.builder or 0, flat_why = st.flat_why or {} }
 end)
 
 return skill

@@ -53,6 +53,10 @@ def job_record(spec: MacroSpec, raw: dict, skill_hash: str = ORACLE_SKILL_HASH, 
         # beyond the format: how long the measure window really was (game seconds) and how many actions the skill took
         "window_s": None if raw.get("window_s") is None else float(raw["window_s"]), "actions": int(raw.get("actions") or 0),
     }
+    for key in ("executor", "planned", "actual", "counts", "steplog", "builder_ticks", "return_walk_ticks", "walk_straight_tiles", "stuck", "steps_done",
+                "steps_planned", "side_steps", "adjust_steps", "unstuck", "unstuck_log", "reactive", "stuck_near", "adjust_timeouts"):  # the real builder's extras (docs/EXECUTOR.md section 15): planned against actual ticks per phase
+        if raw.get(key) is not None:
+            rec[key] = raw[key]
     status = _dict(raw.get("machine_status"))
     if status:
         rec["machine_status"] = {k: float(v) for k, v in status.items()}

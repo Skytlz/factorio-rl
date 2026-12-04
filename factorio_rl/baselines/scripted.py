@@ -800,6 +800,14 @@ class ScriptedStrategist:
             need = need + crafts @ tb.item_ing[lv]
         return consume, short
 
+    def _bill_held(self, avail: np.ndarray, item: int) -> float:
+        """What the strategist holds of a part of a bill (bill v3): for the chest role every container item together (``MacroSpec.bill_containers``), for any
+        other item its own count.  Under the patience of ``claim_bill`` a bill short of this is waited for, then left alone for a while."""
+        s = self.spec
+        if s.bill and len(s.bill_containers) and item in {int(i) for i in s.bill_wcols[s.bill_w_chest]}:
+            return float(sum(math.floor(avail[int(c)] + 1e-9) for c in s.bill_containers))
+        return float(avail[item])
+
     def _craft(self, v: _View, ts: _TechState, mask: np.ndarray, item: int, reserved: np.ndarray, queue_ok: bool,
                keep: bool = False):
         """Try to hand-craft ``item``.  -> (action | None, shortage vector | None).  With ``keep`` a craft
@@ -1104,6 +1112,11 @@ class ScriptedStrategist:
         first_short = None
         poles_claimed = 0.0
         pole_items, chest_items = [int(i) for i in s.pole_idx], [int(i) for i in s.chest_idx]
+        # bill v3: the chest role of a bill is filled by any container item (MacroSpec.bill_containers, cheapest first), so its claim reads the containers
+        # together (the stock of every one of them, and the cheapest one that can be hand-made when none is in stock): with the wood gone the strategist
+        # then crafts iron chests instead of waiting for wood for ever
+        chest_roles = {int(i) for i in s.bill_wcols[s.bill_w_chest]} if s.bill else set()
+        containers = [int(i) for i in s.bill_containers] if s.bill else []
         pole_queue_ok = int(v.queue_len) < CRAFT_QUEUE_MAX
 
         def blocked(short) -> None:
@@ -1141,7 +1154,7 @@ class ScriptedStrategist:
                 bill = [(it, n) for it, n in bill if n > 0]
             waiting = False
             claimed: list[tuple[int, float]] = []
-            if any(avail[it] < n - 1e-9 for it, n in bill):
+            if any(self._bill_held(avail, it) < n - 1e-9 for it, n in bill):
                 if float(v.t) - mem.bill_t0.setdefault(kind, float(v.t)) > cfg.bill_patience:
                     if not s.bill:  # the real backend never refuses a BUILD for a bill: it waits a while, then builds flat
                         return "flat", None
@@ -1152,6 +1165,43 @@ class ScriptedStrategist:
             else:
                 mem.bill_t0.pop(kind, None)
             for it, n in bill:
+                if it in chest_roles and containers:  # the chest role: the containers in stock first (cheapest first), the rest from the crafts in flight, then craft
+                    left = n
+                    for c in containers:
+                        take = min(left, float(math.floor(avail[c] + 1e-9)))
+                        avail[c] -= take
+                        left -= take
+                    for c in containers:
+                        take = min(left, pend.get(c, 0.0))
+                        pend[c] = pend.get(c, 0.0) - take
+                        left -= take
+                        waiting = waiting or take > 0
+                    if left > 1e-9:  # craft the cheapest container the mask allows now.  A dearer one only when what the cheaper one lacks cannot be mined
+                        # (no wood left: the stall of the first v3, where nothing mined the wood); while it can, block on that shortfall so that it is mined
+                        first = None
+                        for c in containers:
+                            h = int(s.item_hand[c])
+                            if h < 0 or not ts.hand_ok[h]:
+                                continue
+                            a, short = self._craft(v, ts, mask, c, reserved, queue_ok, keep=False)
+                            if a is not None:
+                                return "wait", a
+                            if short is not None and self._minable(v, short):
+                                # the cheaper container will do once its raw material is mined: mine it now (blocking on the shortfall alone leaves
+                                # it to the first blocked candidate of the decision, which may lack something else: the stall of seed 1 env 7)
+                                for i in np.nonzero(short > 0)[0]:
+                                    m = tb.mine_action.get(int(i))
+                                    if m is not None and tb.mine_res[int(i)] < 0 and mask[m]:
+                                        return "wait", m
+                                first = short
+                                break
+                            if first is None:
+                                first = short
+                        blocked(first)
+                        waiting = True
+                    else:
+                        claimed.append((it, n))
+                    continue
                 have = float(avail[it])
                 if have >= n - 1e-9:
                     avail[it] -= n
