@@ -37,6 +37,8 @@ def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Name
         executor = {"disable_pollution": not a.enemies}
         if a.ore_radius:
             executor["ore_radius"] = a.ore_radius
+        if a.min_wells:
+            executor["min_wells"] = a.min_wells
         return RealBackend(spec, 1, instance_ids=[a.instance], seed=a.seed,
                            cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics)))
     raise ValueError(kind)
@@ -80,6 +82,9 @@ def main() -> int:
     ap.add_argument("--greedy", action="store_true", help="arg-max instead of sampling a checkpoint policy (not recommended)")
     ap.add_argument("--sample", action="store_true", help=argparse.SUPPRESS)  # kept for compatibility: sampling is the default
     ap.add_argument("--name", default=None)
+    ap.add_argument("--min-wells", type=int, default=0,
+                    help="real backend: the executor widens its oil search until it knows this many wells (0: its default, 3; "
+                         "docs/PPO.md section 13)")
     ap.add_argument("--ore-radius", type=int, default=0, help="real backend: override the executor's ore survey radius (0: its default, which widens by itself)")
     ap.add_argument("--defence", action="store_true", help="use the defence MDP, MacroSpec(defence=True) (needed for policies trained with --defence)")
     ap.add_argument("--research-switch", action="store_true",

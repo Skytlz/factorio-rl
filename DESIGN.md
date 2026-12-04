@@ -442,8 +442,14 @@ for lack of utility science packs (none or three slow assemblers for them), afte
 iron drills ran dry and the drills dropped out of the machine count (31 -> 3 by 8.8 game hours,
 ore stock 0), where the simulator keeps them as idle drills (`docs/SIM.md` section 4); the
 policy answered the plate shortage with furnaces rather than new miners.  Every action was
-valid.  This is a gap between simulator and game (not yet traced to its cause), not the
-training collapse.  One game per map: the three tables do not differ beyond noise.
+valid.  This is a gap between simulator and game, not the training collapse.  One game per
+map: the three tables do not differ beyond noise.  **Traced since (`docs/PPO.md` section 13):**
+the stall is oil, not iron.  On maps 200 and 500 the next pumpjack needs a pole line of 85 - 113
+poles to a further oil field while the stock of poles sits at its cap of 50, so the build stays
+masked for hours; on map 100 (and four of sixteen further maps) the executor knows only 3 or 4
+wells because its oil search stops at three.  With the search widened to 8 wells and the pole
+cap at 200 the same policy launches on all 24 maps tried; the simulator can model several oil
+fields (`SimConfig.oil_fields`, opt-in).
 
 ## 8. Skill level: primitive placement learned in the real engine
 
