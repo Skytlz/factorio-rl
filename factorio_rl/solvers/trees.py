@@ -106,10 +106,34 @@ class TreeSet:
         self.bx0, self.by0, self.bx1, self.by1 = (self.x + bx[:, 0], self.y + bx[:, 1], self.x + bx[:, 2], self.y + bx[:, 3])
         self.hw = float(hw)
         self.standing = np.ones(n, bool)
-        self.n = n
+        self.n = self.n0 = n
         self.W, self.H = grid.W, grid.H
         self._by_eid = {int(e): i for i, e in enumerate(self.eid.tolist())}
         self._bucket: dict = {}
+        for i in range(n):
+            self._bucket.setdefault((int(math.floor(self.x[i])), int(math.floor(self.y[i]))), []).append(i)
+
+    # ------------------------------------------------------------------ solid boxes (the entities a plan places: the character walks round them, never through)
+    def add_solid(self, name: str, x: float, y: float, box: tuple) -> int:
+        """Add a box that stands for good (``box`` = (x0, y0, x1, y1) about the centre (x, y)): a placed chest, furnace, inserter or pole.  -> its index."""
+        i = self.n
+        self.eid = np.append(self.eid, -(10 ** 9) - i)
+        self.name.append(name)
+        self.x, self.y = np.append(self.x, x), np.append(self.y, y)
+        self.bx0, self.by0 = np.append(self.bx0, x + box[0]), np.append(self.by0, y + box[1])
+        self.bx1, self.by1 = np.append(self.bx1, x + box[2]), np.append(self.by1, y + box[3])
+        self.standing = np.append(self.standing, True)
+        self.n += 1
+        self._bucket.setdefault((int(math.floor(x)), int(math.floor(y))), []).append(i)
+        return i
+
+    def truncate(self) -> None:
+        """Forget the solids added since the grid's trees were read."""
+        n = self.n0
+        self.eid, self.x, self.y = self.eid[:n], self.x[:n], self.y[:n]
+        self.bx0, self.by0, self.bx1, self.by1 = self.bx0[:n], self.by0[:n], self.bx1[:n], self.by1[:n]
+        self.standing, self.name, self.n = self.standing[:n], self.name[:n], n
+        self._bucket = {}
         for i in range(n):
             self._bucket.setdefault((int(math.floor(self.x[i])), int(math.floor(self.y[i]))), []).append(i)
 

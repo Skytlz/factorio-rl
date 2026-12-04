@@ -1624,28 +1624,26 @@ def test_trees_two_trees_on_one_tile_are_both_cleared_though_the_job_lists_one(g
     assert any("tree that is still there" in e or "inside the box" in e or "no longer" in e for e in validate_plan(forged))
 
 
-def test_trees_wood_from_a_crossing_mine_has_a_slot_even_when_the_loads_fill_the_inventory(gd, P):
-    """3 slots and a bill of exactly 3 stacks (50 furnaces, 50 chests, 50 inserters) in front of a wall of trees: the crossing mine's wood needs a 4th slot.  The loads
-    leave one free (a second trip), so the plan replays; without the reserve the same job raised InventoryError (the control, here as an assertion on the planner)."""
+def test_trees_the_slot_reserve_is_paid_only_by_a_plan_that_mines_in_the_way(gd, P):
+    """3 slots and a bill of exactly 3 stacks (50 furnaces, 50 chests, 50 inserters).  A wall of trees across the way: the crossing mine's wood needs a 4th slot, the
+    plan without a reserve overflows (the control) and ``plan_job`` plans again with one slot free (a second trip).  One tree far off the way: nothing is mined, so
+    nothing is reserved and the bill goes in one trip, as on a map with no trees (one far tree once turned a 79.5 stack bill from 1 trip into 2, +274 ticks)."""
     import dataclasses
     from factorio_rl.solvers import trips
-    g = _forest(40, 21, [("tree-01", 20.5, y + 0.5) for y in range(21)])
     p = dataclasses.replace(P, slots=3)
     job = JobSpec.from_counts("build", (30, 10), {FURN: 50, "wooden-chest": 50, "inserter": 50}, home=(5, 10), start=(5.5, 10.5))
-    plan = plan_job(job, gd, params=p, grid=g)
+    wall = _forest(40, 21, [("tree-01", 20.5, y + 0.5) for y in range(21)])
+    plan = plan_job(job, gd, params=p, grid=wall)
     assert validate_plan(plan) == [] and len(plan.trips) == 2 and len(kinds(plan, "mine")) == 1
     assert max(t.peak_slots for t in plan.trips) <= 3
-    orig = trips._Planner.__init__
+    with pytest.raises(InventoryError):                       # the control: the plan with no slot kept free
+        trips._Planner(job, gd, p, GridMetric(wall, p), None, wall).run()
+    far = _forest(40, 21, [("tree-01", 20.5, 0.5)])
+    one = plan_job(job, gd, params=p, grid=far)
+    assert validate_plan(one) == [] and len(one.trips) == 1 and not kinds(one, "mine")
+    assert len(plan_job(job, gd, params=p, grid=_world(40, 21)).trips) == 1
+    assert abs(one.ticks - plan_job(job, gd, params=p, grid=_world(40, 21)).ticks) <= 2         # a tree in the search window moves a route by a tick or two, not by a trip
 
-    def no_reserve(self, *a, **k):
-        orig(self, *a, **k)
-        self.reserve = 0
-    trips._Planner.__init__ = no_reserve
-    try:
-        with pytest.raises(InventoryError):
-            plan_job(job, gd, params=p, grid=g)
-    finally:
-        trips._Planner.__init__ = orig
 
 def test_trees_the_planned_cost_is_that_of_the_cheapest_walk_and_mine_sequence(gd, P):
     """Brute force on small grids with random trees at true positions: every subset of trees to mine, Dijkstra over the same tile-centre moves with them gone.
@@ -1693,35 +1691,82 @@ def test_trees_the_planned_cost_is_that_of_the_cheapest_walk_and_mine_sequence(g
                 best = min(best, dist[b] + pay)
         assert abs((found[0] if found else math.inf) - best) < 1e-6
 
-def test_placed_entities_close_their_tiles_to_the_walks_that_follow(gd, P):
-    """The stuck walk of the forest games: the return walk went through a chest the same job had just placed.  The tiles of a placed chest, furnace, inserter or pole are
-    closed for the rest of the plan, belts are not, the tile the builder stands on is not, and ``reset`` opens them again."""
-    from factorio_rl.solvers.trips import placed_tiles, stood_on
-    assert placed_tiles("wooden-chest", 10.5, 10.5, gd) == [(10, 10)]
-    assert sorted(placed_tiles("stone-furnace", 11.0, 11.0, gd)) == [(10, 10), (10, 11), (11, 10), (11, 11)]
-    assert placed_tiles("transport-belt", 10.5, 10.5, gd) == [] and placed_tiles("wooden-chest", 10.5, 10.5, gd, (10.5, 10.5), 0.2) == []
-    # the game's case: the builder's box top edge at y = 11.15 touches the chest's bottom edge at 11.15 (the chest box is 0.7 wide) but lies in the chest's tile: the tile is closed
-    assert placed_tiles("wooden-chest", 12.5, 11.5, gd, (12.25, 10.95), 0.2) == [(12, 11)]
-    assert stood_on((10.5, 10.5), 0.2) == {(10, 10)} and stood_on((10.0, 10.0), 0.2) == {(9, 9), (9, 10), (10, 9), (10, 10)}
+
+def test_placed_entities_are_boxes_the_walks_go_round_and_reset_takes_them_away(gd, P):
+    """A placed chest, furnace, inserter or pole stands in the way of the walks that follow as its box from the dump (the chest 0.7 wide, the inserter 0.3, the furnace
+    1.4), not as the tiles it overlaps; a belt, splitter or pipe to ground does not (the character walks over them); ``reset`` takes them away."""
+    from factorio_rl.solvers.trips import solid_box
+    assert solid_box("wooden-chest", gd) == (-0.35, -0.35, 0.35, 0.35) and solid_box("stone-furnace", gd) == (-0.7, -0.7, 0.7, 0.7)
+    assert solid_box("inserter", gd) == (-0.15, -0.15, 0.15, 0.15)
+    assert all(solid_box(n, gd) is None for n in ("transport-belt", "fast-transport-belt", "underground-belt", "splitter", "pipe-to-ground", "offshore-pump"))
     g = _world(30, 21)
     m = GridMetric(g, P)
-    open_walk = m.walk((5.5, 10.5), (15.5, 10.5))
-    m.block([(10, 10), (10, 11), (10, 9), (10, 8), (10, 12)])
-    assert m.walk((5.5, 10.5), (15.5, 10.5)) > open_walk + 1.0          # round the chests, not through them
-    m.reset()
-    assert abs(m.walk((5.5, 10.5), (15.5, 10.5)) - open_walk) < 1e-9
+    hw = P.char_half_width
 
-def test_the_builder_steps_off_an_entity_it_is_about_to_place_and_the_validator_insists(gd):
-    """The game refuses a placement on the character: the plan has a short walk to a point outside the entity's box (the stuck return walk of the forest games began inside
-    a chest that the builder had just placed on itself).  A plan without it is refused."""
-    g = _forest(40, 21, [("tree-01", 12.5, 9.5)])
-    job = JobSpec.build((10.5, 10.5), [Placement("wooden-chest", 10.5, 10.5)], home=(10.5, 10.5), start=(10.6, 10.5))
+    def way(a, b):
+        return m.approach(a, b, 0.05, hw)[0]
+    open_walk, open_up = way((5.5, 10.5), (15.5, 10.5)), way((5.5, 9.5), (15.5, 9.5))
+    for y in (8.5, 9.5, 10.5, 11.5, 12.5):
+        m.solid("stone-furnace", 10.0, y, solid_box("stone-furnace", gd))      # a wall of furnaces
+    assert way((5.5, 10.5), (15.5, 10.5)) > open_walk + 1.0          # round them, not through them
+    m.reset()
+    assert abs(way((5.5, 10.5), (15.5, 10.5)) - open_walk) < 1e-9
+    m.solid("inserter", 10.5, 10.5, solid_box("inserter", gd))            # a 0.3 box does not close its tile for a walk that passes at 0.5 tiles
+    assert abs(way((5.5, 9.5), (15.5, 9.5)) - open_up) < 1e-9
+    m.reset()
+
+
+def test_a_builder_standing_beside_the_entity_it_places_is_not_cut_off_from_the_walk_home(gd, P):
+    """The reviewer's case (1 of 120 cluster jobs): the builder at (58.04, 31.04) places a furnace at (59, 32) whose box (half 0.7) does not reach it.  Closing the
+    footprint's tiles closed (58, 31) under the builder's feet and the walk home began in blocked ground: the planner made a plan its own validator refused.  The
+    box closes only what it holds; a builder its first steps would be cut off from (the centre of its tile lies inside the box enlarged by its half width) is walked
+    clear before the placement, one clear of the box is not moved."""
+    from factorio_rl.solvers.trips import solid_box, step_off
+    g = _world(70, 40)
+    box = solid_box(FURN, gd)
+    for start, moved in (((58.04, 31.04), True), ((55.5, 30.5), False), ((58.5, 34.5), False)):
+        m = GridMetric(g, P)
+        tl = Timeline(P, m, start)
+        step_off(tl, FURN, 59.0, 32.0, gd)
+        assert (tl.pos != start) == moved
+        assert not (58.1 < tl.pos[0] < 59.9 and 31.1 < tl.pos[1] < 32.9)
+        m.solid(FURN, 59.0, 32.0, box)
+        tl.walk_to((20.5, 28.5), 10.0, note="to the stockpile")          # no Unreachable, and the way out starts outside the box
+        first = tl.steps[-1].via[:2]
+        assert all(not (58.1 + 1e-6 < p[0] < 59.9 - 1e-6 and 31.1 + 1e-6 < p[1] < 32.9 - 1e-6) for p in first)
+        m.reset()
+    job = JobSpec.build((59.0, 32.0), [Placement(FURN, 59.0, 32.0)], home=(52.5, 28.5), start=(58.04, 31.04))
+    assert validate_plan(plan_job(job, gd, grid=g)) == []
+
+
+def test_the_validator_closes_the_ground_of_what_the_plan_places(gd):
+    """M7: a plan that walks through a chest it placed is refused.  Forged from a real plan (its walk home turned into a polyline through the chest's centre); with the
+    validator not closing placed entities the same forged plan passes this check."""
+    from factorio_rl.solvers import validate as V
+    g = _world(40, 21)
+    job = JobSpec.build((30.5, 10.5), [Placement("wooden-chest", 30.5, 10.5)], home=(5.5, 10.5), start=(5.5, 10.5))
     plan = plan_job(job, gd, grid=g)
     assert validate_plan(plan) == []
-    steps = list(plan.steps)
-    i = next(k for k, x in enumerate(steps) if x.kind == "place")
-    side = steps[i - 1]
-    assert side.kind == "walk" and side.note == "side" and abs(side.to[0] - 10.5) + abs(side.to[1] - 10.5) > 0.5 + 1e-9 - 0.3
-    forged = _replace(plan, steps=tuple(x for k, x in enumerate(steps) if k != i - 1))
-    assert any("inside the box of the wooden-chest" in e or "no longer" in e or "gap" in e or "but the step before ended" in e for e in validate_plan(forged))
+    j = max(k for k, s in enumerate(plan.steps) if s.kind == "walk" and s.note == "to the stockpile")
+    w = plan.steps[j]
+    forged = _replace(plan, steps=tuple(_replace(s, via=(tuple(w.at), (30.5, 10.5), tuple(w.to))) if k == j else s for k, s in enumerate(plan.steps)))
+    assert any("passes through the standing tree wooden-chest" in e for e in validate_plan(forged))
+    with pytest.MonkeyPatch.context() as mp:                    # the mutant: placed entities close nothing
+        mp.setattr(V._Ground, "solid", lambda self, *a, **k: -1)
+        assert not any("passes through the standing tree wooden-chest" in e for e in validate_plan(forged))
 
+
+def test_the_validator_refuses_a_builder_standing_inside_the_box_of_a_standing_tree(gd):
+    """M9: the job starts inside a tree's box, so the planned way out mines that tree.  A plan that keeps the tree (the mine step dropped) and whose first walk stays inside
+    its box, then places from there, is refused; the start itself is not blamed."""
+    g = _forest(40, 21, [("tree-01", 10.55, 10.5)])
+    job = JobSpec.build((30.5, 10.5), [Placement("wooden-chest", 30.5, 10.5)], home=(11.5, 10.5), start=(11.1, 10.5))
+    plan = plan_job(job, gd, grid=g)
+    assert validate_plan(plan) == [] and len(kinds(plan, "mine")) == 1
+    j = next(k for k, s in enumerate(plan.steps) if s.kind == "walk")
+    m = next(k for k, s in enumerate(plan.steps) if s.kind == "mine")
+    w = plan.steps[j]
+    stay = (w.at[0] + 0.02, w.at[1])
+    forged = _replace(plan, steps=tuple(_replace(s, kind="wait", note="forged") if k == m else (_replace(s, via=(tuple(w.at), stay), to=stay) if k == j else s)
+                                        for k, s in enumerate(plan.steps)))
+    assert any("inside the box of a standing tree" in e for e in validate_plan(forged))

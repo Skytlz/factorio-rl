@@ -72,6 +72,16 @@ class _Ground:
             (bx0, by0), (bx1, by1) = boxes[r[1]]
             self.t_box.append((r[2] + bx0 - self.hw, r[3] + by0 - self.hw, r[2] + bx1 + self.hw, r[3] + by1 + self.hw))   # the box the character's centre may not enter
         self.standing = [True] * len(rows)
+        self.n_trees = len(rows)                  # the entries after these are the plan's own placed entities (``solid``)
+
+    def solid(self, name: str, centre, box) -> int:
+        """An entity the plan placed stands at ``centre`` with the collision box ``box`` (x0, y0, x1, y1 about its centre): a box the character may not enter, never mined."""
+        self.t_eid.append(None)
+        self.t_name.append(name)
+        self.t_pos.append((float(centre[0]), float(centre[1])))
+        self.t_box.append((centre[0] + box[0] - self.hw, centre[1] + box[1] - self.hw, centre[0] + box[2] + self.hw, centre[1] + box[3] + self.hw))
+        self.standing.append(True)
+        return len(self.t_name) - 1
 
     def free(self, tiles) -> None:
         g = self.grid
@@ -82,7 +92,7 @@ class _Ground:
 
     def tree_at(self, name: str, centre, tol: float = 1e-6):
         """Index of the standing tree of prototype ``name`` whose centre is within ``tol`` of ``centre``, or None."""
-        for i, (nm, c) in enumerate(zip(self.t_name, self.t_pos)):
+        for i, (nm, c) in enumerate(zip(self.t_name[:self.n_trees], self.t_pos)):
             if self.standing[i] and nm == name and abs(c[0] - centre[0]) <= tol and abs(c[1] - centre[1]) <= tol:
                 return i
         return None
@@ -107,18 +117,12 @@ class _Ground:
                 out.append(i)
         return out
 
-    def block(self, tiles) -> None:
-        g = self.grid
-        for x, y in tiles:
-            if 0 <= x < g.W and 0 <= y < g.H:
-                self.blocked[y, x] = True
-
     def on_footprint(self, centre, size) -> list:
         """The standing trees whose box (the data file's, not enlarged) overlaps the footprint of ``size`` tiles centred on ``centre``: nothing can be placed on them."""
         w, h = size
         fx0, fy0, fx1, fy1 = centre[0] - w / 2, centre[1] - h / 2, centre[0] + w / 2, centre[1] + h / 2
         hw = self.hw
-        return [i for i, (X0, Y0, X1, Y1) in enumerate(self.t_box)
+        return [i for i, (X0, Y0, X1, Y1) in enumerate(self.t_box[:self.n_trees])
                 if self.standing[i] and X0 + hw < fx1 - 1e-7 and X1 - hw > fx0 + 1e-7 and Y0 + hw < fy1 - 1e-7 and Y1 - hw > fy0 + 1e-7]
 
     def inside(self, pt) -> list:
@@ -320,19 +324,21 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
                 size = gd.footprints.get(getattr(s, "entity", None) or s.item, (1, 1))
                 if ground.on_footprint(s.to, size):
                     errs.append(f"step {i} (place): {s.item} at {s.to} stands on a tree that is still there")
-            if s.kind == "place" and ground is not None:       # what is placed closes its tiles to the walks that follow, but for the ones the builder stands on
+            if s.kind == "place" and ground is not None:       # what is placed is a box the character may not stand in nor walk through from now on
                 ent = getattr(s, "entity", None) or s.item
-                if "belt" not in ent or "splitter" in ent:
-                    fw, fh = gd.footprints.get(ent, (1, 1))
-                    mw, mh = (0.15 if fw == 1 else 0.3), (0.15 if fh == 1 else 0.3)
-                    if abs(cur[0] - s.to[0]) < fw / 2 - mw + hw - 1e-7 and abs(cur[1] - s.to[1]) < fh / 2 - mh + hw - 1e-7:
+                if gd.blocks_character(ent):
+                    bx = gd.collision_boxes.get(ent)
+                    if bx is None:
+                        fw, fh = gd.footprints.get(ent, (1, 1))
+                        bx = ((-fw / 2.0, -fh / 2.0), (fw / 2.0, fh / 2.0))
+                    (bx0, by0), (bx1, by1) = bx
+                    if abs((bx1 - bx0) - (by1 - by0)) > 1e-9:       # direction unknown to the plan: the square that holds the box turned either way
+                        r = max(abs(bx0), abs(by0), abs(bx1), abs(by1))
+                        bx0 = by0 = -r
+                        bx1 = by1 = r
+                    k = ground.solid(ent, s.to, (bx0, by0, bx1, by1))
+                    if k in ground.inside(cur):
                         errs.append(f"step {i} (place): the builder stands at {cur}, inside the box of the {ent} it places")
-                    keep = set()
-                    if abs(cur[0] - s.to[0]) < fw / 2 - mw + hw - 1e-7 and abs(cur[1] - s.to[1]) < fh / 2 - mh + hw - 1e-7:       # the builder is on the entity: those tiles stay open
-                        keep = {(a, b) for a in range(int(math.floor(cur[0] - hw + 1e-7)), int(math.floor(cur[0] + hw - 1e-7)) + 1)
-                                for b in range(int(math.floor(cur[1] - hw + 1e-7)), int(math.floor(cur[1] + hw - 1e-7)) + 1)}
-                    ground.block([(a, b) for a in range(int(math.floor(s.to[0] - fw / 2 + 1e-7)), int(math.ceil(s.to[0] + fw / 2 - 1e-7)))
-                                  for b in range(int(math.floor(s.to[1] - fh / 2 + 1e-7)), int(math.ceil(s.to[1] + fh / 2 - 1e-7))) if (a, b) not in keep])
             need = build_r if s.kind == "place" else reach_r
             if _dist(cur, s.to) > need + tol:
                 errs.append(f"step {i} ({s.kind}): done from {_dist(cur, s.to):.3f} tiles from {s.to}, the reach is {need}")

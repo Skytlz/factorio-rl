@@ -111,6 +111,18 @@ def _amount(entry: dict) -> float:
     return a * float(entry.get("probability", 1.0))
 
 
+# Entity types whose DEFAULT collision mask has no ``player`` layer, i.e. the character walks over them (belts, loaders, splitters, rails, pipes to ground,
+# robots, corpses and so on).  The dump gives a ``collision_mask`` only for some prototypes; the others take the default of their type, which the dump does not
+# say.  Derived from the game's own answer (``prototypes.entity[n].collision_mask.layers.player`` of all 572 entity prototypes of Factorio 2.1.25, probed by
+# ``_builds/tr/masks.py``) for the types of the prototypes that carry no mask in the dump; an explicit mask always wins (``GameData.blocks_character``).
+NO_PLAYER_BY_DEFAULT = frozenset({
+    "artillery-wagon", "cargo-wagon", "combat-robot", "construction-robot", "corpse", "curved-rail-a", "curved-rail-b", "deconstructible-tile-proxy",
+    "elevated-curved-rail-a", "elevated-curved-rail-b", "elevated-half-diagonal-rail", "elevated-straight-rail", "fish", "fluid-wagon", "half-diagonal-rail",
+    "heat-pipe", "infinity-cargo-wagon", "item-entity", "item-request-proxy", "land-mine", "lane-splitter", "legacy-curved-rail", "legacy-straight-rail",
+    "linked-belt", "loader", "loader-1x1", "locomotive", "logistic-robot", "pipe-to-ground", "projectile", "rail-chain-signal", "rail-ramp", "rail-remnants",
+    "rail-signal", "rail-support", "resource", "spider-unit", "spider-vehicle", "splitter", "straight-rail", "tile-ghost", "transport-belt", "underground-belt"})
+
+
 def _tile_size(box) -> tuple[int, int]:
     (x0, y0), (x1, y1) = box
     import math
@@ -201,6 +213,8 @@ class GameData:
         self.fluid_boxes: dict[str, tuple] = {}       # entity -> tuple of FluidBox
         self.tile_sizes: dict[str, tuple] = {}        # every entity with a collision box or a tile size -> (w, h): tile_width / tile_height if given, else the collision box rounded up
         self.entity_types: dict[str, str] = {}        # every entity with a collision box -> its data.raw type ("pipe", "storage-tank", "boiler", ...)
+        self.collision_boxes: dict[str, tuple] = {}   # every entity with a collision box -> ((x0, y0), (x1, y1)) about its centre, as the dump gives it
+        self.collision_masks: dict[str, frozenset] = {}   # entity -> the layers of the ``collision_mask`` the dump gives it (the others take their type's default)
         self.build_rules: dict[str, tuple] = {}       # entity -> tuple of BuildRule (tile_buildability_rules; the offshore pump's placement rule)
         self.recipe_io: dict[str, dict] = {}          # recipe -> {"ingredients": (entry, ...), "products": (entry, ...), "optional_fluidbox_indexes": tuple}; entry = {"name", "type", "amount", "fluidbox_index", "optional_fluidbox_indexes"}
         self.fluid_protos: dict[str, dict] = {}       # fluid -> {"heat_capacity": J per unit and degree, "default_temperature": float, "max_temperature": float}; None where absent
@@ -485,6 +499,10 @@ class GameData:
                                 max_underground_distance=int(c["max_underground_distance"]) if "max_underground_distance" in c else None)
                                 for c in (b.get("pipe_connections") or []))) for i, (key, b) in enumerate(boxes))
                         put("fluid_boxes", self.fluid_boxes, name, fb, typ)
+                if "collision_box" in p:
+                    put("collision_boxes", self.collision_boxes, name, (tuple(float(v) for v in p["collision_box"][0][:2]), tuple(float(v) for v in p["collision_box"][1][:2])), typ)
+                if "collision_box" in p and isinstance(p.get("collision_mask"), dict):
+                    put("collision_masks", self.collision_masks, name, frozenset(k for k, v in (p["collision_mask"].get("layers") or {}).items() if v), typ)
                 if "collision_box" in p or ("tile_width" in p and "tile_height" in p):
                     put("entity_types", self.entity_types, name, typ, typ)
                     put("tile_sizes", self.tile_sizes, name, (int(p["tile_width"]), int(p["tile_height"])) if ("tile_width" in p and "tile_height" in p)
@@ -578,6 +596,13 @@ class GameData:
         }
 
     # ------------------------------------------------------------------ queries
+    def blocks_character(self, name: str) -> bool:
+        """Can the character not walk through the entity ``name`` (its collision mask has the ``player`` layer)?  The mask of the dump where it gives one,
+        else the default of the entity's type (``NO_PLAYER_BY_DEFAULT``); an unknown entity blocks."""
+        if name in self.collision_masks:
+            return "player" in self.collision_masks[name]
+        return self.entity_types.get(name) not in NO_PLAYER_BY_DEFAULT
+
     def tech_closure(self, goal: str) -> list[str]:
         """All technologies required for ``goal`` (inclusive), in a valid research order."""
         order: list[str] = []

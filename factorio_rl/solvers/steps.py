@@ -378,17 +378,17 @@ class GridMetric:
                     return False
         return self.trees.box_clear(x, y)
 
-    def block(self, tiles) -> None:
-        """Tiles an entity of the plan now stands on: closed to the walks that follow.  ``reset`` undoes it, as it does ``clear``."""
-        g = self.grid
+    def solid(self, name: str, x: float, y: float, box: tuple) -> None:
+        """An entity of the plan now stands at (x, y) with the collision box ``box`` (x0, y0, x1, y1 about its centre): the walks that follow go round it, never
+        through it (it is a tree that cannot be mined).  ``reset`` takes it away again."""
         if self._saved is None:
             self._saved = (self._cache, self._acache)
         self._cache, self._acache = {}, {}
-        for x, y in tiles:
-            x, y = int(x), int(y)
-            if 0 <= x < g.W and 0 <= y < g.H:
-                self.cost[y, x] = math.inf
-                self.cost_t[y, x] = math.inf
+        i = self.trees.add_solid(name, float(x), float(y), box)
+        self._cross = np.append(self._cross, math.inf)
+        k, yy, xx = self.trees.effects([i], _MOVES)
+        np.add.at(self.cnt, (k, yy, xx), 1)
+        self._blk_cache = {}
 
     def reset(self) -> None:
         """Forget every ``clear``: the grid as it was given."""
@@ -398,6 +398,11 @@ class GridMetric:
             self.cost_t[...] = self._cost_t0
             self._cache, self._acache = self._saved
             self._saved = None
+        if self.trees.n != self.trees.n0:
+            self.trees.truncate()
+            self._cross = self._cross[:self.trees.n0]
+            self.cnt[...] = self._cnt0
+            self._blk_cache = {}
         if not np.array_equal(self.trees.standing, self._standing0):
             self.trees.standing[...] = self._standing0
             self.cnt[...] = self._cnt0

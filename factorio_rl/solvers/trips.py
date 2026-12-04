@@ -105,56 +105,71 @@ def stack_size(gd, item: str) -> int:
 
 
 # ---------------------------------------------------------------------------------------------------------------- the job description
-def placed_tiles(entity: str, x: float, y: float, gd, pos=None, hw: float = 0.0) -> list:
-    """The tiles an entity placed at (x, y) closes to the walks that follow (the character cannot walk through a chest, furnace, inserter or pole; belts are walked
-    over).  The entity's box is its footprint less 0.15 a side (a one-tile chest is 0.7 wide) or 0.3 (a furnace is 1.4): when the character's box at ``pos`` overlaps
-    it (the executor steps the character aside before it places), the tiles the character stands on stay open."""
-    if "belt" in entity and "splitter" not in entity:
-        return []
-    w, h = gd.footprints.get(entity, (1, 1))
-    xs = range(int(math.floor(x - w / 2 + 1e-7)), int(math.ceil(x + w / 2 - 1e-7)))
-    ys = range(int(math.floor(y - h / 2 + 1e-7)), int(math.ceil(y + h / 2 - 1e-7)))
-    keep = ()
-    if pos is not None:
-        mw, mh = (0.15 if w == 1 else 0.3), (0.15 if h == 1 else 0.3)
-        if abs(pos[0] - x) < w / 2 - mw + hw - 1e-7 and abs(pos[1] - y) < h / 2 - mh + hw - 1e-7:
-            keep = stood_on(pos, hw)
-    return [(a, b) for a in xs for b in ys if (a, b) not in keep]
-
-
-def entity_box_half(entity: str, gd) -> tuple:
-    """Half extents of the box of a placed entity: its footprint less 0.15 a side (a one-tile chest is 0.7 wide) or 0.3 (a furnace is 1.4)."""
-    w, h = gd.footprints.get(entity, (1, 1))
-    return w / 2 - (0.15 if w == 1 else 0.3), h / 2 - (0.15 if h == 1 else 0.3)
+def solid_box(entity: str, gd) -> Optional[tuple]:
+    """The box (x0, y0, x1, y1 about its centre) a placed ``entity`` closes to the character, or None where the character walks over it.  Both come from the dump
+    through ``GameData``: ``collision_boxes`` (a chest 0.7 wide, an inserter 0.3, a furnace 1.4 ...) and ``blocks_character`` (the collision mask of the prototype or the
+    default of its type; belts, splitters, pipes to ground are walked over).  The direction of a placement is not known here: a box that is not square is taken as the
+    square that holds it turned either way."""
+    if not gd.blocks_character(entity):
+        return None
+    b = gd.collision_boxes.get(entity)
+    if b is None:
+        w, h = gd.footprints.get(entity, (1, 1))          # no box in the dump: the whole footprint
+        return (-w / 2.0, -h / 2.0, w / 2.0, h / 2.0)
+    (x0, y0), (x1, y1) = b
+    if abs((x1 - x0) - (y1 - y0)) > 1e-9:
+        r = max(abs(x0), abs(y0), abs(x1), abs(y1))
+        return (-r, -r, r, r)
+    return (x0, y0, x1, y1)
 
 
 def step_off(tl, entity: str, x: float, y: float, gd) -> None:
-    """The builder stands where the entity goes: the game refuses a placement on the character, and the executor would step it aside by itself (a ``side`` step it
-    cannot plan round trees).  Walk to the nearest point just outside the entity's box that the character can stand on; none: leave it to the executor."""
-    if "belt" in entity and "splitter" not in entity:
+    """The builder stands where the entity goes, or where it would be cut off by it: the game refuses a placement on the character, and the character may not stay
+    inside what it places.  The walks start from the character's point, step to the inside of its tile (``hw`` from the edges) and go on over tile centres, so the
+    character is cut off when the entity's box (enlarged by the character's half width) holds the point, that inner point or the tile's centre, or lies across
+    the first two moves.  Walk before the placement to the nearest point just outside the box that is not cut off and that the character can stand on; the character
+    clear of the box already, or an entity it can walk over: nothing to do."""
+    box = solid_box(entity, gd)
+    if box is None:
         return
     hw = float(gd.character["collision_half_width"])
-    ex, ey = entity_box_half(entity, gd)
+    tol = 3e-6                                               # the walks treat a tangent as blocked
+    X0, Y0, X1, Y1 = x + box[0] - hw - tol, y + box[1] - hw - tol, x + box[2] + hw + tol, y + box[3] + hw + tol
+
+    def inside(q) -> bool:
+        return X0 < q[0] < X1 and Y0 < q[1] < Y1
+
+    def across(p, q) -> bool:                                # does the open segment p to q pass through the box?
+        lo, hi = 0.0, 1.0
+        for a, d, A, B in ((p[0], q[0] - p[0], X0, X1), (p[1], q[1] - p[1], Y0, Y1)):
+            if abs(d) < 1e-12:
+                if not A < a < B:
+                    return False
+            else:
+                t0, t1 = (A - a) / d, (B - a) / d
+                lo, hi = max(lo, min(t0, t1)), min(hi, max(t0, t1))
+        return hi - lo > 1e-12
+
+    def cut_off(pt) -> bool:
+        tx, ty = math.floor(pt[0] + 1e-9), math.floor(pt[1] + 1e-9)
+        inner = (min(max(pt[0], tx + hw), tx + 1.0 - hw), min(max(pt[1], ty + hw), ty + 1.0 - hw))
+        pts = [tuple(pt), inner, (tx + 0.5, ty + 0.5)]
+        return any(inside(q) for q in pts) or any(across(a, b) for a, b in zip(pts, pts[1:]))
+
     px, py = tl.pos
-    if not (abs(px - x) < ex + hw - 1e-7 and abs(py - y) < ey + hw - 1e-7):
+    if not cut_off((px, py)):
         return
     stand = getattr(tl.metric, "can_stand", None)
     for extra in (0.08, 0.5, 1.0, 1.6):                      # nearest first: just outside the box, then a step further out
-        dx, dy = ex + hw + extra, ey + hw + extra
-        for c in sorted(((x + a * dx, y + b * dy) for a in (-1, 0, 1) for b in (-1, 0, 1) if a or b), key=lambda q: math.hypot(q[0] - px, q[1] - py)):
-            if stand is not None and not stand(c[0], c[1], hw):
+        xs, ys = (X0 - extra, x, X1 + extra), (Y0 - extra, y, Y1 + extra)
+        for c in sorted(((a, b) for a in xs for b in ys if (a, b) != (x, y)), key=lambda q: math.hypot(q[0] - px, q[1] - py)):
+            if cut_off(c) or (stand is not None and not stand(c[0], c[1], hw)):
                 continue
             try:
                 tl.walk_to(c, 0.05, note="side")
             except Unreachable:
                 continue
             return
-
-
-def stood_on(pos, hw: float) -> set:
-    """The tiles the character's box (half width ``hw``) at ``pos`` overlaps (the open interior: touching a tile edge is not on it)."""
-    return {(a, b) for a in range(int(math.floor(pos[0] - hw + 1e-7)), int(math.floor(pos[0] + hw - 1e-7)) + 1)
-            for b in range(int(math.floor(pos[1] - hw + 1e-7)), int(math.floor(pos[1] + hw - 1e-7)) + 1)}
 
 
 @dataclass(frozen=True)
@@ -417,12 +432,12 @@ def _bump(d: dict, k: str, n: float) -> None:
 
 
 class _Planner:
-    def __init__(self, job: JobSpec, gd, params: Params, metric, codec, grid=None):
+    def __init__(self, job: JobSpec, gd, params: Params, metric, codec, grid=None, reserve: int = 0):
         self.job, self.gd, self.params, self.metric = job, gd, params, metric
         self.grid = grid if grid is not None else getattr(metric, "grid", None)     # the extent of a multi-tile rock comes from it (T1)
         self.home_c = chest_centre(job.home, job.home_entity, gd)
         self.inv = Inventory.for_character(gd, params)
-        self.reserve = 1 if getattr(getattr(metric, "trees", None), "n", 0) else 0     # a walk may mine a tree in the way: its wood (a stack of 100) needs a slot the loads must leave free
+        self.reserve = int(reserve)     # slots the loads leave free for the wood of a tree a walk mines in the way (plan_job asks for one only when a plan without it overflows)
         stores = job.stores or (Store(job.home, None, job.home_entity),)
         self.stores = [{"store": st, "left": None if st.contents is None else {k: float(v) for k, v in st.contents.items()}} for st in stores]
         self.remove = job.kind == "remove"
@@ -705,11 +720,13 @@ class _Planner:
                     tl.add("pick", p.place_ticks, item=pl.item, count=1, entity=pl.entity or pl.item, to=(pl.x, pl.y), reach=p.chest_reach)
                 else:
                     use_crafted(pl.item, 1.0)
-                    step_off(tl, pl.entity or pl.item, pl.x, pl.y, gd)
-                    tl.add("place", p.place_ticks, item=pl.item, count=1, entity=pl.entity or pl.item, to=(pl.x, pl.y), reach=p.build_reach)
-                    shut = getattr(tl.metric, "block", None)
-                    if shut is not None:            # what is placed stands in the way of the walks that follow (issue 21, T7: the return walk went through a placed chest)
-                        shut(placed_tiles(pl.entity or pl.item, pl.x, pl.y, gd, tl.pos, float(gd.character["collision_half_width"])))
+                    ent = pl.entity or pl.item
+                    step_off(tl, ent, pl.x, pl.y, gd)
+                    tl.add("place", p.place_ticks, item=pl.item, count=1, entity=ent, to=(pl.x, pl.y), reach=p.build_reach)
+                    shut = getattr(tl.metric, "solid", None)
+                    box = solid_box(ent, gd) if shut is not None else None
+                    if box is not None:            # what is placed stands in the way of the walks that follow, as its own box (issue 21, T7: the return walk went through a placed chest)
+                        shut(ent, pl.x, pl.y, box)
             if a.give:
                 tl.walk_to((w.x, w.y), p.chest_reach, note="to a chest")
                 first = True
@@ -769,7 +786,14 @@ def plan_job(job: JobSpec, gd, *, params: Optional[Params] = None, metric=None, 
     params = params or Params.load(gd)
     if metric is None:
         metric = GridMetric(grid, params) if grid is not None else StraightMetric(params.path_ratio)
-    plan = _Planner(job, gd, params, metric, codec, grid).run()
+    try:
+        plan = _Planner(job, gd, params, metric, codec, grid).run()
+    except InventoryError:
+        # a walk that mines a tree in the way takes its wood (a stack of 100) into a slot the loads filled: plan again with one slot left free.  Only a plan that
+        # really overflows pays for it; a map whose trees are all out of the way plans as it did without trees.
+        if not getattr(getattr(metric, "trees", None), "n0", 0):
+            raise
+        plan = _Planner(job, gd, params, metric, codec, grid, reserve=1).run()
     if os.environ.get(VALIDATE_ENV):
         _self_check(plan)
     return plan
