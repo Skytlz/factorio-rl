@@ -485,6 +485,12 @@ class FactorySim:
             self.pend_plc = z()  # mean placements of the bucket drawn from (for the skill record)
             self.pend_items = z(self.I)  # build, connect: the bill (back to the stock on a failure); remove: what comes back on success
             self.pend_gain = z(self.I)  # build, connect: the surplus of the hand crafts of the plan (to the stock on a success)
+            # bill v2: the parts a BUILD was not charged (MacroCodec.bill_waived) stay with the standing cells of its kind, and a REMOVE
+            # returns the bill less them: what was charged comes back, whatever the technologies are by then
+            # (kept for the W items a bill can waive, MacroSpec.bill_waivable: the inserter and the chest)
+            W = int(self.spec.bill_waivable.sum())  # (their columns: self.waiv_cols)
+            self.pend_waived = z(W)  # build: the parts this job is not charged; remove: the uncharged parts this job leaves out
+            self.unpaid = z(self.K, W) if self.spec.bill else None  # [B, K, W] uncharged parts in the standing cells of each kind
             self._mid = z(dtype=torch.bool)  # the pending job completes inside this step (its effects are applied at a sub-step boundary)
             if self.spec.connect:
                 self.cn_u = z(len(self.spec.connect_items))  # per target: the uniform draw of the run length of CONNECT, fixed at reset
@@ -515,6 +521,8 @@ class FactorySim:
         if not s.bill:
             rm_bill[np.arange(s.n_kinds), s.kind_item] = 1.0
         self.rm_bill = t(rm_bill)
+        self.waiv_cols = t(np.nonzero(s.bill_waivable)[0], torch.long)  # the items a bill can waive (bill v2)
+        self.rm_bill_w = self.rm_bill.index_select(1, self.waiv_cols)  # [K, W]
         if s.connect:
             self._build_connect()
 
@@ -642,6 +650,9 @@ class FactorySim:
             self.pend_active[ids] = False
             self.pend_items[ids] = 0.0
             self.pend_gain[ids] = 0.0
+            self.pend_waived[ids] = 0.0
+            if self.unpaid is not None:
+                self.unpaid[ids] = 0.0
             if self.spec.connect:  # the run lengths of this episode's CONNECT targets (the seeded state the mask and the charge both read)
                 nc = len(self.spec.connect_items)
                 self.cn_u[ids] = torch.rand(n, nc, generator=self._cgen).to(dev) if self.cfg.randomize else torch.full((n, nc), 0.5, device=dev)
@@ -771,7 +782,9 @@ class FactorySim:
             mine = mine & ~self.pend_active
         plan = None
         if self.spec.bill:  # the bill of the cell (docs/MACRO_SPEC.md 10.3), planned by the codec as its mask does, replaces the three stock clauses
-            plan = codec.build_execute(self.whole_stock(), self.tech_done, k, self._pole_need())
+            whole = self.whole_stock()
+            plan = codec.build_execute(whole, self.tech_done, k, self._pole_need())
+            waived = codec.bill_waived(whole, self.tech_done, k)  # (on the stock the plan saw)
             clause = plan[0]
         else:
             clause = have & (~needs_chest | chest_have.any(1)) & ((npole <= 0) | pole_have.any(1))
@@ -793,7 +806,8 @@ class FactorySim:
             X[:, :I] -= plan[1] * bf
         if self._jobs:  # the bill is spent now; the machine appears when the job is done (_complete_jobs / _job_edge)
             job_valid = self._start_jobs(a, typ, build, chest_first & (needs_chest & build).unsqueeze(1),
-                                         pole_first.to(_F32) * (npole * bf[:, 0]).unsqueeze(1), X, plan[1:] if plan is not None else None)
+                                         pole_first.to(_F32) * (npole * bf[:, 0]).unsqueeze(1), X, plan[1:] if plan is not None else None,
+                                         waived if plan is not None else None)
         else:
             self.electrified |= self.act_electrify[a] & build.unsqueeze(1)
             # a new drill adds the ore under its slot to what the drills of its kind can reach
@@ -1042,11 +1056,12 @@ class FactorySim:
         return torch.where(self.pend_active, aid, torch.full_like(aid, PENDING_NONE))
 
     def _start_jobs(self, a: torch.Tensor, typ: torch.Tensor, build: torch.Tensor, chest_taken: torch.Tensor,
-                    pole_taken: torch.Tensor, X: torch.Tensor, plan=None) -> torch.Tensor:
+                    pole_taken: torch.Tensor, X: torch.Tensor, plan=None, waived=None) -> torch.Tensor:
         """Draw the job of every env that starts a BUILD, a REMOVE or a CONNECT this step and put it in the pending slot.  The bill of
         a build is already out of the stock: without ``bill`` the machine's item, ``chest_taken`` and ``pole_taken`` (the old clauses),
         under ``bill`` what the codec's plan ``plan = (consume, gain, seconds)`` took (``consume`` back on a failure, ``gain`` on a
-        success, ``seconds`` of hand crafting added to the job).  A CONNECT takes the pieces of its run from the same planner.  Returns [B]
+        success, ``seconds`` of hand crafting added to the job) and ``waived`` [B, I] is what the bill did not charge (bill v2).  A CONNECT
+        takes the pieces of its run from the same planner.  Returns [B]
         valid for the REMOVE and CONNECT actions.  One ``torch.rand`` draw per env and step (``self._u``), gathers and interpolation over
         the bound table, no loop over envs."""
         I, dur, u = self.I, self.dur, self._u
@@ -1081,9 +1096,16 @@ class FactorySim:
             gain, sec = plan[1] * build.to(_F32).unsqueeze(1), plan[2] * build
         X[:, :I] -= cn_cons
         ticks = ticks + torch.round((sec + cn_sec) * TICKS_PER_SECOND).long()
-        refund = torch.floor(dur.ret[dur.row_remove] * self.rm_bill[k] + _WHOLE) * rm_ok.to(_F32).unsqueeze(1)  # whole items
-        if self.spec.bill:  # bill v2: a part that could not be obtained was not charged on the BUILD, so a REMOVE returns none of it (the codec's table)
-            refund = refund * (~self.codec.bill_unobtainable(self.tech_done)).to(_F32)
+        back = self.rm_bill[k]
+        held = torch.zeros_like(self.pend_waived)
+        if self.spec.bill:  # bill v2: the parts the cells of this kind were not charged do not come back; the uncharged ones go first
+            cells = self.machines.gather(1, k.unsqueeze(1))  # (a cell the enemy destroyed took its parts with it)
+            full = self.rm_bill_w[k]  # [B, W]
+            unpaid = torch.minimum(self.unpaid[torch.arange(k.shape[0], device=k.device), k], cells * full)
+            skip = torch.minimum(full, unpaid) * rm_ok.to(_F32).unsqueeze(1)
+            back = back.index_add(1, self.waiv_cols, -skip)
+            held = skip + waived.index_select(1, self.waiv_cols) * build.to(_F32).unsqueeze(1)  # a job is a build or a remove, never both
+        refund = torch.floor(dur.ret[dur.row_remove] * back + _WHOLE) * rm_ok.to(_F32).unsqueeze(1)  # whole items
         cls = torch.where(build, 0, torch.where(cn_ok, 1, 2))
         self.pend_active |= start
         self.pend_cls = torch.where(start, cls, self.pend_cls)
@@ -1096,6 +1118,7 @@ class FactorySim:
         self.pend_plc = torch.where(start, dur.plc[row, bucket], self.pend_plc)
         self.pend_items = torch.where(start.unsqueeze(1), bill + cn_cons + refund, self.pend_items)
         self.pend_gain = torch.where(start.unsqueeze(1), gain + cn_gain, self.pend_gain)
+        self.pend_waived = torch.where(start.unsqueeze(1), held, self.pend_waived)
         self.occ_ticks += ticks * start
         self.borrowed_draws += (dur.borrowed[row, bucket] & start).long()
         self._job_started = start
@@ -1175,6 +1198,11 @@ class FactorySim:
         self.machines.clamp_(min=0.0)
         self.electrified |= self.act_electrify[ab] & b_ok.unsqueeze(1)
         self.connected += c_ok.long()
+        if self.unpaid is not None:  # the uncharged parts of a finished build join its kind's cells, those a finished remove left out leave them
+            sign_k = torch.nn.functional.one_hot(self.pend_k, K).to(_F32) * (b_ok.to(_F32) - r_ok.to(_F32)).unsqueeze(1)  # [B, K]
+            self.unpaid += sign_k.unsqueeze(2) * self.pend_waived.unsqueeze(1)
+            # never more uncharged parts than the standing cells of the kind can hold (the enemy model destroys cells too)
+            self.unpaid = torch.minimum(self.unpaid, self.machines.unsqueeze(2) * self.rm_bill_w.unsqueeze(0)).clamp_(min=0.0)
         # skill record of the kind: exponential average of what the finished builds did (the first job sets it)
         b_done = (done & (self.pend_cls == 0)).to(_F32)
         oh = torch.nn.functional.one_hot(self.pend_k, K).to(_F32) * b_done.unsqueeze(1)  # [B, K]
