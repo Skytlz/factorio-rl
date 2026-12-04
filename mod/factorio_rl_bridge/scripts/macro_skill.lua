@@ -294,6 +294,24 @@ function skill.count_rebuilt(S, J)
   end
 end
 
+--- The canonical text of a finished job's record, for the hash the mod logs with it (``rh`` of the "job" line; review of issue 40, fix 2).  Every number is
+--- printed with "%.14g" and the fields come in this fixed order; items_spent is sorted by item name.  ``factorio_rl.trace.job_canon`` builds the SAME text from the
+--- X.jobs.jsonl record (the fields of the mod's raw record that the python side copies unchanged), so a record whose placements, items_spent, flow, times or any
+--- other of these fields was edited after the game no longer matches the hash the mod logged.
+local function jnum(x) return string.format("%.14g", tonumber(x) or 0) end
+local function canon_job(rec)
+  local sp = {}
+  for name, n in pairs(rec.items_spent or {}) do sp[#sp + 1] = tostring(name) end
+  table.sort(sp)
+  for i, name in ipairs(sp) do sp[i] = name .. ":" .. jnum(rec.items_spent[name]) end
+  local an, cl = rec.anchor or {}, rec.clearing or {}
+  local fl = rec.flow == nil and "-" or jnum(rec.flow)
+  local ws = rec.window_s == nil and "-" or jnum(rec.window_s)
+  return table.concat({ jnum(rec.job), tostring(rec.kind), tostring(rec.status), tostring(rec.fail_reason or ""), jnum(rec.t_start), jnum(rec.t_end), jnum(rec.ticks),
+    jnum(an[1]), jnum(an[2]), jnum(rec.anchor_dist), jnum(rec.store_dist), jnum(rec.machines_at_start), jnum(rec.walk_ticks), jnum(rec.walk_tiles), jnum(rec.trips),
+    jnum(rec.placements), jnum(rec.removed), jnum(rec.invalid), table.concat(sp, ","), jnum(cl.trees), jnum(cl.rocks), fl, ws, jnum(rec.actions) }, "|")
+end
+
 local function finish(S, J, status, reason)
   if status == "entity_destroyed" then
     J.m = nil -- the registry already dropped the machine (lose_machine); the other parts went with it, and what they held is lost
@@ -325,7 +343,7 @@ local function finish(S, J, status, reason)
     for key, v in pairs(extra) do rec[key] = v end
   end
   S.job_log[#S.job_log + 1] = rec
-  if S.mlog then mlog.write(S, S.mlog, { k = "job", job = rec.job, kind = rec.kind, status = rec.status, t_start = rec.t_start, t_end = rec.t_end }) end -- the mod's own witness of the job log (fifth review, A3)
+  if S.mlog then mlog.write(S, S.mlog, { k = "job", job = rec.job, kind = rec.kind, status = rec.status, t_start = rec.t_start, t_end = rec.t_end, rh = mlog.sha256(canon_job(rec)) }) end -- the mod's own witness of the job log (fifth review, A3)
   S.job = nil
 end
 skill.finish = finish
@@ -823,6 +841,19 @@ bridge.register("macro_jobs", function(req)
            phase = S.job and S.job.phase or "", clock = S.job and (S.job.clock or S.job.due) or 0, now = game.tick,
            started = st.started or 0, blocked = st.blocked or 0, flat = st.flat or 0, depots = st.depots or 0,
            builder = st.builder or 0, flat_why = st.flat_why or {} }
+end)
+
+--- The skill identity the python side gave to finished jobs (``skill_hash`` of the job records: the mod does not know it, the executor does).  Each entry is
+--- logged as a "job_skill" line, so the hash a record carries is the one the executor reported when the job ended (review of issue 40, fix 2).  Writes only that line.
+bridge.register("macro_job_skills", function(req)
+  local S = storage.macro
+  if not S then error("macro: no episode") end
+  local n = 0
+  for _, e in ipairs(type(req.skills) == "table" and req.skills or {}) do
+    if S.mlog then mlog.write(S, S.mlog, { k = "job_skill", job = e.job, skill_hash = tostring(e.hash) }) end
+    n = n + 1
+  end
+  return { n = n }
 end)
 
 return skill

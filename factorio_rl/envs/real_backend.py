@@ -518,11 +518,15 @@ class RealBackend:
             self.job_stats[i]["flat_why"] = {str(k): int(v) for k, v in fw.items()} if isinstance(fw, dict) else {}
         self._jobs_seen[i] = int(res["n"])
         self._builder_busy[i] = float(res.get("busy") or 0.0)
+        told: list[dict] = []
         for raw in res["new"] if isinstance(res.get("new"), list) else []:
             # a real-builder job keeps the skill hash of the scripted skill ("oracle": scripted, not learned: trace.scripted_pieces); the record's own
             # ``executor: "e3"`` says that the character walked, mined and placed it
             hash_ = BUILDER_HASH if raw.get("executor") == "e3" else (drv.skill_hash if drv is not None else ORACLE_SKILL_HASH)
             self.job_records[i].append(job_record(self.spec, raw, hash_, *self._job_geometry()))
+            told.append({"job": int(raw["job"]), "hash": hash_})
+        if told:  # the mod logs the identity each finished job carries (a "job_skill" line): the job log's skill_hash is then witnessed too
+            inst.call("macro_job_skills", skills=told)
 
     def counters_report(self, i: int = 0, force: bool = False, obs: dict | None = None) -> dict | None:
         """Ask the game for its counters and append one logi-counters/3 line to the env's list (always when the list is empty or
