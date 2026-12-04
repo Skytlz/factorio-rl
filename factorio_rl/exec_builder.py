@@ -87,8 +87,8 @@ class RealBuilder:
             rec.update(self._plan(inst, kind, prep))
         except (NoCell, Infeasible, Unreachable) as e:
             rec.update(ok=False, why=f"{type(e).__name__}: {e}")
-        except ValueError as e:
-            rec.update(ok=False, why=f"ValueError: {e}")
+        except (ValueError, KeyError, IndexError, TypeError, ArithmeticError) as e:   # a bug of the planning side must not stop the game: the BUILD is the declared flat build
+            rec.update(ok=False, why=f"{type(e).__name__}: {e}", error=True)           # and the entry says so (``error``), the mod counts the reason in job_stats.flat_why
         rec["plan_s"] = round(time.perf_counter() - t0, 3)
         self.last_plan = rec.get("lua_plan")
         if rec["ok"]:

@@ -440,6 +440,12 @@ respawn (they go together with the inventory: `docs/LEARNED_LOGISTICS.md` sectio
 4 wood in the inventory; the inventory never exceeds 80 slots and a take beyond reach 10 is refused; the job log equals hand-measured values;
 the declared scope of an R2 game is the table's; with the flag off every test of `tests/test_real_macro.py` passes with identical results.
 *Out of scope.*  Other cell kinds, belts, pipes.
+*Status (the builder core of E3, built on branch `real-builder-e3`; `docs/EXECUTOR.md` section 15, `factorio_rl/exec_world.py`, `factorio_rl/exec_builder.py`, `macro_world.lua`, `macro_builder.lua`).*  The brief for this first part of E3 was narrower than the
+text above: **a furnace cell built by walking, mining and placing in the real game, planned by the solvers**, opt-in (`RealConfig.builder`, `scripts/play.py --real-builder`).  What it does: `macro_world` and the grid; the cell solver and
+the trip solver plan on that grid; the character walks (`walking_state`), mines (`mining_state`) and places; the job record carries planned against actual ticks per phase.  What it does not do, which this section's list for E3 still asks for:
+the real inventory with 80 slots and stores (the stockpile stays the character's 20 000-slot inventory; `take` and `give` cost ticks), death and respawn, real clearing for the flat builds, `derive_virtual` for R2.  So **the
+game stays step R1 in the audit and drops no scope** (an R2 claim needs `free_clearing`, `hand_craft_from_stockpile` and `character_indestructible` dropped).  Game facts that differed from what the solvers assume: the character stands
+off the tile centre (a placement a hair beyond reach, 10.08 against 10.0), trees are boxes that stop a walk through a tile centre and reach into the next tile, a scripted placement has no time of its own (the 30 ticks are charged).
 
 **N, the spec variant.**  *Goal.*  `REMOVE(kind)`, the bill-of-materials clause of the BUILD mask (the ledger's follow-up to slice F), the
 builder-busy mask (BUILD, CONNECT, REMOVE and MINE off while busy; BUILD returns at issue time), `CONNECT(item)` for R4, `logistics="belts"`
