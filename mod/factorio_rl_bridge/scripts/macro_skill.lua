@@ -467,7 +467,8 @@ local function to_measure(S, J)
   -- the window: the configured one, or three crafts of the machine when its cycle is long (a steel furnace makes nothing in 20 s)
   local K = J.K
   J.due = J.t_measure + max(S.cfg.measure_ticks, K.rate > 0 and ceil(3 * 60 / K.rate) or 0)
-  J.finished0 = J.m.e.products_finished
+  J.finished0 = nil -- sampled when the window starts (J.t_measure can lie after game.tick, see advance)
+  if J.t_measure <= game.tick then J.finished0 = J.m.e.products_finished end
 end
 
 --- The job's daemon step (macro.on_period, every `period` ticks): the walk ends, the measurement window ends.
@@ -478,6 +479,9 @@ function skill.advance(S)
   local now = game.tick
   if now - J.t0 > S.cfg.job_timeout then
     return finish(S, J, "timeout", "the job took longer than " .. S.cfg.job_timeout .. " ticks")
+  end
+  if J.phase == "measure" and J.finished0 == nil and now >= J.t_measure and J.m and J.m.e.valid then
+    J.finished0 = J.m.e.products_finished
   end
   if now < J.due then return end
   if J.phase == "walk" then
@@ -497,7 +501,7 @@ function skill.advance(S)
       J.product = J.product or p.name
     end
     J.window_s = (now - J.t_measure) / 60
-    J.flow = (m.e.products_finished - J.finished0) * amount / J.window_s
+    J.flow = (m.e.products_finished - (J.finished0 or m.e.products_finished)) * amount / J.window_s
     J.machine_status = { [status_name(m.e)] = 1 }
     local powered = true
     for _, part in ipairs(m.cell.parts) do
@@ -748,9 +752,11 @@ bridge.register("macro_job_obs", function(req)
       blocked[#blocked + 1] = (inside and not wet) and 0 or 1
     end
   end
-  for _, r in pairs(S.surface.find_entities_filtered{ area = area, name = T.resource }) do
-    local x, y = floor(r.position.x) - J.wx, floor(r.position.y) - J.wy
-    if x >= 0 and y >= 0 and x < W and y < W then ore[#ore + 1] = { x, y, r.amount } end
+  if T.resource then -- a task without a resource has no ore (a nil name would drop the filter and list every entity)
+    for _, r in pairs(S.surface.find_entities_filtered{ area = area, name = T.resource }) do
+      local x, y = floor(r.position.x) - J.wx, floor(r.position.y) - J.wy
+      if x >= 0 and y >= 0 and x < W and y < W then ore[#ore + 1] = { x, y, r.amount } end
+    end
   end
   local dp = J.depot.position
   return { active = true, phase = J.phase, now = game.tick, clock = J.clock or J.due, used = J.used, steps = T.steps, job = J.id,
