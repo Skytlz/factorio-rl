@@ -1196,8 +1196,11 @@ def _brute_cost(g, mover, costs, src, dst, end_heading=None, max_pairs=None):
     def end_ok(used):
         if mover.kind != "belt":
             return True
-        if end_heading is not None:
-            return (dst[0] + V[end_heading][0], dst[1] + V[end_heading][1]) not in used
+        if end_heading is not None:       # the last belt faces no tile of the run, and no own belt that faces back at it (head-on, R8 of the fourth review)
+            f = (dst[0] + V[end_heading][0], dst[1] + V[end_heading][1])
+            if 0 <= f[0] < W and 0 <= f[1] < H and g.own[f[1], f[0]] in (int(Own.BELT), int(Own.UNDERGROUND)) and int(g.own_dir[f[1], f[0]]) == (end_heading + 2) % 4:
+                return False
+            return f not in used
         for dx, dy in V:
             f = (dst[0] + dx, dst[1] + dy)
             if not (0 <= f[0] < W and 0 <= f[1] < H) or (f not in used and not (g.own[f[1], f[0]] in (int(Own.BELT), int(Own.UNDERGROUND)))):
@@ -1523,8 +1526,11 @@ def _brute2(g, mover, cm, src, dst, *, eh=None, max_pairs=None, max_caps=0, src_
     def end_ok(used):
         if not belt:
             return True
-        if eh is not None:      # the last belt faces a tile that is not a tile of the run
-            return (dst[0] + _V[eh][0], dst[1] + _V[eh][1]) not in used
+        if eh is not None:      # the last belt faces a tile that is not a tile of the run, and no own belt that faces back at it (head-on)
+            f = (dst[0] + _V[eh][0], dst[1] + _V[eh][1])
+            if inb(f) and ownbelt(*f) and int(g.own_dir[f[1], f[0]]) == (eh + 2) % 4:
+                return False
+            return f not in used
         return any(not inb(f) or (f not in used and not ownbelt(*f)) for f in ((dst[0] + dx, dst[1] + dy) for dx, dy in _V))
 
     def dfs(t, h, used, pairs, cost, via, caps, cover):
@@ -1982,3 +1988,239 @@ def test_a_search_with_too_many_live_entries_is_a_search_cap(gd, unit, monkeypat
     with pytest.raises(NoRoute) as ei:
         find_route(g, belt, (0, 0), (39, 39), costs=unit)
     assert ei.value.code == "search_cap"
+
+
+
+# ============================================================================================ fourth review (issue 22): long runs, the cap that stopped, monotone verdicts
+def _fresh_stats():
+    from factorio_rl.solvers import router as R
+    for k in R.STATS:
+        R.STATS[k] = 0
+    return R.STATS
+
+
+def test_a_long_straight_run_on_an_empty_big_grid_takes_about_as_many_expansions_as_it_has_tiles(gd, belt):
+    """R1 of the fourth review: the belt price 1.765 is not exact in binary, so f = g + h did not tie between equal-cost runs and A* flooded the rectangle
+    (351 x 351 on 512 x 512: ``search_cap`` after 354 377 expansions and +190 MB; 301 x 301: 603).  The heap now orders by f rounded to 6 decimals (the deeper node
+    first), so equal runs tie; the bounds are on expansions and entries, not on a clock."""
+    real = CostModel.from_gamedata(gd)
+    g = WorldGrid.empty(512, 512)
+    for dst in ((301, 301), (351, 351), (511, 511)):
+        st = _fresh_stats()
+        r = find_route(g, belt, (1, 1), dst, costs=real)
+        n = 2 * (dst[0] - 1) + 1
+        assert len(r.pieces) == n and r.cost == pytest.approx(n * real.piece_price(BELT), abs=1e-6)
+        assert st["expanded"] <= 2 * n and st["peak_entries"] <= 20 * n, (dst, dict(st))
+
+
+def test_random_pairs_on_empty_grids_with_real_prices_never_cap_and_stay_near_the_path_length(gd, belt):
+    real = CostModel.from_gamedata(gd)
+    rng = random.Random(22)
+    for N in (128, 256):
+        g = WorldGrid.empty(N, N)
+        for _ in range(40):
+            a, b = (rng.randrange(N), rng.randrange(N)), (rng.randrange(N), rng.randrange(N))
+            if a == b:
+                continue
+            st = _fresh_stats()
+            r = find_route(g, belt, a, b, costs=real)
+            assert st["expanded"] <= 2 * len(r.pieces) + 8, (N, a, b, dict(st))
+
+
+def test_a_search_cap_names_the_bound_that_stopped_the_search(gd, belt, unit, monkeypatch):
+    """R1: the message said "pass a larger max_nodes" for a cut that max_nodes cannot move (the heap bound).  ``NoRoute.cap`` says which bound it was
+    (``work``, ``entries`` or ``states``) and the message names it and what to raise."""
+    from factorio_rl.solvers import router as R
+    g = WorldGrid.empty(60, 60)
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, (0, 0), (59, 59), costs=unit, max_nodes=50)
+    assert e.value.code == "search_cap" and e.value.cap == "work" and "max_nodes" in e.value.reason and "work budget" in e.value.reason
+    monkeypatch.setattr(R, "_HEAP_SOFT", 200)
+    monkeypatch.setattr(R, "_HEAP_CAP", 400)
+    monkeypatch.setattr(R, "_CHECK", 0)
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, (0, 0), (59, 59), costs=unit)
+    assert e.value.code == "search_cap" and e.value.cap == "entries" and "_HEAP_CAP" in e.value.reason and "pass a larger max_nodes" not in e.value.reason
+    monkeypatch.setattr(R, "_HEAP_SOFT", 300_000)
+    monkeypatch.setattr(R, "_HEAP_CAP", 450_000)
+    monkeypatch.setattr(R, "_MIGRATE", 10 ** 9)
+    monkeypatch.setattr(R, "_STATE_CAP", 300)
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, (0, 0), (59, 59), costs=unit)
+    assert e.value.code == "search_cap" and e.value.cap == "states" and "_STATE_CAP" in e.value.reason
+
+
+def _uturn_room(k, L):
+    """The adversarial room of the third review: a source (fed from the west) at the mouth of a 1-wide corridor that ends in a k x k room; the sink lies west,
+    behind the feeding belt; no run exists (it would have to come back along the corridor)."""
+    H, W = k + (k % 2 == 0), 5 + L + k
+    r = H // 2
+    rows = [["~"] * W for _ in range(H)]
+    for y in range(H):
+        rows[y][0] = rows[y][1] = "."
+    for x in range(2, 4 + L):
+        rows[r][x] = "."
+    for y in range(r - k // 2, r - k // 2 + k):
+        for x in range(4 + L, 4 + L + k):
+            rows[y][x] = "."
+    rows[r][2] = ">"
+    return WorldGrid.from_text(["".join(row) for row in rows]), r
+
+
+def test_the_verdict_is_monotone_in_the_work_budget(gd, belt):
+    """R6: with ``max_nodes`` 15 276 to 15 999 this room gave ``no_path``, 16 000 to 17 400 ``search_cap`` and 17 500 up ``no_path`` again (a share of the budget
+    went to a first attempt, so a larger budget cut it later).  Now, once a budget gives a verdict, every larger one gives the same."""
+    real = CostModel.from_gamedata(gd)
+    g, r = _uturn_room(4, 4)
+    seen = []
+    for budget in (13_000, 15_000, 15_500, 15_700, 15_800, 15_999, 16_000, 16_500, 17_000, 17_400, 17_500, 18_000, 19_000, 22_000):     # (the old window of no_path was 15 276 to 15 999)
+        try:
+            find_route(g, belt, (3, r), (0, r), costs=real, src_feed=1, max_nodes=budget)
+            seen.append((budget, "ok"))
+        except NoRoute as e:
+            seen.append((budget, e.code))
+    verdicts = [c for _, c in seen if c != "search_cap"]
+    assert verdicts and len(set(verdicts)) == 1, seen
+    first = next(i for i, (_, c) in enumerate(seen) if c != "search_cap")
+    assert all(c == seen[first][1] for _, c in seen[first:]), seen
+    assert any(c == "search_cap" for _, c in seen[:first]) and first > 0          # (the sweep does cross the point where the verdict appears)
+
+
+def test_the_last_belt_never_faces_head_on_into_an_own_belt_that_faces_back_at_it(belt, unit):
+    """R8: ``end_heading`` toward an own belt that faces the sink was accepted (items from two belts meet); CONNECT never asks for it."""
+    g = WorldGrid.from_text(["...<.", "....."])
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, (0, 1), (2, 0), costs=unit, allow_fed_dst=True, end_heading=1)
+    assert e.value.code == "no_path" and "head-on" in e.value.reason
+    ok_r = find_route(g, belt, (0, 1), (2, 0), costs=unit, allow_fed_dst=True, end_heading=0)      # merging from the side is fine
+    assert validate_route(g, ok_r, belt, end_heading=0, endpoints_fed_ok=True) == []
+    forged = _R("belt", (Piece_(BELT, 0, 0, 1), Piece_(BELT, 1, 0, 1), Piece_(BELT, 2, 0, 1)), 3.0)
+    assert "the last belt faces head-on into an own belt" in validate_route(g, forged, belt, end_heading=1, endpoints_fed_ok=True)
+
+
+def _exact_relaxed_cost(W, H, surch, P, T, pb, pug, reach):
+    """Exact (integer) Dijkstra over the router's relaxed belt state graph (tile, heading, inside-a-hop) with the float prices converted exactly: the
+    cheapest relaxed run and its states, or (None, None).  A lower bound of every valid run, and the cheapest valid run when its own path is valid."""
+    import heapq
+    from fractions import Fraction
+    DX, DY = (0, 1, 0, -1), (-1, 0, 1, 0)
+    INFV = float("inf")
+    vals = [pb, 2 * pug - pb] + [s for s in surch if s < INFV]
+    D = max(Fraction(v).denominator for v in vals)
+    I = lambda v: int(Fraction(v) * D)  # noqa: E731
+    spb, shop = I(pb), I(2 * pug - pb)
+    ss = [I(s) if s < INFV else None for s in surch]
+    pidx, tidx = P[1] * W + P[0], T[1] * W + T[0]
+    dist, prev, hp = {}, {}, []
+    c0 = spb + ss[pidx]
+    for h in range(4):
+        dist[(pidx, h, 0)], prev[(pidx, h, 0)] = c0, None
+        hp.append((c0, (pidx, h, 0)))
+    heapq.heapify(hp)
+    while hp:
+        g, nd = heapq.heappop(hp)
+        if g > dist[nd]:
+            continue
+        idx, h, via = nd
+        if idx == tidx and not via:
+            path = []
+            while nd is not None:
+                path.append(nd)
+                nd = prev[nd]
+            return Fraction(g, D), path[::-1]
+        x, y = idx % W, idx // W
+        back = -1 if idx == pidx else h ^ 2
+        for m in range(4):
+            if (via and m != h) or m == back:
+                continue
+            nx, ny = x + DX[m], y + DY[m]
+            if not (0 <= nx < W and 0 <= ny < H):
+                continue
+            q = ny * W + nx
+            if ss[q] is None or q == pidx:
+                continue
+            k, ng = (q, m, 0), g + spb + ss[q]
+            if ng < dist.get(k, 1 << 400):
+                dist[k], prev[k] = ng, nd
+                heapq.heappush(hp, (ng, k))
+        if not via:
+            for kk in range(2, reach + 1):
+                ex, ey = x + kk * DX[h], y + kk * DY[h]
+                if not (0 <= ex < W and 0 <= ey < H):
+                    break
+                e = ey * W + ex
+                if ss[e] is None or e == pidx or e == tidx:
+                    continue
+                k, ng = (e, h, 1), g + shop + ss[e]
+                if ng < dist.get(k, 1 << 400):
+                    dist[k], prev[k] = ng, nd
+                    heapq.heappush(hp, (ng, k))
+    return None, None
+
+
+def _relaxed_path_is_valid(path, W, H, T):
+    """No tile twice, no two clashing hop pairs, and the last belt does not face a tile of the run (the router's end rule)."""
+    DX, DY = (0, 1, 0, -1), (-1, 0, 1, 0)
+    tiles = [p[0] for p in path]
+    if len(set(tiles)) != len(tiles):
+        return False
+    pairs = [(path[i - 1][0], path[i][0]) for i in range(1, len(path)) if path[i][2]]
+    for i in range(len(pairs)):
+        for j in range(i):
+            (a, b), (c, d) = pairs[i], pairs[j]
+            ax, ay, bx, by, cx, cy, dx, dy = a % W, a // W, b % W, b // W, c % W, c // W, d % W, d // W
+            if ax == bx == cx == dx:
+                lo1, hi1, lo2, hi2 = min(ay, by), max(ay, by), min(cy, dy), max(cy, dy)
+            elif ay == by == cy == dy:
+                lo1, hi1, lo2, hi2 = min(ax, bx), max(ax, bx), min(cx, dx), max(cx, dx)
+            else:
+                continue
+            if any(lo1 < v < hi1 for v in (lo2, hi2)) or any(lo2 < v < hi2 for v in (lo1, hi1)):
+                return False
+    s, (tx, ty) = set(tiles), T
+    return any(not (0 <= tx + DX[m] < W and 0 <= ty + DY[m] < H) or (ty + DY[m]) * W + tx + DX[m] not in s for m in range(4))
+
+
+def test_near_tied_real_prices_still_give_the_exact_cheapest_run_exhaustive_integer_oracle():
+    """R1 follow-up (fourth review): the tie rule (heap key rounded to 6 decimals, a drain of the goal's bucket, tolerance 2e-10) must keep the answer the exact
+    cheapest run when prices differ by 1e-7 (three tree types whose mining times differ by that much), so a search that stops at the first goal popped, or one with
+    a loose tolerance, returns a dearer run.  Compared with an exact integer Dijkstra of the relaxed state graph; where its path is a valid run it is the optimum."""
+    r = raw()
+    r["tree"]["tree-02"] = {"minable": {"mining_time": 0.55 + 1e-7, "result": "wood", "count": 4}, "collision_box": [[-0.4, -0.4], [0.4, 0.4]]}
+    r["tree"]["tree-03"] = {"minable": {"mining_time": 0.55 - 3e-8, "result": "wood", "count": 4}, "collision_box": [[-0.4, -0.4], [0.4, 0.4]]}
+    gdx = GameData(r)
+    cm, bm = CostModel.from_gamedata(gdx), Mover.belt(gdx)
+    pb, pug, reach = cm.piece_price(bm.entity), cm.piece_price(bm.hop_entity), bm.hop_reach
+    rng = random.Random(2024)
+    checked = dearer = 0
+    for it in range(1500):
+        W, H = rng.randint(6, 12), rng.randint(6, 12)
+        g = WorldGrid.from_text(["." * W] * H)
+        g.names = tuple(g.names) + ("tree-02", "tree-03")
+        t = np.array(g.terrain)
+        dens = rng.choice([0.15, 0.3, 0.5, 0.7])
+        rnd = np.random.default_rng(it).random((H, W))
+        t[rnd < dens * 0.1] = int(Terrain.WATER)
+        tr = (rnd >= dens * 0.1) & (rnd < dens)
+        t[tr] = int(Terrain.TREE)
+        g.terrain[:, :] = t
+        g.entity_id[tr] = np.arange(1, W * H + 1).reshape(H, W)[tr]
+        kinds = np.random.default_rng(it + 11).integers(0, 3, (H, W))
+        g.proto[tr] = np.choose(kinds, [0, len(g.names) - 2, len(g.names) - 1])[tr]
+        free = [(x, y) for y in range(H) for x in range(W) if g.terrain[y, x] in (0, int(Terrain.TREE))]
+        a, b = rng.choice(free), rng.choice(free)
+        if a == b:
+            continue
+        surch, _, _ = cm.tile_arrays(g)
+        ex, path = _exact_relaxed_cost(W, H, surch.ravel().tolist(), a, b, pb, pug, reach)
+        if ex is None or not _relaxed_path_is_valid(path, W, H, b):
+            continue
+        try:
+            rt = find_route(g, bm, a, b, costs=cm)
+        except NoRoute:
+            continue
+        checked += 1
+        assert rt.cost >= float(ex) - 1e-9          # never below the relaxed bound
+        dearer += rt.cost > float(ex) + 1e-9
+    assert checked > 300
+    assert dearer == 0

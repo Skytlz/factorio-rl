@@ -389,6 +389,36 @@ def test_burners_are_served_before_crafters_that_eat_fuel(spec):
     assert float(raw.power_sat) == 1.0  # the power plant was never starved by its own customers
 
 
+def test_the_fuel_set_aside_for_the_power_plant_covers_the_labs_too(spec):
+    """As the test above, with labs at work: what they draw is part of the power the boilers may have to make, so the coal set aside
+    before the plastic plants are served covers it (a reservation without the labs would hand the plants more coal)."""
+    kind, labs, tech = "chemical-plant:plastic-bar", 5, "automation"
+    k = spec.kind_index[kind]
+    sim = make(spec)
+    sim.set_state(stock={"coal": 3, "wood": 0, "petroleum-gas": 9000, "automation-science-pack": 50},
+                  machines={kind: 4, "lab": labs, "boiler": 1, "steam-engine": 2, "offshore-pump": 1}, techs=[t for t in all_techs(spec) if t != tech])
+    rate, elec, drain, _ = kw(spec, kind)
+    _, lab_elec, lab_drain, _ = kw(spec, "lab")
+    coal_j = float(spec.fuel_value[spec.item_index["coal"]])
+    per_coal = spec.kind_out[k, spec.item_index["plastic-bar"]] / spec.kind_in[k, spec.item_index["coal"]]
+    lab_w = labs * (lab_elec + lab_drain)
+    held = (4 * (elec + drain) + lab_w) * 5.0 / coal_j  # the fuel for 5 s of full power, labs included
+    without_labs = 4 * (elec + drain) * 5.0 / coal_j
+    wanted = 4 * rate * spec.kind_in[k, spec.item_index["coal"]] * 5.0
+    assert 0 < held < 3 < held + wanted and held > 1.2 * without_labs
+    activity = (3 - held) / wanted
+    burnt1 = (4 * (drain + activity * elec) + lab_w) * 5.0 / coal_j
+    assert held - burnt1 < held  # sub-step 2: less than the reserve is left, the plants get nothing
+    act(sim, "research", tech)
+    sim.set_state(stock={"coal": 3, "plastic-bar": 0})  # (the RESEARCH decision took game time too: start the measured step afresh)
+    before = stock(sim, "coal")
+    act(sim, "wait")
+    raw = sim.raw()
+    assert float(raw.working[0, spec.kind_index["lab"]]) == pytest.approx(labs)  # the labs ran for the whole step
+    assert stock(sim, "plastic-bar") == pytest.approx((before - held) * per_coal, rel=2e-3)
+    assert float(raw.power_sat) == 1.0
+
+
 def test_offshore_pump_and_pumpjack_yield(spec, codec):
     sim = make(spec)
     wells = float(sim.slots[0, RESOURCES.index("crude-oil")])
@@ -744,6 +774,16 @@ def test_mine_costs_equal_the_spec(spec):
     raw = sim.raw()
     assert not raw.mine_ok[:, MINE_TARGETS.index("coal")].any() and not raw.mine_ok[:, MINE_TARGETS.index("wood")].any()
     assert bool(raw.mine_ok[:, MINE_TARGETS.index("stone")].all())
+    # and goes on while exactly one action's worth is left: that action takes the last of it
+    sim.set_state(ore={"coal": 5.0, "wood": 36.0})
+    raw = sim.raw()
+    assert bool(raw.mine_ok[:, MINE_TARGETS.index("coal")].all()) and bool(raw.mine_ok[:, MINE_TARGETS.index("wood")].all())
+    for target in ("coal", "wood"):
+        had = stock(sim, target)
+        act(sim, "mine", target)
+        assert stock(sim, target) == had + float(spec.mine_yield[MINE_TARGETS.index(target)])
+    assert float(sim.ground[0, RESOURCES.index("coal")]) == 0.0 and float(sim.S[0, sim.POOL0]) == 0.0
+    assert not sim.raw().mine_ok[:, MINE_TARGETS.index("coal")].any() and not sim.raw().mine_ok[:, MINE_TARGETS.index("wood")].any()
 
 
 def test_build_costs_equal_the_spec_for_every_kind(spec, codec):
@@ -978,6 +1018,75 @@ def test_reset_only_touches_the_given_envs(spec):
     assert torch.equal(sim.S[keep], twin.S[keep]) and torch.equal(sim.working[keep], twin.working[keep])
 
 
+def test_oil_fields_give_the_first_pumpjack_of_every_field_a_pole_line_of_its_own(spec, codec):
+    """SimConfig.oil_fields (scripts/pole_survey.py): on real maps the wells lie in several fields.  The default is one field (every
+    pumpjack after the first costs one pole, as before); with the surveyed mix the wells are split among 1 to 4 fields and the first
+    pumpjack of each takes that field's line.  A policy that never met a second line stops at one or two pumpjacks in the real game."""
+    from factorio_rl.sim.factory_sim import SURVEYED_OIL_FIELDS
+
+    k, oil = spec.kind_index["pumpjack:crude-oil"], RESOURCES.index("crude-oil")
+    pole = spec.item_index["small-electric-pole"]
+
+    def needs(sim, env):
+        out = []
+        for _ in range(int(sim.slots[env, oil])):
+            out.append(int(sim._pole_need()[env, k]))
+            sim.machines[env, k] += 1
+            sim.electrified[env, oil] = True  # (as a BUILD does)
+        return out
+
+    # the default: one field, and nothing else is drawn (the same map as before for the same seed)
+    one, explicit = make(spec, 64, seed=3, cfg=SimConfig()), make(spec, 64, seed=3, cfg=SimConfig(oil_fields=(1.0,)))
+    assert torch.equal(one.S, explicit.S) and torch.equal(one.pole_len, explicit.pole_len)
+    assert needs(one, 0) == [int(one.pole_len[0, oil])] + [1] * (int(one.slots[0, oil]) - 1)
+    # the surveyed mix
+    cfg = SimConfig(oil_fields=SURVEYED_OIL_FIELDS)
+    sim = make(spec, 4096, seed=1, cfg=cfg)
+    wells = sim.slots[:, oil]
+    fields = (sim.oil_cum < wells.unsqueeze(1)).sum(1) + 1
+    for n, p in enumerate(SURVEYED_OIL_FIELDS, 1):
+        assert float((fields == n).float().mean()) == pytest.approx(p, abs=0.03)
+    assert bool((sim.oil_cum[:, 0] >= 1).all()) and bool((sim.oil_cum[:, 1:] >= sim.oil_cum[:, :-1]).all()) and bool((sim.oil_cum[:, -1] == wells).all())
+    assert torch.equal(sim.oil_line[:, 0], sim.pole_len[:, oil])
+    lo, hi = cfg.oil_field_line
+    assert float(sim.oil_line[:, 1:].min()) == lo and float(sim.oil_line[:, 1:].max()) == hi
+    # the other ranges are sampled as without the fields (the fields take their own draws)
+    assert torch.equal(sim.slots, make(spec, 4096, seed=1, cfg=SimConfig()).slots)
+    for want in (2, 3):
+        e = int(torch.nonzero(fields == want)[0])
+        cum, line = [int(c) for c in sim.oil_cum[e, :want]], [int(x) for x in sim.oil_line[e, :want]]
+        expect = [line[sum(c <= i for c in cum)] if i == 0 or i in cum else 1 for i in range(int(wells[e]))]
+        assert needs(sim, e) == expect and expect.count(1) == int(wells[e]) - want
+    # a field whose line is paid stays paid when the enemy destroys its pumpjacks
+    e = int(torch.nonzero(fields == 2)[0])
+    sim.machines[e, k] = float(sim.oil_cum[e, 0]) + 1  # one pumpjack in the second field
+    assert int(sim._pole_need()[e, k]) == 1
+    sim.machines[e, k] = 0
+    assert int(sim._pole_need()[e, k]) == 1 and float(sim.oil_paid[e]) == 2
+    sim.reset(torch.tensor([e]))
+    assert float(sim.oil_paid[e]) == 0 and int(sim._pole_need()[e, k]) == int(sim.pole_len[e, oil])
+    # played: the first pumpjack of the second field takes its line from the stock, and is masked while the stock is short of it
+    det = make(spec, 1, cfg=SimConfig.deterministic(oil_fields=SURVEYED_OIL_FIELDS))  # the likeliest count (2), an even split, the middle line
+    w, line2 = int(det.slots[0, oil]), int(det.oil_line[0, 1])
+    assert det.oil_cum[0].tolist() == [round(w / 2), w, w, w] and line2 == round(sum(cfg.oil_field_line) / 2)
+    det.set_state(techs=all_techs(spec), stock={"pumpjack": 20, "small-electric-pole": int(det.pole_len[0, oil]) + round(w / 2) - 1 + line2 - 1, "coal": 500},
+                  machines=POWER)
+    for i in range(round(w / 2)):
+        act(det, "build", "pumpjack:crude-oil")
+    a = spec.encode_action("build", "pumpjack:crude-oil")
+    left = float(det.stock[0, pole])
+    assert int(det._pole_need()[0, k]) == line2 and left < line2 and not bool(codec.action_mask(det.raw())[0, a])
+    act(det, "build", "pumpjack:crude-oil", check=False)
+    assert not bool(det.last_valid[0]) and float(det.machines[0, k]) == round(w / 2) and float(det.stock[0, pole]) == left
+    det.set_state(stock={"small-electric-pole": line2 + 3})
+    assert bool(codec.action_mask(det.raw())[0, a])
+    act(det, "build", "pumpjack:crude-oil")
+    assert float(det.stock[0, pole]) == 3 and int(det._pole_need()[0, k]) == 1
+    for bad in ((0.5, 0.4), (), (1.2, -0.2)):
+        with pytest.raises(ValueError):
+            make(spec, 1, cfg=SimConfig(oil_fields=bad))
+
+
 def test_domain_randomisation_ranges_and_deterministic_preset(spec):
     cfg = SimConfig()
     sim = make(spec, 512, seed=1, cfg=cfg)
@@ -1119,10 +1228,15 @@ def dcodec(dspec):
 
 
 DISTRICT = {"stone-furnace:iron-plate": 20, "assembling-machine-1:iron-gear-wheel": 10, "lab": 5, **POWER}
-# a fixed game (run_fixed, seed 21) played by the simulator as it was before the attack model (27 Nov, sha1 995935a5)
-PEACEFUL_FINGERPRINT = {"actions": 243301.0, "t": 10390.5, "stock": 913846.6515110452, "produced": 1076175.440577649,
-                        "consumed": 219244.68581993273, "machines": 5072.0, "working": 713.8646855028508,
-                        "ore": 66759934.54196024, "techs": 1013.0}
+# a fixed game (run_fixed, seed 21).  Until issue 18 these were the values of the simulator as it was before the attack model (27 Nov,
+# sha1 995935a5); the pole stock cap of 200 (CAP_POLE, agreed by both owners on 2026-12-04) changes the default game, so they were
+# recorded again with it.  With CAP_POLE back at 50 the game is the old one (PEACEFUL_FINGERPRINT_CAP_50, same test).
+PEACEFUL_FINGERPRINT = {"actions": 245338.0, "t": 10383.0, "stock": 926449.5873960238, "produced": 1094027.5444869795,
+                        "consumed": 224291.02103551524, "machines": 5086.0, "working": 683.0471593123202,
+                        "ore": 66760143.81539774, "techs": 1013.0}
+PEACEFUL_FINGERPRINT_CAP_50 = {"actions": 243301.0, "t": 10390.5, "stock": 913846.6515110452, "produced": 1076175.440577649,
+                               "consumed": 219244.68581993273, "machines": 5072.0, "working": 713.8646855028508,
+                               "ore": 66759934.54196024, "techs": 1013.0}
 SURE = dict(turret_cover=1e-3, turret_duty=1.0, ammo_overkill=1.0)  # every attacker comes under the fire of every turret
 
 
@@ -1146,20 +1260,30 @@ def bullets(dspec, ammo, unit, mult=1.0):
     return math.ceil(th["units"][unit]["hp"] / dealt - 1e-4)
 
 
-def test_peaceful_dynamics_are_unchanged_by_the_attack_model(spec):
+def peaceful_game(sp):
+    sim, acts = run_fixed(sp, "cpu", seed=21, steps=150)
+    raw = sim.raw()
+    return sim, {"actions": float(torch.stack(acts).double().sum()), "t": float(raw.t.double().sum()), "stock": float(raw.stock.double().sum()),
+                 "produced": float(raw.produced.double().sum()), "consumed": float(raw.consumed.double().sum()),
+                 "machines": float(raw.machines.double().sum()), "working": float(raw.working.double().sum()),
+                 "ore": float(raw.ore.double().sum()), "techs": float(raw.tech_done.double().sum())}
+
+
+def test_peaceful_dynamics_are_unchanged_by_the_attack_model(spec, monkeypatch):
     """The peaceful spec has no enemy side whatever the config says, and its dynamics are those of the simulator
-    before the attack model existed (fingerprint of a fixed game recorded with that version)."""
-    sim, acts = run_fixed(spec, "cpu", seed=21, steps=150)
+    before the attack model existed, but for the pole stock cap (issue 18): with the cap of 200 the fixed game is the one recorded
+    with it, and with the cap put back to 50 it is the one recorded before the attack model."""
+    sim, got = peaceful_game(spec)
     assert sim.threat is None and FactorySim(spec, 1, "cpu", SimConfig(enemies=False)).threat is None
     raw = sim.raw()
     assert float(raw.evolution.abs().sum() + raw.kills.abs().sum() + raw.losses.abs().sum()) == 0.0
-    got = {"actions": float(torch.stack(acts).double().sum()), "t": float(raw.t.double().sum()), "stock": float(raw.stock.double().sum()),
-           "produced": float(raw.produced.double().sum()), "consumed": float(raw.consumed.double().sum()),
-           "machines": float(raw.machines.double().sum()), "working": float(raw.working.double().sum()),
-           "ore": float(raw.ore.double().sum()), "techs": float(raw.tech_done.double().sum())}
     assert got == pytest.approx(PEACEFUL_FINGERPRINT, rel=1e-6), got
     with pytest.raises(ValueError):
         sim.set_state(evolution=0.5)  # no enemies here
+    from factorio_rl import spec as S
+    monkeypatch.setattr(S, "CAP_POLE", S.CAP_PLACEABLE)
+    old = peaceful_game(MacroSpec(spec.gd))[1]
+    assert old == pytest.approx(PEACEFUL_FINGERPRINT_CAP_50, rel=1e-6), old
 
 
 def test_without_enemies_the_defence_spec_plays_the_same_game(dspec):

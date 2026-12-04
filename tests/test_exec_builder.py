@@ -1,0 +1,160 @@
+"""The planner side of the real builder (factorio_rl/exec_world.py, exec_builder.py; docs/EXECUTOR.md section 15).  Pure tests: a fake game
+answers ``macro_world`` and ``macro_builder_prepare`` from a text map; the solvers are the real ones, the prototypes come from the local dump."""
+import pytest
+
+from factorio_rl import paths
+from factorio_rl.exec_builder import BuilderConfig, RealBuilder
+from factorio_rl.exec_world import ascii_of, grid_from_reply
+from factorio_rl.gamedata.model import GameData
+from factorio_rl.solvers.grid import Own, Terrain
+
+KIND = "stone-furnace:iron-plate"
+
+
+@pytest.fixture(scope="module")
+def spec():
+    if not (paths.GAMEDATA_CACHE / "data-raw-dump.json").exists():
+        pytest.skip("no local data dump")
+    from factorio_rl.spec import MacroSpec
+    return MacroSpec(GameData.load(), logistics="inserters", builder_jobs=True)
+
+
+def reply(rows, x0=100, y0=200, trees=(), rocks=(), own=()):
+    return {"ok": True, "x0": x0, "y0": y0, "w": len(rows[0]), "h": len(rows), "rows": rows, "trees": list(trees), "rocks": list(rocks), "own": list(own)}
+
+
+class FakeGame:
+    """Answers the three ops the builder uses; remembers what it was sent."""
+
+    def __init__(self, rows, hint, home, char, x0=100, y0=200, trees=(), own=(), stock=None):
+        self.rows, self.hint, self.home, self.char, self.x0, self.y0, self.trees, self.own = rows, hint, home, char, x0, y0, trees, own
+        self.stock = stock or {}
+        self.sent: list = []
+
+    def call(self, op, **kw):
+        if op == "macro_builder_prepare":
+            return {"ok": True, "hint": self.hint, "home": self.home, "char": self.char, "stock": self.stock, "tick": 1, "origin": [0, 0], "reach": 10}
+        if op == "macro_world":
+            x, y, w, h = kw["x0"], kw["y0"], kw["w"], kw["h"]
+            def tile(i, j):
+                a, b = i - self.x0, j - self.y0
+                return self.rows[b][a] if 0 <= b < len(self.rows) and 0 <= a < len(self.rows[0]) else '.'
+            rows = [''.join(tile(i, j) for i in range(x, x + w)) for j in range(y, y + h)]
+            return reply(rows, x, y, [t for t in self.trees if x <= t[1] < x + w and y <= t[2] < y + h], (), self.own)
+        if op == "macro_builder_plan":
+            self.sent.append(kw)
+            return {"ok": True}
+        raise AssertionError(op)
+
+
+def open_map(w=80, h=60):
+    return ["." * w for _ in range(h)]
+
+
+def test_grid_from_reply_reads_classes_trees_and_own_entities():
+    rows = ["..T~", "#R?X", "...o"]
+    g = grid_from_reply(reply(rows, 10, 20, trees=[("tree-01", 12.5, 20.5)],
+                              own=[("small-electric-pole", "electric-pole", 10, 22, 10, 22, 0)]))
+    assert g.origin == (10, 20) and (g.W, g.H) == (4, 3)
+    assert g.terrain[0, 2] == int(Terrain.TREE) and g.proto_name(2, 0) == "tree-01"
+    assert g.terrain[0, 3] == int(Terrain.WATER) and g.terrain[1, 0] == int(Terrain.CLIFF) and g.terrain[1, 1] == int(Terrain.ROCK)
+    assert g.terrain[1, 2] == int(Terrain.UNEXPLORED) and g.terrain[1, 3] == int(Terrain.FOREIGN) and g.terrain[2, 3] == int(Terrain.ORE)
+    assert g.own[2, 0] == int(Own.POLE)
+    assert ascii_of(g)[2] == "P..o"
+
+
+def test_a_cell_is_planned_and_the_job_is_sent_in_world_coordinates(spec):
+    rows = open_map()
+    pole = ("small-electric-pole", "electric-pole", 118, 215, 118, 215, 0)
+    game = FakeGame(rows, hint=[130, 220, 135, 226], home=[120.0, 215.0], char=[120.0, 215.0], own=[pole],
+                    stock={"stone-furnace": 5, "inserter": 5, "wooden-chest": 5, "small-electric-pole": 5})
+    rb = RealBuilder(spec, BuilderConfig())
+    rec = rb.prepare(game, KIND)
+    assert rec["ok"], rec["why"]
+    sent = game.sent[0]["plan"]
+    assert game.sent[0]["kind"] == KIND and sent["hint"] == [130, 220, 135, 226]
+    places = [s for s in sent["steps"] if s["k"] == "place"]
+    assert places[0]["role"] == "machine" and {s["role"] for s in places} >= {"machine", "input", "output", "chest-in", "chest-out"}
+    assert all(100 <= s["x"] < 180 and 200 <= s["y"] < 260 for s in places)
+    walks = [s for s in sent["steps"] if s["k"] == "walk"]
+    assert walks and all(len(w["via"]) >= 2 for w in walks)
+    assert sum(s["ticks"] for s in sent["steps"]) >= sent["planned"]["ticks"] - 1
+    assert sent["bill"]["stone-furnace"] == 1 and sent["bill"]["inserter"] == 2 and sent["bill"]["wooden-chest"] == 2
+
+
+def test_trees_on_the_site_are_mined_before_the_placing(spec):
+    rows = open_map()
+    trees = []
+    for y in range(219, 228):
+        for x in range(129, 137):
+            rows[y - 200] = rows[y - 200][:x - 100] + "T" + rows[y - 200][x - 100 + 1:]
+            trees.append(("tree-01", x + 0.5, y + 0.5))
+    pole = ("small-electric-pole", "electric-pole", 118, 215, 118, 215, 0)
+    game = FakeGame(rows, hint=[130, 220, 135, 226], home=[120.0, 215.0], char=[120.0, 215.0], trees=trees, own=[pole])
+    rec = RealBuilder(spec, BuilderConfig(radius=0)).prepare(game, KIND)
+    assert rec["ok"], rec["why"]
+    steps = game.sent[0]["plan"]["steps"]
+    kinds = [s["k"] for s in steps]
+    assert "mine" in kinds and kinds.index("mine") < kinds.index("place")
+    assert all(s["name"] == "tree-01" for s in steps if s["k"] == "mine")
+    assert rec["planned"]["phases"]["clear"] >= 66
+
+
+def test_a_cell_that_cannot_stand_is_sent_as_a_failure_with_its_reason(spec):
+    rows = ["~" * 80 for _ in range(60)]
+    game = FakeGame(rows, hint=[130, 220, 135, 226], home=[120.0, 215.0], char=[120.0, 215.0])
+    rec = RealBuilder(spec, BuilderConfig()).prepare(game, KIND)
+    assert not rec["ok"] and rec["why"]
+    assert game.sent[0]["fail"] == rec["why"] and "plan" not in game.sent[0]
+
+
+def test_a_busy_builder_or_a_flat_kind_is_left_to_the_mod(spec):
+    class Busy(FakeGame):
+        def call(self, op, **kw):
+            if op == "macro_builder_prepare":
+                return {"ok": False, "why": "builder_busy"}
+            return super().call(op, **kw)
+    g = Busy(open_map(), [130, 220, 135, 226], [120.0, 215.0], [120.0, 215.0])
+    rec = RealBuilder(spec).prepare(g, KIND)
+    assert rec["skipped"] and not g.sent
+
+
+def test_the_job_record_passes_the_builders_extras_through_and_only_then(spec):
+    from factorio_rl.skills import job_record
+    raw = {"job": 3, "kind": KIND, "t_start": 10.0, "t_end": 40.0, "ticks": 1800, "anchor": [4.0, 5.0], "anchor_dist": 6.0, "store_dist": 6.0, "machines_at_start": 2,
+           "walk_ticks": 40, "walk_tiles": 6.0, "trips": 1, "placements": 5, "removed": 0, "invalid": 0, "status": "connected"}
+    plain = job_record(spec, raw)
+    assert not {"executor", "planned", "actual", "steplog"} & set(plain)           # an R1 record is as it was
+    extra = {"executor": "e3", "planned": {"ticks": 212, "phases": {"walk": 12, "place": 150, "other": 30}}, "actual": {"walk": 20, "place": 150, "other": 30},
+             "counts": {"walk": 1, "place": 5}, "steplog": [[1, "take", 30, 30, "take"]], "builder_ticks": 219, "adjust_steps": 2, "unstuck": 0}
+    rec = job_record(spec, {**raw, **extra})
+    assert all(rec[k] == v for k, v in extra.items())
+    assert {k: v for k, v in rec.items() if k not in extra} == plain                # nothing else changes
+
+
+def test_the_lua_config_carries_the_specs_bill(spec):
+    cfg = RealBuilder(spec).cfg_for_lua()
+    assert cfg["bills"][KIND] == {"stone-furnace": 1.0, "inserter": 2.0, "wooden-chest": 2.0}
+
+
+def test_a_real_builder_game_is_labelled_scripted_not_learned():
+    """A job skill whose hash starts `solver:` is a scripted solver (the real builder, `solver:e3`): the piece table keeps `cells` scripted and logi_eval
+    prints no learned piece for it; a checkpoint hash still makes `cells` learned."""
+    from test_logi_eval import _game, le
+    from factorio_rl.spec import MacroSpec
+    from factorio_rl.skills import job_record
+    from factorio_rl.trace import is_scripted_skill, scripted_pieces
+
+    sp = MacroSpec(logistics="inserters")
+    raw = {"job": 1, "kind": KIND, "t_start": 10.0, "t_end": 40.0, "ticks": 1800, "anchor": [4.0, 5.0], "anchor_dist": 6.0, "store_dist": 6.0, "machines_at_start": 2,
+           "walk_ticks": 40, "walk_tiles": 6.0, "trips": 1, "placements": 5, "removed": 0, "invalid": 0, "status": "connected", "executor": "e3"}
+    jobs = [job_record(sp, raw, skill_hash="solver:e3")]
+    assert is_scripted_skill("oracle") and is_scripted_skill("solver:e3") and not is_scripted_skill("ab12cd34") and not is_scripted_skill("unknown")
+    pieces = scripted_pieces(jobs)
+    assert set(pieces.values()) == {"scripted"}
+    assert scripted_pieces(jobs + [job_record(sp, raw, skill_hash="ab12cd34")])["cells"] == "learned:ab12cd34"
+    tr = _game(sp, 0.6)
+    res = le.evaluate_trace(tr, sp, with_eta=False, jobs=jobs, settings={"executor_step": "R1", "pieces": pieces})
+    text = le.format_results([{**res, "trace": "rb.jsonl"}])
+    assert "learned pieces" not in text and "every recorded piece scripted" in text
+    assert not any("table is wrong" in w for w in res.get("warnings", []) + res["header"].get("warnings", []))

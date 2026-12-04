@@ -79,7 +79,7 @@ operator flag.  `no_repairs` is an **operator label** until the executor writes 
 Traces are read with `trace.spec_for_trace`: the spec is the variant of the fingerprint or, for a game with a job setting (`remove`, `bill`, `builder_jobs`, `cliffs`, `caps_off`), the spec rebuilt from the flags in the trace header (`meta["spec_flags"]`), which must give the fingerprint.
 
 Exit status of `logi_eval.py`: 0; 2 when any trace was refused (an unknown fingerprint, flags that do not give the fingerprint, a malformed trace or sidecar) or any cell is
-missing (above), which the table lists.  Exit status of `audit_trace.py` (the worst over its traces wins, in the order 2, 1, 3, 0): 1 a finding (an item beyond what was
+missing (above), which the table lists.  Exit status of `audit_trace.py` (the worst over its traces wins, in the order 2, 1, 3, 4, 0; **4** = passed, but under the version 1 rules (section 5.5), `--allow-v1` makes it 0): 1 a finding (an item beyond what was
 produced, a daemon move in a real scope, a missing minimum class, counters that do not cover the game, counters that hide the daemon's moves: section 5.1); 2 not auditable (unknown
 fingerprint, unreadable counters, a malformed final-report marker or jobs file); **3 UNAUDITED**: a logistics-variant trace without counters, or a trace of ANY variant whose counters file is empty
 (no line but blanks), or a game whose final-report marker exists (section 5.1: the evidence is incomplete, nothing is claimed wrong), which is not a pass.  `logi_eval.py` gives an empty file the same verdict (`unaudited` in the table's header, not a
@@ -331,14 +331,20 @@ out of the spec-based figures (the statistics cover the spec's items only).
   `play.py` can still save the trace.  `play.py` deletes the sidecars of an earlier game of the same `--name` before it starts (`trace.SIDECAR_SUFFIXES`: a stale marker or counters file would
   otherwise be read as this game's).  `logi_eval.kill_tree` also looks for a leftover Factorio server, but only when `play.py` did not exit cleanly (the wall limit, an error, a nonzero exit; after a clean exit our own server is closed, so any match would be
   someone else's).  A process is stopped only if ALL of this holds, and a process with a field that cannot be read is left alone: its parent process id is the pid of the `play.py` this run started (Windows keeps `ParentProcessId`
-  after the parent dies; on POSIX an orphan is re-parented, so there a server whose parent is no longer `play.py` is not proven ours and survives); its executable is the Factorio binary this checkout launches
+  after the parent dies; on POSIX an orphan is re-parented, so there the parent link proves nothing and the lock of the instance directory is the proof instead, see the end of this item); its executable is the Factorio binary this checkout launches
   (`paths.factorio_binary()`, `FACTORIO_HOME`, resolved paths compared, never a name); its command line has `--start-server` and this checkout's absolute `<INSTANCES_DIR>/instNN` path; it was created at or after the start of
   this game; and, where the table still holds a process with `play.py`'s pid, that process started at or after the game's start and not after the server (a reused pid).  The ports never match, and another agent's
   command that merely quotes these strings (another image) or a second run on the same directory (another parent) is not touched.  **So a server left by a `play.py` that died may survive when its parentage cannot be
   proven (the safe side).**  Find it by hand: the process whose command line has `--start-server ...\.instances\instNN\...` (`Get-CimInstance Win32_Process | Where CommandLine -like '*--start-server*inst94*'` on Windows,
   `pgrep -af -- --start-server` on POSIX), check that its image is the Factorio binary and that nobody else is using the instance, then stop that one pid.
   **Measured on the PC (review): under a venv launcher (`.venv\Scripts\python.exe` on Windows runs the real interpreter as a child) `proc.pid` is the launcher, `play.py` runs in its child and the
-  Factorio server's parent is that child, so the parent check never matches and the leftover search stops nothing on such a setup.  That is the safe side and is accepted.**  `taskkill /T` on a `play.py` that is still alive
+  Factorio server's parent is that child, so the parent check never matches and the leftover search stops nothing on such a setup.  That is the safe side and is accepted.**
+  **POSIX (issue 26, measured on Linux with a real headless server).**  The search runs after `play.py` is dead, and by then its server has another parent, so the parent rule found nothing: a `play.py` that exited
+  with an error or was killed left its server up, and the next game on that instance found its ports busy.  `kill_leftover_servers` now also takes the lock of the instance directory
+  (`.instances/instNN/.pylock`, which `FactorioInstance` holds for as long as a Python process owns the directory, and which the server never holds).  With the lock in hand nobody owns the directory, and a
+  process of this checkout's Factorio binary with `--start-server` and this `instNN` path that started inside this game's window is stopped (the parent and the reused-pid rules are left out; the others hold).
+  The lock is kept until it is stopped.  If the lock is taken, a concurrent run owns the directory and nothing is touched.  Windows is unchanged.  A process table that cannot be read (`ps` or PowerShell
+  missing or timing out) is said in `kill_tree`'s result and no longer raises out of `run_set`.  `taskkill /T` on a `play.py` that is still alive
   stops its whole tree as before, so only the case of a dead `play.py` is left to the hand: close that server yourself, as above.  Possible hardening, not done: skip a pid that appears twice in the process table.
 * **What ties the daemon counters to reality.**  The check that `moved` sums to `path.daemon_inserted` and `daemon_removed` is a
   **consistency** check of the record with itself: it proves nothing when the emitter defines `daemon_*` as that sum (the executor does).
@@ -537,6 +543,63 @@ it was recorded for (rule (3) of section 5.1).  The stamp is written by Python o
 group key and in each game's detail line; `logi_compare` gives NO VERDICT, with a message, when the two sets differ in version or either is version 1.
 A header whose `spec_flags` are missing is matched to a spec by a search over `craft_ticks` alone (1 to 600, `trace._craft_ticks_only`; the audit prints a note) and refused if none reproduces
 the fingerprint; `{"craft_ticks": Infinity}` in a header is refused (exit 2) like any other bad value. 
+### 5.5 The fourth review's audit fixes (audit revision 2)
+
+A version 2 trace written by this code carries `meta["audit_revision"] = 2` beside `snapshot_version = 2`; `audit_trace.py` and `logi_eval.py` print both ("rules v2, revision 2").
+Findings A1 to A7, A9 and A10 of the fourth review, each with the forged trace that the earlier audit passed and this one refuses (`tests/test_audit_a4.py`; the mutation check of
+each rule, done by hand by removing the rule and running its test, is in the pull request).
+
+* **A1 fluids.** The fixed shares (the water and steam thresholds) are gone for version 2. A fluid is bound by the **balance** `|(P - R) - (C - I)| <= V + 100` (P produced,
+  R removed by the daemon, C consumed, I inserted by the daemon, V the fluid boxes of the machines that stand) and by a **derivable cap**: what the machines that make the fluid and
+  the machines that use it could pass on directly in the game's time (`trace._direct_cap`, rate x count x time). What only the balance leaves a forger: any fluid flow that
+  stays inside V + 100 of the balance and below the pair cap, in a game whose machines are many; this is the hole the residual table counts as the "fluid" part. The synthetic
+  test is the reviewer's acid numbers.
+* **A2 statistics.** `audit_statistics` checks the version 2 `produced` and `consumed` statistics: finite, non-negative, non-decreasing from snapshot to snapshot (0.25 of rounding
+  slack), consumption at most the start stock plus production, items the counters mention present. The recipe floor (what machines of the standing kinds must have consumed
+  to make what was produced) stays as the second bound. A table missing or malformed in a version 2 trace is a finding (exit 1) or a refusal (exit 2), never a pass.
+* **A3 job log and trace.** `audit_jobs_vs_trace`: the n-th cell of a kind needs n valid `build` decisions of that kind in the trace (decision time at most the job's `t_start` plus 1 s;
+  the cell-capacity rule stays on `t_start`, not `t_end`, because a genuine job moves items before it ends); the machines that cover it; the technology it needs unlocked (a simulator trace records none and skips this; a real game with a job log whose snapshots carry no `techs` key at all is **UNAUDITED** (`audit_trace.py` exit 3, `logi_eval` status unaudited: missing evidence, not a finding; `trace.jobs_evidence_missing`). The key is tested for being PRESENT, not non-empty: before the first research the list is empty and that is fine); the
+  parts it spent within the cumulative `items_spent` bound; a `rebuild` needs a build decision of its kind. **What a forger who forges the action record too can still do:** the
+  decisions, the job log and the counters can be forged together, since the action record is the trace's own and nothing outside it signs it. The audit then agrees with itself.
+* **A4 allowances are cumulative.** The removal and hand allowances are taken over the whole game, per item, not per report. Re-measured on genuine version 2 games and the simulator's
+  (a forger at the rules' minimum; inserts and removals hidden; virtual share the audit would report):
+
+  | trace | hours | genuine virtual | inserts hidden | removals hidden | forged virtual | gap |
+  |---|---|---|---|---|---|---|
+  | `p3_def_1h` | 1.0 | 0.946 | 20 % | 44 % | 0.724 | 0.22 |
+  | `p3_ins_1h` | 1.01 | 0.944 | 30 % | 54 % | 0.618 | 0.33 |
+  | `e3_r1` | 1.01 | 0.947 | 37 % | 60 % | 0.550 | 0.40 |
+  | `p3rev_def_8h` | 8.0 | 0.986 | 14 % | 25 % | 0.831 | 0.15 |
+  | `p3rev_ins_8h` | 8.01 | 0.984 | 21 % | 32 % | 0.755 | 0.23 |
+  | simulator, 1 h | 1.0 | 1.000 | 18 % | 38 % | 0.763 | 0.24 |
+  | simulator, 5 h and 10 h (the games are 4.6 h long) | 4.6 | 1.000 | 16 % | 31 % | 0.794 | 0.21 |
+
+  **Unmeasured beyond 8 h.** The longest genuine version 2 game measured is 8.01 h. The co-owner's 10.8 h game under master's rules reached a gap of 0.32, above the 0.30 that the longer classes use, so the 0.30 beyond 6 h is a guess for games longer than 8 h: `logi_compare` prints `UNMEASURED LENGTH CLASS` next to the threshold when a game is longer than `trace.MEASURED_MAX_HOURS` (8.1 h), and no verdict on such games is to be called guarded until a game of 10 h or more is measured. The 1 h threshold 0.45 sits only 0.05 above the measured maximum 0.40.
+  The residual **grows with the game's shortness**: it is largest in 1 h games (0.22 to 0.40) because the cells' physical capacity is about the whole flow of a short game, and
+  smallest at 8 h (0.15 to 0.23). `trace.RESIDUAL_VIRTUAL_SHARE` states it per length class (to 1.5 h: 0.45, to 6 h: 0.30, longer: 0.30; the table does not shrink after 6 h until
+  games of 10 h and more are measured). Constants kept after a sweep over all 37 genuine traces: `CONSERVATION_UPPER` 0.03 (consumption may exceed deliveries by 3 %, it was the
+  productivity allowance of 10 %: consumption has no productivity bonus), `REMOVED_MARGIN` 0.95.
+* **A5 a blind last report.** A last report whose time is past the last statistic snapshot is no longer free of upper bounds: `produced` may exceed the last snapshot's by at most what the
+  standing machines could make in the blind time (`kind_rate @ kind_out` x dt), the hand's last craft and the clearing yields. It is bounded, not refused, because the genuine games
+  end this way (the final report of a game that dies mid-decision); a blind report with a larger production than that is a finding.
+* **A6 a version 1 audit.** A trace with no `snapshot_version` is audited under the version 1 rules and gets its own outcome: `audit_trace.py` exit **4** (passed under the version 1
+  rules, which hide nearly all inserts) unless `--allow-v1` is given (then 0); `logi_eval` prints `AUDITED UNDER VERSION 1 RULES (WEAKER)`, never plain `AUDITED`. A trace that carries
+  `audit_revision` but no `snapshot_version` had its stamp deleted: refused (exit 2). The order of exit codes is now 2, 1, 3, 4, 0.
+* **A7 the compare guard.** `logi_compare` uses `residual_virtual_share(game hours)` as the virtual-share guard per game-length class, prints the threshold, the audit revision
+  and the snapshot version it applied, and refuses games recorded under an older audit revision: the header's `audit_revision` is the one the trace's own meta carries (`trace.trace_audit_revision`; absent: 1), not the reader's constant, so a game recorded before this review cannot pass as current. The ledger's decision is applied: `--min-jobs 800`, `--margin 0.05`.
+* **A9** `scripts/play.py` moves the old trace and its sidecars aside together (`trace.move_aside`, into `replaced/X.<UTC time>/`) instead of deleting the sidecars and leaving the trace. The files are renamed, never copied: a sidecar another process holds open fails the move with an error that names the file, everything already moved goes back, and the game does not start (`play.py` exits, `logi_eval` skips that cell and says NOT RUN). `logi_eval`'s run mode uses the same function in place of unlinking.
+* **A10** the message for a game with a final-report marker says the marker marks the counters as not covering the game (it used to say they cover it); a `NaN` or infinity in `produced`, `consumed` or a counter is exit 2 (REFUSED), not a traceback.
+
+* **The real builder is part of a game's identity.** A trace whose meta has `real_builder` (true, or from the builder's next commit a dict of its settings: place_ticks, tree_walk, margin, radius,
+  reach_margin, facts_hash, tolerances) ran with the real builder; a trace without the field is the R1 stand-in (`trace.real_builder_setting`: absent or false is `None`). `logi_eval` prints it in the group
+  header (`builder stand-in (no real builder)` or `builder REAL BUILDER (place_ticks=4, ...)`) and it is part of the grouping key: games with and without the builder, or with other settings, are never one group.
+  `logi_compare` gives NO VERDICT when its two sets differ in the setting (or one set mixes them), with a message, unless the comparison is explicitly the builder against the stand-in (`--builder-vs-standin`,
+  `Rule.builder_vs_standin`; the flag with no difference is a mistake and also gives no verdict). The audit (`audit_jobs_vs_trace`) checks the records agree: if the meta says the builder ran, every completed
+  build job record must carry `executor: "e3"`, and a job record that says `"e3"` in a trace whose meta does not is a finding. The job-record reader keeps unknown fields (only a non-string `executor` is refused). A `real_builder` that is neither a boolean nor a dict (0, "yes") is refused (exit 2, an error line in `logi_eval`), never read as the real builder.
+
+What the mod must report to close the rest: measured output-slot contents per machine (the `held` bound is stack size x machines, a bound and not a measure), per-cell `real_moves`,
+the fluid flow through each pipe pair, and the action record signed or recorded outside the trace.
+
 ## 6. The minimum `virtual_scope` per variant
 
 A game must declare at least these classes virtual (`factorio_rl.trace.min_virtual_scope`; the audit fails a trace whose counters
@@ -679,7 +742,7 @@ is noise**; differences between rows, and between these rows and `DESIGN.md`, ar
 * The wall-clock start tick (ledger follow-up) decides whether a row of this table can be reproduced; until fixed every row is one draw.
 * Relax `lab_packs` and `silo_parts` in the stage 1 minimum `virtual_scope` once the executor makes lab and silo feeding real (they are
   required virtual today because stage 2 is where the design removes them).
-* `kill_tree` also looks for a leftover server of this run (section 5.1: not after a clean exit; parent = this run's play.py, the Factorio binary, this checkout's write-data path and the game's start in the match; never the ports; what cannot be proven is left running).  Its POSIX path has not been run (section 1).
+* `kill_tree` also looks for a leftover server of this run (section 5.1: not after a clean exit; parent = this run's play.py, the Factorio binary, this checkout's write-data path and the game's start in the match; never the ports; what cannot be proven is left running).  On POSIX the proof is the lock of the instance directory, not the parent (section 5.1, issue 26; run on Linux against a real headless server).
 * **The mod should report the contents of the machines' output slots**, measured and summed over the machine records, in the counters: the removal rule's `held` term (section 5.1, rule (2)) is a bound (stack size x
   machines that make the item), and a measured figure would replace it, which is what remains of the removal residual of short games.  Specified here, not implemented.
 * **A mod bug to fix**: in the steam loop `remove_fluid` takes `r.amount` while `insert_fluid` may insert less, and the difference is counted as removed but never inserted.  Reported, not fixed (the mod's Lua is not this slice's file).
@@ -704,7 +767,7 @@ is noise**; differences between rows, and between these rows and `DESIGN.md`, ar
 
 The rule of `docs/LEARNED_LOGISTICS.md` section 3.7.1 (rules 2, 3, 4, 5 and 7) as a tool, run on **two sets of games** of the same maps and seeds, the same fixed strategist,
 enemies on, whose executors differ in one row of the piece table.  Nothing here starts a game.  `python scripts/logi_compare.py --piece trips --script
-<traces> --learned <traces>`; every number of the rule is a parameter of `Rule` and a flag (`--min-jobs 200 --min-maps 8 --min-games 2 --margin 0.05 --wilson-margin 0.02
+<traces> --learned <traces>`; every number of the rule is a parameter of `Rule` and a flag (`--min-jobs 800 --min-maps 8 --min-games 2 --margin 0.05 --wilson-margin 0.02
 --cost-margin 0.20 --eta-floor 0.1 --spent-tol 1.05 --failed-tol 0.02 --job-eta-floor 0.05 --spread-k 1 --conf 0.95 --boots 2000 --seed 0 --enemies on`); all are **[designed]**
 guesses.  Exit status 0 win, 1 no win, 3 no verdict, 2 a trace refused.
 

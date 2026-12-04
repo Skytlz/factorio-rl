@@ -811,3 +811,73 @@ def test_a_candidate_skipped_past_the_route_limit_makes_the_plan_unproven(kit, m
     monkeypatch.setattr(C, "_MAX_ROUTES", 1)
     pl = plan_connect(w, "iron-plate")
     assert not pl.proven
+
+
+# ------------------------------------------------------------------------------------------------ fourth review (issue 22): the whole budget for a lone candidate, proven plans
+def test_a_lone_candidate_gets_the_whole_mask_budget_not_half_of_it(kit):
+    """R2 of the fourth review: 130 x 80, a water wall at x 56..63 open on the bottom 4 rows, producer at (30, 10), consumer at (80, 10): the search needs about 29 000
+    units; ``connect_masks`` gave the one candidate 25 000 (half), found nothing and left 25 000 unspent.  The last candidate takes what the waiting ones cannot use."""
+    g = blank(130, 80)
+    water(g, 56, 64, 0, 76)
+    w = build(kit, g, [(GEAR, (80, 10), {"utilisation": 0.2}), (FURNACE, (30, 10))])
+    seen = []
+    orig = C.find_route
+
+    def spy(*a, **k):
+        b0 = k["max_nodes"][0]
+        try:
+            return orig(*a, **k)
+        finally:
+            seen.append((b0, b0 - k["max_nodes"][0]))
+    C.find_route = spy
+    try:
+        m = connect_masks(w, ["iron-plate"])
+    finally:
+        C.find_route = orig
+    assert m.ok[0], (m.codes, seen)
+    assert seen and seen[0][0] == C.MASK_BUDGET and 28_000 < seen[0][1] <= C.MASK_BUDGET
+    assert m.plans["iron-plate"].proven and validate_connect(w, m.plans["iron-plate"]) == []
+
+
+def test_the_fair_share_rules_keep_the_guarantee_and_spend_what_a_waiting_candidate_can_use():
+    from factorio_rl.solvers.router import fair_first_share, fair_later_count
+    # first pass: a quarter once the guarantees of the later candidates are set aside, never less than the guarantee
+    assert fair_first_share(50_000, 961, 25, 0) == max(961, (50_000 - 961 * 25) // 4)
+    assert fair_first_share(50_000, 25_000, 0, 0) == 50_000                       # a lone candidate: everything
+    assert fair_first_share(50_000, 12_500, 0, 25_000) == 25_000                  # the last one: what the waiting ones cannot use (twice their share)
+    assert fair_first_share(40_000, 800, 0, 100_000) == 10_000                    # never below the quarter rule
+    # later rounds: equal shares of at least twice the last one; else the first one alone takes it all while that is more than it had
+    assert fair_later_count(100_000, [10_000, 10_000, 10_000]) == 3
+    assert fair_later_count(25_000, [12_500, 12_500]) == 1
+    assert fair_later_count(25_000, [25_000]) == 0 and fair_later_count(30_000, [25_000]) == 1
+    assert fair_later_count(0, [1]) == 0
+
+
+def test_an_unproven_mask_plan_is_planned_again_at_execution_and_the_cheaper_plan_is_used(kit, monkeypatch):
+    """R4: ``proven=False`` was set and nothing read it: with ``masks=`` there was no re-planning, so the execution returned the dearer mask plan.  A proven mask plan
+    is reused as it is; an unproven one is planned again with the execution budget and the cheaper of the two wins (the mask plan on a tie or a failure)."""
+    from factorio_rl.spec import MacroSpec
+    spec = MacroSpec(kit.gd, logistics="belts")
+    _, w, _ = scenery_world(kit, 7, n=30, w=120, h=90)
+    monkeypatch.setattr(C, "MASK_BUDGET", 600)
+    m = connect_masks(w, spec.connect_items)
+    t = "iron-gear-wheel"
+    mp = m.plans[t]
+    assert not mp.proven
+    exe = plan_connect(w, t)
+    assert exe.cost < mp.cost - 1e-6                                   # the larger budget finds the cheaper run (28.24 against 32.83)
+    got = plan_connect(w, t, masks=m)
+    assert got.cost == pytest.approx(exe.cost) and validate_connect(w, got) == []
+    # when the new search finds nothing the mask plan stays the answer (mask ok implies execution ok)
+    monkeypatch.setattr(C, "find_route", lambda *a, **k: (_ for _ in ()).throw(C.NoRoute("search_cap", "cut")))
+    assert plan_connect(w, t, masks=m) is mp
+
+
+def test_candidates_past_the_route_limit_make_the_refusal_a_search_cap_not_a_verdict(kit, monkeypatch):
+    """R7: with ``_MAX_ROUTES`` reached the candidates that were never searched read as ``no_path`` or ``stock``; they are no verdict."""
+    w, _ = many_wall_world(kit, 5)
+    monkeypatch.setattr(C, "_MAX_ROUTES", 1)
+    monkeypatch.setattr(C, "find_route", lambda *a, **k: (_ for _ in ()).throw(C.NoRoute("no_path", "the one that was searched")))
+    with pytest.raises(NoConnect) as e:
+        plan_connect(w, "iron-plate")
+    assert e.value.code == "search_cap"

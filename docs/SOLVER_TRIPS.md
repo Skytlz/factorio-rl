@@ -213,3 +213,7 @@ to "box" with R = d*(D) - h(D) (then 4.0 becomes about 4.0 - 1.5 = 2.5 from the 
 
 **StraightMetric durations that changed** (`_builds/t3/durations.py`, seeded; before / after): 26 of 39 straight rows are 2 to 4 ticks shorter (the return walk now ends within reach of the stockpile chest's centre (0.5, 0.5) instead of its corner (0, 0): 374 to 371, 645 to 641, 909 to 905, 1 528 to 1 525 for the furnace cell at 25.5, 43, 60 and 100 tiles; the 4.5 and 12.75 tile rows are unchanged; the router tree at 30
 tiles 642 to 638, the router rock at 45 tiles 1 041 to 1 039, which also has the shorter reach); 36 of 40 grid rows changed (mean 971.875 to 971.85 ticks, largest change 22: tree tiles are no longer stood on, the home chest is reached to its centre).  Nothing in the simulator reads these functions.
+
+## Measured in the real game by E3
+
+Point results of the builder core (docs/EXECUTOR.md section 15, Factorio 2.1.25): a character cannot walk through a tree's tile centre, so the cell builder plans with tree tiles blocked first and uses `tree_tile_cost` only when that finds no way (`BuilderConfig.tree_walk`); a walk ends within 0.2 tiles of its end point while `reach_margin` is 0.05 (the mod now asks the game's own reach rule, the nearest point of the collision box, so the natural map needs no adjust walks); a scripted placement takes no game time (the 30 ticks are the design charge, now `BuilderConfig.place_ticks`).

@@ -83,6 +83,10 @@ class RealConfig:
     # ``jt -> skill`` (default: the stub oracle, declared oracle_skill_stub; ``CheckpointSkill.load`` wraps an arena checkpoint).
     job_level: str = "level-4"
     skill: object = None
+    # The real builder (docs/EXECUTOR.md section 15, docs/SCRIPTED_EXECUTOR.md slice E3): ``None`` keeps the R1 job (the stub oracle, charged walk, free
+    # clearing); a ``factorio_rl.exec_builder.BuilderConfig`` (or True for the defaults) makes a BUILD of a job kind a job the character walks, mines and
+    # places in the game, from a plan of the cell and trip solvers on the map around the site.  Needs ``spec.logistics``.
+    builder: object = None
 
 
 class RealBackend:
@@ -132,6 +136,15 @@ class RealBackend:
             self._executor_cfg = {**self._executor_cfg, "job_task": task_request(self._jt)}
             make = self.cfg.skill or OracleSkillStub
             self._drivers = [SkillDriver(self._jt, make(self._jt)) for _ in range(self.num_envs)]
+        self._builder = None
+        self._builder_log: list = [[] for _ in range(self.num_envs)]
+        if self.cfg.builder:
+            from ..exec_builder import BuilderConfig, RealBuilder
+
+            if not spec.logistics:
+                raise ValueError("the real builder runs the jobs of the logistics variant: use a MacroSpec with logistics")
+            self._builder = RealBuilder(spec, self.cfg.builder if isinstance(self.cfg.builder, BuilderConfig) else BuilderConfig())
+            self._executor_cfg = {**self._executor_cfg, "builder": self._builder.cfg_for_lua()}
         self._pool = ThreadPoolExecutor(max_workers=self.num_envs, thread_name_prefix="factorio-env")
         self._obs: list[dict | None] = [None] * self.num_envs
         self._ups = [20000.0] * self.num_envs
@@ -332,6 +345,10 @@ class RealBackend:
             req["fail_ticks"] = ticks
         if inst.idle_speed:
             req["speed"] = inst.game_speed  # full speed while the ticks run; macro_obs drops it again
+        if verb == "build" and self._builder is not None:
+            rec = self._builder.prepare(inst, arg)  # plans the BUILD on the map around the site and sends the plan (or why there is none) to the mod
+            if not rec.get("skipped"):
+                self._builder_log[i].append(rec)
         t0 = time.perf_counter()
         res = inst.call("macro_step", **req)
         if not res.get("ok"):
@@ -464,6 +481,7 @@ class RealBackend:
     def _poll_jobs(self, i: int, abort: bool = False) -> None:
         """Take the jobs the mod has finished since the last call (``macro_jobs``) as logi-job/2 lines, and note how long the builder
         is busy (what ``RawObs.builder_busy`` reports)."""
+        from ..exec_builder import BUILDER_HASH
         from ..skills import ORACLE_SKILL_HASH, job_record
 
         inst = self.instances[i]
@@ -471,10 +489,17 @@ class RealBackend:
         res = inst.call("macro_jobs", since=self._jobs_seen[i], **({"abort": True} if abort else {}))
         self._job_running[i] = bool(res.get("running"))
         self.job_stats[i] = {k: int(res.get(k) or 0) for k in ("started", "blocked", "flat", "depots")}
+        if self._builder is not None:  # the real builder: jobs it ran, and why a BUILD of a job kind was the flat build instead (counts per reason)
+            fw = res.get("flat_why")
+            self.job_stats[i]["builder"] = int(res.get("builder") or 0)
+            self.job_stats[i]["flat_why"] = {str(k): int(v) for k, v in fw.items()} if isinstance(fw, dict) else {}
         self._jobs_seen[i] = int(res["n"])
         self._builder_busy[i] = float(res.get("busy") or 0.0)
         for raw in res["new"] if isinstance(res.get("new"), list) else []:
-            self.job_records[i].append(job_record(self.spec, raw, drv.skill_hash if drv is not None else ORACLE_SKILL_HASH, *self._job_geometry()))
+            # a real-builder job keeps the skill hash of the scripted skill ("oracle": scripted, not learned: trace.scripted_pieces); the record's own
+            # ``executor: "e3"`` says that the character walked, mined and placed it
+            hash_ = BUILDER_HASH if raw.get("executor") == "e3" else (drv.skill_hash if drv is not None else ORACLE_SKILL_HASH)
+            self.job_records[i].append(job_record(self.spec, raw, hash_, *self._job_geometry()))
 
     def counters_report(self, i: int = 0, force: bool = False, obs: dict | None = None) -> dict | None:
         """Ask the game for its counters and append one logi-counters/3 line to the env's list (always when the list is empty or
@@ -563,18 +588,20 @@ class RealBackend:
 
     def write_sidecars(self, trace_path, env: int = 0, episode: int = 0) -> dict:
         """Write ``X.counters.jsonl`` (and ``X.jobs.jsonl`` when jobs were run) beside the trace ``X.jsonl`` (docs/LOGI_EVAL.md
-        section 5).  -> {"counters": path, "jobs": path | None}"""
+        section 5).  -> {"counters": path, "jobs": path | None}.  The records of a finished game were closed when it ended: writing them
+        leaves the game in progress alone (its running job is aborted only when it is that game's files that are asked for)."""
+        from pathlib import Path
+
         from ..trace import sidecar_path
 
         out: dict = {"counters": None, "jobs": None}
+        Path(trace_path).parent.mkdir(parents=True, exist_ok=True)
         running = episode == len(self.counter_archive[env])  # the game in progress: nothing has closed its records yet
         failed: list[tuple[str, Exception]] = []
-        if self.spec.logistics and self._job_running[env]:  # the game is still on: a running job ends with its record
+        if running and self.spec.logistics and self._job_running[env]:  # the game is still on: a running job ends with its record
             try:
                 self._poll_jobs(env, abort=True)
             except Exception as e:  # a game that cannot report is MARKED (below), never lost: play.py goes on to save the trace
-                if not running:
-                    raise
                 failed.append(("job abort", e))
         try:
             recs = self.episode_counters(env, episode)
