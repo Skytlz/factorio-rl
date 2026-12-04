@@ -865,6 +865,8 @@ def load_jobs(path: str | Path, items=None, kinds=None) -> list[dict]:
             raise ValueError(f"{where}: items_spent must map item names to counts")
         for it, v in rec["items_spent"].items():
             _num(v, f"{where}: items_spent[{it!r}]")
+        if "executor" in rec and not isinstance(rec["executor"], str):
+            raise ValueError(f"{where}: executor must be a string (the builder that made the job: 'e3'), not {rec['executor']!r}")
         if not isinstance(rec["skill_hash"], str):
             raise ValueError(f"{where}: skill_hash must be a string (a checkpoint hash, or the literal 'oracle')")
         if (rec["status"] == "connected") != (rec["fail_reason"] is None):
@@ -1466,6 +1468,27 @@ class _RealCapacity:
 JOB_START_TOL = 1.0  # s: a job may begin this much before the decision that asked for it ended its first game tick (reports and snapshots are rounded)
 
 
+def real_builder_setting(meta: dict | None):
+    """The real builder a game ran with, from its trace meta: ``None`` (the field is absent or false: the R1 stand-in, which every trace before the builder is), ``True`` (a
+    game of the first builder commit: no settings recorded) or the settings dict (place_ticks, tree_walk, margin, radius, reach_margin, facts_hash, tolerances), canonicalised.
+    A game with the builder and one without, or with other settings, are different executors: never one group, never one comparison (``logi_eval``, ``logi_compare``)."""
+    v = (meta or {}).get("real_builder")
+    if v is None or v is False:
+        return None
+    if isinstance(v, dict):
+        return json.loads(json.dumps(v, sort_keys=True)) if v else True
+    return True
+
+
+def builder_label(setting) -> str:
+    """How the header names the builder setting: 'stand-in (no real builder)', 'REAL BUILDER (settings not recorded)' or 'REAL BUILDER (place_ticks=4, ...)'."""
+    if setting is None:
+        return "stand-in (no real builder)"
+    if setting is True:
+        return "REAL BUILDER (settings not recorded)"
+    return "REAL BUILDER (" + ", ".join(f"{k}={json.dumps(v, sort_keys=True)}" for k, v in sorted(setting.items())) + ")"
+
+
 def audit_jobs_vs_trace(spec: MacroSpec, tr: "Trace", jobs: list[dict] | None) -> list[str]:
     """The job log (``X.jobs.jsonl``) against the trace of the same game (fourth review, A3).  The log is written by the executor, and ``_RealCapacity`` takes the cells that
     back ``real_moves`` and the conservation checks from it alone, so a log forged together with the counters could credit any cell.  The trace is the policy's own record of
@@ -1512,6 +1535,16 @@ def audit_jobs_vs_trace(spec: MacroSpec, tr: "Trace", jobs: list[dict] | None) -
             mach_max[kn] = max(mach_max.get(kn, 0.0), float(v))
     lost = math.ceil(max([float(s.get("losses", 0.0)) for s in good] + [0.0]))
     out: list[str] = []
+    builder = real_builder_setting(tr.meta) is not None  # the meta says the real builder ran: every completed build job must say "e3", and no job may say it when the meta does not
+    for j in jobs:
+        done_build = j["status"] != "failed" and float(j["placements"]) > 0 and j.get("job_type") in (None, "build")
+        if builder and done_build and j.get("executor") != "e3":
+            out.append(f"job {j.get('job')}: the trace's meta says the real builder ran, but this completed build job's executor is {j.get('executor')!r}, not 'e3'")
+            break
+    for j in jobs:
+        if not builder and j.get("executor") == "e3":
+            out.append(f"job {j.get('job')}: the job record says executor 'e3' (the real builder), but the trace's meta does not say the real builder ran")
+            break
     cells = sorted((j for j in jobs if j["status"] != "failed" and float(j["placements"]) > 0 and j.get("job_type") in (None, "build")), key=lambda j: float(j["t_start"]))
     by_kind: dict[str, list[dict]] = {}
     for j in cells:

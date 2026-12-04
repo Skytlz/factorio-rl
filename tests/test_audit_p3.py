@@ -84,7 +84,7 @@ def test_a_trace_of_version_1_loads_and_audits_under_its_old_rules(dflt, tmp_pat
     good = _honest(old, spec)  # an old executor's counters: consumption as the recipes imply it
     assert audit_counters(spec, old, good) == []
     tr2, path = _game(tmp_path, old, good)
-    assert "consumed" not in json.dumps(tr2.start) and _audit_main(path) == 0
+    assert "consumed" not in json.dumps(tr2.start) and _audit_main(path) == 4  # passed under the version 1 rules (fourth review A6: exit 4, never 0)
     capsys.readouterr()
     assert Trace.load(path).meta.get("snapshot_version") is None
     # a stamp of 2 whose snapshots lack consumed is a finding, not a downgrade; a stamp that is not 1 or 2 is refused
@@ -110,6 +110,7 @@ def test_a_forger_that_sets_every_count_to_the_old_minimum_is_refused_by_the_con
     forged = forge(spec, old, honest, None, rules="old")
     import factorio_rl.trace as _T
     monkeypatch.setattr(_T, "REMOVED_MARGIN", 0.90)  # the master forger sets the removals at the margin master allowed
+    monkeypatch.setattr(_T, "CONSERVATION_UPPER", 0.10)  # and the inserts at the 10 % that master allowed consumption over them (3 % since the fourth review)
     assert audit_counters(spec, old, forged) == []  # the old audit: nothing contradicts it
     monkeypatch.undo()
     honest2 = _honest(tr, spec)
@@ -160,9 +161,10 @@ def _with_water_use(tr):
     return out
 
 
-def test_fluids_are_bound_from_snapshot_version_2_on(dflt):
+def test_fluids_are_bound_from_snapshot_version_2_on(dflt, monkeypatch):
     spec, tr = dflt
     tr = _with_water_use(tr)
+    monkeypatch.setattr(__import__("factorio_rl.trace", fromlist=["x"]), "_direct_cap", lambda *a, **k: None)  # the machine-pair cap has its own tests (tests/test_audit_a4.py); this one is about the balance
     assert tr.steps[-1]["after"]["consumed"]["water"] > 0
     honest = _honest(tr, spec)
     assert audit_counters(spec, tr, honest) == []
@@ -172,7 +174,7 @@ def test_fluids_are_bound_from_snapshot_version_2_on(dflt):
             r["path"]["water"][key] = 0.0
             for sc in r["moved"].values():
                 sc["inserted" if key == "daemon_inserted" else "removed"].pop("water", None)
-        assert any(what in p and "a fluid" in p and "water" in p for p in audit_counters(spec, tr, lie)), key
+        assert any("water" in p and "fluid boxes hold" in p for p in audit_counters(spec, tr, lie)), key  # the fixed shares are gone (A1): the balance refuses it
         assert audit_counters(spec, _v1(tr), lie) == []  # the old rules: fluids unbounded
     # (the consumption floor reaches fluids too: the statistic's water cannot be reported as 0)
     zero = copy.deepcopy(honest)
@@ -188,7 +190,7 @@ def test_fluids_are_bound_from_snapshot_version_2_on(dflt):
     assert audit_counters(spec, tr, part) == []
     for r in part:
         r["path"]["water"]["daemon_inserted"] = 0.30 * r["path"]["water"]["consumed"]
-    assert any("water" in p and "put in only" in p for p in audit_counters(spec, tr, part))
+    assert any("water" in p and "fluid boxes hold" in p for p in audit_counters(spec, tr, part))
 
 
 # ------------------------------------------------------------------------------------------------ hole 1: the allowance goes with the items the cells handle
@@ -221,8 +223,9 @@ def test_real_moves_of_an_item_no_cell_handles_are_refused_and_were_not_before(l
     assert any("could have moved" in p for p in probs), probs
     import factorio_rl.trace as _T
     monkeypatch.setattr(_T, "REMOVED_MARGIN", 0.90)
+    monkeypatch.setattr(_T, "CONSERVATION_UPPER", 0.10)
     monkeypatch.setattr(_RealCapacity, "at_items", old_at)
-    assert audit_counters(spec, old, forged, jobs=cells) == []  # with the old allowance (and the old removal margin) the same file passes
+    assert [p for p in audit_counters(spec, old, forged, jobs=cells) if "in the job log began at" not in p] == []  # (the synthetic cells have no BUILD decisions: the job-log rule, test_audit_a4.py) with the old allowance (and the old removal margin) the same file passes
     monkeypatch.undo()
 
 
@@ -432,7 +435,9 @@ def test_play_py_deletes_the_sidecars_of_an_earlier_game_of_the_same_name_and_st
     assert r.returncode == 0, r.stdout + r.stderr
     assert "removed the files of an earlier game of this name" in r.stdout
     assert (runs / "p3x.jsonl").exists()
-    assert [p.name for p in runs.iterdir() if p.name != "p3x.jsonl"] == []  # every sidecar of the earlier game is gone (a simulator game writes none)
+    assert [p.name for p in runs.iterdir() if p.name != "p3x.jsonl"] == ["replaced"]  # the earlier game moved aside as a whole (fourth review A9): no sidecar is left beside the new trace
+    moved = [q.name for d in (runs / "replaced").iterdir() for q in d.iterdir()]
+    assert all(any(m == f"p3x{suf}" for m in moved) for suf in SIDECAR_SUFFIXES)
     tr = Trace.load(runs / "p3x.jsonl")
     assert "pieces" not in tr.meta and "executor_step" not in tr.meta and tr.meta["snapshot_version"] == 2 and "final_report_forced" not in tr.meta
 
@@ -543,16 +548,17 @@ def test_the_audit_says_which_rule_set_it_applied_and_the_eval_header_carries_it
     assert h["rules_version"] == 2
     old = _v1(tr)
     tr1, path1 = _game(tmp_path, old, _honest(old, spec), name="v1.jsonl")
-    assert rules_version(tr1) == 1 and _audit_main(path1) == 0 and "audit rule set: snapshot version 1" in capsys.readouterr().out
+    assert rules_version(tr1) == 1 and _audit_main(path1) == 4 and "audit rule set: snapshot version 1" in capsys.readouterr().out
     h1 = le.load_game(path1)["header"]
     assert h1["rules_version"] == 1
-    assert "rules v1, the recipe floor" in le.format_results([le.load_game(path1)]) and "rules v2" in le.format_results([le.load_game(path)])
+    assert "rules v1, audit revision 2, the recipe floor" in le.format_results([le.load_game(path1)]) and "rules v2" in le.format_results([le.load_game(path)])
 
 
-def test_the_fluid_balance_rule_refuses_made_but_not_removed_and_consumed_but_not_inserted_that_do_not_match(dflt):
+def test_the_fluid_balance_rule_refuses_made_but_not_removed_and_consumed_but_not_inserted_that_do_not_match(dflt, monkeypatch):
     """(made - removed) and (consumed - put in) are the same fluid, the part machines pass on directly: they agree within the fluid boxes' volume (+100)."""
     spec, tr = dflt
     tr = _with_water_use(tr)
+    monkeypatch.setattr(__import__("factorio_rl.trace", fromlist=["x"]), "_direct_cap", lambda *a, **k: None)  # the machine-pair cap has its own tests (tests/test_audit_a4.py); this one is about the balance
     honest = _honest(tr, spec)
     assert audit_counters(spec, tr, honest) == []
     ok = copy.deepcopy(honest)

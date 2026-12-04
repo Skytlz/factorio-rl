@@ -512,3 +512,58 @@ def test_a4_removals_hidden_beyond_the_capacity_and_the_margin_are_refused_at_an
             r["path"]["iron-plate"]["daemon_removed"] *= 0.5
             r["moved"].setdefault("ingredients", {"inserted": {}, "removed": {}})["removed"]["iron-plate"] = r["path"]["iron-plate"]["daemon_removed"]
         assert any("iron-plate: path.produced" in p and "daemon removed only" in p for p in audit_counters(spec, tr, lie)), step
+
+
+# ------------------------------------------------------------------------------------------------ the real builder is part of a game's identity (manager's addition)
+def test_builder_setting_absent_is_the_stand_in_and_a_dict_is_canonical():
+    assert T.real_builder_setting({}) is None and T.real_builder_setting({"real_builder": False}) is None
+    assert T.real_builder_setting({"real_builder": True}) is True
+    a = T.real_builder_setting({"real_builder": {"place_ticks": 4, "margin": 1}})
+    assert a == T.real_builder_setting({"real_builder": {"margin": 1, "place_ticks": 4}}) and a["place_ticks"] == 4
+    assert "stand-in" in T.builder_label(None) and "REAL BUILDER" in T.builder_label(True) and "place_ticks=4" in T.builder_label(a)
+
+
+def test_audit_meta_and_job_records_must_agree_on_the_real_builder(logi):
+    spec, tr = logi
+    plain = _cell(100.0, format="logi-job/3", job_type="build")
+    e3 = _cell(100.0, format="logi-job/3", job_type="build", executor="e3")
+    def says(meta_builder, job):
+        t = copy.deepcopy(tr)
+        if meta_builder is not None:
+            t.meta["real_builder"] = meta_builder
+        return [p for p in audit_jobs_vs_trace(spec, t, [job]) if "executor" in p]
+    assert says(None, plain) == [] and says(True, e3) == [] and says({"place_ticks": 4}, e3) == []  # agreeing games (and every old trace) pass
+    assert any("says the real builder ran" in p for p in says(True, plain))  # the meta claims the builder, the job record does not
+    assert any("'e3'" in p and "does not say" in p for p in says(None, e3))  # the job record claims the builder, the meta does not
+    # a failed job and a non-build job do not need it; unknown fields are tolerated by the reader
+    failed = _cell(100.0, format="logi-job/3", job_type="build", status="failed", placements=0)
+    assert says(True, failed) == []
+
+
+def test_logi_eval_names_the_builder_and_never_groups_games_that_differ_in_it(dflt):
+    spec, tr = dflt
+    def res(builder, name):
+        t = copy.deepcopy(tr)
+        if builder is not None:
+            t.meta["real_builder"] = builder
+        return {**le.evaluate_trace(t, spec, counters=_honest(t, spec), counters_file="present"), "trace": name}
+    a, b, c, d = res(None, "a"), res(True, "b"), res({"place_ticks": 4}, "c"), res({"place_ticks": 6}, "d")
+    assert a["header"]["real_builder"] is None and "stand-in" in a["header"]["builder_label"]
+    text = le.format_results([a, b, c, d])
+    assert text.count("== variant") == 4  # four builder settings, four groups
+    assert "builder stand-in (no real builder)" in text and "builder REAL BUILDER (place_ticks=4)" in text and "builder REAL BUILDER (place_ticks=6)" in text
+    assert le.format_results([a, {**a, "trace": "a2"}]).count("== variant") == 1  # the same setting still groups
+
+
+def test_logi_compare_gives_no_verdict_when_the_sets_differ_in_the_builder_unless_it_is_the_comparison():
+    from test_logi_compare import lc
+    rule = lc.Rule(boots=400)
+    s, l = _lc_sets(0.60, 0.61)
+    assert lc.compare_sets(s, l, "trips", rule)["verdict"] == "win"  # no builder in either set: nothing changes
+    l2 = [{**g, "real_builder": {"place_ticks": 4}} for g in l]
+    res = lc.compare_sets(s, l2, "trips", rule)
+    assert res["verdict"] == "no verdict" and any("real builder" in r and "--builder-vs-standin" in r for r in res["reasons"])
+    assert lc.compare_sets(s, l2, "trips", lc.Rule(boots=400, builder_vs_standin=True))["verdict"] == "win"  # explicitly the builder against the stand-in
+    assert lc.compare_sets(s, l, "trips", lc.Rule(boots=400, builder_vs_standin=True))["verdict"] == "no verdict"  # the flag with no difference is a mistake
+    mixed = l2[:1] + l[1:]  # one set mixing the builder and the stand-in is never a set
+    assert lc.compare_sets(s, mixed, "trips", lc.Rule(boots=400, builder_vs_standin=True))["verdict"] == "no verdict"

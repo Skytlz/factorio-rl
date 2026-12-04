@@ -55,6 +55,7 @@ class Rule:
     seed: int = 0                # the bootstrap is seeded: a rerun gives the same interval
     enemies: str = "on"          # rule 2: enemies on
     min_jobs_per_cell: int = 1   # a (map, job kind) cell with fewer jobs in one executor is left out of the paired cost (counted)
+    builder_vs_standin: bool = False  # the comparison IS the real builder against the R1 stand-in (--builder-vs-standin): only then may the two sets differ in ``real_builder``
 
 
 # ------------------------------------------------------------------------------------------------ the game record
@@ -82,7 +83,7 @@ def load_for_compare(path: str | Path) -> dict:
             "jobs": load_jobs(jp, spec.items, spec.kind_index) if jp.exists() else [], "game_ticks": float(tr.steps[-1]["after"]["t"]) * TICKS_PER_S, "game_hours": float(tr.steps[-1]["after"]["t"]) / 3600.0,
             "factory_eta": None if isinstance(fe, str) else {k: fe[k]["research"].get("eta") for k in ("w600", "w3600")},
             "idle": None if isinstance(idle, str) else dict(idle), "virtual_share": None if isinstance(vs, str) else vs.get("virtual"),
-            "audit": h["audit"]["status"], "rules_version": h.get("rules_version", 1), "audit_revision": h.get("audit_revision"), "jobs_incomplete": bool(h.get("jobs_incomplete"))}
+            "real_builder": h.get("real_builder"), "audit": h["audit"]["status"], "rules_version": h.get("rules_version", 1), "audit_revision": h.get("audit_revision"), "jobs_incomplete": bool(h.get("jobs_incomplete"))}
 
 
 # ------------------------------------------------------------------------------------------------ statistics
@@ -395,6 +396,14 @@ def floor_problems(script: list[dict], learned: list[dict], piece: str, rule: Ru
         vals = {json.dumps(g.get(field)) for g in script + learned}
         if len(vals) != 1:
             out.append(f"the games do not share {field}: {sorted(vals)} (the sets are not comparable)")
+    builds = {label: sorted({json.dumps(g.get("real_builder"), sort_keys=True) for g in gs}) for label, gs in (("script", script), ("learned", learned))}  # absent = the R1 stand-in
+    if any(len(v) != 1 for v in builds.values()):
+        out.append(f"the games of one set differ in the real builder setting (script {builds['script']}, learned {builds['learned']}): a real-builder game and a stand-in game are never one set")
+    elif builds["script"] != builds["learned"] and not rule.builder_vs_standin:
+        out.append(f"the two sets ran with different real builder settings (script {builds['script']}, learned {builds['learned']}; null = the R1 stand-in): a difference that comes from the builder is not "
+                   "the piece's; if the comparison IS the builder against the stand-in, say so with --builder-vs-standin")
+    elif builds["script"] == builds["learned"] and rule.builder_vs_standin:
+        out.append(f"--builder-vs-standin was given but both sets ran with the same builder setting ({builds['script']})")
     tables = {label: {json.dumps(g.get("pieces"), sort_keys=True) for g in gs} for label, gs in (("script", script), ("learned", learned))}
     if any(g.get("pieces") is None for g in script + learned):
         out.append("the piece table is not recorded for every game (a result that does not print it is not a result)")
@@ -541,6 +550,7 @@ def main() -> int:
     for f in ("margin", "wilson_margin", "spent_tol", "failed_tol", "job_eta_floor", "cost_margin", "eta_floor", "spread_k", "conf"):
         ap.add_argument("--" + f.replace("_", "-"), type=float, default=getattr(d, f))
     ap.add_argument("--enemies", default=d.enemies)
+    ap.add_argument("--builder-vs-standin", action="store_true", help="the comparison is explicitly the real builder against the R1 stand-in: the sets may differ in the builder setting")
     ap.add_argument("--json", default=None, help="write the result as json")
     a = ap.parse_args()
     rule = Rule(**{f: getattr(a, f) for f in asdict(d)})

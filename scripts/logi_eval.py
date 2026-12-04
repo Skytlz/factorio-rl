@@ -47,7 +47,7 @@ from factorio_rl.flow import free_supply, hand_flows, ideal_rates, lab_bonus_of,
 from factorio_rl.spec import LOGISTICS_SELECTABLE, MINE_TARGETS, MacroSpec  # noqa: E402
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
 from factorio_rl.trace import (AUDIT_REVISION, check_stamp, check_trace_numbers, rules_version, ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
-                               UnknownFingerprint, audit_counters, check_pieces, check_step, counters_state, describe_variant, executor_info,
+                               UnknownFingerprint, audit_counters, builder_label, check_pieces, real_builder_setting, check_step, counters_state, describe_variant, executor_info,
                                SIDECAR_SUFFIXES, load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, resolve_forced,
                                scope_groups, sidecar_path, spec_for_trace)
 
@@ -461,6 +461,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         "force_research": spec.force_research, "force_launch": spec.force_launch, "craft_cap": spec.craft_cap, "backend": tr.backend, "policy": tr.meta.get("policy"), "seed": tr.meta.get("seed"),
         "enemies": enemies, "enemies_source": enemies_src, "virtual_scope": scope, "virtual_scope_source": scope_src,
         "skill_checkpoint": settings.get("skill_checkpoint", "none"),
+        "real_builder": real_builder_setting(tr.meta), "builder_label": builder_label(real_builder_setting(tr.meta)),  # absent in the meta = the R1 stand-in
         "caps": {"hours": settings.get("max_hours") or tr.meta.get("max_hours"), "decisions": settings.get("max_steps")},
         "ended_by": ended_by(tr, settings), "decisions": len(steps), "game_hours": _hours(end_t),
         "logistics_features": ("its measured features are in the trace (a logistics block in %d snapshots)" % sum(1 for a in full if a.get("logistics"))
@@ -706,12 +707,12 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
         h = r["header"]
         groups.setdefault((h["variant"], h["fingerprint"], str(h["enemies"]), h["backend"], tuple(h["virtual_scope"]),
                            h["caps"]["hours"], h["caps"]["decisions"], h["audit"]["status"], h["rules_version"], h["executor_step"],
-                           json.dumps(h["pieces"], sort_keys=True), h["executor_label"], h["step_note"]), []).append(r)
+                           json.dumps(h["pieces"], sort_keys=True), h["executor_label"], h["step_note"], json.dumps(h["real_builder"], sort_keys=True)), []).append(r)
     for key, rows in groups.items():
         h0 = rows[0]["header"]
         lines.append(f"== variant {h0['variant']} (spec {h0['fingerprint']}), enemies {h0['enemies']}, backend {h0['backend']}, caps {_caps_text(h0)}, "
                      f"virtual_scope {len(h0['virtual_scope'])}/{len(VIRTUAL_SCOPE_ALL)} classes ({h0['virtual_scope_source']}), "
-                     f"policy {h0['policy']}, skill checkpoint {h0['skill_checkpoint']}, "
+                     f"policy {h0['policy']}, skill checkpoint {h0['skill_checkpoint']}, builder {h0['builder_label']}, "
                      + (f"EXECUTOR {h0['executor_label']}; {piece_line(h0['pieces'])}, " if h0["executor_label"] else "")
                      + (f"{h0['step_note']}, " if h0["step_note"] else "")
                      + f"AUDIT {audit_word(h0)} (rules v{h0['rules_version']}, audit revision {h0.get('audit_revision')}{', the recipe floor: fuel and fluids unbounded' if h0['rules_version'] < 2 else ''})"

@@ -583,6 +583,13 @@ each rule, done by hand by removing the rule and running its test, is in the pul
 * **A9** `scripts/play.py` moves the old trace and its sidecars aside together (`trace.move_aside`, into `replaced/X.<UTC time>/`) instead of deleting the sidecars and leaving the trace.
 * **A10** the message for a game with a final-report marker says the marker marks the counters as not covering the game (it used to say they cover it); a `NaN` or infinity in `produced`, `consumed` or a counter is exit 2 (REFUSED), not a traceback.
 
+* **The real builder is part of a game's identity.** A trace whose meta has `real_builder` (true, or from the builder's next commit a dict of its settings: place_ticks, tree_walk, margin, radius,
+  reach_margin, facts_hash, tolerances) ran with the real builder; a trace without the field is the R1 stand-in (`trace.real_builder_setting`: absent or false is `None`). `logi_eval` prints it in the group
+  header (`builder stand-in (no real builder)` or `builder REAL BUILDER (place_ticks=4, ...)`) and it is part of the grouping key: games with and without the builder, or with other settings, are never one group.
+  `logi_compare` gives NO VERDICT when its two sets differ in the setting (or one set mixes them), with a message, unless the comparison is explicitly the builder against the stand-in (`--builder-vs-standin`,
+  `Rule.builder_vs_standin`; the flag with no difference is a mistake and also gives no verdict). The audit (`audit_jobs_vs_trace`) checks the records agree: if the meta says the builder ran, every completed
+  build job record must carry `executor: "e3"`, and a job record that says `"e3"` in a trace whose meta does not is a finding. The job-record reader keeps unknown fields (only a non-string `executor` is refused).
+
 What the mod must report to close the rest: measured output-slot contents per machine (the `held` bound is stack size x machines, a bound and not a measure), per-cell `real_moves`,
 the fluid flow through each pipe pair, and the action record signed or recorded outside the trace.
 
