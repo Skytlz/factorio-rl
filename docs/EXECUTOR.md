@@ -499,9 +499,10 @@ on the first command of a decision (RCON round trip 0.16 ms instead of 0.06 ms).
   poles for the hook-up or an electric consumer is built.
 * With enemies: section 11.7.
 * Oil, found with `min_wells` 8 (issue 18; for the owner of the pole lattice and the real-game evaluation, not changed here):
-  (1) the pole planner can place a pole inside the footprint of a well that has no pumpjack yet, and the well is lost: on seed 1234
-  build 17 (need 2) puts a small pole at (-408.5, -531.5), inside the 3x3 footprint of the free well at (-409.5, -530.5), and 21 of the
-  22 wells can be built on (`test_pumpjacks_on_the_22_wells_of_the_default_search`); the planner does not reserve unused wells.
+  (1) FIXED (issue 30, section 5): the pole planner could place a pole inside the footprint of a well that has no pumpjack yet, and
+  the well was lost; on seed 1234 that was build 17, and 21 of the 22 wells could be built on.  The planner now keeps poles out of
+  every known well's footprint and all 22 are built (`test_pumpjacks_on_the_22_wells_of_the_default_search`).  Still open: wells
+  that no pole line reaches across water are counted in `spots_free` (issue 36).
   (2) Wells are built in order of distance from the spawn, not by pole cost, so more known wells can put a far-field well ahead of
   cheap ones and keep BUILD masked while the pole stock is short of a long line (read from the code, not observed; the pole cap was 50 when this
   was written and is 200 since issue 18).

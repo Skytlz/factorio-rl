@@ -484,14 +484,13 @@ def test_pumpjacks_on_the_22_wells_of_the_default_search(game, spec):
     several fields, so a later field costs a new pole line (129 poles for the 15th pumpjack).  The game is deterministic per seed,
     so the values are exact.
 
-    KNOWN LIMIT, not a wish: 21 of the 22 wells can be built on.  Build 17 (need 2) places a small pole at (-408.5, -531.5), inside the
-    3x3 footprint of the free well at (-409.5, -530.5), and the well is lost (spots_free goes 5 -> 3).  The pole planner does not reserve the
-    footprints of wells that have no pumpjack yet; a pole lattice or a connection of 2 poles can land on one.  This test records it and
-    must be changed when the planner keeps poles off unused wells (it is not the executor's survey that loses the well).
+    All 22 wells are built on.  Before the planner kept poles out of the footprints of wells (issue 30) this test recorded 21: build 17
+    placed a small pole at (-408.5, -531.5), inside the 3x3 footprint of the free well at (-409.5, -530.5), and that well was lost.  With
+    the rule that build needs 3 poles instead of 2, and the well is the last one built (4 poles).
 
     Production is measured across the wait only: with nothing consuming crude oil in this test the stock reaches its cap (CAP_FLUID
-    10 000), the daemon's drain stops, and 17 of the 21 pumpjacks read `waiting_for_space_in_destination`, so the rate is about
-    60 % of the uncapped 10 per second and per 100 % of yield.  (The 30-tick drain itself keeps up: with 5 pumpjacks the rate is 99.9 %.)"""
+    10 000), the daemon's drain stops, and most pumpjacks read `waiting_for_space_in_destination`, so the rate is about
+    55 % of the uncapped 10 per second and per 100 % of yield.  (The 30-tick drain itself keeps up: with 5 pumpjacks the rate is 99.9 %.)"""
     be = game.be
     wells = int(game.raw.spots_free[0, RESOURCES.index("crude-oil")])
     assert wells == be.reset_info[0]["wells"] == 22
@@ -506,9 +505,9 @@ def test_pumpjacks_on_the_22_wells_of_the_default_search(game, spec):
     while game.valid("build", kp):
         needs.append(game.pole_need(kp))
         game.build(kp)  # checks that exactly pole_need poles are consumed
-    assert needs == [60, 2, 1, 2, 1, 27, 0, 1, 1, 1, 1, 1, 1, 3, 129, 3, 2, 1, 1, 1, 2], needs
+    assert needs == [60, 2, 1, 2, 1, 27, 0, 1, 1, 1, 1, 1, 1, 3, 129, 3, 3, 1, 0, 1, 0, 4], needs
     built = len(needs)
-    assert built == 21 == wells - 1  # the known limit above
+    assert built == 22 == wells  # every known well (issue 30)
     assert not game.raw.site_ok[0, spec.kind_index[kp]]
     assert game.raw.spots_free[0, RESOURCES.index("crude-oil")] == 0
     yield0 = game.raw.ore[0, RESOURCES.index("crude-oil")].item()
@@ -518,8 +517,8 @@ def test_pumpjacks_on_the_22_wells_of_the_default_search(game, spec):
     info = be.info(0, entities=True)
     jacks = [e for e in info["entities"] if e["kind"] == kp]
     assert len(jacks) == built and all(e["connected"] and e["moved"] > 0 for e in jacks)
-    assert info["extra_poles"] == 5 and info["pending"] == 0
-    # the rate across the wait: capped by the stock cap, about 60 % of the uncapped rate (see the docstring)
+    assert info["extra_poles"] == 6 and info["pending"] == 0
+    # the rate across the wait: capped by the stock cap, about 55 % of the uncapped rate (see the docstring)
     rate = (game.produced("crude-oil") - oil0) / (10 * yield0 * (game.t() - t0))
     assert 0.45 < rate < 0.75, rate
     assert raw.ore[0, RESOURCES.index("crude-oil")].item() < yield0
