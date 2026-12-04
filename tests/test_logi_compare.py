@@ -266,3 +266,26 @@ def test_the_script_refuses_an_unreadable_set_and_gives_exit_codes_by_verdict(tm
     assert lc.main() == 0 and "VERDICT: WIN" in capsys.readouterr().out and json.loads(out.read_text())["verdict"] == "win"
     monkeypatch.setattr(sys, "argv", ["logi_compare.py", *args, "--min-maps", "9"])
     assert lc.main() == 3  # no verdict
+
+def test_a5_the_virtual_share_guard_can_fail_on_realistic_shares():
+    """Fifth review, A5: with shares of 0.85 to 0.98 and a residual of 0.25 the limit script + residual was above 1: the guard could not fail.  Restated: when that
+    happens the learned set may take at most half of the headroom the script leaves."""
+    better = {"p_ok": 0.97, "ticks": 2000.0}
+    for sv, bad, good in ((0.85, 0.99, 0.86), (0.90, 0.99, 0.92), (0.98, None, 0.985)):
+        s, _ = _sets({"p_ok": 0.80, "vshare": sv})
+        for g in s:
+            g["game_hours"] = 8.0
+        rows = {}
+        for label, v in (("bad", bad), ("good", good)):
+            if v is None:
+                continue
+            _, l = _sets({"p_ok": 0.80, "vshare": sv}, {**better, "vshare": v})
+            for g in l:
+                g["game_hours"] = 8.0
+            res = lc.compare_sets(s, l, "trips", RULE)
+            row = next(r for r in res["guards"] if r["name"] == "virtual share")
+            rows[label] = (row, res)
+        assert rows["good"][0]["ok"] is True and rows["good"][1]["verdict"] == "win", (sv, rows["good"][1]["reasons"])
+        if "bad" in rows:
+            assert rows["bad"][0]["ok"] is False and rows["bad"][0]["limit"] < 1.0, (sv, rows["bad"][0])
+            assert rows["bad"][1]["verdict"] == "no win"

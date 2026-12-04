@@ -46,7 +46,7 @@ sys.path.insert(0, str(ROOT))
 from factorio_rl.flow import free_supply, hand_flows, ideal_rates, lab_bonus_of, rocket_part_rate, research_rate  # noqa: E402
 from factorio_rl.spec import LOGISTICS_SELECTABLE, MINE_TARGETS, MacroSpec  # noqa: E402
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
-from factorio_rl.trace import (is_scripted_skill, AUDIT_REVISION, check_stamp, check_trace_numbers, rules_version, evidence_log_consistent, ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
+from factorio_rl.trace import (jobs_witness, is_scripted_skill, AUDIT_REVISION, check_stamp, check_trace_numbers, rules_version, evidence_log_consistent, ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
                                UnknownFingerprint, audit_counters, builder_label, jobs_evidence_missing, move_aside, trace_audit_revision, check_pieces, real_builder_setting, check_step, counters_state, describe_variant, executor_info,
                                SIDECAR_SUFFIXES, load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, resolve_forced,
                                scope_groups, sidecar_path, spec_for_trace)
@@ -277,6 +277,30 @@ def factory_eta(spec: MacroSpec, tr: Trace, full: list[dict], T: np.ndarray, win
     return out
 
 
+_JOBS_STATE_CACHE: dict = {}
+
+
+def _jobs_state(spec, tr, counters, counters_file, ex, jobs, final_forced, marker, modlog, caps_off, audit_status_fn):
+    """(witnessed, credit_unwitnessed): is the game's job log witnessed by the mod's log (``trace.jobs_witness``), and, when it is not, does the audit of the counters pass
+    ONLY because of the cells that job log lists (the same audit without the job log fails)?  Such a game's virtual share rests on an unwitnessed job log: ``logi_compare``
+    does not let it count (fifth review, A3).  A game without a job log, or whose audit does not pass, has no credit to doubt."""
+    key = id(tr)
+    if key in _JOBS_STATE_CACHE:
+        return _JOBS_STATE_CACHE[key]
+    witnessed = jobs_witness(tr, jobs, modlog)[0]
+    credit = False
+    if jobs and not witnessed and counters:
+        with_jobs = audit_status_fn(spec, tr, counters, counters_file, ex["executor_step"], jobs=jobs, final_forced=final_forced, marker=marker, modlog=modlog,
+                                    caps_off=ex["caps_off"], no_repairs=ex["no_repairs"], skill_checkpoint=ex["skill_checkpoint"])
+        if with_jobs["status"] == "audited":
+            without = audit_status_fn(spec, tr, counters, counters_file, ex["executor_step"], jobs=None, final_forced=final_forced, marker=marker, modlog=modlog,
+                                      caps_off=ex["caps_off"], no_repairs=ex["no_repairs"], skill_checkpoint=ex["skill_checkpoint"])
+            credit = without["status"] == "failed" and any(("real_moves" in x or "real cells" in x or "cells" in x) for x in without.get("problems", []))
+    _JOBS_STATE_CACHE.clear()
+    _JOBS_STATE_CACHE[key] = (witnessed, credit)
+    return witnessed, credit
+
+
 def virtual_share(spec: MacroSpec, counters: list[dict], t_max: float | None = None, tr: Trace | None = None) -> dict:
     """Section 7.1, first row, from the daemon's counters (the last report with t <= t_max).  Per item the through-flow ``T`` =
     consumed + produced (the game's statistics) is split into three parts that sum to ``T``:
@@ -472,6 +496,8 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
                                "the trace has no logistics block: its features were not measured (the executor fills them when RealConfig.measure_logistics is on)"),
         "point_result": "one game; not a rate",
         "rules_version": rules_version(tr),
+        "jobs_witnessed": _jobs_state(spec, tr, counters, counters_file, ex, jobs, final_forced, marker, modlog, caps_off, audit_status)[0],  # A3: the job log is the mod's own record (log format 2)
+        "job_credit_unwitnessed": _jobs_state(spec, tr, counters, counters_file, ex, jobs, final_forced, marker, modlog, caps_off, audit_status)[1],  # A3: the audit passes only because of cells an unwitnessed job log lists
         "evidence_log_consistent": evidence_log_consistent(spec, tr, modlog),  # version 3: the mod's unsigned log of the game exists and agrees with the trace
         "modlog_out_of_process": bool(modlog_out_of_process),  # the log was collected by a process other than the recorder's: nothing sets it today (docs/LOGI_EVAL.md 5.6); without it the version 2 residual thresholds apply
         "audit_revision": trace_audit_revision(tr),  # the revision the trace was RECORDED under (absent: 1), not the reader's constant
