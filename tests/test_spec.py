@@ -1657,7 +1657,16 @@ def test_cliffs_off_leaves_the_vocabulary_unchanged(spec):
     assert f"craft({CLIFF_ITEM})" in valid(on, c, raw)
 
 
-ORIGIN_JSON = {  # sha1[:16] of json.dumps(to_json(), sort_keys=True) of the spec at origin/Yunushans_Branch 150c3bf (the owner's three flags included), before slice N
+# sha1[:16] of json.dumps(to_json(), sort_keys=True).  Until issue 18 these were the values of the spec at origin/Yunushans_Branch 150c3bf
+# (the owner's three flags included), before slice N.  The pole stock cap of 200 (CAP_POLE, agreed by both owners on 2026-12-04) changes
+# ``cap_base`` of the two pole items and nothing else of the JSON (``test_the_pole_cap_is_the_only_change_of_the_spec_json_since_origin``),
+# so they were recorded again with it.
+ORIGIN_JSON = {
+    (): "40fa39fc20e616b7", (("defence", True),): "dbc864e41db604a7", (("research_switch", True),): "de85dae5063fec7b",
+    (("defence", True), ("research_switch", True)): "f0b82e5c2e54ef95", (("logistics", "inserters"),): "63d59c864302def3",
+    (("logistics", "inserters"), ("defence", True)): "a35353db06e16f19",
+}
+ORIGIN_JSON_CAP_50 = {  # the same with the poles at the cap of a placeable item: the origin's values
     (): "9185963e2d6ab3b5", (("defence", True),): "a927890194ce32fc", (("research_switch", True),): "c01bd7c2d91dd449",
     (("defence", True), ("research_switch", True)): "cc7740edb3b7b23a", (("logistics", "inserters"),): "ab4cae6f05ed0ab4",
     (("logistics", "inserters"), ("defence", True)): "86f1dfd09c0b68b7",
@@ -1668,6 +1677,23 @@ ORIGIN_JSON = {  # sha1[:16] of json.dumps(to_json(), sort_keys=True) of the spe
 def test_to_json_of_specs_without_job_settings_is_byte_identical_to_origin(spec, kw):
     j = json.dumps(MacroSpec(spec.gd, **dict(kw)).to_json(), sort_keys=True)
     assert hashlib.sha1(j.encode()).hexdigest()[:16] == ORIGIN_JSON[kw]
+
+
+@pytest.mark.parametrize("kw", list(ORIGIN_JSON))
+def test_the_pole_cap_is_the_only_change_of_the_spec_json_since_origin(spec, kw, monkeypatch):
+    """With CAP_POLE put back to the cap of a placeable item the spec's JSON is byte for byte the origin's, and with it the two pole
+    items' caps are the only entries that differ (issue 18)."""
+    from factorio_rl import spec as S
+    new = MacroSpec(spec.gd, **dict(kw))
+    monkeypatch.setattr(S, "CAP_POLE", S.CAP_PLACEABLE)
+    old = MacroSpec(spec.gd, **dict(kw))
+    assert hashlib.sha1(json.dumps(old.to_json(), sort_keys=True).encode()).hexdigest()[:16] == ORIGIN_JSON_CAP_50[kw]
+    assert old.fingerprint == new.fingerprint  # a cap is no part of the fingerprint: checkpoints load as before
+    differ = np.flatnonzero(new.cap_base != old.cap_base)
+    assert [new.items[i] for i in differ] == [n for n in new.items if n in S.POLE_PRIORITY] and len(differ) == 2
+    assert (new.cap_base[differ] == 200.0).all() and (old.cap_base[differ] == 50.0).all()
+    a, b = new.to_json(), old.to_json()
+    assert set(a) == set(b) and [k for k in a if a[k] != b[k]] == ["items"]  # (an item's entry holds its cap_base)
 
 
 def test_to_json_new_keys_only_when_set(spec):

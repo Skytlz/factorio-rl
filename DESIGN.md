@@ -448,7 +448,7 @@ the stall is oil, not iron.  On maps 200 and 500 the next pumpjack needs a pole 
 poles to a further oil field while the stock of poles sits at its cap of 50, so the build stays
 masked for hours; on map 100 (and four of sixteen further maps) the executor knows only 3 or 4
 wells because its oil search stops at three.  With the search widened to 8 wells and the pole
-cap at 200 the same policy launches on all 24 maps tried; the simulator can model several oil
+cap at 200 the same policy launches on all 24 maps tried (the pole cap of 200 is the default since 2026-12-04, issue 18); the simulator can model several oil
 fields (`SimConfig.oil_fields`, opt-in).
 
 ## 8. Skill level: primitive placement learned in the real engine
