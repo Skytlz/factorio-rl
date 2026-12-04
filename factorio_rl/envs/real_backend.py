@@ -563,18 +563,20 @@ class RealBackend:
 
     def write_sidecars(self, trace_path, env: int = 0, episode: int = 0) -> dict:
         """Write ``X.counters.jsonl`` (and ``X.jobs.jsonl`` when jobs were run) beside the trace ``X.jsonl`` (docs/LOGI_EVAL.md
-        section 5).  -> {"counters": path, "jobs": path | None}"""
+        section 5).  -> {"counters": path, "jobs": path | None}.  The records of a finished game were closed when it ended: writing them
+        leaves the game in progress alone (its running job is aborted only when it is that game's files that are asked for)."""
+        from pathlib import Path
+
         from ..trace import sidecar_path
 
         out: dict = {"counters": None, "jobs": None}
+        Path(trace_path).parent.mkdir(parents=True, exist_ok=True)
         running = episode == len(self.counter_archive[env])  # the game in progress: nothing has closed its records yet
         failed: list[tuple[str, Exception]] = []
-        if self.spec.logistics and self._job_running[env]:  # the game is still on: a running job ends with its record
+        if running and self.spec.logistics and self._job_running[env]:  # the game is still on: a running job ends with its record
             try:
                 self._poll_jobs(env, abort=True)
             except Exception as e:  # a game that cannot report is MARKED (below), never lost: play.py goes on to save the trace
-                if not running:
-                    raise
                 failed.append(("job abort", e))
         try:
             recs = self.episode_counters(env, episode)

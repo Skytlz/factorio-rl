@@ -810,3 +810,91 @@ def test_run_mode_labels_the_games_with_the_declared_step_and_pieces():
         le.executor_settings(ns(piece=["roads=scripted"]))
     with pytest.raises(ValueError, match="expected"):
         le.executor_settings(ns(piece=["cells=learned"]))
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX: an orphan is re-parented, so the parent link cannot prove it ours (Windows keeps the link)")
+def test_a_server_that_outlives_play_py_is_found_by_the_instance_lock_and_only_when_nobody_owns_the_directory(monkeypatch, tmp_path):
+    """Issue 26.  ``play.py`` dies and leaves its server: on POSIX the server's parent is no longer ``play.py`` by the time the search runs, so the
+    parent rule finds nothing.  With the lock of the instance directory in hand (nobody owns it) the server of this game's window is stopped;
+    a server on a directory that a live process owns, one of another checkout, and one from before the game are left alone.  Real processes."""
+    import shutil
+    import signal
+    import subprocess
+
+    from factorio_rl import instance as _instance, paths as _paths
+
+    inst = tmp_path / "main" / ".instances"
+    monkeypatch.setattr(_paths, "INSTANCES_DIR", inst)
+    exe = tmp_path / "bin" / "factorio"
+    exe.parent.mkdir()
+    shutil.copy(os.path.realpath("/bin/sh"), exe)  # a "server": this very file is its executable image, and it waits on a pipe nobody writes to
+    monkeypatch.setattr(_paths, "factorio_binary", lambda home=None: exe)
+    for i in (94, 95):
+        (inst / f"inst{i}").mkdir(parents=True)
+    other = tmp_path / "other" / ".instances" / "inst94"
+    other.mkdir(parents=True)
+
+    def server_args(wd, tag):
+        fifo = tmp_path / f"{tag}.fifo"
+        os.mkfifo(fifo)
+        return [str(exe), "-c", 'exec 3<>"$3"; read x <&3', "--start-server", f"{wd}/saves/s.zip", "-c", str(fifo), "-c", f"{wd}/config.ini"]
+
+    # a stand-in for play.py: takes the lock of its instance as FactorioInstance does, starts the server in a session of its own, says its pid, dies
+    code = ("import fcntl, json, subprocess, sys, time\n"
+            "args, lock, out = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]\n"
+            "f = open(lock, 'w'); fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "p = subprocess.Popen(args, start_new_session=True)\n"
+            "open(out, 'w').write(str(p.pid)); time.sleep(0.3); sys.exit(1)\n")
+
+    def play(wd, tag):
+        out = tmp_path / f"{tag}.pid"
+        proc = subprocess.Popen([sys.executable, "-c", code, json.dumps(server_args(wd, tag)), str(wd / ".pylock"), str(out)], start_new_session=True)
+        assert proc.wait(timeout=30) == 1
+        return proc, int(out.read_text())
+
+    def alive(pid):
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    def gone(pid):
+        for _ in range(50):
+            if not alive(pid):
+                return True
+            time.sleep(0.1)
+        return False
+
+    started = []
+    try:
+        before, old = play(inst / "inst94", "old")  # a server of an earlier game on the same directory
+        started.append(old)
+        time.sleep(2.2)
+        t0 = time.time()
+        proc, ours = play(inst / "inst94", "ours")
+        _, owned = play(inst / "inst95", "owned")
+        _, foreign = play(other, "foreign")
+        started += [ours, owned, foreign]
+        assert all(alive(p) for p in started)
+        assert int(Path(f"/proc/{ours}/stat").read_text().rsplit(")", 1)[1].split()[1]) != proc.pid  # re-parented: the parent rule cannot see it
+        assert le.server_pids(94, proc.pid, t0) == [] and le.server_pids(94, proc.pid, t0, orphans=True) == [ours]
+        # a live owner of inst95 (another run): nothing there is touched
+        keeper = open(inst / "inst95" / ".pylock", "a")
+        _instance._lock_file(keeper)
+        try:
+            assert le.kill_leftover_servers(95, proc.pid, t0) == [] and alive(owned)
+        finally:
+            _instance._unlock_file(keeper)
+            keeper.close()
+        method = le.kill_tree(proc, instance_id=94, since=t0)
+        assert method.startswith("already exited") and f"pid {ours}" in method and "leftover" in method
+        assert gone(ours) and alive(old) and alive(owned) and alive(foreign)
+        assert le.kill_tree(proc, instance_id=94, since=t0) == "already exited"  # nothing left of this game
+        # the process table cannot be read: said in the result, not raised out of the caller's finally
+        monkeypatch.setattr(le, "_process_table", lambda: (_ for _ in ()).throw(subprocess.TimeoutExpired("ps", 20)))
+        assert "failed (TimeoutExpired" in le.kill_tree(proc, instance_id=94, since=t0)
+    finally:
+        for pid in started:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
