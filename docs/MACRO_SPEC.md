@@ -59,7 +59,9 @@ Game time is `t = ticks since episode start / 60`.
    consumes `kind_in[k]` and produces `kind_out[k]`.  They are limited by
    (a) ingredients available in the stockpile - shared fairly between competing consumers,
    (b) **output room**: a product only moves to the stockpile while `stock < cap`
-       (`MacroCodec.caps(machines)`: `max(cap_base, 120 s x full-speed consumption)`); above the cap
+       (`MacroCodec.caps(machines)`: `max(cap_base, 120 s x full-speed consumption)`; `cap_base` is 10 000 for a fluid, 1 000 for a
+       raw material, 50 for a placeable item, 200 for another solid, and 200 for the electric poles (`CAP_POLE`, since 2026-12-04:
+       one build can take a pole line of up to 168 poles to a further oil field, `docs/PPO.md` section 13)); above the cap
        it stays inside the machine, which stalls exactly like a machine with a blocked output.
        A recipe with several products stalls when *any* product is blocked (oil refineries!),
    (c) electricity satisfaction (electric machines), (d) fuel (burner machines).
