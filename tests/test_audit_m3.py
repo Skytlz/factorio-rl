@@ -122,10 +122,11 @@ def test_version_3_demands_98_percent_of_the_removals_not_95(dflt):
     assert any("daemon removed only" in p for p in v3), v3
 
 
-def test_the_version_3_residual_table_is_for_verified_evidence_only():
+def test_the_version_3_residual_table_is_for_log_consistent_evidence_collected_out_of_process_only():
     assert T.residual_virtual_share(1.0) == 0.45 and T.residual_virtual_share(8.0) == 0.30
-    assert T.residual_virtual_share(1.0, 3) == 0.45 and T.residual_virtual_share(8.0, 3, False) == 0.30  # unverified evidence: the version 2 table
-    assert T.residual_virtual_share(1.0, 3, True) == T.RESIDUAL_VIRTUAL_SHARE_V3[0][1] and T.residual_virtual_share(1.0, 2, True) == 0.45
+    assert T.residual_virtual_share(1.0, 3) == 0.45 and T.residual_virtual_share(8.0, 3, False) == 0.30  # evidence that is not log-consistent: the version 2 table
+    assert T.residual_virtual_share(1.0, 3, True) == 0.45 and T.residual_virtual_share(8.0, 3, True, False) == 0.30  # log-consistent, but the log was collected in the recorder's process
+    assert T.residual_virtual_share(1.0, 3, True, True) == T.RESIDUAL_VIRTUAL_SHARE_V3[0][1] and T.residual_virtual_share(1.0, 2, True, True) == 0.45
 
 
 def test_what_the_cells_delivered_and_what_they_took_out_are_measured_apart():
@@ -179,14 +180,15 @@ def _logged(spec, tr, **kw):
     return v3, _chain(_modlog_records(spec, v3))
 
 
-def test_a_trace_that_agrees_with_the_mod_log_is_verified(dflt):
+def test_a_trace_that_agrees_with_the_mod_log_is_log_consistent(dflt):
     spec, tr = dflt
     v3, log = _logged(spec, tr)
-    assert T.audit_modlog(spec, v3, log) == [] and T.evidence_verified(spec, v3, log)
+    assert T.audit_modlog(spec, v3, log) == [] and T.evidence_log_consistent(spec, v3, log)
     assert audit_counters(spec, v3, _honest(v3, spec), modlog=log) == []
-    assert not T.evidence_verified(spec, v3, None)  # version 3 without the log: unverified evidence
-    assert T.residual_virtual_share(1.0, 3, True) == T.RESIDUAL_VIRTUAL_SHARE_V3[0][1]
-    assert T.residual_virtual_share(1.0, 3, False) == T.residual_virtual_share(1.0, 2) == 0.45  # unverified: the version 2 table
+    assert not T.evidence_log_consistent(spec, v3, None)  # version 3 without the log: not log-consistent
+    assert T.residual_virtual_share(1.0, 3, True, True) == T.RESIDUAL_VIRTUAL_SHARE_V3[0][1]
+    assert T.residual_virtual_share(1.0, 3, True) == 0.45  # log-consistent but collected in the recorder's process: the version 2 table, which is what every game gets today
+    assert T.residual_virtual_share(1.0, 3, False) == T.residual_virtual_share(1.0, 2) == 0.45  # not log-consistent: the version 2 table
     assert T.residual_virtual_share(8.0, 3, False) == 0.30
 
 
@@ -221,7 +223,7 @@ def test_forged_evidence_passes_the_counters_audit_alone_but_not_the_mod_log(dfl
     fev = inflate_evidence(spec, v3)
     forged = forge(spec, fev, honest, None, rules="new")
     assert audit_counters(spec, fev, forged) == []  # passes today without the log
-    assert not T.evidence_verified(spec, fev, None)  # ... and is unverified: the version 2 thresholds apply to it
+    assert not T.evidence_log_consistent(spec, fev, None)  # ... and is not log-consistent: the version 2 thresholds apply to it
     assert any("evidence in the trace" in p for p in T.audit_modlog(spec, fev, log))  # with the log: refused
     assert any("evidence in the trace" in p for p in audit_counters(spec, fev, forged, modlog=log))
     # the forgery hides as much as version 2 let it: the gap is the version 2 one, not the genuine evidence's
@@ -297,3 +299,114 @@ def test_an_untraced_backend_makes_no_evidence_call_and_a_recording_one_makes_on
     be.cfg = RealConfig(record_log=True)
     r = be.raw()
     assert calls == ["macro_evidence", "macro_evidence"] and len(r.evidence) == 2
+
+
+# ---------------------------------------------------------------------------------------------- the evidence is the block of the snapshot's own time (fix 1)
+def _varied(tr):
+    """A version 3 trace whose evidence differs from snapshot to snapshot (the slots fill up), so that a block taken from another time is a different block."""
+    v3 = _v3(tr)
+    for n, s in enumerate(_snaps(v3)):
+        s["evidence"]["held"] = {"iron-plate": float(n + 1)}
+    return v3
+
+
+def _swapped(v3, rule):
+    out = copy.deepcopy(v3)
+    snaps = _snaps(out)
+    evs = [s["evidence"] for s in snaps]
+    for n, s in enumerate(snaps):
+        s["evidence"] = copy.deepcopy(rule(evs, n))
+    return out
+
+
+def test_evidence_taken_from_another_time_is_refused_even_though_the_mod_logged_it(dflt):
+    """A snapshot's evidence must be the block the mod logged at that snapshot's time.  Replacing every snapshot's evidence with the game's last logged block, or its
+    largest, or swapping neighbours, is a set of blocks the log DOES contain: a lookup under the block's own ``t`` (the first version) and one by content alone
+    both pass these, and the version 3 audit then reads the game as log-consistent."""
+    spec, tr = dflt
+    v3 = _varied(tr)
+    log = _chain(_modlog_records(spec, v3))
+    assert T.audit_modlog(spec, v3, log) == []
+    n_snaps = len(_snaps(v3))
+    assert n_snaps > 6
+    for name, rule in (("the last block everywhere", lambda evs, n: evs[-1]),
+                       ("the largest block everywhere", lambda evs, n: max(evs, key=lambda e: sum(e["held"].values()))),
+                       ("the first block everywhere", lambda evs, n: evs[0]),
+                       ("neighbours swapped", lambda evs, n: evs[n ^ 1] if (n ^ 1) < len(evs) else evs[n]),
+                       ("shifted by one", lambda evs, n: evs[min(n + 1, len(evs) - 1)])):
+        forged = _swapped(v3, rule)
+        probs = T.audit_modlog(spec, forged, log)
+        assert any("evidence in the trace" in p for p in probs), (name, probs)
+        assert not T.evidence_log_consistent(spec, forged, log), name
+        assert any("evidence in the trace" in p for p in audit_counters(spec, forged, _honest(forged, spec), modlog=log)), name
+    # the same blocks with their times rewritten to the snapshots' own: the contents are then not what the mod logged at that time
+    relabelled = _swapped(v3, lambda evs, n: evs[-1])
+    for s in _snaps(relabelled):
+        s["evidence"]["t"] = s["t"]
+    assert any("evidence in the trace" in p for p in T.audit_modlog(spec, relabelled, log))
+
+
+def test_the_blocks_of_the_mod_log_must_come_in_time_order(dflt):
+    spec, tr = dflt
+    v3 = _varied(tr)
+    recs = _modlog_records(spec, v3)
+    idx = [i for i, r in enumerate(recs) if r["k"] == "evidence"]
+    recs[idx[3]], recs[idx[4]] = recs[idx[4]], recs[idx[3]]  # the log of a mod that logged two reports the wrong way round (the chain is rebuilt: it is intact)
+    probs = T.audit_modlog(spec, v3, _chain(recs))
+    assert any("not in time order" in p for p in probs), probs
+
+
+def test_evidence_matched_within_the_tick_tolerance_of_the_snapshots_time(dflt):
+    """The mod's block and the trace's snapshot time are the same instant read twice: they may differ by ``MODLOG_TICK_TOL`` and no more."""
+    spec, tr = dflt
+    v3 = _varied(tr)
+    recs = _modlog_records(spec, v3)
+    near = copy.deepcopy(v3)
+    for s in _snaps(near)[1:]:
+        s["t"] = s["t"] + 0.5 * T.MODLOG_TICK_TOL  # the snapshot's clock a little off the mod's; the evidence is the mod's block, unchanged
+    assert not [p for p in T.audit_modlog(spec, near, _chain(recs)) if "evidence in the trace" in p]
+    far = copy.deepcopy(v3)
+    for s in _snaps(far)[1:]:
+        s["t"] = s["t"] + 3 * T.MODLOG_TICK_TOL
+    assert any("evidence in the trace" in p for p in T.audit_modlog(spec, far, _chain(recs)))
+
+
+# ---------------------------------------------------------------------------------------------- what runs outside the protocol (fix 2)
+def test_a_game_whose_log_has_a_cheat_or_a_console_command_is_refused_and_the_finding_names_it(dflt):
+    spec, tr = dflt
+    v3 = _varied(tr)
+    clean = _modlog_records(spec, v3)
+    assert T.audit_modlog(spec, v3, _chain(clean)) == []
+    for line, needles in (({"k": "op", "op": "macro_cheat", "items": {"iron-plate": 100}, "techs": 0, "all_techs": False, "tick": 1234, "t": 20.5}, ("macro_cheat", "tick 1234", "20.5")),
+                          ({"k": "op", "op": "macro_test_kill_cell", "raise": True, "tick": 777, "t": 12.9}, ("macro_test_kill_cell", "tick 777")),
+                          ({"k": "op", "op": "macro_profile", "n": 20, "tick": 99, "t": 1.6}, ("macro_profile", "tick 99")),
+                          ({"k": "console", "command": "sc", "parameters": "game.forces.player.research_all_technologies()", "player": None, "tick": 600, "t": 10.0}, ("/sc", "tick 600", "research_all"))):
+        for pos in (1, len(clean) // 2, len(clean)):  # at the start, in the middle, at the end of the game
+            recs = clean[:pos] + [line] + clean[pos:]
+            probs = T.audit_modlog(spec, v3, _chain(recs))
+            assert probs and all(n in " ".join(probs) for n in needles), (line["k"], pos, probs)
+            assert not T.evidence_log_consistent(spec, v3, _chain(recs))
+            assert any(needles[0] in p for p in audit_counters(spec, v3, _honest(v3, spec), modlog=_chain(recs)))
+    many = clean[:2] + [{"k": "op", "op": "macro_cheat", "tick": 5 + i, "t": 0.1 * i} for i in range(5)] + clean[2:]
+    probs = T.audit_modlog(spec, v3, _chain(many))
+    assert sum("macro_cheat" in p for p in probs) == 3 and any("5 such lines" in p for p in probs)
+    unknown = clean[:2] + [{"k": "mystery", "tick": 5, "t": 0.1}] + clean[2:]
+    assert any("does not know" in p for p in T.audit_modlog(spec, v3, _chain(unknown)))
+
+
+def test_logi_compare_takes_the_version_3_table_only_for_log_consistent_games_collected_out_of_process():
+    """Fix 3: the 0.25 rests on the recorder's process not being able to touch the log.  Nothing sets ``modlog_out_of_process`` today, so every comparison uses the
+    version 2 table; a set with one game that is not log-consistent, or not out of process, takes it for the whole comparison."""
+    import importlib.util
+
+    s = importlib.util.spec_from_file_location("lc_m3", Path(__file__).resolve().parents[1] / "scripts" / "logi_compare.py")
+    lc = importlib.util.module_from_spec(s)
+    sys.modules["lc_m3"] = lc
+    s.loader.exec_module(lc)
+    g = lambda **kw: {"game_hours": 1.0, "rules_version": 3, "evidence_log_consistent": True, "modlog_out_of_process": True, **kw}
+    assert lc.residual_of([g(), g()]) == T.RESIDUAL_VIRTUAL_SHARE_V3[0][1] == 0.25
+    assert lc.residual_of([g(), g(modlog_out_of_process=False)]) == 0.45  # one game whose log the recorder's process collected: the version 2 table for both sets
+    assert lc.residual_of([g(), g(evidence_log_consistent=False)]) == 0.45
+    assert lc.residual_of([g(), g(rules_version=2)]) == 0.45
+    plain = {k: v for k, v in g().items() if k != "modlog_out_of_process"}  # a record that never heard of the flag (every game of today)
+    assert lc.residual_of([plain, plain]) == 0.45

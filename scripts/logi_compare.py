@@ -83,7 +83,7 @@ def load_for_compare(path: str | Path) -> dict:
             "jobs": load_jobs(jp, spec.items, spec.kind_index) if jp.exists() else [], "game_ticks": float(tr.steps[-1]["after"]["t"]) * TICKS_PER_S, "game_hours": float(tr.steps[-1]["after"]["t"]) / 3600.0,
             "factory_eta": None if isinstance(fe, str) else {k: fe[k]["research"].get("eta") for k in ("w600", "w3600")},
             "idle": None if isinstance(idle, str) else dict(idle), "virtual_share": None if isinstance(vs, str) else vs.get("virtual"),
-            "real_builder": h.get("real_builder"), "audit": h["audit"]["status"], "rules_version": h.get("rules_version", 1), "evidence_verified": bool(h.get("evidence_verified")), "audit_revision": h.get("audit_revision"), "jobs_incomplete": bool(h.get("jobs_incomplete"))}
+            "real_builder": h.get("real_builder"), "audit": h["audit"]["status"], "rules_version": h.get("rules_version", 1), "evidence_log_consistent": bool(h.get("evidence_log_consistent")), "modlog_out_of_process": bool(h.get("modlog_out_of_process")), "audit_revision": h.get("audit_revision"), "jobs_incomplete": bool(h.get("jobs_incomplete"))}
 
 
 # ------------------------------------------------------------------------------------------------ statistics
@@ -267,7 +267,7 @@ def residual_of(games: list[dict]) -> float:
     share that a forger at the audit's minimum can open grows or shrinks with length: docs/LOGI_EVAL.md 5.1).  A game record without ``game_hours`` has no length class:
     zero slack, the old rule."""
     hs = [g.get("game_hours") for g in games]
-    return 0.0 if any(h is None for h in hs) or not hs else max(residual_virtual_share(h, g.get("rules_version", 1), bool(g.get("evidence_verified"))) for h, g in zip(hs, games))
+    return 0.0 if any(h is None for h in hs) or not hs else max(residual_virtual_share(h, g.get("rules_version", 1), bool(g.get("evidence_log_consistent")), bool(g.get("modlog_out_of_process"))) for h, g in zip(hs, games))
 
 
 def guards(script: list[dict], learned: list[dict], rule: Rule) -> list[dict]:

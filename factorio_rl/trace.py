@@ -1022,9 +1022,11 @@ def parse_modlog(text: str) -> tuple[list[dict], list[str]]:
 
 def audit_modlog(spec: MacroSpec, tr: "Trace", text: str) -> list[str]:
     """The trace against the mod's own log of the game (docs/LOGI_EVAL.md 5.6): the chain is intact, the format is known, the mod ran exactly the trace's decisions
-    (count, order, verb and argument, and the game time each began at) and every snapshot's evidence is what the mod logged at that time.  "Measured by the mod,
-    logged outside the trace, not signed": this defeats an executor on the Python side that misreports; it does not defeat someone who edits both files and
-    recomputes the chain, or runs a modified mod."""
+    (count, order, verb and argument, and the game time each began at), every snapshot's evidence is the block the mod logged AT THAT SNAPSHOT'S TIME (within
+    ``MODLOG_TICK_TOL``; the blocks are taken in the order they were logged, so evidence swapped between snapshots, or one block repeated, is refused), and the
+    log has no line of kind ``op`` (a state-changing op outside the protocol: macro_cheat, macro_test_kill_cell, macro_profile) or ``console`` (a console command
+    other than the bridge's own /rl).  "Consistent with the mod's unsigned log": this defeats an executor on the Python side that misreports; it does not
+    defeat someone who edits both files and recomputes the chain, runs a modified mod, or whose process edits the log before it is collected (section 5.6)."""
     recs, problems = parse_modlog(text)
     if problems:
         return problems
@@ -1034,9 +1036,15 @@ def audit_modlog(spec: MacroSpec, tr: "Trace", text: str) -> list[str]:
         return [f"the mod's log is of format {recs[0].get('v')!r}; this reader knows format {MODLOG_FORMAT}"]
     acts = [r for r in recs if r.get("k") == "action"]
     evs = [r for r in recs if r.get("k") == "evidence"]
-    other = [r.get("k") for r in recs[1:] if r.get("k") not in ("action", "evidence")]
+    other = [r.get("k") for r in recs[1:] if r.get("k") not in ("action", "evidence", "op", "console")]
     if other:
         problems.append(f"the mod's log has a line of kind {other[0]!r}, which this reader does not know")
+    outside = [r for r in recs[1:] if r.get("k") in ("op", "console")]
+    for r in outside[:3]:
+        what = (f"the state-changing op {r.get('op')!r}" if r.get("k") == "op" else f"the console command /{r.get('command')} {str(r.get('parameters', ''))[:60]!r}")
+        problems.append(f"the mod's log has {what} at t={float(r.get('t', 0.0)):.1f}s (tick {r.get('tick')}): something outside the executor's protocol ran in this game")
+    if len(outside) > 3:
+        problems.append(f"... {len(outside)} such lines in all (state-changing ops and console commands outside the protocol)")
     if len(acts) != len(tr.steps):
         problems.append(f"the mod ran {len(acts)} actions but the trace has {len(tr.steps)} decisions")
     desc = {spec.decode_action(a): spec.describe_action(a) for a in range(spec.n_actions)}
@@ -1056,7 +1064,7 @@ def audit_modlog(spec: MacroSpec, tr: "Trace", text: str) -> list[str]:
                 problems.append(f"decision {i}: the mod began it at t={float(a.get('t', 0.0)):.1f}s, the trace's decision before it ended at t={ends[i]:.1f}s")
     if bad > 3:
         problems.append(f"... {bad} decisions in all differ between the trace and the mod's log")
-    by_t: dict[float, list[dict]] = {}
+    blocks: list[dict] = []
     for r in evs:
         if r.get("lua_version") != EVIDENCE_LUA_VERSION:
             return problems + [f"the mod's log has evidence of lua_version {r.get('lua_version')!r}; this reader knows {EVIDENCE_LUA_VERSION}"]
@@ -1064,25 +1072,46 @@ def audit_modlog(spec: MacroSpec, tr: "Trace", text: str) -> list[str]:
             blk = _evidence_block(r)
         except (TypeError, ValueError):
             return problems + ["the mod's log has an evidence line that is not numbers"]
-        by_t.setdefault(round(float(blk["t"]), 2), []).append(blk)
+        blocks.append(blk)
+    for a, b in zip(blocks, blocks[1:]):
+        if float(b["t"]) < float(a["t"]) - MODLOG_TICK_TOL:
+            problems.append(f"the evidence blocks of the mod's log are not in time order (a block of t={float(b['t']):.1f}s comes after one of t={float(a['t']):.1f}s)")
+            break
     miss = 0
+    ptr = 0  # the next snapshot's block is looked for from the block the last one matched: the blocks come in time order
     for n, s in enumerate([tr.start] + [x["after"] for x in tr.steps]):
         ev = s.get("evidence")
         if ev is None:
             continue
-        cands = by_t.get(round(float(ev.get("t", -1.0)), 2), [])
-        if ev not in cands:
-            miss += 1
-            if miss <= 3:
-                problems.append(f"snapshot {n}: the evidence in the trace (t={ev.get('t')}) is not what the mod logged at that time" + ("" if cands else " (the mod logged none then)"))
+        st = float(s["t"])
+        hit = None
+        for j in range(ptr, len(blocks)):
+            bt = float(blocks[j]["t"])
+            if bt > st + MODLOG_TICK_TOL:
+                break
+            if abs(bt - st) <= MODLOG_TICK_TOL and blocks[j] == ev:
+                hit = j
+                break
+        if hit is not None:
+            ptr = hit
+            continue
+        miss += 1
+        if miss <= 3:
+            near = [b for b in blocks if abs(float(b["t"]) - st) <= MODLOG_TICK_TOL]
+            if ev in blocks:
+                why = "it is a block the mod logged, but not at this snapshot's time or not in order"
+            else:
+                why = "it is not what the mod logged at that time" + ("" if near else " (the mod logged none then)")
+            problems.append(f"snapshot {n} (t={st:.1f}s): the evidence in the trace (t={ev.get('t')}): {why}")
     if miss > 3:
         problems.append(f"... {miss} snapshots in all carry evidence the mod's log does not have")
     return problems
 
 
-def evidence_verified(spec: MacroSpec, tr: "Trace", modlog: str | None) -> bool:
-    """True when the trace is of version 3 and the mod's log of it exists and agrees (``audit_modlog``): the evidence then comes from a code path the trace
-    writer does not control.  A version 3 trace without it is "unverified evidence"."""
+def evidence_log_consistent(spec: MacroSpec, tr: "Trace", modlog: str | None) -> bool:
+    """True when the trace is of version 3 and the mod's log of it exists and agrees (``audit_modlog``): the evidence is "consistent with the mod's unsigned log".
+    That is a statement about two files, not a proof that either is genuine (docs/LOGI_EVAL.md 5.6, "what the log rests on").  A version 3 trace without
+    the log has evidence that is not log-consistent."""
     return rules_version(tr) >= 3 and modlog is not None and not audit_modlog(spec, tr, modlog)
 
 
@@ -1155,10 +1184,12 @@ RESIDUAL_VIRTUAL_SHARE = ((1.5, 0.45), (6.0, 0.30), (float("inf"), 0.30))  # (ga
 RESIDUAL_VIRTUAL_SHARE_V3 = ((1.5, 0.25), (6.0, 0.25), (float("inf"), 0.25))  # PLACEHOLDER: replaced by the measurement against a forger who cannot touch the mod's log
 
 
-def residual_virtual_share(hours: float, version: int = 2, verified: bool = False) -> float:
-    """The residual for a game of ``hours`` game hours: ``RESIDUAL_VIRTUAL_SHARE_V3`` for a version 3 game whose evidence is VERIFIED against the mod's own log
-    (``evidence_verified``), the version 2 table (``RESIDUAL_VIRTUAL_SHARE``) for every other game, version 3 with unverified evidence included."""
-    return next(g for h, g in (RESIDUAL_VIRTUAL_SHARE_V3 if version >= 3 and verified else RESIDUAL_VIRTUAL_SHARE) if hours <= h)
+def residual_virtual_share(hours: float, version: int = 2, log_consistent: bool = False, out_of_process: bool = False) -> float:
+    """The residual for a game of ``hours`` game hours: ``RESIDUAL_VIRTUAL_SHARE_V3`` for a version 3 game whose evidence is log-consistent
+    (``evidence_log_consistent``) AND whose log was collected by a process other than the recorder's (``out_of_process``: the 0.25 rests on the recorder's process not
+    being able to touch the log, docs/LOGI_EVAL.md 5.6, "what the log rests on"), the version 2 table (``RESIDUAL_VIRTUAL_SHARE``) for every other game.  Nothing
+    sets ``out_of_process`` today, so today every game takes the version 2 table."""
+    return next(g for h, g in (RESIDUAL_VIRTUAL_SHARE_V3 if version >= 3 and log_consistent and out_of_process else RESIDUAL_VIRTUAL_SHARE) if hours <= h)
 
 
 MEASURED_MAX_HOURS = 8.1  # the longest genuine version-2 game the residual was measured on (8.01 h); the co-owner's 10.8 h game under master's rules reached 0.32, above the 0.30 of the longer classes
