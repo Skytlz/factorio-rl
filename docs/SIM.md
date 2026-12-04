@@ -1070,8 +1070,20 @@ slice D2 fixes (MINE while busy, REMOVE of a drill, `working`, the table's rows)
 **Known limits of the reference (slice D3).**  The scripted defence strategist's decisions are no longer pinned to a recording (the
 platform-gated pin of `tests/test_scripted_jobs.py` is gone: those decisions change with the CPU's vector kernels); only the same-run guard
 remains, that the job settings left off do not change them.  Every defence mutation of the table rests on the one `defence+attack`
-game.  The `repaired` counter of the threat model is observed by no reference game (no game stocks repair packs).  The changes of the job
+game (it starts with repair packs and uses them, so the `repaired` counter and the two repair mutations of the fourth review are seen by it).  No reference game has a
+natural attack group (`threat.waves` stays 0; only injected attacks are played): the path from pollution to a wave rests on the unit tests of `tests/test_sim.py`.  The changes of the job
 path (a removed drill taking 1/(n+1) of the reach, the MINE gate, the housekeeping rate) are checked by unit tests only.
+
+**Two more layers (issue 25, 2026-12-04).**  A plain sum of a field over the batch and its columns cannot see a value that lands in the wrong env or the
+wrong column, and two whole items of tolerance on `raw.stock` cannot see an item that appears or vanishes once.  Measured in the fourth review: the ore
+of every resource reported under its neighbour's name, and the power of env e reported for env e + 1, passed all 11 games; so did one battery less in
+one env at one step.  Every case of the reference now also has (a) `wsums`: the sum of every float field weighted by position (`position_weights`:
+weights in [1, 2) that differ by more than 0.3 between neighbours), compared at twice the plain sum's tolerance; and (b) `stock_env`: the simulator's own
+stock of every env, fractions included, summed over the items, at every step, with the float tolerance of a sum (it has no whole number to fall on the
+other side of).  One item is 10 to 50 times the tolerance of an env's stock.  They were recorded on Linux (torch 2.15) from games that match the recorded
+layers, the origin cases included, so for those they are the origin's to the tolerance of the plain sums.  Share of the tolerance used against that
+recording: CPU with 1, 4 and 16 threads and `ATEN_CPU_CAPABILITY=default` at most 0.013 (weighted) and 0.001 (stock); CUDA (RTX 4070 SUPER) 0.48 and 0.31.
+The reference file grows from 250 kB to 730 kB.  Still not seen by any game: a float error below about 1e-6 of a sum.
 
 **What the origin games never do, and the two games that do (slice D3, issue 14).**  The nine origin and job games of 16 random envs for 90
 steps complete no research and no lab works at all in the default and research-switch cases (doubling the lab speed passed those two),
