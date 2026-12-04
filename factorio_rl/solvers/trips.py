@@ -633,18 +633,22 @@ class _Planner:
             t_start = tl.t
             loaded = self.execute(tl, T)
             more = any(w.pending() for w in order)
-            dump: dict = {}
-            for st in tl.steps:                       # what the trip's mines really took (clearings and the trees a walk had to take out of its way), once each (P2, P8)
-                if st.kind == "mine" and st.trip == k:
-                    for i, v in st.gain:
-                        _bump(dump, i, float(v))
-            for i, v in T.picks.items():
-                _bump(dump, i, v)
-            for i, v in loaded["surplus"].items():
-                _bump(dump, i, v)
+            def _dump() -> dict:
+                d: dict = {}
+                for st in tl.steps:                   # what the trip's mines really took (clearings and the trees a walk had to take out of its way), once each (P2, P8)
+                    if st.kind == "mine" and st.trip == k:
+                        for i, v in st.gain:
+                            _bump(d, i, float(v))
+                for i, v in T.picks.items():
+                    _bump(d, i, v)
+                for i, v in loaded["surplus"].items():
+                    _bump(d, i, v)
+                return d
+            dump = _dump()
             if more or rh:
                 if dump or rh:
                     tl.walk_to(self.home_c, p.chest_reach, note="to the stockpile")
+                    dump = _dump()                    # the walk home can mine trees too (P8): their wood goes to the stockpile with the rest
                 if dump:
                     first = True
                     for i, v in sorted(dump.items()):

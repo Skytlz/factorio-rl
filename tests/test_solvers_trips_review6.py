@@ -361,3 +361,24 @@ def test_p11_the_refinement_pass_finds_a_cheaper_way_that_the_first_search_misse
     this forest (found by a random search) it saves 5 ticks; a planner without it fails here, and nothing else in the suite noticed the missing pass."""
     hw = float(P.char_half_width)
     assert _refine_cost(P, hw, True) < _refine_cost(P, hw, False) - 1.0
+
+
+def test_p8_the_wood_of_the_walk_home_is_given_at_the_stockpile_too(gd, P):
+    """Dense forests at float positions, the builder starts away from its stockpile: the mines of the way home (a way that differs from the way out) came after
+    the dump was counted and the wood stayed in the inventory ('the job returns to the stockpile but ends holding wood': 2 of 12 plans of the first fuzz)."""
+    rng = random.Random(3)
+    n = held = 0
+    for k in range(40):
+        g = put_trees(open_grid(50, 36), [(rng.uniform(1, 49), rng.uniform(1, 35)) for _ in range(int(0.5 * 50 * 36))])
+        a = (rng.uniform(1, 49), rng.uniform(1, 35))
+        site = (rng.randint(5, 44) + 0.5, rng.randint(5, 30) + 0.5)
+        job = dataclasses.replace(JobSpec.build(site, [Placement("wooden-chest", *site)], home=(rng.randint(1, 48), rng.randint(1, 34)), start=a), return_home=True)
+        try:
+            plan = plan_job(job, gd, grid=g)
+        except (Unreachable, Infeasible):
+            continue
+        n += 1
+        gain = sum(c for s in plan.steps if s.kind == "mine" for i, c in s.gain if i == "wood")
+        given = sum(s.count for s in plan.steps if s.kind == "give" and s.item == "wood")
+        held += int(abs(gain - given) > 1e-9)
+    assert n >= 20 and held == 0, (n, held)
