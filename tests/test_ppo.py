@@ -1006,3 +1006,63 @@ def test_train_macro_job_settings_are_options_of_the_run(tmp_path, monkeypatch, 
     (tmp_path / "own" / "run.json").write_text(json.dumps(meta))
     train_macro.main(["--resume", str(tmp_path / "own"), "--total-steps", "320", *common])
     assert "the duration table cannot be compared" in capsys.readouterr().out
+
+
+def test_train_macro_job_settings_small_rules(tmp_path, capsys):
+    """Issue 46: the help of --duration-table says what the code does (another table warns), a toy backend refuses the job settings
+    as a command-line error, and a resume with nothing left to train leaves run.json as it is (also under another table)."""
+    import json
+    import warnings
+
+    from factorio_rl import train_macro
+    from factorio_rl.sim.durations import DurationTable, content_hash
+
+    table_help = " ".join(train_macro.build_parser()._option_string_actions["--duration-table"].help.split())
+    assert "warns" in table_help and "refused" not in table_help
+
+    # a toy backend has no MacroSpec and no simulator: the job settings are an error there, also when inherited from nothing but the flag
+    for argv in (["--builder-jobs"], ["--cliffs"], ["--caps-off"], ["--builder-jobs", "--duration-table", "t.json"]):
+        with pytest.raises(SystemExit, match="job setting of the simulator's MDP"):
+            train_macro.main(["--backend", "toy-techtree", "--num-envs", "4", "--device", "cpu", "--total-steps", "8", "--runs-dir",
+                              str(tmp_path / "x"), *argv])
+    assert not (tmp_path / "x").exists()
+    res = train_macro.main(["--backend", "toy-techtree", "--num-envs", "4", "--rollout-len", "4", "--hidden-size", "16", "--num-layers", "1",
+                            "--minibatch-size", "8", "--no-builder-jobs", "--total-steps", "16", "--run-name", "toy", "--runs-dir",
+                            str(tmp_path), "--device", "cpu", "--no-tensorboard"])  # switched off: nothing to refuse
+    assert res["global_step"] == 16
+
+    common = ["--runs-dir", str(tmp_path), "--device", "cpu", "--no-tensorboard"]
+    tiny = ["--backend", "sim", "--num-envs", "8", "--rollout-len", "8", "--hidden-size", "32", "--num-layers", "1",
+            "--minibatch-size", "32", "--max-steps", "50", "--seed", "1"]
+    prior = DurationTable.load()
+    doc = prior.to_dict()
+    doc["min_jobs"] = prior.min_jobs + 1
+    doc["hash"] = content_hash(doc)
+    other = tmp_path / "other_table.json"
+    other.write_text(json.dumps(doc))
+    train_macro.main([*tiny, "--builder-jobs", "--total-steps", "64", "--run-name", "jobs", *common])
+    run_file = tmp_path / "jobs" / "run.json"
+    before = run_file.read_text()
+    capsys.readouterr()
+    # nothing left to train: another table is warned about, and the run stays a result of the table it was trained under
+    with pytest.warns(UserWarning, match="duration table"):
+        res = train_macro.main(["--resume", str(tmp_path / "jobs"), "--duration-table", str(other), "--total-steps", "64", *common])
+    out = capsys.readouterr().out
+    assert res["global_step"] == 64 and "nothing to do" in out and "run.json is left as it is" in out
+    assert run_file.read_text() == before and "job_meta_history" not in json.loads(before)
+    # ... nor does another setting of such a resume reach run.json
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        train_macro.main(["--resume", str(tmp_path / "jobs"), "--max-steps", "60", "--total-steps", "64", *common])
+    assert run_file.read_text() == before
+    # a resume that trains records the swap, from the step it starts at
+    with pytest.warns(UserWarning, match="duration table"):
+        train_macro.main(["--resume", str(tmp_path / "jobs"), "--duration-table", str(other), "--total-steps", "128", *common])
+    after = json.loads(run_file.read_text())
+    assert [(h["from_step"], h["job_meta"]["duration_table"]["hash"]) for h in after["job_meta_history"]] == [(0, prior.hash), (64, doc["hash"])]
+    # a checkpoint without a run.json gets one, also when there is nothing to train
+    run_file.unlink()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        train_macro.main(["--resume", str(tmp_path / "jobs"), "--builder-jobs", "--total-steps", "128", *common])
+    assert json.loads(run_file.read_text())["settings"]["builder_jobs"] is True
