@@ -116,6 +116,10 @@ def test_fluid_boxes_connections_and_sizes(gd):
     assert gd.tile_sizes["offshore-pump"] == (1, 1) and gd.machines["offshore-pump"].tile_height == 2   # tile_width / tile_height win over the collision box
     assert gd.tile_sizes["stone-furnace"] == (2, 2) and gd.tile_sizes["tree-01"] == (1, 1)   # every entity with a collision box, not only fluid ones
     assert (gd.entity_types["pipe-to-ground"], gd.entity_types["boiler"], gd.entity_types["wooden-chest"]) == ("pipe-to-ground", "boiler", "container")
+    assert gd.collision_boxes["wooden-chest"] == ((-0.35, -0.35), (0.35, 0.35)) and gd.collision_boxes["stone-furnace"] == ((-0.7, -0.7), (0.7, 0.7))
+    assert gd.collision_boxes["boiler"][0][0] < 0 and gd.blocks_character("boiler") and gd.blocks_character("wooden-chest") and gd.blocks_character("stone-furnace")
+    assert not gd.blocks_character("pipe-to-ground")                       # by the default of its type (the dump gives no mask)
+    assert gd.blocks_character("not-an-entity")                            # unknown: assume it blocks
     r1, r2 = gd.build_rules["offshore-pump"]
     assert (r1.area, r1.required_layers, r1.colliding_layers) == ((-0.4, -0.4, 0.4, 0.4), {"ground_tile"}, {"water_tile"})
     assert (r2.area, r2.required_layers, r2.colliding_layers) == ((-1.0, -2.0, 1.0, -1.0), {"water_tile"}, frozenset())
@@ -243,3 +247,15 @@ def test_a_prototype_name_in_two_types_is_an_error_not_a_silent_first_wins():
         bad.update(extra)
         with pytest.raises(ValueError, match="two data.raw types"):
             GameData(bad)
+
+
+def test_the_character_walks_over_belts_and_splitters_and_not_over_chests_and_inserters_in_the_real_dump():
+    """The boxes of the dump (not the footprint less a margin) and the walk-over rule from the collision mask or the type's default, for the entities a plan places."""
+    if not REAL.exists():
+        pytest.skip("no local data dump")
+    real = GameData.load()
+    assert real.collision_boxes["wooden-chest"] == ((-0.35, -0.35), (0.35, 0.35)) and real.collision_boxes["stone-furnace"] == ((-0.7, -0.7), (0.7, 0.7))
+    assert real.collision_boxes["inserter"] == ((-0.15, -0.15), (0.15, 0.15)) and real.collision_boxes["splitter"] == ((-0.9, -0.4), (0.9, 0.4))
+    assert all(real.blocks_character(n) for n in ("wooden-chest", "stone-furnace", "inserter", "burner-inserter", "small-electric-pole", "pipe", "lab", "assembling-machine-1"))
+    assert not any(real.blocks_character(n) for n in ("transport-belt", "fast-transport-belt", "underground-belt", "splitter", "pipe-to-ground", "offshore-pump"))
+    assert "offshore-pump" in real.collision_masks and "player" not in real.collision_masks["offshore-pump"]          # walked over by its mask, the others by their type

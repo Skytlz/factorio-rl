@@ -13,6 +13,7 @@ from __future__ import annotations
 import numpy as np
 
 from .solvers.grid import Own, Terrain, WorldGrid
+from .solvers.trees import overlapped_tiles
 
 MAX_SIDE = 128  # the op's limit
 
@@ -43,11 +44,17 @@ def grid_from_reply(res: dict) -> WorldGrid:
 
     def ok(x, y):
         return 0 <= x < w and 0 <= y < h
+    table = []
     for name, tx, ty in (_list(res.get("trees")) or ()):
-        x, y = int(np.floor(tx)) - x0, int(np.floor(ty)) - y0
-        if ok(x, y) and g.terrain[y, x] == int(Terrain.TREE):
-            eid += 1
-            g.entity_id[y, x], g.proto[y, x] = eid, pid(name)
+        # a tree is a box at its true position (issue 21, T7): the table keeps the position, every tile the box overlaps is not free for placement
+        eid += 1
+        px, py = float(tx) - x0, float(ty) - y0
+        table.append((eid, name, px, py))
+        for x, y in overlapped_tiles(px, py, name):
+            if ok(x, y) and g.terrain[y, x] in (int(Terrain.FREE), int(Terrain.ORE), int(Terrain.TREE)):
+                g.terrain[y, x] = int(Terrain.TREE)
+                if g.entity_id[y, x] == 0:
+                    g.entity_id[y, x], g.proto[y, x] = eid, pid(name)
     for name, _, _, lx, ly, rx, ry in (_list(res.get("rocks")) or ()):
         eid += 1
         for y in range(int(ly) - y0, int(ry) - y0 + 1):
@@ -69,6 +76,7 @@ def grid_from_reply(res: dict) -> WorldGrid:
                     if g.terrain[y, x] in (int(Terrain.TREE), int(Terrain.ROCK)):  # the game's own placement removed it; the read can still see its box
                         g.terrain[y, x], g.entity_id[y, x] = int(Terrain.FREE), 0
     g.names = tuple(names)
+    g.trees = tuple(t for t in table if not (ok(int(np.floor(t[2])), int(np.floor(t[3]))) and g.own[int(np.floor(t[3])), int(np.floor(t[2]))]))   # none under an own entity
     return g
 
 

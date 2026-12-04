@@ -13,6 +13,9 @@ measured "yes" distances for trees and rocks).  Against that it checks every bui
 * the ground: every point of every walk, with the character's collision box (half width from ``GameData``) around it, overlaps no blocked tile and
   stays inside the grid (so no walking on a bank line, no corner cut between two ponds); the builder never ends a walk on a tree tile (**[unverified]**:
   trees are not walkable at the centre of a tile in the game; the walk may cross them at a weight, the builder may not stand on one);
+* the trees (issue 21, T7): a tree is a box at its true position (the grid's table, or the centre of its tile; the box is the data file's, the dump's),
+  and no walk of the plan passes through a standing tree's box enlarged by the character's half width; a tree stands until a mine step of the plan has
+  taken it away (a clearing of the job, or any standing tree of the grid that the walk had to cross);
 * the work: every placement, pick-up, chest visit, mining and throw is done from within the reach the data allows of the position it really has, the
   work done is the work the job asked for (each placement once, each clearing once).
 
@@ -44,13 +47,41 @@ _OWN_HARD = (Own.PIPE, Own.PIPE_UG, Own.POLE, Own.OTHER)
 
 
 class _Ground:
-    """The grid as the plan changes it: blocked tiles (water, cliff, rock, foreign, enemy, unexplored, own pipes, poles, machines) and tree tiles."""
+    """The grid as the plan changes it: blocked tiles (water, cliff, rock, foreign, enemy, unexplored, own pipes, poles, machines) and the standing trees,
+    each a box at its true position (issue 21, T7): the grid's table, or one tree at the centre of every tree tile of a grid with no table; the box is the
+    data file's (the dump's) for the prototype."""
 
-    def __init__(self, grid):
-        self.grid = grid
+    def __init__(self, grid, facts, hw: float):
+        self.grid, self.hw = grid, float(hw)
         t, own = grid.terrain, grid.own
         self.blocked = np.isin(t, [int(x) for x in _HARD]) | np.isin(own, [int(x) for x in _OWN_HARD])
-        self.tree = (t == int(Terrain.TREE)) & ~self.blocked
+        boxes = facts["collision_boxes"]["boxes"]
+        rows = [(int(e), str(n), float(x), float(y)) for e, n, x, y in (getattr(grid, "trees", ()) or ())]
+        if not rows:
+            for y, x in zip(*np.nonzero(t == int(Terrain.TREE))):
+                eid = int(grid.entity_id[y, x])
+                nm = grid.proto_name(int(x), int(y))
+                rows.append((eid if eid > 0 else -(int(y) * grid.W + int(x) + 1), nm if nm in boxes else "tree-01", int(x) + 0.5, int(y) + 0.5))
+        self.t_eid = [r[0] for r in rows]
+        self.t_name = [r[1] for r in rows]
+        self.t_pos = [(r[2], r[3]) for r in rows]
+        self.t_box = []
+        for r in rows:
+            if r[1] not in boxes:
+                raise KeyError(f"no collision box for the tree {r[1]!r} in the data file")
+            (bx0, by0), (bx1, by1) = boxes[r[1]]
+            self.t_box.append((r[2] + bx0 - self.hw, r[3] + by0 - self.hw, r[2] + bx1 + self.hw, r[3] + by1 + self.hw))   # the box the character's centre may not enter
+        self.standing = [True] * len(rows)
+        self.n_trees = len(rows)                  # the entries after these are the plan's own placed entities (``solid``)
+
+    def solid(self, name: str, centre, box) -> int:
+        """An entity the plan placed stands at ``centre`` with the collision box ``box`` (x0, y0, x1, y1 about its centre): a box the character may not enter, never mined."""
+        self.t_eid.append(None)
+        self.t_name.append(name)
+        self.t_pos.append((float(centre[0]), float(centre[1])))
+        self.t_box.append((centre[0] + box[0] - self.hw, centre[1] + box[1] - self.hw, centre[0] + box[2] + self.hw, centre[1] + box[3] + self.hw))
+        self.standing.append(True)
+        return len(self.t_name) - 1
 
     def free(self, tiles) -> None:
         g = self.grid
@@ -58,7 +89,45 @@ class _Ground:
             if 0 <= x < g.W and 0 <= y < g.H and int(g.terrain[y, x]) in (int(Terrain.TREE), int(Terrain.ROCK), int(Terrain.CLIFF)) \
                     and int(g.own[y, x]) not in [int(o) for o in _OWN_HARD]:
                 self.blocked[y, x] = False
-                self.tree[y, x] = False
+
+    def tree_at(self, name: str, centre, tol: float = 1e-6):
+        """Index of the standing tree of prototype ``name`` whose centre is within ``tol`` of ``centre``, or None."""
+        for i, (nm, c) in enumerate(zip(self.t_name[:self.n_trees], self.t_pos)):
+            if self.standing[i] and nm == name and abs(c[0] - centre[0]) <= tol and abs(c[1] - centre[1]) <= tol:
+                return i
+        return None
+
+    def crossings(self, p, q, skip=()) -> list:
+        """Indices of the standing trees whose box (enlarged by the character's half width) the segment p to q passes through (the open interior: touching
+        is fine)."""
+        out = []
+        for i, (X0, Y0, X1, Y1) in enumerate(self.t_box):
+            if not self.standing[i] or i in skip:
+                continue
+            if max(p[0], q[0]) <= X0 + 1e-7 or min(p[0], q[0]) >= X1 - 1e-7 or max(p[1], q[1]) <= Y0 + 1e-7 or min(p[1], q[1]) >= Y1 - 1e-7:
+                continue
+            lo, hi, ok = 0.0, 1.0, True
+            for a, d, A, B in ((p[0], q[0] - p[0], X0 + 1e-7, X1 - 1e-7), (p[1], q[1] - p[1], Y0 + 1e-7, Y1 - 1e-7)):
+                if abs(d) < 1e-12:
+                    ok &= A < a < B
+                else:
+                    t0, t1 = (A - a) / d, (B - a) / d
+                    lo, hi = max(lo, min(t0, t1)), min(hi, max(t0, t1))
+            if ok and (hi - lo > 1e-12 or (math.hypot(q[0] - p[0], q[1] - p[1]) < 1e-12 and hi >= lo)):
+                out.append(i)
+        return out
+
+    def on_footprint(self, centre, size) -> list:
+        """The standing trees whose box (the data file's, not enlarged) overlaps the footprint of ``size`` tiles centred on ``centre``: nothing can be placed on them."""
+        w, h = size
+        fx0, fy0, fx1, fy1 = centre[0] - w / 2, centre[1] - h / 2, centre[0] + w / 2, centre[1] + h / 2
+        hw = self.hw
+        return [i for i, (X0, Y0, X1, Y1) in enumerate(self.t_box[:self.n_trees])
+                if self.standing[i] and X0 + hw < fx1 - 1e-7 and X1 - hw > fx0 + 1e-7 and Y0 + hw < fy1 - 1e-7 and Y1 - hw > fy0 + 1e-7]
+
+    def inside(self, pt) -> list:
+        """The standing trees whose enlarged box contains the point (the character standing there would overlap them)."""
+        return [i for i, (X0, Y0, X1, Y1) in enumerate(self.t_box) if self.standing[i] and X0 + 1e-7 < pt[0] < X1 - 1e-7 and Y0 + 1e-7 < pt[1] < Y1 - 1e-7]
 
     def box_free(self, xs: np.ndarray, ys: np.ndarray, hw: float) -> np.ndarray:
         """For points (xs, ys): is the character's box (half width ``hw``) clear of every blocked tile and inside the grid?  (True per point.)"""
@@ -73,11 +142,6 @@ class _Ground:
                 bad[inside] = self.blocked[ty[inside], tx[inside]]
                 ok &= ~bad
         return ok
-
-    def on_tree(self, x: float, y: float) -> bool:
-        g = self.grid
-        ix, iy = int(math.floor(x + _EPS)), int(math.floor(y + _EPS))
-        return 0 <= ix < g.W and 0 <= iy < g.H and bool(self.tree[iy, ix])
 
     def start_ok(self, x: float, y: float) -> bool:
         """A start point: inside the closed grid and on (or, on a tile edge, beside) a walkable tile."""
@@ -108,6 +172,11 @@ def _clear_info(c, grid):
         return c.proto, (float(c.x), float(c.y)), tiles
     eid = int(getattr(c, "entity_id", -1))
     if grid is not None and eid > 0:
+        for row in (getattr(grid, "trees", ()) or ()):
+            if int(row[0]) == eid:                          # a tree: its true position, the tiles its box overlaps
+                ys, xs = np.nonzero(grid.entity_id == eid)
+                tiles = tuple(sorted((int(a), int(b)) for a, b in zip(xs, ys))) or ((int(math.floor(row[2])), int(math.floor(row[3]))),)
+                return c.proto, (float(row[2]), float(row[3])), tiles
         ys, xs = np.nonzero(grid.entity_id == eid)
         if len(xs):
             return c.proto, (float(xs.min() + xs.max() + 1) / 2.0, float(ys.min() + ys.max() + 1) / 2.0), tuple((int(a), int(b)) for a, b in zip(xs, ys))
@@ -158,7 +227,7 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
     v_max = max(float(facts["measured"]["walk_tiles_per_tick_straight"]), float(facts["measured"].get("walk_tiles_per_tick_diagonal", 0.0)))
     build_r, reach_r = float(ch["build_distance"]), float(ch["reach_distance"])
     cliff = getattr(gd, "cliff", None) or {}
-    ground = _Ground(grid) if grid is not None else None
+    ground = _Ground(grid, facts, hw) if grid is not None else None
 
     # ---- what the job asks for, derived from the job and the world
     start = tuple(float(v) for v in (job.start if job.start is not None else job.home))
@@ -224,8 +293,13 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
                         j = int(np.argmin(ok))
                         errs.append(f"step {i} ({s.note}): the character's box at ({xs[j]:.3f}, {ys[j]:.3f}) overlaps blocked ground or leaves the grid")
                         break
-                if _dist(s.to, s.at) > tol and ground.on_tree(*s.to):
-                    errs.append(f"step {i} ({s.note}): the builder ends the walk at {s.to}, on a tree tile")
+                skip = set(ground.inside(pts[0])) if first_walk and _dist(pts[0], start) < tol else set()      # a start inside a tree's box: that tree is not blamed
+                for k, (p, q) in enumerate(zip(pts, pts[1:])):
+                    hit = ground.crossings(p, q, skip)
+                    if hit:
+                        t = hit[0]
+                        errs.append(f"step {i} ({s.note}): the character's box passes through the standing tree {ground.t_name[t]} at {ground.t_pos[t]} (segment {k} of the walk)")
+                        break
             first_walk = False
             cur = tuple(s.to)
             continue
@@ -236,8 +310,8 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
         if s.to is None:
             errs.append(f"step {i} ({s.kind}): no position recorded for the work")
             continue
-        if ground is not None and _dist(cur, start) > tol and ground.on_tree(*cur):
-            errs.append(f"step {i} ({s.kind}): the builder stands at {cur}, on a tree tile")
+        if ground is not None and _dist(cur, start) > tol and ground.inside(cur):
+            errs.append(f"step {i} ({s.kind}): the builder stands at {cur}, inside the box of a standing tree")
         if s.kind in ("place", "pick"):
             if s.kind != kind_pl:
                 errs.append(f"step {i}: a {s.kind} in a {job.kind} job")
@@ -246,6 +320,25 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
                 errs.append(f"step {i} ({s.kind}): {s.item} at {s.to} is not (or no longer) a placement of the job")
             else:
                 left_pl.pop(m)
+            if s.kind == "place" and ground is not None:
+                size = gd.footprints.get(getattr(s, "entity", None) or s.item, (1, 1))
+                if ground.on_footprint(s.to, size):
+                    errs.append(f"step {i} (place): {s.item} at {s.to} stands on a tree that is still there")
+            if s.kind == "place" and ground is not None:       # what is placed is a box the character may not stand in nor walk through from now on
+                ent = getattr(s, "entity", None) or s.item
+                if gd.blocks_character(ent):
+                    bx = gd.collision_boxes.get(ent)
+                    if bx is None:
+                        fw, fh = gd.footprints.get(ent, (1, 1))
+                        bx = ((-fw / 2.0, -fh / 2.0), (fw / 2.0, fh / 2.0))
+                    (bx0, by0), (bx1, by1) = bx
+                    if abs((bx1 - bx0) - (by1 - by0)) > 1e-9:       # direction unknown to the plan: the square that holds the box turned either way
+                        r = max(abs(bx0), abs(by0), abs(bx1), abs(by1))
+                        bx0 = by0 = -r
+                        bx1 = by1 = r
+                    k = ground.solid(ent, s.to, (bx0, by0, bx1, by1))
+                    if k in ground.inside(cur):
+                        errs.append(f"step {i} (place): the builder stands at {cur}, inside the box of the {ent} it places")
             need = build_r if s.kind == "place" else reach_r
             if _dist(cur, s.to) > need + tol:
                 errs.append(f"step {i} ({s.kind}): done from {_dist(cur, s.to):.3f} tiles from {s.to}, the reach is {need}")
@@ -265,11 +358,15 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
                 errs.append(f"step {i} ({s.kind}): done from {_dist(cur, s.to):.3f} tiles from {s.to}, the reach is {reach_r}")
         elif s.kind == "mine":
             m = next((k for k, (proto, c, _) in enumerate(left_cl) if proto == s.entity and _dist(c, s.to) <= tol), None)
-            if m is None:
+            extra = ground.tree_at(s.entity, s.to) if (m is None and ground is not None) else None
+            if m is None and extra is None:
                 errs.append(f"step {i} (mine): {s.entity} at {s.to} is not (or no longer) a clearing of the job at the centre of its footprint")
                 need = None
             else:
-                proto, centre, tiles = left_cl.pop(m)
+                if m is not None:
+                    proto, centre, tiles = left_cl.pop(m)
+                else:                                              # a tree the walk had to take out of its way: any standing tree of the grid
+                    proto, centre, tiles = s.entity, ground.t_pos[extra], ()
                 kind = gd.clearables[proto]["kind"]
                 need = _mine_reach(proto, kind, facts, rule)
                 if need is None:
@@ -282,6 +379,9 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
                         errs.append(f"step {i} (mine): {proto} mined in {s.ticks} ticks, its mining time is {least}")
                 if ground is not None:
                     ground.free(tiles)
+                    hit = ground.tree_at(proto, centre)
+                    if hit is not None:
+                        ground.standing[hit] = False
         elif s.kind == "throw":
             m = next((k for k, c in enumerate(left_cap) if _dist(c, s.to) <= tol), None)
             if m is None:
