@@ -2,9 +2,10 @@
 
 No game needed.  What this file pins:
 
-* the default simulator is bit for bit what it was before slice M: seeded games recorded from the origin code (6026e5f, and 12e48ca for
-  the settings of slice N) in tests/data/sim_durations_reference.json, compared exactly for the integer state and to 1e-5 for the
-  floats, so that they hold on any platform (docs/SIM.md 14.6); the games of every job setting are pinned the same way;
+* the default simulator is what it was before slice M: seeded games recorded from the origin code (6026e5f, and 12e48ca for
+  the settings of slice N) in tests/data/sim_durations_reference.json, compared exactly for the integer state and to the float
+  tolerance of ``SUM_RTOL`` (6e-7) for the sums of every float field, plain and weighted by position, and for the stock of every env,
+  so that they hold on any platform (docs/SIM.md 14.6); the games of every job setting are pinned the same way;
 * a duration table is data (file, hash, prior vs measured) and ``fit_durations`` recovers the distribution that generated a log;
 * under ``MacroSpec(builder_jobs=True)`` with a table a BUILD is a job: drawn duration, builder busy, the machine at the due boundary of
   a sub-step (inside the step, so it works for the rest of it), the bill back on a failed draw, housekeeping occupying the builder;
@@ -107,10 +108,24 @@ REWARD_ATOL = 1e-7
 STOCK_FLIPS = 2.0
 
 
+_WEIGHTS: dict = {}
+
+
+def position_weights(n):
+    """[n] float64 weights in [1, 2), one per position of a flattened field and different for any two positions near each other (the
+    fractional parts of the multiples of the golden ratio).  A sum weighted by them changes when a value lands in another env or another
+    column, which the plain sum of a field cannot see (issue 25)."""
+    if n not in _WEIGHTS:
+        _WEIGHTS[n] = 1.0 + np.modf(np.arange(n, dtype=np.float64) * 0.6180339887498949)[0]
+    return _WEIGHTS[n]
+
+
 def trace(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, device="cpu", init=None, prefer=(), per_step=None, max_steps=40,
           **sim_kw):
     """A seeded game of ``n`` envs (float32; the CPU unless ``device`` says otherwise) played through MacroVecEnv with random masked
-    actions: {"exact": hash of the integer state, "sums": {field: [sum over the batch at every step]}}.  ``all_fields`` also covers the
+    actions: {"exact": hash of the integer state, "sums": {field: [sum over the batch at every step]}, "wsums": {field: [the same sum
+    weighted by position (``position_weights``)]}, "stock_env": [[the simulator's stock of every env, fractions included, summed over the
+    items] at every step]}.  ``all_fields`` also covers the
     three RawObs fields slice N added.  The reference games added after the origin ones start from ``init(sim, sp, e, g)`` (per env, with
     a numpy generator of its own) instead of the random start, choose with probability 1/2 among the valid actions of ``prefer`` (a
     strategist that does what the game is about: research, launch) and call ``per_step(sim, i)`` before step ``i`` (an injected attack);
@@ -132,7 +147,7 @@ def trace(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, device="cpu", 
     obs, mask = env._observe()
     h = hashlib.sha256()
     pick = np.random.default_rng(seed + 1)
-    sums = {}
+    sums, wsums, stock_env = {}, {}, []
     preferred = list(prefer)
 
     def put(name, x):
@@ -140,10 +155,16 @@ def trace(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, device="cpu", 
         if x.dtype.kind in "biu":
             h.update(name.encode()), h.update(str(x.shape).encode()), h.update(x.astype(np.int64).tobytes())
         else:
-            sums.setdefault(name, []).append(float(x.astype(np.float64).sum()))
+            x = x.astype(np.float64)
+            sums.setdefault(name, []).append(float(x.sum()))
+            wsums.setdefault(name, []).append(float((x.ravel() * position_weights(x.size)).sum()))
+
+    def put_stock():
+        stock_env.append([float(v) for v in sim.stock.detach().double().sum(1).cpu()])
 
     put("mask", mask)
     put("obs", obs)
+    put_stock()
     events = {"episodes": 0, "launches": 0, "completions": 0}
     for i in range(steps):
         m = mask.cpu().numpy()
@@ -169,7 +190,8 @@ def trace(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, device="cpu", 
                 v = getattr(env.raw, f)
                 if torch.is_tensor(v):
                     put("raw." + f, v)
-    return {"exact": h.hexdigest()[:16], "sums": sums, **({"events": events} if init is not None else {})}
+        put_stock()
+    return {"exact": h.hexdigest()[:16], "sums": sums, "wsums": wsums, "stock_env": stock_env, **({"events": events} if init is not None else {})}
 
 
 def series_atol(name, ref):
@@ -207,11 +229,29 @@ def assert_trace_matches(got, ref, what):
         s = np.asarray(got["sums"][name], np.float64)
         assert s.shape == np.shape(r), f"{what}: {name} has another number of steps"
         np.testing.assert_allclose(s, r, rtol=SUM_RTOL, atol=series_atol(name, ref), err_msg=f"{what}: {name}")
+    if "wsums" not in got:  # (a test that builds the plain layer by hand)
+        return
+    assert "wsums" in ref and "stock_env" in ref, f"{what}: the reference has no position-weighted layer (record it: --record-weighted)"
+    assert set(got["wsums"]) == set(ref["wsums"]), f"{what}: another set of weighted fields"
+    for name, r in sorted(ref["wsums"].items()):  # the weights are below 2: twice the plain sum's tolerance
+        np.testing.assert_allclose(np.asarray(got["wsums"][name], np.float64), r, rtol=SUM_RTOL, atol=2.0 * series_atol(name, ref),
+                                   err_msg=f"{what}: {name}, weighted by position (a value in another env or column?)")
+    r, s = np.asarray(ref["stock_env"], np.float64), np.asarray(got["stock_env"], np.float64)
+    assert s.shape == r.shape, f"{what}: the stock per env has another shape"
+    for e in range(r.shape[1]):
+        np.testing.assert_allclose(s[:, e], r[:, e], rtol=SUM_RTOL, atol=stock_env_atol(r[:, e]),
+                                   err_msg=f"{what}: the stock of env {e} (fractions included; one item is far outside the tolerance)")
+
+
+def stock_env_atol(r):
+    """The absolute tolerance of one env's series of stock sums (the simulator's stock with its fractions, so no whole number to fall on
+    the other side of): the share of its scale that every float sum gets."""
+    return SUM_ATOL * (1.0 + float(np.abs(r).max()))
 
 
 def assert_same_run(a, b, what):
     """Two games of one process: byte for byte (they are the same code on the same machine, no tolerance)."""
-    assert a["exact"] == b["exact"] and a["sums"] == b["sums"], what
+    assert a["exact"] == b["exact"] and a["sums"] == b["sums"] and a.get("wsums") == b.get("wsums") and a.get("stock_env") == b.get("stock_env"), what
 
 
 @pytest.fixture(scope="module")
@@ -388,6 +428,67 @@ def test_the_trace_sees_a_change(spec, reference):
     assert one[10] > 100
     with pytest.raises(AssertionError, match="working"):
         assert_trace_matches({"exact": got["exact"], "sums": {**got["sums"], "raw.working": one}}, reference["default"], "one step")
+
+
+def plain(got):
+    """The layers the file had before issue 25: the integer hash and the plain sums."""
+    return {k: v for k, v in got.items() if k not in ("wsums", "stock_env")}
+
+
+@pytest.mark.parametrize("field,roll", [("ore", 1), ("power_demand", 0), ("power_sat", 0)])
+def test_a_value_in_the_wrong_env_or_column_is_seen_by_the_weighted_sums_only(spec, reference, monkeypatch, field, roll):
+    """Issue 25.  The simulator reports a field with its values moved by one position: the ore of every resource under its neighbour's
+    name, the power of env e as that of env e + 1.  The sum of the field over the batch is the same, so the plain layer passes; the sum
+    weighted by position does not."""
+    orig = FactorySim.raw
+
+    def moved(self):
+        r = orig(self)
+        setattr(r, field, torch.roll(getattr(r, field), 1, roll))
+        return r
+
+    monkeypatch.setattr(FactorySim, "raw", moved)
+    got = trace(spec)
+    ref = reference["default"]
+    if got["exact"] == ref["exact"]:  # (a field the masks do not read: the integer state is the recorded one)
+        assert set(got["sums"]) == set(ref["sums"])
+        np.testing.assert_allclose(got["sums"]["raw." + field], ref["sums"]["raw." + field], rtol=SUM_RTOL, atol=series_atol("raw." + field, ref))
+    with pytest.raises(AssertionError, match="weighted by position|differ from the recorded one"):
+        assert_trace_matches(got, ref, field)
+    w, r = np.asarray(got["wsums"]["raw." + field]), np.asarray(ref["wsums"]["raw." + field])
+    assert float((np.abs(w - r) / (SUM_RTOL * np.abs(r) + 2.0 * series_atol("raw." + field, ref))).max()) > 100.0  # far outside, not at the edge
+
+
+@pytest.mark.parametrize("item,env,step,d", [("wood", 0, 5, 1.0), ("battery", 12, 6, -1.0), ("inserter", 3, 20, 1.0)])
+def test_one_item_too_many_or_too_few_once_is_seen_by_the_stock_per_env(spec, reference, item, env, step, d):
+    """Issue 25.  One item appears in or vanishes from one env's stock, once (what a refund that is off by one does).  ``raw.stock`` is
+    compared within two whole items over the batch, so the plain layer can pass; the stock of that env, fractions included, cannot."""
+    def once(sim, i):
+        if i == step:
+            assert float(sim.stock[env, spec.item_index[item]]) >= 2.0  # (not a no-op at the floor of an empty stock)
+            sim.stock[env, spec.item_index[item]] += d
+
+    got = trace(spec, per_step=once)
+    ref = reference["default"]
+    with pytest.raises(AssertionError):
+        assert_trace_matches(got, ref, item)
+    if item == "battery":  # the case of the review that every reference game let through: the layers of before pass it here too
+        assert_trace_matches(plain(got), ref, item)
+        with pytest.raises(AssertionError, match=f"the stock of env {env}"):
+            assert_trace_matches(got, ref, item)
+    if got["exact"] == ref["exact"]:  # whatever else sees it, the env's stock is far outside its tolerance at the step it happens
+        s, r = np.asarray(got["stock_env"])[:, env], np.asarray(ref["stock_env"])[:, env]
+        assert float((np.abs(s - r) / (SUM_RTOL * np.abs(r) + stock_env_atol(r)))[step + 1]) > 5.0
+
+
+def test_the_added_layers_of_a_game_played_again_match_and_a_reference_without_them_is_refused(spec, reference):
+    got = trace(spec)
+    assert_trace_matches(got, reference["default"], "default")
+    assert len(got["stock_env"]) == 91 and len(got["stock_env"][0]) == 16 and set(got["wsums"]) == set(got["sums"])
+    with pytest.raises(AssertionError, match="no position-weighted layer"):
+        assert_trace_matches(got, plain(reference["default"]), "an old reference")
+    w = position_weights(1000)
+    assert float(w.min()) >= 1.0 and float(w.max()) < 2.0 and float(np.abs(np.diff(w)).min()) > 0.3  # neighbours never weigh alike
 
 
 # ============================================================================= the table is data
@@ -711,20 +812,40 @@ def test_remove_takes_the_machine_out_when_done_and_pays_its_share_of_the_item(r
     assert float(sim.machines[0, kd]) == 1.0 and float(sim.reach()[0, kd]) == slot and float(sim.stock[0, sp.item_index["electric-mining-drill"]]) == 1.0
 
 
+def test_a_drill_built_after_a_remove_reaches_no_more_ore_than_the_ground_holds_outside_the_other_drills_reach(rspec):
+    """REMOVE then BUILD used to turn a mined-out slot into a fresh one (issue 15): the removed drill left with its share of the reach,
+    and the new one brought a whole slot's ore, more than was in the ground.  A new drill now brings a slot's ore or, if that is less,
+    the ore that no standing drill reaches."""
+    sp = rspec
+    kd, r = sp.kind_index[DRILL], 0  # iron ore
+    for ground_slots, brought in ((1.0, 0.5), (2.5, 1.0)):
+        sim = lsim(sp, hand_table(ticks=(500.0, 500.0), ret=1.0), n=1)
+        slot = float(sim.slot_ore[0, r])
+        # two drills that have mined one of their two slots out: one slot's ore within their reach, ``ground_slots`` slots' in the ground
+        sim.set_state(machines={DRILL: 2}, stock={"electric-mining-drill": 0.0, "wooden-chest": 1.0, "small-electric-pole": 50.0},
+                      ore={"iron-ore": ground_slots * slot}, reach={DRILL: slot})
+        step(sim, sp.remove_slice.start + kd)
+        step(sim, "wait", n=2)
+        assert float(sim.machines[0, kd]) == 1.0 and float(sim.reach()[0, kd]) == 0.5 * slot  # it left with its half of the reach
+        step(sim, "build", DRILL)
+        step(sim, "wait", n=2)
+        assert float(sim.machines[0, kd]) == 2.0
+        assert float(sim.reach()[0, kd]) == (0.5 + brought) * slot  # (it was 1.5 slots in both cases)
+        assert float(sim.reach()[0, kd]) <= float(sim.raw().ore[0, r])
+
+
 def test_under_bill_remove_pays_its_share_of_the_bill_whole_and_the_silo_is_never_removed(fullspec, rspec):
     sp = fullspec
     k, ix = sp.kind_index[FURNACE], sp.item_index
     bill = sp.kind_bill[k]
     assert bill[ix["stone-furnace"]] == 1 and bill[ix["inserter"]] == 2 and bill[ix["wooden-chest"]] == 2  # hand-worked in docs/MACRO_SPEC.md 10.3 (bill v2)
-    for unlocked in (True, False):  # bill v2: before the inserter's recipe is unlocked a BUILD charged no inserter, so a REMOVE returns none
+    for unlocked in (True, False):  # a cell that set_state placed counts as charged in full, whatever the technologies are
         for ret in (1.0, 0.5, 0.7):
             sim = lsim(sp, hand_table(ticks=(500.0, 500.0), ret=ret), n=1)
             sim.set_state(machines={FURNACE: 2}, stock={n: 0.0 for n in sp.items}, **({"techs": list(sp.techs)} if unlocked else {}))
             step(sim, "remove", FURNACE)
             step(sim, "wait", n=2)
             want = np.floor(ret * bill + 1e-4)  # whole items: floor of each item's share
-            if not unlocked:
-                want[ix["inserter"]] = 0.0
             assert sim.stock[0].tolist() == want.tolist() and float(sim.machines[0, k]) == 1.0, (unlocked, ret)
     # without ``bill`` the machine's item alone comes back (a BUILD without it takes nothing else of the cell): nothing is minted
     sim = lsim(rspec, hand_table(ticks=(500.0, 500.0), ret=1.0), n=1)
@@ -774,6 +895,128 @@ def test_under_bill_a_build_takes_what_the_codec_plans_and_the_hand_crafts_lengt
     sim.set_state(stock={"stone-furnace": 1, "wooden-chest": 2, "iron-plate": 0, "wood": 0})
     step(sim, "build", FURNACE, check=False)
     assert not bool(sim.last_valid[0])
+
+
+def _furnace_game(sp, table, **stock):
+    """One env with nothing but the given stock and no technology: a furnace cell's inserters cannot be obtained (bill v2)."""
+    sim = lsim(sp, table, n=1)
+    sim.set_state(stock={**{n: 0.0 for n in sp.items}, **{n.replace("_", "-"): float(v) for n, v in stock.items()}})
+    assert bool(sim.codec.bill_unobtainable(sim.tech_done)[0, sp.item_index["inserter"]])
+    return sim
+
+
+def test_under_bill_a_remove_returns_what_the_build_was_charged_whatever_the_technologies_are_by_then(fullspec):
+    """Bill v2 charges a BUILD no inserter while none can be had.  The refund used to be decided by the technologies at the time of the
+    REMOVE: cells built before ``electronics`` and removed after it returned two inserters each that nobody had paid (30 cells: 60,
+    with no iron or copper spent), and a cell charged one inserter returned none before the technology.  The simulator now keeps what
+    each kind's standing cells were not charged (``FactorySim.unpaid``) and leaves exactly that out of the refund."""
+    sp = fullspec
+    k, ix = sp.kind_index[FURNACE], sp.item_index
+    have = lambda sim, n: float(sim.stock[0, ix[n]])
+    table = hand_table(ticks=(100.0, 100.0), ret=1.0)
+    # three cells built with no inserter to be had: none charged, and none returned after the technology either
+    sim = _furnace_game(sp, table, stone_furnace=3, wood=40)
+    for _ in range(3):
+        step(sim, "build", FURNACE), step(sim, "wait")
+    assert float(sim.machines[0, k]) == 3 and have(sim, "inserter") == 0 and have(sim, "wood") == 40 - 3 * 4
+    assert sim.unpaid[0, k].tolist() == [6.0 if int(c) == ix["inserter"] else 0.0 for c in sim.waiv_cols]
+    sim.set_state(techs=["electronics"])
+    assert not bool(sim.codec.bill_unobtainable(sim.tech_done)[0, ix["inserter"]])
+    for _ in range(3):
+        step(sim, "remove", FURNACE), step(sim, "wait")
+    assert float(sim.machines[0, k]) == 0 and have(sim, "inserter") == 0  # (it was 6)
+    assert have(sim, "stone-furnace") == 3 and have(sim, "wooden-chest") == 6 and float(sim.unpaid.sum()) == 0
+    assert float(sim.produced[0, ix["inserter"]]) == 0  # nothing in the stock that was neither there at the start nor produced
+    # one inserter in stock: the BUILD takes it, and the REMOVE returns it before the technology as after it (it returned 0 and 2)
+    for tech_first in (False, True):
+        sim = _furnace_game(sp, table, stone_furnace=1, wood=40, inserter=1)
+        step(sim, "build", FURNACE), step(sim, "wait")
+        assert have(sim, "inserter") == 0
+        if tech_first:
+            sim.set_state(techs=["electronics"])
+        step(sim, "remove", FURNACE), step(sim, "wait")
+        assert have(sim, "inserter") == 1 and float(sim.unpaid.sum()) == 0, tech_first
+    # an uncharged cell and a charged one of the same kind: the uncharged parts go first, the two REMOVEs return two inserters in all
+    sim = _furnace_game(sp, table, stone_furnace=2, wood=40)
+    step(sim, "build", FURNACE), step(sim, "wait")
+    sim.set_state(techs=["electronics"], stock={"inserter": 2})
+    step(sim, "build", FURNACE), step(sim, "wait")
+    assert float(sim.machines[0, k]) == 2 and have(sim, "inserter") == 0
+    step(sim, "remove", FURNACE), step(sim, "wait")
+    assert have(sim, "inserter") == 0
+    step(sim, "remove", FURNACE), step(sim, "wait")
+    assert have(sim, "inserter") == 2 and float(sim.machines[0, k]) == 0
+    # the share: floor(share x what was charged), per item
+    sim = _furnace_game(sp, hand_table(ticks=(100.0, 100.0), ret=0.5), stone_furnace=1, wood=40, inserter=1)
+    step(sim, "build", FURNACE), step(sim, "wait")
+    step(sim, "remove", FURNACE), step(sim, "wait")
+    assert have(sim, "inserter") == 0 and have(sim, "wooden-chest") == 1  # floor(0.5 x 1) and floor(0.5 x 2)
+
+
+def test_what_a_cell_was_not_charged_is_kept_with_the_cell(fullspec):
+    """A BUILD that fails leaves nothing behind, a reset clears the record, and cells the enemy destroys take theirs with them."""
+    sp = fullspec
+    k, ix = sp.kind_index[FURNACE], sp.item_index
+    ins = int((sim_cols := lsim(sp, hand_table()).waiv_cols).tolist().index(ix["inserter"]))
+    assert sorted(sp.items[int(c)] for c in sim_cols) == ["inserter", "wooden-chest"]
+    sim = _furnace_game(sp, hand_table(ticks=(100.0, 100.0), p=0.0), stone_furnace=1, wood=40)
+    step(sim, "build", FURNACE), step(sim, "wait")
+    assert float(sim.machines[0, k]) == 0 and float(sim.unpaid.sum()) == 0 and float(sim.stock[0, ix["stone-furnace"]]) == 1  # the bill is back
+    sim = _furnace_game(sp, hand_table(ticks=(100.0, 100.0)), stone_furnace=3, wood=40)
+    for _ in range(3):
+        step(sim, "build", FURNACE), step(sim, "wait")
+    assert float(sim.unpaid[0, k, ins]) == 6
+    sim.machines[0, k] = 1.0  # two cells are destroyed
+    step(sim, "wait")
+    assert float(sim.unpaid[0, k, ins]) == 2
+    sim.reset()
+    assert float(sim.unpaid.sum()) == 0 and float(sim.pend_waived.sum()) == 0
+
+
+def test_random_builds_and_removes_never_mint_or_lose_an_inserter(fullspec):
+    """24 random games of BUILD, REMOVE and WAIT on the three stone-furnace cells, with a few inserters in stock, no way to make one, and
+    the technology that unlocks the recipe arriving in the middle: the stock never holds more inserters than at the start, and once
+    every cell is removed again (share 1) it holds exactly as many."""
+    sp = fullspec
+    codec = MacroCodec(sp)
+    ix, n = sp.item_index, 24
+    kinds = [sp.kind_index[f"stone-furnace:{r}"] for r in ("iron-plate", "copper-plate", "stone-brick")]
+    sim = lsim(sp, hand_table(ticks=(100.0, 900.0), p=0.7, ret=1.0), n=n, seed=5, codec=codec, cfg=SimConfig())
+    g = torch.Generator().manual_seed(11)
+    start = torch.randint(0, 6, (n,), generator=g).float()
+    sim.set_state(stock={name: 0.0 for name in sp.items})
+    sim.set_state(stock={"stone-furnace": 30.0, "wood": 600.0})
+    sim.S[:, sim.sXI][:, ix["inserter"]] = start
+    sim.S[:, sim.POOL0:sim.PAD] = 0.0  # no ore: no furnace ever runs, so no copper plate and no technology by itself
+    env = MacroVecEnv(sim, codec, EnvConfig(max_steps=10**9, max_game_seconds=1e12))
+    env._raw = sim.raw()
+    env._state = codec.init_state(env._raw)
+    obs, mask = env._observe()
+    keep = torch.zeros(sp.n_actions, dtype=torch.bool)
+    keep[sp.A_WAIT] = True
+    for kk in kinds:
+        keep[sp.build_slice.start + kk] = keep[sp.remove_slice.start + kk] = True
+    removes = 0
+    for t in range(240):
+        if t == 100:
+            sim.set_state(techs=["electronics"])
+            env._raw = sim.raw()
+            obs, mask = env._observe()
+        if t >= 200:  # only REMOVE and WAIT from here on, until nothing stands
+            keep[sp.build_slice] = False
+        m = mask & keep
+        a = torch.multinomial(m.float(), 1, generator=g)[:, 0]
+        removes += int(((a >= sp.remove_slice.start) & (a < sp.remove_slice.stop)).sum())
+        obs, mask, reward, done, info = env.step(a)
+        assert bool(sim.last_valid.all())
+        assert bool((sim.stock[:, ix["inserter"]] <= start + 1e-6).all()), t
+    for _ in range(80):  # every env removes what is left (a remove can fail its draw: it is tried again)
+        m = mask & keep
+        a = torch.where(m[:, sp.remove_slice].any(1), sp.remove_slice.start + m[:, sp.remove_slice].float().argmax(1), torch.full((n,), sp.A_WAIT))
+        obs, mask, reward, done, info = env.step(a)
+    assert removes > 100 and float(sim.machines[:, kinds].sum()) == 0 and not bool(sim.pend_active.any())
+    assert sim.stock[:, ix["inserter"]].tolist() == start.tolist()
+    assert float(sim.unpaid.sum()) == 0
 
 
 def test_randomized_games_conserve_items_exactly(fullspec):
@@ -1052,8 +1295,41 @@ def record_reference(path=REF_FILE):
     for name, sp in (("inserters+remove+bill+jobs", MacroSpec(spec_.gd, logistics="inserters", remove=True, bill=True, builder_jobs=True)),
                      ("belts+remove+bill+jobs", MacroSpec(spec_.gd, logistics="belts", remove=True, bill=True, builder_jobs=True))):
         got = trace(sp, duration_table=table, all_fields=True)
-        ref["cases"][name] = {"exact": got["exact"], "sums": {k: [float(f"{x:.10g}") for x in v] for k, v in got["sums"].items()}}
+        ref["cases"][name] = {"exact": got["exact"], "sums": {k: [float(f"{x:.10g}") for x in v] for k, v in got["sums"].items()}, **added_layers(got)}
     ref["meta"]["job_cases_recorded_on"] = {"platform": sys.platform, "torch": torch.__version__}
+    Path(path).write_text(json.dumps(ref, sort_keys=True), encoding="utf-8", newline="\n")
+
+
+def added_layers(got):
+    """The two layers of issue 25 of a trace, as the reference file stores them."""
+    return {"wsums": {k: [float(f"{x:.10g}") for x in v] for k, v in got["wsums"].items()},
+            "stock_env": [[float(f"{x:.10g}") for x in row] for row in got["stock_env"]]}
+
+
+def play_case(spec, name):
+    """Any case of the reference file by name, as its test plays it."""
+    if name in NEW_CASES:
+        return play_new_case(spec, name)
+    if "+jobs" in name:
+        sp = MacroSpec(spec.gd, logistics=name.split("+")[0], remove=True, bill=True, builder_jobs=True)
+        return trace(sp, duration_table=DurationTable.load(), all_fields=True)
+    sp, rw = origin_case(spec, name)
+    return trace(sp, rw=rw)
+
+
+def record_weighted(path=REF_FILE):
+    """``python tests/test_sim_durations.py --record-weighted``: add the position-weighted sums and the stock per env (issue 25) to every
+    case of the reference on THIS platform.  A case gets them only from a game that matches its recorded layers (the integer state exactly,
+    the plain sums to their tolerance), so for the origin cases they are the origin game's too, to that tolerance; the recorded plain layers
+    are not touched."""
+    spec_ = MacroSpec()
+    ref = json.loads(Path(path).read_text(encoding="utf-8"))
+    for name in sorted(ref["cases"]):
+        got = play_case(spec_, name)
+        assert_trace_matches({k: v for k, v in got.items() if k not in ("wsums", "stock_env")}, ref["cases"][name], name)
+        ref["cases"][name].update(added_layers(got))
+    ref["meta"]["weighted_layers_recorded_on"] = {"platform": sys.platform, "torch": torch.__version__, "cpu_threads": torch.get_num_threads(),
+                                                 "note": "wsums and stock_env of every case (issue 25), from games that match the recorded layers"}
     Path(path).write_text(json.dumps(ref, sort_keys=True), encoding="utf-8", newline="\n")
 
 
@@ -1064,7 +1340,7 @@ def record_new_cases(path=REF_FILE):
     for name in NEW_CASES:
         got = play_new_case(MacroSpec(), name)
         ref["cases"][name] = {"exact": got["exact"], "events": got["events"],
-                              "sums": {k: [float(f"{x:.10g}") for x in v] for k, v in got["sums"].items()}}
+                              "sums": {k: [float(f"{x:.10g}") for x in v] for k, v in got["sums"].items()}, **added_layers(got)}
     ref.pop("bytes", None)
     ref["meta"]["new_cases_recorded_on"] = {"platform": sys.platform, "torch": torch.__version__, "cpu_threads": torch.get_num_threads(),
                                             "note": "late-start and defence+attack (issue 14): CPU, float32; the integer layer and the events are exact, "
@@ -1756,9 +2032,13 @@ if __name__ == "__main__":
     ap.add_argument("--steps", type=int, default=60)
     ap.add_argument("--record-jobs", action="store_true", help="record the reference games of the job settings again, then stop")
     ap.add_argument("--record-new", action="store_true", help="record the reference games of issue 14 (late start, defended game), then stop")
+    ap.add_argument("--record-weighted", action="store_true", help="add the position-weighted sums and the stock per env (issue 25) to every case, then stop")
     args = ap.parse_args()
     if args.record_new:
         record_new_cases()
+        raise SystemExit(0)
+    if args.record_weighted:
+        record_weighted()
         raise SystemExit(0)
     if args.record_jobs:
         record_reference()

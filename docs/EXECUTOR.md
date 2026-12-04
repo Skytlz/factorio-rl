@@ -135,6 +135,11 @@ The survey (`macro_survey.lua`), all relative to the spawn:
 * **Oil** is far away (docs/MAP_SURVEY.md), so chunks are generated in rings of 12, 20 and
   32 chunks (384 / 640 / 1024 tiles) until at least 3 wells are known; the nearest 24 wells
   are kept.
+  Three is too few on about one map in five: 10 of 48 surveyed maps then have 4 wells or
+  fewer, and the recipe policy fails on every such map it was played on, for want of oil
+  (`docs/PPO.md` section 13).  `min_wells` is a setting of the executor (`RealConfig(executor=
+  {"min_wells": 8})`, `play.py --min-wells 8`, `eval_real.py --min-wells 8`): with 8 the same
+  maps have 13 - 24 wells, the next field 38 - 93 poles away.
 * **Solid ore** within 384 tiles (the first ring): totals per resource, drill slots on the
   block grid (section 5), and the 400 nearest tiles per resource for manual mining.
 * **Trees**: the nearest ones (up to 4000, searched in growing radii up to the whole

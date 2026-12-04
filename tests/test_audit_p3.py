@@ -416,6 +416,23 @@ def test_write_sidecars_of_a_running_game_whose_report_fails_writes_the_marker_a
         ok.write_sidecars(tmp_path / "i.jsonl", episode=3)
 
 
+def test_write_sidecars_of_a_finished_game_leaves_the_running_games_job_alone_and_makes_the_directory(dflt, tmp_path):
+    """Issue 26 (A11): the files of game 0 are asked for while a job of game 1 runs.  Game 0's records were closed when it ended, so
+    nothing of the live game is aborted or reported; and a trace directory that does not exist yet is made."""
+    spec, tr = dflt
+    recs = _honest(tr, MacroSpec())[:3]
+    be = _fake_backend(_logi(), [])
+    be.counter_archive, be.job_archive, be.final_report_archive = [[list(recs)]], [[[]]], [[None]]
+    called = []
+    be._poll_jobs = lambda env, abort=False: called.append("poll")
+    be.counters_report = lambda env, force=False: called.append("report")
+    out = be.write_sidecars(tmp_path / "new" / "dir" / "g.jsonl", episode=0)
+    assert called == [] and be._job_running == [True]
+    assert len(Path(out["counters"]).read_text().splitlines()) == 3 and "final_report_missing" not in out
+    out = be.write_sidecars(tmp_path / "new" / "dir" / "h.jsonl", episode=1)  # the game in progress: its running job is aborted
+    assert called == ["poll"] and out["counters"] is None
+
+
 def load_marker(path, tr):
     from factorio_rl.trace import load_final_report_marker
     return load_final_report_marker(path, tr)

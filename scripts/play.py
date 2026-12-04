@@ -38,6 +38,8 @@ def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Name
         executor = {"disable_pollution": not a.enemies}
         if a.ore_radius:
             executor["ore_radius"] = a.ore_radius
+        if a.min_wells:
+            executor["min_wells"] = a.min_wells
         return RealBackend(spec, 1, instance_ids=[a.instance], seed=a.seed,
                            cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics),
                                           builder=(BuilderConfig(place_ticks=getattr(a, "place_ticks", None)) if getattr(a, "real_builder", False) else None)))
@@ -82,6 +84,9 @@ def main() -> int:
     ap.add_argument("--greedy", action="store_true", help="arg-max instead of sampling a checkpoint policy (not recommended)")
     ap.add_argument("--sample", action="store_true", help=argparse.SUPPRESS)  # kept for compatibility: sampling is the default
     ap.add_argument("--name", default=None)
+    ap.add_argument("--min-wells", type=int, default=0,
+                    help="real backend: the executor widens its oil search until it knows this many wells (0: its default, 3; "
+                         "docs/PPO.md section 13)")
     ap.add_argument("--ore-radius", type=int, default=0, help="real backend: override the executor's ore survey radius (0: its default, which widens by itself)")
     ap.add_argument("--defence", action="store_true", help="use the defence MDP, MacroSpec(defence=True) (needed for policies trained with --defence)")
     ap.add_argument("--research-switch", action="store_true",
@@ -121,6 +126,8 @@ def main() -> int:
         ap.error("--place-ticks needs --real-builder")
     if a.real_builder and not a.job_materials:
         ap.error("--real-builder needs --job-materials (the jobs it builds are the furnace cells' BUILDs)")
+    if a.craft_ticks is not None and a.craft_ticks < 1:  # as train_macro.py: 0 is not a way to say "the default"
+        ap.error(f"--craft-ticks must be at least 1, got {a.craft_ticks} (leave the option out for the default)")
     if a.name is not None and (not a.name or a.name in (".", "..") or any(c in a.name for c in "/\\:") or ".." in a.name):  # the name builds the trace path and the sidecar names that are deleted before the run
         ap.error(f"--name {a.name!r} must be a plain file name: no path separator, no '..'")
     if a.job_materials and not (a.backend == "real" and a.logistics == "inserters" and a.policy == "scripted"):
@@ -134,7 +141,7 @@ def main() -> int:
 
     spec = MacroSpec(defence=a.defence, research_switch=a.research_switch, logistics=a.logistics,
                      force_research=a.force_research, craft_cap=a.craft_cap, force_launch=a.force_launch,
-                     **({"craft_ticks": a.craft_ticks} if a.craft_ticks else {}))
+                     **({"craft_ticks": a.craft_ticks} if a.craft_ticks is not None else {}))
     device = "cpu"
     codec = MacroCodec(spec, device)
     backend = make_backend(a.backend, spec, codec, a)

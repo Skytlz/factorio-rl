@@ -58,6 +58,9 @@ def _default_slot_ore() -> dict:
     return {"iron-ore": (6.0e3, 1.6e4), "copper-ore": (6.0e3, 1.6e4), "coal": (8.0e3, 1.8e4), "stone": (5.0e3, 1.0e4)}
 
 
+SURVEYED_OIL_FIELDS = (0.35, 0.46, 0.17, 0.02)  # 1 / 2 / 3 / 4 oil fields on 48 real maps (scripts/pole_survey.py)
+
+
 def _default_pole_line() -> dict:
     return {"default": (3, 13), "crude-oil": (26, 75)}
 
@@ -84,6 +87,16 @@ class SimConfig:
     oil_wells: tuple = (5, 18)  # number of crude-oil wells (= pumpjack positions)
     oil_yield: tuple = (1.3, 1.7)  # mean yield per well, 1.0 = 100 % = 10 crude oil per pumpjack cycle
     pole_line: dict = field(default_factory=_default_pole_line)  # poles to electrify each resource patch
+    # Oil fields.  On real maps the wells lie in one to four fields, and the first pumpjack of every field needs a pole line of its own
+    # (scripts/pole_survey.py, 48 maps, 30 electric drills per ore placed first: 1 / 2 / 3 / 4 fields on 35 / 46 / 17 / 2 % of the
+    # maps; the first field has 1 / 4 / 10 wells (p10 / median / p90), its line 6 / 27 / 70 poles, the line to a later field 27 / 47 /
+    # 105; a pumpjack inside a field 1.6 on average).  ``oil_fields`` are the probabilities of 1, 2, ... fields: the wells of an
+    # episode are split among its fields at random, the first field's line is ``pole_line["crude-oil"]`` and every further one is
+    # drawn from ``oil_field_line``.  The default (1.0,) is one field, every pumpjack after the first costing one pole: the model
+    # before the survey, in which a policy never meets a second pole line (docs/PPO.md section 13); the surveyed mix is
+    # ``SURVEYED_OIL_FIELDS``.
+    oil_fields: tuple = (1.0,)
+    oil_field_line: tuple = (25, 110)
     wood: tuple = (3.5e3, 9.0e3)  # wood that can be mined by hand (trees within reach x 4)
     # Long actions: when at most this share of the batch is still running, only those envs are
     # integrated (gathered, advanced, scattered back).  None = automatic (0.5 on cpu, where the
@@ -422,6 +435,12 @@ class FactorySim:
             raise ValueError("SimConfig.burner_share must lie in (0, 1]")
         self.dr_lo, self.dr_hi = t(lo), t(hi)
         self.dr_int = t(integer, torch.bool)
+        self.OIL = [r for r in range(self.NRES) if not self.res_solid[r]][0]  # the one fluid resource
+        self.oil_F = len(cfg.oil_fields)
+        if self.oil_F < 1 or min(cfg.oil_fields) < 0 or abs(sum(cfg.oil_fields) - 1.0) > 1e-6:
+            raise ValueError("SimConfig.oil_fields must be the probabilities of 1, 2, ... oil fields (they sum to 1)")
+        if not 1 <= cfg.oil_field_line[0] <= cfg.oil_field_line[1]:
+            raise ValueError("SimConfig.oil_field_line must be a range of pole counts")
         self.res_solid_t = t(self.res_solid, torch.bool)
         self.start_stock = t(s.start_stock)
 
@@ -468,6 +487,8 @@ class FactorySim:
         self.launched, self.launching = z(dtype=torch.bool), z(dtype=torch.bool)
         self.electrified = z(self.NRES, dtype=torch.bool)  # an electric machine already stands on the patch
         self.slots, self.slot_ore, self.pole_len = z(self.NRES), z(self.NRES), z(self.NRES)  # per RESOURCES (wells for crude oil)
+        # oil fields (SimConfig.oil_fields): wells up to and including each field | pole line of each field | fields whose line is paid
+        self.oil_cum, self.oil_line, self.oil_paid = z(self.oil_F), z(self.oil_F), z()
         self.oil_yield, self.burner_share = z(), z()
         self.ratemod = torch.ones(B, self.K, device=dev)  # per-env output multiplier (well yield)
         self.working = z(self.K)
@@ -485,6 +506,12 @@ class FactorySim:
             self.pend_plc = z()  # mean placements of the bucket drawn from (for the skill record)
             self.pend_items = z(self.I)  # build, connect: the bill (back to the stock on a failure); remove: what comes back on success
             self.pend_gain = z(self.I)  # build, connect: the surplus of the hand crafts of the plan (to the stock on a success)
+            # bill v2: the parts a BUILD was not charged (MacroCodec.bill_waived) stay with the standing cells of its kind, and a REMOVE
+            # returns the bill less them: what was charged comes back, whatever the technologies are by then
+            # (kept for the W items a bill can waive, MacroSpec.bill_waivable: the inserter and the chest)
+            W = int(self.spec.bill_waivable.sum())  # (their columns: self.waiv_cols)
+            self.pend_waived = z(W)  # build: the parts this job is not charged; remove: the uncharged parts this job leaves out
+            self.unpaid = z(self.K, W) if self.spec.bill else None  # [B, K, W] uncharged parts in the standing cells of each kind
             self._mid = z(dtype=torch.bool)  # the pending job completes inside this step (its effects are applied at a sub-step boundary)
             if self.spec.connect:
                 self.cn_u = z(len(self.spec.connect_items))  # per target: the uniform draw of the run length of CONNECT, fixed at reset
@@ -495,7 +522,7 @@ class FactorySim:
             self.borrowed_draws = z(dtype=torch.long)  # draws that used a borrowed bucket (too few jobs behind their own)
             self.job_time_scale, self.job_p_scale = torch.ones(B, device=dev), torch.ones(B, device=dev)
             self._job_started = z(dtype=torch.bool)
-            self._u = z(6)  # this step's uniform draws: duration, success, housekeeping arrival, kind, offset, duration
+            self._u = z(6)  # this step's uniform draws: column 0 the duration, 1 the success; 2 to 5 are unused (housekeeping draws its own)
 
     def _build_jobs(self) -> None:
         self.dur = None
@@ -515,6 +542,8 @@ class FactorySim:
         if not s.bill:
             rm_bill[np.arange(s.n_kinds), s.kind_item] = 1.0
         self.rm_bill = t(rm_bill)
+        self.waiv_cols = t(np.nonzero(s.bill_waivable)[0], torch.long)  # the items a bill can waive (bill v2)
+        self.rm_bill_w = self.rm_bill.index_select(1, self.waiv_cols)  # [K, W]
         if s.connect:
             self._build_connect()
 
@@ -619,6 +648,8 @@ class FactorySim:
         self.slots[ids] = slots
         self.slot_ore[ids] = slot_ore
         self.pole_len[ids] = poles
+        if self.oil_F > 1:
+            self._sample_oil_fields(ids, n, slots[:, self.OIL], poles[:, self.OIL])
         self.oil_yield[ids] = yld
         self.burner_share[ids] = share
         self.ratemod[ids] = 1.0 + self.yield_mask * (yld.unsqueeze(1) - 1.0)
@@ -642,6 +673,9 @@ class FactorySim:
             self.pend_active[ids] = False
             self.pend_items[ids] = 0.0
             self.pend_gain[ids] = 0.0
+            self.pend_waived[ids] = 0.0
+            if self.unpaid is not None:
+                self.unpaid[ids] = 0.0
             if self.spec.connect:  # the run lengths of this episode's CONNECT targets (the seeded state the mask and the charge both read)
                 nc = len(self.spec.connect_items)
                 self.cn_u[ids] = torch.rand(n, nc, generator=self._cgen).to(dev) if self.cfg.randomize else torch.full((n, nc), 0.5, device=dev)
@@ -665,11 +699,55 @@ class FactorySim:
         """[B, 5] drill slots (wells) without a machine: burner and electric drills share the slots."""
         return self.slots - self.machines @ self.kind_res_onehot
 
+    def _unclaimed_ore(self) -> torch.Tensor:
+        """[B, 5] ore in the ground that is within reach of no standing drill (the reach is pooled per miner kind).  Hand mining and
+        the drills take from the ground, the drills from their reach as well, so this only falls by hand mining and by a new drill."""
+        reach = self.S[:, self.KP0:self.PAD] @ self.kind_res_onehot[self.miner_kinds]
+        return (self.S[:, self.G0:self.G0 + len(RESOURCES)] - reach).clamp_(min=0.0)
+
     def _pole_need(self) -> torch.Tensor:
         """[B, K] poles the next placement of each kind consumes (MACRO_SPEC section 6)."""
-        line = torch.where(self.electrified, torch.ones_like(self.pole_len), self.pole_len)  # [B, NRES]
+        line = self._res_line()
         need = torch.where(self.kind_is_res, line.index_select(1, self.kind_res), torch.ones_like(self.machines))
         return need * self.kind_is_electric
+
+    def _res_line(self) -> torch.Tensor:
+        """[B, NRES] poles the next electric machine on each resource takes: the patch's pole line for the first, one pole after it.
+        With several oil fields (``SimConfig.oil_fields``) the first pumpjack of EVERY field takes that field's line."""
+        line = torch.where(self.electrified, torch.ones_like(self.pole_len), self.pole_len)
+        if self.oil_F > 1:
+            n = self.machines @ self.kind_res_onehot[:, self.OIL]  # pumpjacks standing; the fields are filled in order
+            # the field of the pumpjack placed last has its line (kept when the enemy destroys pumpjacks)
+            last = (self.oil_cum <= (n - 1.0).unsqueeze(1)).sum(1).to(_F32) + 1.0
+            self.oil_paid = torch.maximum(self.oil_paid, torch.where(n >= 1.0, last, torch.zeros_like(n)))
+            j = (self.oil_cum <= n.unsqueeze(1)).sum(1).clamp(max=self.oil_F - 1)  # field of the next pumpjack
+            own = self.oil_line.gather(1, j.unsqueeze(1))[:, 0]
+            line = line.clone()
+            line[:, self.OIL] = torch.where(j.to(_F32) < self.oil_paid, torch.ones_like(own), own)
+        return line
+
+    def _sample_oil_fields(self, ids, n: int, wells: torch.Tensor, first_line: torch.Tensor) -> None:
+        """Split the ``wells`` [n] of the envs ``ids`` among 1 .. F fields and draw the pole lines of the further fields."""
+        F, dev = self.oil_F, self.device
+        lo, hi = self.cfg.oil_field_line
+        probs = torch.as_tensor(self.cfg.oil_fields, device=dev, dtype=_F32)
+        if self.cfg.randomize:
+            r = torch.rand(n, 2 * F, generator=self._gen).to(dev)
+            nf = 1 + torch.searchsorted(probs.cumsum(0)[:-1].contiguous(), r[:, 0].contiguous(), right=True)
+            share, lines = r[:, 1:F + 1] + 0.25, torch.minimum(torch.floor(lo + r[:, F + 1:] * (hi - lo + 1.0)), torch.full_like(r[:, F + 1:], hi))
+        else:
+            nf = torch.full((n,), int(probs.argmax()) + 1, device=dev)
+            share, lines = torch.ones(n, F, device=dev), torch.full((n, F - 1), float(round((lo + hi) / 2)), device=dev)
+        nf = torch.minimum(nf.to(_F32), wells.clamp(min=1.0))  # a field has at least one well
+        j = torch.arange(F, device=dev, dtype=_F32).unsqueeze(0)
+        active = j < nf.unsqueeze(1)
+        share = share * active
+        cum = torch.round(wells.unsqueeze(1) * share.cumsum(1) / share.sum(1, keepdim=True))
+        cum = torch.minimum(torch.maximum(cum, j + 1.0), wells.unsqueeze(1) - (nf.unsqueeze(1) - 1.0 - j))  # one well each, in order
+        cum = torch.where(j >= nf.unsqueeze(1) - 1.0, wells.unsqueeze(1), cum)  # the last field ends with the last well
+        self.oil_cum[ids] = cum
+        self.oil_line[ids] = torch.cat([first_line.unsqueeze(1), lines], 1)
+        self.oil_paid[ids] = 0.0
 
     def _rocket_ready(self, parts: torch.Tensor) -> torch.Tensor:
         return (parts >= float(self.spec.rocket_parts_required) - 1e-3) & ~self.launched
@@ -733,7 +811,10 @@ class FactorySim:
     # ================================================================== step
     def step(self, actions: torch.Tensor) -> None:
         a = torch.as_tensor(actions, device=self.device).long()
-        if self._jobs:  # every env draws every step, so a draw depends on the step and the env only, not on who builds
+        # every env draws every step, whoever builds.  The housekeeping draw takes from the same generator, and torch.poisson uses a number of
+        # values that depends on the rates of the whole batch: with housekeeping rates above zero, a draw of one env therefore depends on
+        # what the other envs have built (reproducible for a seed and a batch, not env by env)
+        if self._jobs:
             self._u = torch.rand(self.num_envs, 6, generator=self._jgen).to(self.device)
         self._apply_actions(a)
         self._prepare(a)
@@ -759,7 +840,7 @@ class FactorySim:
         # poles: `pole_need` of the first type of POLE_PRIORITY with enough in stock
         res = self.act_res[a].unsqueeze(1)
         one = torch.ones_like(self.oil_yield)
-        line = torch.where(self.electrified.gather(1, res)[:, 0], one, self.pole_len.gather(1, res)[:, 0])
+        line = self._res_line().gather(1, res)[:, 0]
         isres = self.act_isres[a]
         npole = torch.where(isres, line, one) * self.act_elec[a]
         pole_have = X.index_select(1, self.pole_cols) >= npole.unsqueeze(1) - _WHOLE
@@ -771,7 +852,9 @@ class FactorySim:
             mine = mine & ~self.pend_active
         plan = None
         if self.spec.bill:  # the bill of the cell (docs/MACRO_SPEC.md 10.3), planned by the codec as its mask does, replaces the three stock clauses
-            plan = codec.build_execute(self.whole_stock(), self.tech_done, k, self._pole_need())
+            whole = self.whole_stock()
+            plan = codec.build_execute(whole, self.tech_done, k, self._pole_need())
+            waived = codec.bill_waived(whole, self.tech_done, k)  # (on the stock the plan saw)
             clause = plan[0]
         else:
             clause = have & (~needs_chest | chest_have.any(1)) & ((npole <= 0) | pole_have.any(1))
@@ -793,7 +876,8 @@ class FactorySim:
             X[:, :I] -= plan[1] * bf
         if self._jobs:  # the bill is spent now; the machine appears when the job is done (_complete_jobs / _job_edge)
             job_valid = self._start_jobs(a, typ, build, chest_first & (needs_chest & build).unsqueeze(1),
-                                         pole_first.to(_F32) * (npole * bf[:, 0]).unsqueeze(1), X, plan[1:] if plan is not None else None)
+                                         pole_first.to(_F32) * (npole * bf[:, 0]).unsqueeze(1), X, plan[1:] if plan is not None else None,
+                                         waived if plan is not None else None)
         else:
             self.electrified |= self.act_electrify[a] & build.unsqueeze(1)
             # a new drill adds the ore under its slot to what the drills of its kind can reach
@@ -1042,11 +1126,12 @@ class FactorySim:
         return torch.where(self.pend_active, aid, torch.full_like(aid, PENDING_NONE))
 
     def _start_jobs(self, a: torch.Tensor, typ: torch.Tensor, build: torch.Tensor, chest_taken: torch.Tensor,
-                    pole_taken: torch.Tensor, X: torch.Tensor, plan=None) -> torch.Tensor:
+                    pole_taken: torch.Tensor, X: torch.Tensor, plan=None, waived=None) -> torch.Tensor:
         """Draw the job of every env that starts a BUILD, a REMOVE or a CONNECT this step and put it in the pending slot.  The bill of
         a build is already out of the stock: without ``bill`` the machine's item, ``chest_taken`` and ``pole_taken`` (the old clauses),
         under ``bill`` what the codec's plan ``plan = (consume, gain, seconds)`` took (``consume`` back on a failure, ``gain`` on a
-        success, ``seconds`` of hand crafting added to the job).  A CONNECT takes the pieces of its run from the same planner.  Returns [B]
+        success, ``seconds`` of hand crafting added to the job) and ``waived`` [B, I] is what the bill did not charge (bill v2).  A CONNECT
+        takes the pieces of its run from the same planner.  Returns [B]
         valid for the REMOVE and CONNECT actions.  One ``torch.rand`` draw per env and step (``self._u``), gathers and interpolation over
         the bound table, no loop over envs."""
         I, dur, u = self.I, self.dur, self._u
@@ -1081,9 +1166,16 @@ class FactorySim:
             gain, sec = plan[1] * build.to(_F32).unsqueeze(1), plan[2] * build
         X[:, :I] -= cn_cons
         ticks = ticks + torch.round((sec + cn_sec) * TICKS_PER_SECOND).long()
-        refund = torch.floor(dur.ret[dur.row_remove] * self.rm_bill[k] + _WHOLE) * rm_ok.to(_F32).unsqueeze(1)  # whole items
-        if self.spec.bill:  # bill v2: a part that could not be obtained was not charged on the BUILD, so a REMOVE returns none of it (the codec's table)
-            refund = refund * (~self.codec.bill_unobtainable(self.tech_done)).to(_F32)
+        back = self.rm_bill[k]
+        held = torch.zeros_like(self.pend_waived)
+        if self.spec.bill:  # bill v2: the parts the cells of this kind were not charged do not come back; the uncharged ones go first
+            cells = self.machines.gather(1, k.unsqueeze(1))  # (a cell the enemy destroyed took its parts with it)
+            full = self.rm_bill_w[k]  # [B, W]
+            unpaid = torch.minimum(self.unpaid[torch.arange(k.shape[0], device=k.device), k], cells * full)
+            skip = torch.minimum(full, unpaid) * rm_ok.to(_F32).unsqueeze(1)
+            back = back.index_add(1, self.waiv_cols, -skip)
+            held = skip + waived.index_select(1, self.waiv_cols) * build.to(_F32).unsqueeze(1)  # a job is a build or a remove, never both
+        refund = torch.floor(dur.ret[dur.row_remove] * back + _WHOLE) * rm_ok.to(_F32).unsqueeze(1)  # whole items
         cls = torch.where(build, 0, torch.where(cn_ok, 1, 2))
         self.pend_active |= start
         self.pend_cls = torch.where(start, cls, self.pend_cls)
@@ -1096,6 +1188,7 @@ class FactorySim:
         self.pend_plc = torch.where(start, dur.plc[row, bucket], self.pend_plc)
         self.pend_items = torch.where(start.unsqueeze(1), bill + cn_cons + refund, self.pend_items)
         self.pend_gain = torch.where(start.unsqueeze(1), gain + cn_gain, self.pend_gain)
+        self.pend_waived = torch.where(start.unsqueeze(1), held, self.pend_waived)
         self.occ_ticks += ticks * start
         self.borrowed_draws += (dur.borrowed[row, bucket] & start).long()
         self._job_started = start
@@ -1116,6 +1209,8 @@ class FactorySim:
         # pooled per kind, so 1 / the drills of the kind: threat.py's destroyed drill does the same), whatever the others have mined
         brings = self.slot_ore.gather(1, self.act_res[ab].unsqueeze(1))[:, 0] * torch.where(self.act_full[ab], one, self.burner_share) \
             * (self.act_miner[ab] & b_ok)
+        if self.spec.remove:  # a slot that a removed drill had emptied is not fresh ore: no more than the ore no standing drill reaches
+            brings = torch.minimum(brings, self._unclaimed_ore().gather(1, self.act_res[ab].unsqueeze(1))[:, 0])
         n_before = self.machines.gather(1, self.pend_k.unsqueeze(1))[:, 0].clamp(min=1.0)
         takes = (one / n_before) * (self.act_miner[ab] & r_ok)
         per = brings + takes  # (a build and a remove exclude each other): ore of a slot for the one, the share of the reach for the other
@@ -1175,6 +1270,11 @@ class FactorySim:
         self.machines.clamp_(min=0.0)
         self.electrified |= self.act_electrify[ab] & b_ok.unsqueeze(1)
         self.connected += c_ok.long()
+        if self.unpaid is not None:  # the uncharged parts of a finished build join its kind's cells, those a finished remove left out leave them
+            sign_k = torch.nn.functional.one_hot(self.pend_k, K).to(_F32) * (b_ok.to(_F32) - r_ok.to(_F32)).unsqueeze(1)  # [B, K]
+            self.unpaid += sign_k.unsqueeze(2) * self.pend_waived.unsqueeze(1)
+            # never more uncharged parts than the standing cells of the kind can hold (the enemy model destroys cells too)
+            self.unpaid = torch.minimum(self.unpaid, self.machines.unsqueeze(2) * self.rm_bill_w.unsqueeze(0)).clamp_(min=0.0)
         # skill record of the kind: exponential average of what the finished builds did (the first job sets it)
         b_done = (done & (self.pend_cls == 0)).to(_F32)
         oh = torch.nn.functional.one_hot(self.pend_k, K).to(_F32) * b_done.unsqueeze(1)  # [B, K]
