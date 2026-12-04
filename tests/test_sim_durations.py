@@ -888,13 +888,17 @@ def test_under_bill_a_build_takes_what_the_codec_plans_and_the_hand_crafts_lengt
             assert torch.equal(sim.stock, before) and float(sim.machines.sum()) == 0  # a failed job returns exactly what it took
         else:
             assert torch.equal(sim.stock, before - consume + gain) and float(sim.machines[0, k]) == 1.0  # the surplus of the crafts is the gain
-    # the mask and the simulator agree on a bill that is not complete: nothing to craft the inserters from
+    # the mask and the simulator agree on a bill that is not complete: nothing to craft the lab's inserter from (a plate furnace is a bootstrap cell
+    # under bill v3: with the same stock it is legal and takes its chests only)
     sim = lsim(sp, hand_table(), codec=codec)
-    sim.set_state(stock={"stone-furnace": 1, "iron-plate": 1, "wood": 40}, techs=list(sp.techs))
-    assert not bool(codec.action_mask(sim.raw())[0, sp.encode_action("build", FURNACE)])
+    sim.set_state(stock={"stone-furnace": 1, "lab": 1, "iron-plate": 1, "wood": 40}, techs=list(sp.techs))
+    assert not bool(codec.action_mask(sim.raw())[0, sp.encode_action("build", "lab")])
     before = sim.stock.clone()
-    step(sim, "build", FURNACE, check=False)
+    step(sim, "build", "lab", check=False)
     assert not bool(sim.last_valid[0]) and torch.equal(sim.stock, before) and not bool(sim.pend_active[0])
+    assert bool(codec.action_mask(sim.raw())[0, sp.encode_action("build", FURNACE)])
+    step(sim, "build", FURNACE)
+    assert bool(sim.pend_active[0]) and float(before[0, ix["wood"]] - sim.stock[0, ix["wood"]]) == 4.0 and float(sim.stock[0, ix["inserter"]]) == 0.0
     # the old clauses (machine + chest + poles) are gone under bill: a furnace and a chest in stock are not a bill
     sim.set_state(stock={"stone-furnace": 1, "wooden-chest": 2, "iron-plate": 0, "wood": 0})
     step(sim, "build", FURNACE, check=False)
@@ -1027,7 +1031,13 @@ def test_randomized_games_conserve_items_exactly(fullspec):
     """No machine can run (no ore, no fuel, no power), so the stockpile changes only through jobs; every env keeps a shadow ledger that
     is computed from the codec's own plan (independently of the simulator) and from the success draws it reads: -consume at the start
     of a BUILD, +consume on a failure, +gain on a success, +floor(share x bill) on a REMOVE.  The simulator's stock must equal it,
-    exactly, in every step of 24 random games of 200 steps (random success draws, durations, WAIT_LONG)."""
+    exactly, in every step of 24 random games of 200 steps (random success draws, durations, WAIT_LONG).  Bill v3 waives parts of a bill
+    (``codec.bill_waived``, on the stock a BUILD saw), the cells keep them per kind, and a REMOVE returns the share of what was charged: the
+    ledger keeps ``unpaid`` [B, K, I] the same way (a build adds what it waived, a remove takes what it skipped, never more than the standing
+    cells can hold) and the refund is floor(share x (bill - skipped)).
+    This ledger MIRRORS the simulator's unpaid rule (what a BUILD waives joins its kind's cells, what a REMOVE skips leaves them, never more than the
+    standing cells hold) instead of checking it independently: it catches the simulator and the codec drifting apart, not a wrong rule; the rule itself is
+    pinned by test_bill_v2.py (joint choice, invariant) and the invariant test there (what a BUILD takes + what it waives = the bill)."""
     sp = fullspec
     codec = MacroCodec(sp)
     ret = 0.6
@@ -1047,6 +1057,9 @@ def test_randomized_games_conserve_items_exactly(fullspec):
     keep[sp.build_slice.start + sp.kind_index["offshore-pump"]] = False  # the one machine that runs without fuel or power: it makes water
     shadow = sim.stock.clone()
     kind_bill = torch.as_tensor(sp.kind_bill)
+    unpaid = torch.zeros(24, sp.n_kinds, sp.n_items)  # the parts the standing cells of each kind were not charged
+    held = torch.zeros(24, sp.n_items)  # what the pending job adds to (a build) or takes from (a remove) ``unpaid`` when it succeeds
+    rows = torch.arange(24)
     g = torch.Generator().manual_seed(3)
     kinds_started = set()
     for _ in range(200):
@@ -1055,7 +1068,12 @@ def test_randomized_games_conserve_items_exactly(fullspec):
         before = dict(active=sim.pend_active.clone(), start=sim.pend_start.clone(), items=sim.pend_items.clone(), ok=sim.pend_ok.clone(),
                       cls=sim.pend_cls.clone(), k=sim.pend_k.clone(), gain=sim.pend_gain.clone(), machines=sim.machines.clone())
         kind = sim.act_kind[a]
-        ok, consume, gain, _ = codec.build_execute(sim.whole_stock(), sim.tech_done, kind, sim._pole_need())  # the plan, before the step
+        whole = sim.whole_stock()
+        ok, consume, gain, _ = codec.build_execute(whole, sim.tech_done, kind, sim._pole_need())  # the plan, before the step
+        waived = codec.bill_waived(whole, sim.tech_done, kind)
+        full = kind_bill[kind]
+        skip = torch.minimum(full, torch.minimum(unpaid[rows, kind], sim.machines.gather(1, kind.unsqueeze(1)) * full))  # (what a remove would skip)
+        held_old = held.clone()
         is_build = sim.act_type[a] == 3
         obs, mask, reward, done, info = env.step(a)
         assert bool(sim.last_valid.all())
@@ -1065,10 +1083,15 @@ def test_randomized_games_conserve_items_exactly(fullspec):
         succ = fin & before["ok"]
         back = fin & ~before["ok"] & (before["cls"] == 0)
         stands = before["machines"].gather(1, before["k"].unsqueeze(1))[:, 0] >= 1
-        refund = torch.floor(ret * kind_bill[before["k"]] + 1e-4)
+        refund = torch.floor(ret * (kind_bill[before["k"]] - held_old * (before["cls"] == 2).float().unsqueeze(1)) + 1e-4)
         shadow += (before["items"] * back.float().unsqueeze(1) + before["gain"] * (succ & (before["cls"] == 0)).float().unsqueeze(1)
                    + refund * (succ & (before["cls"] == 2) & stands).float().unsqueeze(1))
         assert torch.equal(sim.stock, shadow)
+        sign = (succ & (before["cls"] == 0)).float() - (succ & (before["cls"] == 2) & stands).float()  # the finished job's parts join or leave its cells
+        unpaid += torch.nn.functional.one_hot(before["k"], sp.n_kinds).float().unsqueeze(2) * (sign.view(-1, 1) * held_old).unsqueeze(1)
+        unpaid = torch.minimum(unpaid, sim.machines.unsqueeze(2) * kind_bill.unsqueeze(0)).clamp(min=0.0)
+        began = sim.pend_active & (~before["active"] | (sim.pend_start != before["start"]))  # a job started in this step
+        held = torch.where(began.unsqueeze(1), waived * (sim.pend_cls == 0).float().unsqueeze(1) + skip * (sim.pend_cls == 2).float().unsqueeze(1), held)
     assert len(kinds_started) >= 5 and float(sim.machines.sum()) > 24 and int(sim.invalid_count.sum()) == 0
 
 
