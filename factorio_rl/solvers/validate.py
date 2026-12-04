@@ -162,6 +162,12 @@ class _Ground:
                 out.append(i)
         return out
 
+    def on_box(self, box) -> list:
+        """The standing trees whose box (the data file's, not enlarged) overlaps ``box`` = (x0, y0, x1, y1): nothing can be placed on them."""
+        hw = self.hw
+        return [i for i, (X0, Y0, X1, Y1) in enumerate(self.t_box[:self.n_trees])
+                if self.standing[i] and X0 + hw < box[2] - 1e-7 and X1 - hw > box[0] + 1e-7 and Y0 + hw < box[3] - 1e-7 and Y1 - hw > box[1] + 1e-7]
+
     def inside(self, pt) -> list:
         """The standing trees whose enlarged box contains the point (the character standing there would overlap them)."""
         return [i for i, (X0, Y0, X1, Y1) in enumerate(self.t_box) if self.standing[i] and X0 + 1e-7 < pt[0] < X1 - 1e-7 and Y0 + 1e-7 < pt[1] < Y1 - 1e-7]
@@ -207,6 +213,16 @@ def _text_tree(name, facts) -> str:
     """The prototype of a tree of a grid with no table (one per tree tile, at its centre): its own when its box lies inside the tile, else ``tree-01`` (the planner's rule, written again here)."""
     b = facts["collision_boxes"]["boxes"].get(name)
     return name if b is not None and all(abs(v) <= 0.5 + 1e-9 for v in (*b[0], *b[1])) else "tree-01"
+
+
+def _box_of_entity(gd, entity, centre) -> tuple:
+    """What a placed entity closes to a tree: its collision box about ``centre`` as the data gives it, else its tile footprint."""
+    b = gd.collision_boxes.get(entity)
+    if b is None:
+        w, h = _tile_size(gd, entity)
+        return (centre[0] - w / 2.0, centre[1] - h / 2.0, centre[0] + w / 2.0, centre[1] + h / 2.0)
+    (x0, y0), (x1, y1) = b                       # as the data gives it: the orientation of the footprint (w, h) used for the tiles
+    return (centre[0] + x0, centre[1] + y0, centre[0] + x1, centre[1] + y1)
 
 
 def footprint_centre(tile, entity, gd) -> tuple:
@@ -542,7 +558,7 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
                     bad = next((t for t in sorted(ftiles) if 0 <= t[0] < g.W and 0 <= t[1] < g.H and ground.blocked[t[1], t[0]]), None)
                     if bad is not None:
                         errs.append(f"step {i} (place): {s.item} at {s.to} stands on tile {bad}, which is blocked ground (water, cliff, a rock still there, a foreign or own structure)")
-                    if ground.on_footprint(s.to, (fw, fh)):
+                    if ground.on_box(_box_of_entity(gd, ent, s.to)):
                         errs.append(f"step {i} (place): {s.item} at {s.to} stands on a tree that is still there")
             if s.kind == "place" and ground is not None:       # what is placed is a box the character may not stand in nor walk through from now on
                 if gd.blocks_character(ent):

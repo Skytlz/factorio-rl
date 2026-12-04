@@ -123,6 +123,22 @@ def solid_box(entity: str, gd) -> Optional[tuple]:
     return (x0, y0, x1, y1)
 
 
+def _placement_box(p, gd) -> tuple:
+    """(x0, y0, x1, y1) in grid coordinates of what a placement closes to a tree: the entity's collision box as the data gives it (the orientation of its footprint (w, h)), else its tile footprint."""
+    ent = p.entity or p.item
+    b = gd.collision_boxes.get(ent)
+    if b is None:
+        w, h = gd.tile_sizes.get(ent) or gd.footprints.get(ent, (1, 1))
+        return (p.x - w / 2.0, p.y - h / 2.0, p.x + w / 2.0, p.y + h / 2.0)
+    (x0, y0), (x1, y1) = b                       # as the data gives it: the orientation the footprint (w, h) of the placement has
+    return (p.x + x0, p.y + y0, p.x + x1, p.y + y1)
+
+
+def _overlaps(tree_box, tree_xy, box) -> bool:
+    tx0, ty0, tx1, ty1 = tree_box
+    return (tree_xy[0] + tx0 < box[2] - 1e-7 and tree_xy[0] + tx1 > box[0] + 1e-7 and tree_xy[1] + ty0 < box[3] - 1e-7 and tree_xy[1] + ty1 > box[1] + 1e-7)
+
+
 def step_off(tl, entity: str, x: float, y: float, gd) -> None:
     """The builder stands where the entity goes, or where it would be cut off by it: the game refuses a placement on the character, and the character may not stay
     inside what it places.  The walks start from the character's point, step to the inside of its tile (``hw`` from the edges) and go on over tile centres, so the
@@ -404,7 +420,11 @@ class _Work:
                 w, h = (gd.tile_sizes.get(p.entity or p.item) or gd.footprints.get(p.entity or p.item, (1, 1)))
                 tiles |= {(x, y) for x in range(int(math.floor(p.x - w / 2 + 1e-7)), int(math.ceil(p.x + w / 2 - 1e-7)))
                           for y in range(int(math.floor(p.y - h / 2 + 1e-7)), int(math.ceil(p.y + h / 2 - 1e-7)))}
+            from .trees import box_of
+            boxes = [_placement_box(p, gd) for p in stop.placements]
             for c in clearings_in(grid, sorted(tiles), gd, params):
+                if c.kind == "tree" and not any(_overlaps(box_of(c.proto), (c.x, c.y), b) for b in boxes):
+                    continue                                # the tree touches a tile of the footprint but not the machine's collision box: the game places over it (issue 42, sixth review)
                 if int(c.entity_id) not in have:
                     self.clears.append(c)
                     have.add(int(c.entity_id))

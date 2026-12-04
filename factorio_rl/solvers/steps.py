@@ -942,6 +942,12 @@ class GridMetric:
 
 
 # ---------------------------------------------------------------------------------------------------------------- the timeline
+def mine_key(eid, x, y) -> tuple:
+    """What identifies a mined tree or rock inside one plan: its entity id (two stacked trees share a position, not an id), the rounded position only when there is no id."""
+    e = int(eid) if eid is not None else -1
+    return ("id", e) if e not in (-1, 0) else ("at", round(float(x), 6), round(float(y), 6))
+
+
 class Timeline:
     """The builder's one timeline plus the hand-craft queue.  ``walk_to`` stops at ``reach`` from the target (straight line: a target within reach
     needs no walk) and puts the character where the walk ends ALONG THE PATH the metric measured (``metric.along``; a metric with no grid runs it
@@ -955,7 +961,7 @@ class Timeline:
         self.craft_free = 0
         self.steps: list = []
         self.trip = trip
-        self.mined: set = set()        # the (x, y) of every tree or rock this plan has mined, walk or clearing, in any stop: nothing is mined twice (issue 42, P2)
+        self.mined: set = set()        # the key (``mine_key``: the entity id, else the position) of every tree or rock this plan has mined, walk or clearing, in any stop: nothing is mined twice (issue 42, P2)
 
     def add(self, kind: str, ticks: int, **kw) -> Step:
         s = Step(kind=kind, ticks=int(ticks), t0=self.t, at=self.pos, trip=self.trip, **kw)
@@ -1019,7 +1025,7 @@ class Timeline:
             ticks, yields, rch = self.params.clear_info[name]
             self.add("mine", ticks, to=(float(centre[0]), float(centre[1])), entity=name, count=1, gain=yields, reach=rch, note="a tree in the way")
             self.metric.clear_trees((eid,), at=centre)
-            self.mined.add((round(float(centre[0]), 6), round(float(centre[1]), 6)))
+            self.mined.add(mine_key(eid, centre[0], centre[1]))
             start = vi
         leg = via[start:]
         if len(leg) >= 2:
