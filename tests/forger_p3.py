@@ -204,3 +204,33 @@ def hidden_share(spec, tr, forged: list[dict], truth: list[dict]) -> dict:
             got = sum(w(it) * float(f.get(it, {}).get(key, 0.0)) for it in t if sel(it))
             out[f"{name}_hidden{label}"] = (1.0 - min(got, tot) / tot) if tot > 0 else None
     return out
+
+
+def inflate_evidence(spec, tr, *, mode: str = "bounds"):
+    """The reviewer's forger of the EVIDENCE (a copy of ``tr``): the evidence block of every snapshot is rewritten to the version 2 bounds the audit takes a minimum with
+    (``mode="bounds"``: the stack size x the machines that make the item in ``held``, the fluid boxes of the machines that stand in ``held_fluid``, a large count in
+    ``real``/``real_in``/``real_out``; ``mode="big"``: 1e9 everywhere).  The evidence sits in the trace the recorder writes in the same process as the counters, so a
+    forger who rewrites the counters can rewrite it; every rule of snapshot version 3 is a minimum of the measurement and the version 2 bound, so against it version 3
+    is version 2 (docs/LOGI_EVAL.md 5.6).  What stops it is the mod's own log (``trace.audit_modlog``), which it cannot reach."""
+    out = copy.deepcopy(tr)
+    kinds = [k.name for k in spec.kinds]
+    mm: dict[str, float] = {}
+    for snap in [out.start] + [x["after"] for x in out.steps]:
+        for kn, v in (snap.get("machines") or {}).items():
+            mm[kn] = max(mm.get(kn, 0.0), float(v))
+        ev = snap.get("evidence")
+        if not isinstance(ev, dict):
+            continue
+        for it in spec.items:
+            ii = spec.item_index[it]
+            big = mode == "big"
+            held = 1e9 if big else sum(mm.get(kinds[k], 0.0) for k in range(len(kinds)) if spec.kind_out[k, ii] > 0) * spec.gd.items[it].stack_size
+            vol = 1e9 if big else sum(mm.get(kinds[k], 0.0) * sum(float(x.volume or 0) for x in spec.gd.fluid_boxes.get(spec.kinds[k].machine, ())) for k in range(len(kinds)))
+            if spec.is_fluid[ii]:
+                if vol > 0:
+                    ev["held_fluid"][it] = round(vol, 1)
+            elif held > 0:
+                ev["held"][it] = round(held, 1)
+            for key in ("real", "real_in", "real_out"):
+                ev[key][it] = 1e9 if big else max(ev[key].get(it, 0.0), 1e7)
+    return out

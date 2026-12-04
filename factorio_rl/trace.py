@@ -198,7 +198,7 @@ def _logistics_block(spec: MacroSpec, raw: RawObs, i: int) -> dict:
 # is written by the recorder, not by whoever writes the counters file, so the audit holds the counters to what the game measured instead of to the stack size x machines
 # and fluid box volume bounds (docs/LOGI_EVAL.md 5.6).  A stamp of 3 with a snapshot that lacks ``evidence`` is a finding; a trace of an older mod stays version 2.
 SNAPSHOT_VERSION = 3
-EVIDENCE_LUA_VERSION = 1  # the format of the mod's report that this reader knows
+EVIDENCE_LUA_VERSION = 2  # the format of the mod's report that this reader knows (the mod bumps it whenever the table changes; 1 had a differently split `real_in`/`real_out`)
 
 
 def snapshot(spec: MacroSpec, raw: RawObs, i: int = 0) -> dict:
@@ -986,8 +986,108 @@ def rules_version(tr: "Trace") -> int:
     return 3 if (tr.meta or {}).get("snapshot_version") == 3 and all(isinstance(s.get("evidence"), dict) for s in good) else 2
 
 
+# ------------------------------------------------------------------------------------------------ the mod's own log (snapshot version 3)
+MODLOG_FORMAT = 1  # the first line of the mod's log says which format it is (scripts/macro_log.lua)
+MODLOG_TICK_TOL = 1.0  # s: an action's game time against the end of the decision before it
+_MODLOG_ZERO = "0" * 64
+
+
+def parse_modlog(text: str) -> tuple[list[dict], list[str]]:
+    """The records of the mod's log (``X.modlog.jsonl``) and what is wrong with its CHAIN: every line is ``<sha256 hex> <json>``, the hash being that of the
+    previous line's hash and this line's json (the first: 64 zeros), so that a line cannot be dropped, inserted or changed without breaking the lines after
+    it.  Parsing stops at the first broken line."""
+    import hashlib
+
+    recs: list[dict] = []
+    prev = _MODLOG_ZERO
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    for n, line in enumerate(lines, 1):
+        h, sep, body = line.partition(" ")
+        if not sep or len(h) != 64:
+            return recs, [f"the mod's log is broken at line {n}: not '<hash> <json>'"]
+        if hashlib.sha256((prev + body).encode("utf-8")).hexdigest() != h:
+            return recs, [f"the mod's log is broken at line {n}: its hash does not follow from the line before (a line was dropped, changed or inserted)"]
+        try:
+            rec = json.loads(body)
+        except ValueError:
+            return recs, [f"the mod's log is broken at line {n}: not JSON"]
+        if not isinstance(rec, dict):
+            return recs, [f"the mod's log is broken at line {n}: not an object"]
+        recs.append(rec)
+        prev = h
+    return recs, []
+
+
+def audit_modlog(spec: MacroSpec, tr: "Trace", text: str) -> list[str]:
+    """The trace against the mod's own log of the game (docs/LOGI_EVAL.md 5.6): the chain is intact, the format is known, the mod ran exactly the trace's decisions
+    (count, order, verb and argument, and the game time each began at) and every snapshot's evidence is what the mod logged at that time.  "Measured by the mod,
+    logged outside the trace, not signed": this defeats an executor on the Python side that misreports; it does not defeat someone who edits both files and
+    recomputes the chain, or runs a modified mod."""
+    recs, problems = parse_modlog(text)
+    if problems:
+        return problems
+    if not recs or recs[0].get("k") != "start":
+        return ["the mod's log has no start line"]
+    if recs[0].get("v") != MODLOG_FORMAT:
+        return [f"the mod's log is of format {recs[0].get('v')!r}; this reader knows format {MODLOG_FORMAT}"]
+    acts = [r for r in recs if r.get("k") == "action"]
+    evs = [r for r in recs if r.get("k") == "evidence"]
+    other = [r.get("k") for r in recs[1:] if r.get("k") not in ("action", "evidence")]
+    if other:
+        problems.append(f"the mod's log has a line of kind {other[0]!r}, which this reader does not know")
+    if len(acts) != len(tr.steps):
+        problems.append(f"the mod ran {len(acts)} actions but the trace has {len(tr.steps)} decisions")
+    desc = {spec.decode_action(a): spec.describe_action(a) for a in range(spec.n_actions)}
+    waited = spec.describe_action(spec.A_WAIT)
+    ends = [float(tr.start["t"])] + [float(s["after"]["t"]) for s in tr.steps]
+    bad = 0
+    for i, (a, st) in enumerate(zip(acts, tr.steps)):
+        asked = desc.get((a.get("v"), a.get("arg")))
+        want = st["action"] if st.get("valid", True) else waited  # an invalid action never reaches the game: the env waits instead
+        if asked != want:
+            bad += 1
+            if bad <= 3:
+                problems.append(f"decision {i}: the trace says {want!r} but the mod was asked to run {asked if asked is not None else (a.get('v'), a.get('arg'))!r}")
+        elif abs(float(a.get("t", 0.0)) - ends[i]) > MODLOG_TICK_TOL:
+            bad += 1
+            if bad <= 3:
+                problems.append(f"decision {i}: the mod began it at t={float(a.get('t', 0.0)):.1f}s, the trace's decision before it ended at t={ends[i]:.1f}s")
+    if bad > 3:
+        problems.append(f"... {bad} decisions in all differ between the trace and the mod's log")
+    by_t: dict[float, list[dict]] = {}
+    for r in evs:
+        if r.get("lua_version") != EVIDENCE_LUA_VERSION:
+            return problems + [f"the mod's log has evidence of lua_version {r.get('lua_version')!r}; this reader knows {EVIDENCE_LUA_VERSION}"]
+        try:
+            blk = _evidence_block(r)
+        except (TypeError, ValueError):
+            return problems + ["the mod's log has an evidence line that is not numbers"]
+        by_t.setdefault(round(float(blk["t"]), 2), []).append(blk)
+    miss = 0
+    for n, s in enumerate([tr.start] + [x["after"] for x in tr.steps]):
+        ev = s.get("evidence")
+        if ev is None:
+            continue
+        cands = by_t.get(round(float(ev.get("t", -1.0)), 2), [])
+        if ev not in cands:
+            miss += 1
+            if miss <= 3:
+                problems.append(f"snapshot {n}: the evidence in the trace (t={ev.get('t')}) is not what the mod logged at that time" + ("" if cands else " (the mod logged none then)"))
+    if miss > 3:
+        problems.append(f"... {miss} snapshots in all carry evidence the mod's log does not have")
+    return problems
+
+
+def evidence_verified(spec: MacroSpec, tr: "Trace", modlog: str | None) -> bool:
+    """True when the trace is of version 3 and the mod's log of it exists and agrees (``audit_modlog``): the evidence then comes from a code path the trace
+    writer does not control.  A version 3 trace without it is "unverified evidence"."""
+    return rules_version(tr) >= 3 and modlog is not None and not audit_modlog(spec, tr, modlog)
+
+
 def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str | None = None, *, jobs: list[dict] | None = None,
-                   final_forced: bool = False, final_marked: bool = False, **kw) -> list[str]:
+                   final_forced: bool = False, final_marked: bool = False, modlog: str | None = None, **kw) -> list[str]:
     """Every audit of a counters file, in one place (``scripts/audit_trace.py`` and LOGI-EVAL's audit status use it): moves in a scope
     declared real, the other keys against the declared abstractions, the minimum ``virtual_scope`` of the variant, the ``real_moves`` against the
     cells of the game (``audit_real_moves``), and the coverage of the game with the agreement against the trace's statistics, which includes the
@@ -1003,7 +1103,8 @@ def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str
     return (audit_scopes(declared_plus) + audit_cannot_occur(spec, counters) + audit_abstractions(counters)
             + audit_virtual_scope(spec, counters[-1]["virtual_scope"], step, **kw) + audit_skill_stub(counters, jobs) + audit_real_moves(spec, counters, jobs)
             + audit_jobs_vs_trace(spec, tr, jobs)
-            + audit_coverage(spec, tr, counters, jobs=jobs, final_forced=final_forced, final_marked=final_marked))
+            + audit_coverage(spec, tr, counters, jobs=jobs, final_forced=final_forced, final_marked=final_marked)
+            + (audit_modlog(spec, tr, modlog) if modlog is not None and rules_version(tr) >= 3 else []))
 
 
 # ------------------------------------------------------------------------------------------------ coverage of the game
@@ -1011,7 +1112,7 @@ COVER_GAP_S = 600.0       # reports at most this far apart (and the last one thi
 PRODUCED_UPPER = 0.10     # path.produced may exceed the trace's production statistics by at most this share ...
 PRODUCED_LOWER = 0.98     # ... and at least this share of what the statistics leave to the machines (statistic minus hand crafts and MINE yields; items no machine makes are exempt)
 COUNT_ABS = 100.0         # absolute slack in items (statistics are sampled at step boundaries, the report at its own time)
-REMOVED_MARGIN_V3 = 0.99  # version 3: the same floor, with the output slots measured instead of bounded by stack sizes, so the share the daemon may leave out shrinks from 5 % to 1 % (measured: the genuine games pass at 1.0)
+REMOVED_MARGIN_V3 = 0.98  # version 3: the same floor, with the output slots measured instead of bounded by stack sizes, so the share the daemon may leave out shrinks from 5 % to 2 %.  Genuine version 3 games pass up to 1.00 and the tightest (8 h) fails at 1.005, so 0.98 keeps 2 % of headroom (0.99 kept 1 %: docs/LOGI_EVAL.md 5.6)
 REMOVED_MARGIN = 0.95     # path.daemon_removed of a machine-made item is at least this share of what the machines made that neither the character nor a real cell took out, minus what they can hold in their output slots
 REMOVED_LOWER = 0.75      # the same share when the slots cannot be sized (a trace without machine counts): then of everything made that neither of them took out
 CONSERVATION_UPPER = 0.03  # path.consumed of a solid item is at most (1 + this) x (what the daemon put in + what real cells could have delivered) + the hand's use + 100.  Machines
@@ -1051,12 +1152,13 @@ RESIDUAL_VIRTUAL_SHARE = ((1.5, 0.45), (6.0, 0.30), (float("inf"), 0.30))  # (ga
 
 # Version 3 (the mod measured the output slots, the fluid boxes and what the cells moved), measured on the genuine version 3 games of docs/LOGI_EVAL.md 5.6: gaps 0.16 to 0.18 at
 # 1 h (and 0.18 at 0.4 h), 0.19 to 0.20 at 8 h; each class is the worst measured gap plus 0.05 to 0.07 (the margin the version 2 table kept).
-RESIDUAL_VIRTUAL_SHARE_V3 = ((1.5, 0.25), (6.0, 0.25), (float("inf"), 0.25))
+RESIDUAL_VIRTUAL_SHARE_V3 = ((1.5, 0.25), (6.0, 0.25), (float("inf"), 0.25))  # PLACEHOLDER: replaced by the measurement against a forger who cannot touch the mod's log
 
 
-def residual_virtual_share(hours: float, version: int = 2) -> float:
-    """The residual (``RESIDUAL_VIRTUAL_SHARE``, or ``RESIDUAL_VIRTUAL_SHARE_V3`` for a version 3 game) for a game of ``hours`` game hours."""
-    return next(g for h, g in (RESIDUAL_VIRTUAL_SHARE_V3 if version >= 3 else RESIDUAL_VIRTUAL_SHARE) if hours <= h)
+def residual_virtual_share(hours: float, version: int = 2, verified: bool = False) -> float:
+    """The residual for a game of ``hours`` game hours: ``RESIDUAL_VIRTUAL_SHARE_V3`` for a version 3 game whose evidence is VERIFIED against the mod's own log
+    (``evidence_verified``), the version 2 table (``RESIDUAL_VIRTUAL_SHARE``) for every other game, version 3 with unverified evidence included."""
+    return next(g for h, g in (RESIDUAL_VIRTUAL_SHARE_V3 if version >= 3 and verified else RESIDUAL_VIRTUAL_SHARE) if hours <= h)
 
 
 MEASURED_MAX_HOURS = 8.1  # the longest genuine version-2 game the residual was measured on (8.01 h); the co-owner's 10.8 h game under master's rules reached 0.32, above the 0.30 of the longer classes
@@ -1078,6 +1180,9 @@ def check_trace_numbers(tr: "Trace") -> None:
         if ev is not None:
             if not isinstance(ev, dict) or isinstance(ev.get("lua_version"), bool) or not isinstance(ev.get("lua_version"), int):
                 raise ValueError(f"{where}: evidence must be a table with the integer lua_version the mod tagged it with, not {ev!r}")
+            if ev["lua_version"] != EVIDENCE_LUA_VERSION:
+                raise ValueError(f"{where}: evidence of lua_version {ev['lua_version']}, but this reader knows only the format of lua_version {EVIDENCE_LUA_VERSION}: "
+                                 "the mod that played this game reports another format (a trace of an older or newer mod is not audited with these rules)")
             for key in ("held", "held_fluid", "real", "real_in", "real_out"):
                 if not isinstance(ev.get(key), dict):
                     raise ValueError(f"{where}: evidence.{key} must be a table of item names to numbers, not {ev.get(key)!r}")
@@ -1718,7 +1823,7 @@ FINAL_REPORT_SUFFIX = ".final_report_missing.json"
 MARKER_KEYS = ("what", "error", "last_report_t", "game_t")
 # every file that sits next to a trace X.jsonl and belongs to ONE game of it: ``scripts/play.py`` and ``scripts/logi_eval.py`` delete them before a game
 # of the same name, so that nothing of an earlier game is read with the new trace (a leftover X.jobs.jsonl: issue 13)
-SIDECAR_SUFFIXES = (".logi.json", ".audit.txt", ".counters.jsonl", ".jobs.jsonl", ".counts.json", FINAL_REPORT_SUFFIX)
+SIDECAR_SUFFIXES = (".logi.json", ".audit.txt", ".counters.jsonl", ".jobs.jsonl", ".counts.json", ".modlog.jsonl", FINAL_REPORT_SUFFIX)
 
 
 def move_aside(trace_path: str | Path, stamp: str | None = None) -> list[Path]:

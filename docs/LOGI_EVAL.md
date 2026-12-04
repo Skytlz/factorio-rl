@@ -599,59 +599,66 @@ each rule, done by hand by removing the rule and running its test, is in the pul
 
 What the mod could not yet report is described in section 5.6, which closes most of it; the rest (the flow through each pipe pair, the action record outside the trace) is listed there as open.
 
-### 5.6 Snapshot version 3: what the mod measures (measured logistics evidence)
+### 5.6 Snapshot version 3: evidence the mod measures, and the mod's own log
 
-The version 2 audit could only **bound** what machines hold and what cells move. The bridge mod now **measures** it, and the audit uses the measurement.
+The version 2 audit could only **bound** what machines hold and what cells move. The bridge mod now **measures** it (the evidence), and, so that the measurement does not depend on the code that writes the trace, keeps
+**its own chained log** of the game. Label of the whole: **"measured by the mod, logged outside the trace, not signed."**
 
-**Where it comes from.** The mod's RCON op `macro_evidence` (`mod/factorio_rl_bridge/scripts/macro.lua`; it is a separate op, not a field of the compact `observe` string, and it changes nothing in the game) returns a table tagged
-`lua_version` (written by the Lua itself: the first thing the audit checks is that the mod that played the game says what it measured). `RealBackend.raw()` calls it for every env and attaches the table to the `RawObs` as `evidence`;
-`trace.snapshot()` writes it into every snapshot of the trace (`evidence`: `lua_version`, `t`, and four to six tables of nonzero item counts, rounded). The counters file is the executor's own, a forger controls it; the
-snapshots are written by the recorder from the game, so a forger who controls the counters cannot move them. A trace whose backend has no `macro_evidence` (an older mod, the simulator) is written as version 2 and audited as before.
+**What the audit guards against.** Version 3 guards against a counting bug or a misreport in the Python side (the executor, the recorder, the counters writer): the mod measures by another code path and logs
+what it was asked to run. It does **not** guard against a person who edits the trace, the counters and the mod's log together and recomputes the chain, or who runs a modified mod: the chain has **no secret** (anyone can recompute a SHA-256), and
+nothing signs the file. Where the evidence is not verified against the log (below), version 3 is nothing more than version 2 with a few extra numbers.
+
+**The evidence.** The mod's RCON op `macro_evidence` (`mod/factorio_rl_bridge/scripts/macro.lua`; a separate op, not a field of the compact `observe` string; it assigns nothing, so the counters cannot depend on whether it was called) returns a table tagged
+`lua_version` (**2**; the mod bumps it whenever the table changes, and the reader refuses a version it does not know, with a message: `check_trace_numbers`; the early development format 1 is refused the same way). The fields:
 
 | field of `evidence` | what the mod measured | how the version 3 audit uses it |
 |---|---|---|
-| `held` | items in the output slots of every crafter and in the chests of the miners | the removal floor's `held` (what the machines made that the daemon need not have taken out yet) is the **measurement** (the larger of the two snapshots around the report), never more than the version 2 stack bound |
-| `held_fluid` | the fluid in every machine's fluid boxes (boilers, engines, pumps and crafters alike: `get_fluid_contents`) | the volume `V` of the fluid balance `|(P - R) - (C - I)| <= V + 100` is the measurement: the balance's residual physically IS what the boxes hold |
-| `real` | what the cells' own movers moved, cumulative per item (`skill.real_moves`, the number the counters report as `real_moves`) | counters whose `real_moves` exceed it are a finding, and the credit the cells can claim is capped by it |
-| `real_in`, `real_out` | the same count split into what the cells delivered INTO machines and what they took OUT (the cells that are gone are only kept merged: their share is added to both sides, an upper bound) | `cr_in` and `cr_out` are capped by their own side (version 2 credited the whole count to both sides) |
+| `held` | items in the output slots of every crafter and in the chests of the miners | the removal floor's `held` is the **measurement** (the larger of the evidence of the snapshot at or before and the snapshot at or after the report; pinned by `test_the_rules_use_the_evidence_of_the_snapshots_around_the_report`), never more than the version 2 stack bound |
+| `held_fluid` | the fluid in every machine's fluid boxes (`get_fluid_contents` of crafters, boilers, engines, offshore pumps). **Not** fluid in pipes, storage tanks or fluid wagons: the game has no machine record for them, so a layout with pipes (CONNECT, the real builder's pipe cells) can hold fluid the balance does not see. A limit to revisit with them | the volume `V` of the fluid balance `|(P - R) - (C - I)| <= V + 100` is the measurement |
+| `real` | what the cells' own movers moved, cumulative per item (the number the counters report as `real_moves`), assigned nothing (`skill.real_split`) | counters whose `real_moves` exceed it are a finding, and the credit the cells can claim is capped by it |
+| `real_in`, `real_out` | the same split in what the cells delivered INTO machines and what they took OUT; a cell that is gone is banked in and out apart (`S.real_banked_in/out`, `skill.bank_real`), a cell that is dead but not yet banked keeps its last split, so `real == real_in + real_out` always | `cr_in` and `cr_out` are each capped by their own side (version 2 credited the whole count to both) |
 
-**Rules.** `trace.SNAPSHOT_VERSION` is 3 and `meta["snapshot_version"]` is written 3 only when every snapshot carries evidence. `rules_version(tr)` is 3 when the stamp is 3 AND every snapshot has evidence; a stamp of 3 with a snapshot
-without evidence at the mod's `lua_version` is a **finding** (the version 3 rules cannot be applied, and the stamp may not downgrade the game); evidence without the stamp audits under version 2. `check_trace_numbers` refuses an
-evidence block that is not a table, whose `lua_version` is not an integer, or whose tables hold a NaN, an infinity, a negative or a non-number (exit 2). The removal floor's margin is `REMOVED_MARGIN_V3` = **0.99** (version 2: 0.95): with the
-slots measured, 1 % of what the machines made is all the daemon may leave out; the genuine version 3 games pass it with room (the audit accepts them even at 1.0). Version 2 traces audit exactly as before; `logi_compare` never mixes versions
-(its two sets must both be 2 or both be 3) and uses `RESIDUAL_VIRTUAL_SHARE_V3` for version 3 games.
+**Recording it is opt-in.** `RealConfig.record_log` (default False; `scripts/play.py` sets it) makes `RealBackend.raw()` ask for the evidence and `macro_reset` start the mod's log. Training and every untraced use pay for neither: zero extra bridge calls. A trace of a game
+without it (or of the simulator) is version 2 and audits exactly as before. `record_episode` stamps `snapshot_version` 3 when the START snapshot has evidence; it looks at that snapshot only, and the audit catches the rest (a stamp of 3 with a later snapshot without evidence is a finding, `rules_version` falls back to 2).
 
-**Forged traces and mutations** (`tests/test_audit_m3.py`; each forged trace is accepted by version 2 and refused by version 3; each rule was mutation-checked by removing it and running the test file: killed by the named test).
-Removals at the version 2 minimum: `test_version_3_demands_99_percent...`, `test_the_measured_output_slots_replace...` (mutations: measured `held` ignored, margin back to 0.95). A fluid mismatch hidden inside the volume bound:
-`test_the_measured_fluid_boxes...`. `real_moves` beyond the measurement: `test_real_moves_beyond...`. Delivered and removed credited apart: `test_what_the_cells_delivered_and_what_they_took_out...`. A stamp without evidence:
-`test_a_version_3_stamp_needs...`. A bad number: `test_evidence_with_a_nan...`. The version 3 residual table: `test_the_version_3_residual...`.
+**The mod's log** (`scripts/macro_log.lua`, `helpers.write_file` in append mode to `script-output/macro_log.jsonl` inside the repo's instance folder, never `%APPDATA%`). The API has no hash function: the mod computes SHA-256 itself with `bit32` (the audit recomputes it with `hashlib`, so a mistake in the
+Lua shows at once). Every line is `<hash> <json>` with hash = SHA-256 of the previous hash and this line's json (64 zeros before the first), so a line cannot be dropped, inserted or changed without breaking the lines after it. Lines: `start` (format 1), `action` (one per
+`macro_step`: the verb and argument the mod was asked to run, its tick and game time), `evidence` (one per `macro_evidence` call). Lines are written in blocks of 64 and when the Python side asks (`macro_log_flush`, before it reads the file at the end of a game:
+`RealBackend._read_modlog`, at the close of each game and at every `write_sidecars`): one `write_file` costs about 3 ms, 30 % of an 8 h game when every line was written at once. `X.modlog.jsonl` is a sidecar (`SIDECAR_SUFFIXES`: `move_aside` carries it with the others).
 
-**Re-measured residual** (a forger at the rules' minimum, `tests/forger_p3.py`, which respects the measured evidence on version 3 traces; fresh version 3 real games, scripted strategist, seed 0 unless noted; the 1 h game on seed 3 and
-instance 31 is a second game; the real-builder game has `--real-builder`):
+**What `trace.audit_modlog` checks** (`audit_trace.py` and `logi_eval` read the sidecar): the chain; the format; that the mod ran exactly the trace's decisions (count, order, verb and argument, and the game time each began at within 1 s of the decision before; an invalid action is the WAIT the env substituted); and that
+every snapshot's evidence is a block the mod logged at that time. A version 3 trace **without** the log, or whose log disagrees, has **unverified evidence**: its rules still apply (they only ever tighten), but its residual threshold is the version 2 table (`residual_virtual_share(hours, version, verified)`),
+and `audit_trace.py` and the `logi_eval` header say "UNVERIFIED EVIDENCE". `logi_compare` carries `evidence_verified` per game and never mixes snapshot versions.
 
-| trace | hours | genuine virtual | inserts hidden | removals hidden | forged virtual | gap | version 2 gap of the comparable game |
-|---|---|---|---|---|---|---|---|
-| `mf4_def_1h` (default, no logistics) | 1.0 | 0.946 | 20 % | 22 % | 0.850 | 0.096 | 0.22 (`p3_def_1h`) |
-| `mf2_ins_1h_a` (inserters + job materials) | 1.01 | 0.944 | 26 % | 28 % | 0.781 | 0.163 | 0.33 (`p3_ins_1h`) |
-| `mf2_ins_1h_b` (seed 3) | 1.0 | 0.944 | 27 % | 29 % | 0.770 | 0.174 | 0.33 |
-| `mf2_rb_1h` (real builder) | 1.0 | 0.939 | 28 % | 30 % | 0.760 | 0.180 | 0.40 (`e3_r1`) |
-| `mf2_def_300` (300 decisions, default) | 0.42 | 0.808 | 45 % | 48 % | 0.633 | 0.175 | not measured |
-| `mf2_ins_8h_a` (inserters + job materials) | 8.0 | 0.977 | 25 % | 24 % | 0.783 | 0.194 | 0.23 (`p3rev_ins_8h`) |
+**Three residuals** (a forger at the rules' minimum, `tests/forger_p3.py`; fresh version 3 real games with the log, scripted strategist, `--logistics inserters --job-materials` unless noted; the "version 2" column is the comparable version 2 game of 5.5):
 
-The residual falls by a half in a 1 h default game, by about 0.16 in the 1 h logistics games and by 0.04 at 8 h. What stays: the cells' own capacity (a real cell can really move the flow of a short game), and the fluid flow that stays inside the measured
-boxes. `RESIDUAL_VIRTUAL_SHARE_V3` is **0.25 in every length class** (the worst measured gap 0.20, 0.05 above it; version 2's 0.45 / 0.30 are unchanged for version 2 games). The unmeasured-length rule is unchanged: a game longer than
-`MEASURED_MAX_HOURS` (8.1 h, the longest version 3 game measured is 8.0 h) is printed UNMEASURED LENGTH CLASS by `logi_compare`.
+| trace | hours | genuine virtual | A. forger with the genuine evidence (= the forger who cannot touch the mod's log): inserts / removals hidden, forged virtual, **gap** | B. forger who rewrites the evidence to the version 2 bounds, no log: **gap** | version 2 gap |
+|---|---|---|---|---|---|
+| `mf7_def_1h` (default, no logistics) | 1.0 | 0.946 | 20 % / 23 %, 0.845, **0.101** | 0.211 | 0.22 |
+| `mf7_ins_1h_a` | 1.01 | 0.944 | 26 % / 29 %, 0.776, **0.168** | 0.317 | 0.33 |
+| `mf7_ins_1h_b` (seed 3, instance 31) | 1.0 | 0.944 | 27 % / 30 %, 0.765, **0.178** | 0.336 | 0.33 |
+| `mf7_rb_1h` (real builder) | 1.0 | 0.939 | 28 % / 31 %, 0.755, **0.184** | 0.345 | 0.40 (`e3_r1`) |
+| `mf7_def_300` (300 decisions, default) | 0.42 | 0.808 | 45 % / 49 %, 0.628, **0.179** | 0.382 | not measured |
+| `mf8_8h_A1` (8 h) | 8.0 | 0.977 | 26 % / 25 %, 0.779, **0.198** | 0.293 | 0.23 |
 
-**Cost.** The op reads the contents of every machine once per decision. On the 8 h scripted game (inserters + job materials, 3 460 decisions) the 3 462 calls took 6.0 s in total as the Python side sees them (1.7 ms each, round trip
-included), 3.3 % of the 184 s game. End to end, the same seed (identical game, 3 460 decisions, 47 techs, return 97.9) took 167, 184 and 244 s with the report and 187 and 212 s without it: the difference is below the machine's own
-noise (the host is shared).
+A is the third residual the review asked for. The forger who may rewrite the trace and the counters but not the mod's log must leave the evidence as the mod logged it (the audit compares them) and the decisions as the mod ran them, so he is column A. Column B is the
+reviewer's forger (`forger_p3.inflate_evidence`, evidence at the version 2 bounds): against it version 3 passes with no problem (`test_forged_evidence_passes_the_counters_audit_alone_but_not_the_mod_log` states it) and its gap is the version 2 one; with the log it is refused ("the evidence in the trace is not what
+the mod logged at that time"). **The threshold rests on column A**, and only for evidence verified against the log: `RESIDUAL_VIRTUAL_SHARE_V3` is **0.25 in every length class** (the worst measured gap, 0.198, plus 0.05); version 2 games and version 3 games with unverified evidence keep 0.45 / 0.30 / 0.30. The unmeasured-length rule is
+unchanged (`MEASURED_MAX_HOURS` 8.1; the longest version 3 game with a log measured for the residual is 8.0 h; a 13.5 h game was played for the cost only).
 
-**Identity.** A 300-decision default game with the new code and with the previous code (same seed, same instance settings) is identical in every field of every record except `meta.snapshot_version` (3, was 2) and the new `evidence` blocks.
+**`REMOVED_MARGIN_V3` = 0.98** (version 2: 0.95). The first version of this slice used 0.99; the headroom was 0.5 % to 1 %: the genuine games pass up to 1.00, the 8 h game (`mf8_8h_A1`) fails at 1.005 and the default 1 h game and the 8 h game fail at 1.01 (six distinct genuine games, one of them with two
+lost cells), so 0.99 had room for one hair of difference between games, and a false refusal of a genuine game costs more than 1 % of a forger's hidden removals. 0.98 keeps 2 %. What would justify going back to 0.99: genuine version 3 games of 8 h and more, on other maps and with enemies, the
+real builder and CONNECT, all passing at 1.00 with at least 1 % to spare; until then 0.98.
 
-**Not measured, not done.** (3) The Factorio API (checked with `tools/apidoc.py`) has no flow statistic for a pipe or a pipe segment: only contents, capacity and neighbours (`get_fluid_contents`, `get_fluid_segment_*`,
-`get_fluid_box_neighbours`). The fluid evidence is therefore the contents of the boxes (which bounds the balance), not the flow between pairs; the pair cap `trace._direct_cap` stays a derived bound. (5) The action record logged outside the
-trace (an append-only file written by the mod with `helpers.write_file`, compared with the trace by the audit) is feasible but not implemented here: a forger who forges the decisions, the job log and the counters together is still
-not caught (section 5.5, A3).
+**Cost** (same seed, the 8 h scripted game with inserters and job materials, 3 460 decisions, same mod; wall clock of the whole `play.py` run, the machine is shared): recorded (evidence and log) 153 s and 153 s; the control with no log and no evidence 135 s and 142 s: **+10 %**. The bridge time of the new calls: `macro_evidence`
+3 462 calls, 7.7 s (2.2 ms each, 5 % of the game), `macro_step` 0.65 to 0.83 ms against 0.28 to 0.30 ms without the log (+1.3 to 1.9 s). The largest game played (13.5 h, the rocket launched, 5 893 decisions): 274 s, `macro_evidence` 15.0 s (5.5 %), `macro_step` 3.9 s. An untraced game
+(`record_log` False) makes none of these calls: its cost is zero, and the counters and job log it writes are byte-identical to the previous code's.
+
+**Identity.** The counters and the job log of the 8 h game are byte-identical to those of the same game under the previous code (`base_ins_8h_a`), with and without the log; a 300-decision default game is identical to the previous code's in every field of every record except `meta.snapshot_version` (3, was 2) and the `evidence`
+blocks. A game that **loses cells** (one destroyed with the engine's destroy event, so that the mod banks it, one destroyed without it, so that it is dead but not yet banked, `tests/real_loss_game.py`) writes the same counters and job log with and without the evidence call, and its audit passes: the evidence is a read.
+
+**Not done, and why.** (3) Fluid flow per pipe or between machine pairs: the Factorio API (`tools/apidoc.py`) has no flow statistic for a pipe or a segment, only contents, capacity and neighbours; the pair cap `trace._direct_cap` stays a derived bound. The log is
+not signed: see "What the audit guards against".
 
 ## 6. The minimum `virtual_scope` per variant
 

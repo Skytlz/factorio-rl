@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from factorio_rl.envs.real_backend import RealBackend
+from factorio_rl.envs.real_backend import RealBackend, RealConfig
 from factorio_rl.spec import MacroSpec
 from factorio_rl.trace import (SIDECAR_SUFFIXES, SNAPSHOT_VERSION, Trace, UnknownFingerprint, _craft_ticks_only, _RealCapacity, audit_coverage, audit_counters, terminal_is_stale,
                                audit_real_moves, final_report_is_forced, resolve_forced, sidecar_path, snapshot, spec_for_fingerprint)
@@ -381,6 +381,8 @@ def _fake_backend(spec, recs):
     be.job_records = [[]]
     be.job_archive = [[]]
     be.final_report_archive = [[]]
+    be.modlog_archive = [[]]
+    be.cfg = RealConfig()  # record_log off: no mod log to collect
     be.job_stats = [{"started": 2}]
     be._obs = [{"t": 1234.0}]
     return be

@@ -70,7 +70,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.spec import START_ITEMS  # noqa: E402
-from factorio_rl.trace import (Trace, UnknownFingerprint, audit_counters, check_trace_numbers, jobs_evidence_missing, rules_version, counters_state, describe_variant, final_report_is_forced,  # noqa: E402
+from factorio_rl.trace import (Trace, UnknownFingerprint, audit_counters, check_trace_numbers, jobs_evidence_missing, rules_version, evidence_verified, counters_state, describe_variant, final_report_is_forced,  # noqa: E402
                                load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, run_settings, sidecar_path,
                                spec_for_trace, spec_variants, terminal_is_stale, AUDIT_REVISION)
 
@@ -185,7 +185,9 @@ def main() -> int:
             jpath = sidecar_path(path, ".jobs.jsonl")
             try:
                 jobs = load_jobs(jpath, spec.items, spec.kind_index) if jpath.exists() else None  # the cells the real_moves and the conservation checks rest on
-                scope_problems = audit_counters(spec, tr, counters, ex["executor_step"], jobs=jobs, final_forced=forced, final_marked=bool(marker),
+                mpath = sidecar_path(path, ".modlog.jsonl")
+                modlog = mpath.read_text(encoding="utf-8") if mpath.exists() else None  # the mod's own chained log (version 3 traces)
+                scope_problems = audit_counters(spec, tr, counters, ex["executor_step"], jobs=jobs, final_forced=forced, final_marked=bool(marker), modlog=modlog,
                                                 caps_off=ex["caps_off"], no_repairs=ex["no_repairs"], skill_checkpoint=ex["skill_checkpoint"])
             except (ValueError, UnicodeDecodeError) as e:  # a step that does not fit the spec (R1 or later with the default MDP, R0 with a logistics variant)
                 print(f"  daemon scopes: REFUSED: {e}")
@@ -201,6 +203,10 @@ def main() -> int:
                 print("  note: no repairs (an operator label until the executor writes it: the game is labelled so, the audit relaxes `repairs` at R5 on it)")
             rv = rules_version(tr)
             print(f"  audit rule set: snapshot version {rv}, revision {AUDIT_REVISION} (" + ("the game's own consumption statistic bounds consumption, fuel and fluids included" + ("; the mod's measured output-slot and fluid-box contents bound the removals and the fluid balance" if rv >= 3 else "") if rv >= 2 else "the recipe floor; fuel and fluids unbounded: a game recorded before `consumed`, weaker evidence") + ")")
+            if rv >= 3:
+                print("  evidence: " + ("measured by the mod, logged outside the trace, not signed: the trace's decisions and evidence agree with the mod's log" if evidence_verified(spec, tr, modlog)
+                                        else ("UNVERIFIED EVIDENCE: there is no mod log (X.modlog.jsonl) to compare the trace's evidence with" if modlog is None else "the mod's log disagrees with the trace (the findings above)")
+                                        + "; the version 2 residual thresholds apply"))
             if rv < 2:
                 print("  audited under version 1 rules (weaker): " + ("the findings below stand" if scope_problems else "no finding, but the version-1 rules bound neither fuel nor fluids and the consumption statistic is not there to hold the counters to") + (" (exit 0 under --allow-v1)" if allow_v1 else " (exit 4; --allow-v1 makes it 0)"))
                 v1_pass = not scope_problems

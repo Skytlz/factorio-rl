@@ -46,7 +46,7 @@ sys.path.insert(0, str(ROOT))
 from factorio_rl.flow import free_supply, hand_flows, ideal_rates, lab_bonus_of, rocket_part_rate, research_rate  # noqa: E402
 from factorio_rl.spec import LOGISTICS_SELECTABLE, MINE_TARGETS, MacroSpec  # noqa: E402
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
-from factorio_rl.trace import (is_scripted_skill, AUDIT_REVISION, check_stamp, check_trace_numbers, rules_version, ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
+from factorio_rl.trace import (is_scripted_skill, AUDIT_REVISION, check_stamp, check_trace_numbers, rules_version, evidence_verified, ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
                                UnknownFingerprint, audit_counters, builder_label, jobs_evidence_missing, move_aside, trace_audit_revision, check_pieces, real_builder_setting, check_step, counters_state, describe_variant, executor_info,
                                SIDECAR_SUFFIXES, load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, resolve_forced,
                                scope_groups, sidecar_path, spec_for_trace)
@@ -422,7 +422,7 @@ def groups_text(h: dict) -> list[str]:
 
 def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict | None = None, counters: list[dict] | None = None,
                    jobs: list[dict] | None = None, counts: dict | None = None, with_eta: bool = True, counters_file: str = "missing",
-                   marker: dict | None = None, final_forced: bool | None = None) -> dict:
+                   marker: dict | None = None, final_forced: bool | None = None, modlog: str | None = None) -> dict:
     """All metrics of section 7.1 that the data allows, for one game.  Values that cannot be computed are the string
     "not measured" (or None inside a structure that says why), never zero.  ``marker``: the game's final-report marker (``load_final_report_marker``;
     ``load_game`` reads it): the audit is then never ``audited`` and the job statistics are flagged incomplete when the marker says the job abort
@@ -472,8 +472,9 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
                                "the trace has no logistics block: its features were not measured (the executor fills them when RealConfig.measure_logistics is on)"),
         "point_result": "one game; not a rate",
         "rules_version": rules_version(tr),
+        "evidence_verified": evidence_verified(spec, tr, modlog),  # version 3: the mod's own log of the game exists and agrees with the trace (else the version 2 residual thresholds apply)
         "audit_revision": trace_audit_revision(tr),  # the revision the trace was RECORDED under (absent: 1), not the reader's constant
-        "audit": audit_status(spec, tr, counters, counters_file, ex["executor_step"], jobs=jobs, final_forced=final_forced, marker=marker,
+        "audit": audit_status(spec, tr, counters, counters_file, ex["executor_step"], jobs=jobs, final_forced=final_forced, marker=marker, modlog=modlog,
                               caps_off=ex["caps_off"], no_repairs=ex["no_repairs"], skill_checkpoint=ex["skill_checkpoint"]),
         "final_report_missing": marker_text(marker) if marker else None, "jobs_incomplete": marker_hides_jobs(marker),
         "executor_step": ex["executor_step"], "pieces": ex["pieces"], "executor_label": executor_label(ex, caps_off), "scope_groups": scope_groups(scope),
@@ -667,7 +668,8 @@ def load_game(path: Path) -> dict:
     state = counters_state(cpath)  # an EMPTY file is not unreadable: it is unaudited, as in audit_trace.py (load_counters would raise)
     res = evaluate_trace(tr, spec, settings=settings, counters=load_counters(cpath, spec.gd.items) if state == "present" else None, counters_file=state,
                          jobs=load_jobs(jpath, spec.items, spec.kind_index) if jpath.exists() else None, counts=json.loads(kpath.read_text()) if kpath.exists() else None,
-                         marker=load_final_report_marker(path, tr))  # a malformed marker is a ValueError: the trace is REFUSED, as in audit_trace.py
+                         marker=load_final_report_marker(path, tr),
+                         modlog=sidecar_path(path, ".modlog.jsonl").read_text(encoding="utf-8") if sidecar_path(path, ".modlog.jsonl").exists() else None)  # a malformed marker is a ValueError: the trace is REFUSED, as in audit_trace.py
     res["trace"] = str(path)
     if not lpath.exists():
         res["warnings"].append(f"no {lpath.name}: how the game was run (enemies, caps, exit status) is not recorded, so a game that did not finish cannot be told from one that did")
@@ -718,7 +720,7 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
                      f"policy {h0['policy']}, skill checkpoint {h0['skill_checkpoint']}, builder {h0['builder_label']}, "
                      + (f"EXECUTOR {h0['executor_label']}; {piece_line(h0['pieces'])}, " if h0["executor_label"] else "")
                      + (f"{h0['step_note']}, " if h0["step_note"] else "")
-                     + f"AUDIT {audit_word(h0)} (rules v{h0['rules_version']}, audit revision {h0.get('audit_revision')}{', the recipe floor: fuel and fluids unbounded' if h0['rules_version'] < 2 else ''})"
+                     + f"AUDIT {audit_word(h0)} (rules v{h0['rules_version']}, audit revision {h0.get('audit_revision')}{', the recipe floor: fuel and fluids unbounded' if h0['rules_version'] < 2 else ''}{', evidence verified against the mod log' if h0.get('evidence_verified') else (', UNVERIFIED EVIDENCE (no agreeing mod log): version 2 residual thresholds' if h0['rules_version'] >= 3 else '')})"
                      + (f" ({'; '.join(h0['audit']['problems'])})" if h0["audit"]["problems"] else ""))
         lines.append(f"{'seed':>5} {'launch':>6} {'h end':>6} {'ended by':<26} {'@14h tech/mach/parts':>21} {'end tech/mach':>14} {'surv h':>7} "
                      f"{'lost':>5} {'sci/h pk':>8} {'evol':>5} {'f_eta 10min':>12} {'f_eta 1h':>12} {'virt share':>12} {'builds refused':>14} {'return':>8}")
