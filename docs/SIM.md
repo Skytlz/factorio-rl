@@ -184,6 +184,9 @@ state small and everything vectorised:
   together; `site_ok` of every miner kind of `r` needs `spots_free[r] >= 1` (and ore in the
   ground).  Without `remove` drills are never removed, so a slot is spent for good; with `remove` (14.4) a removed drill gives its slot
   back (`spots_free` follows `machines`), and the ore in the reach of its kind falls by its share, 1 / the drills of the kind.
+  A drill built after that brings a slot's ore or, if that is less, the ore in the ground that no standing drill reaches
+  (`FactorySim._unclaimed_ore`): a slot that a removed drill had mined out is not fresh ore (it was until 2026-12-04, issue 15).  The
+  bound exists only with `remove`; a drill the enemy destroys and one built in its place are not bound by it.
 * **A drill brings the ore of its slot.**  BUILD adds `slot_ore[r]` to the *reach* of the kind for
   an electric drill and `burner_share x slot_ore[r]` for a burner drill (its 2x2 tiles cover about
   a third of the slot; in general: every drill type with a smaller mining area than the largest
