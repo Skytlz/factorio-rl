@@ -805,8 +805,7 @@ hides 95 % of the flow with only 70 % of it explained is refused).  **The seed-7
 
 **Fix 6: what the virtual-share guard of `logi_compare` is for.**  It is a **non-inferiority check**, nothing more.  A forger lowers the LEARNED side's virtual share (it hides virtual moves in the counters), so a guard that
 says "the learned share may not exceed the script's" cannot catch forgery; it catches an honest regression (a piece that leans on more virtual moves than the script).  The tolerance is therefore the honest spread of the
-share between seeds, not the audit's residual: `max(spread_k x std of the script's per-game shares, VIRTUAL_SPREAD_FLOOR)` with the floor by length class, measured over the 52 genuine audited games on this PC (std of the
-share: 0.0020 over 11 games of 8 h with inserters, range 0.007; 0.028 over 24 games of 1 h with inserters; 0.048 over 15 games of 1 h of the default variant): 0.05 up to 1.5 h, 0.01 beyond.  The residual is printed
+share between seeds, not the audit's residual: `max(spread_k x std of the script's per-game shares, VIRTUAL_SPREAD_FLOOR)` with the floor by length class, measured over the genuine audited games of this PC counted by DISTINCT SEEDS (replays of one seed are one game): std of the virtual share 0.0029 over 3 seeds (0, 3, 100) at 8 h with inserters and job materials (range 0.007); 0.029 over 6 seeds at 1 h with inserters and job materials; 0.0036 over 4 seeds (0, 17, 5, 1234) at 1 h with the real builder; 0.0009 over 2 seeds of the default variant at 1 h.  The floor is 0.05 up to 1.5 h and 0.01 beyond, so the 8 h figure (three times 0.003) rests on THREE seeds only: it is a measured spread of three games, not an established bound, and the first set with more seeds should re-measure it (`_builds/a5review/spread.py` style: group by variant and length, one row per seed).  The residual is printed
 beside the row and a lower learned share is never support.  The `s + (1 - s)/2` limit of 5.7 is gone (it was a number chosen to be reachable).  A record without `game_hours` has no floor.
 
 **Fix 7: `play.py --render --job-materials`.**  The game exited 1 on "iron-chest 10 placed, 0 produced" (also on e995dd6).  The cause is ours: the job protocol grants, at every job, a depot chest of the level's scenery
@@ -831,6 +830,35 @@ the earlier slice's (`f_idd` against `a5_idd`: 300 of 300 steps equal; `a5_idd` 
 | mf8_8h_A1 | no | 0.977 | 0.819 | 0.157 | 0.021 / 0.018 | 0.252 | 0.252 |
 | mf8_8h_A1 | yes | 0.977 | 0.805 | 0.171 | 0.351 / 0.331 | 0.269 | 0.269 |
 
+
+### 5.9 The confirmation review of the fixes of 5.8 (issue 40)
+
+**A real-builder game audits.**  The real builder starts its jobs in `macro_builder.lua`, which writes no `job_start` line, so a game with `--real-builder` was refused ("the mod's log has the end of
+job #1 but not its start").  `macro_skill.lua`'s `finish` (the one place every job ends, builder or not) now writes the `job_start` line with the end when the job's start was not logged (`J.start_logged`);
+`macro_builder.lua` is untouched.  The line's time is the end's (the file's `t_start` is in the job line, which the audit compares).  Game test: `tests/test_job_log_game.py` (a real-builder job has one
+start, one end and one skill line, in that order, and the job log is witnessed).
+
+**A consumer lost and rebuilt.**  `products_finished` starts again on a new machine, so the running maximum of `direct` understated what the joined consumers could have taken and an honest game
+could be refused ("consumed 9000, the daemon put in only 3600, could have passed at most 4410").  Two measures.  In the mod, `lose_machine` calls `bank_direct` before the machine goes: for every
+input fluid box of the lost crafting machine that meets the output box of the same fluid of another crafting machine, `(products_finished + 1) x` the recipe's amount of the fluid is added to
+`S.direct_banked` (the way `real_banked` keeps the moves of lost cells); `macro_evidence` reports banked + standing.  In the audit (`fluid_direct_cum`), a `direct` that falls from one snapshot to the next
+is a restart: what it had reached is kept and added to what follows (the mod's banked number never falls except when a maker is lost, which only credits the honest game more).  Tests: synthetic counters
+for both forms (the count restarts / the mod banked), honest passes and the forger that hides 95 % is refused each time; and a scripted live game where the joined pair REALLY crafts
+(`products_finished > 0` is asserted before and after the rebuild; `tests/test_direct_scan_real.py`).  What the live test does not cover: the registry path (`lose_machine` of a registered chemical plant)
+is exercised by a test op that calls the same `bank_direct` and destroys the machine, because script-made plants are not in the registry; a consumer destroyed while invalid (its entity already gone) cannot be
+banked, and the audit's restart rule is the guard for that.
+
+**The job record hash (log format 4).**  The hash input gains `machine_status` (sorted `name:%.14g`, or `-`).  `window` and `level` are not the mod's to know (the executor assigns them from the job task, like
+`skill_hash`), so the executor reports them in the `job_skill` line and the audit compares the record with it.  A log of format 3 stays readable with its weaker label ("format 3: the hash covers the record's
+counts, walk, clearing, flow and window_s, NOT machine_status; the skill_hash is asserted by the executor, window and level are not covered").  Not covered at all in any format: the real builder's extra fields
+(`planned`, `actual`, `counts`, `steplog`, `builder_ticks`, ... of docs/EXECUTOR.md section 15) and `product`; they are the python side's copy and a forger can change them (they feed no credit of the audit).
+The anchor is the `[x, y]` pair of the record (both numbers are in the hash).
+
+**What "witnessed" means for the skill.**  `skill_hash`, `window` and `level` are ASSERTED BY THE EXECUTOR (the `job_skill` line the executor's process asked the mod to write); the mod does not measure
+them.  The audit prints "job log: witnessed by the mod's own log: ...; the skill_hash, window and level are ASSERTED BY THE EXECUTOR (job_skill line), not measured by the mod".
+
+**The note for the co-owner: what `real_backend.py` changed.**  `_poll_jobs` now collects `{job, hash, window, level}` for the jobs it takes and calls `inst.call("macro_job_skills", skills=told)` once (4 lines
+in `_poll_jobs`); nothing else of `real_backend.py` changed, the default game's decisions are identical (300 of 300 steps).
 
 ## 6. The minimum `virtual_scope` per variant
 
