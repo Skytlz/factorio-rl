@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
@@ -337,6 +339,7 @@ def record_episode(
     obs, mask = env.reset()
     tr = Trace(spec.fingerprint, backend_name, dict(meta or {}), snapshot(spec, env.raw, env_index))
     tr.meta["snapshot_version"] = SNAPSHOT_VERSION
+    tr.meta["audit_revision"] = AUDIT_REVISION  # stamped with it: a header with one and not the other had its snapshot_version removed (``check_stamp``)
     if any(getattr(spec, n) for n in JOB_SETTING_FLAGS) or spec.craft_ticks != DUR_CRAFT:  # a job setting, or any craft_ticks (30 and 120 are in the table, 90 is not): the flags go in the header
         tr.meta["spec_flags"] = spec_flags(spec)
     # MacroVecEnv resets a finished env inside ``step`` and calls ``on_episode_end`` first, while ``env.raw`` is still the final state:
@@ -863,6 +866,8 @@ def load_jobs(path: str | Path, items=None, kinds=None) -> list[dict]:
             raise ValueError(f"{where}: items_spent must map item names to counts")
         for it, v in rec["items_spent"].items():
             _num(v, f"{where}: items_spent[{it!r}]")
+        if "executor" in rec and not isinstance(rec["executor"], str):
+            raise ValueError(f"{where}: executor must be a string (the builder that made the job: 'e3'), not {rec['executor']!r}")
         if not isinstance(rec["skill_hash"], str):
             raise ValueError(f"{where}: skill_hash must be a string (a checkpoint hash, or the literal 'oracle')")
         if (rec["status"] == "connected") != (rec["fail_reason"] is None):
@@ -980,6 +985,7 @@ def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str
     declared_plus = [{**r, "virtual_scope": list(r["virtual_scope"]) + sorted(bad)} for r in counters]
     return (audit_scopes(declared_plus) + audit_cannot_occur(spec, counters) + audit_abstractions(counters)
             + audit_virtual_scope(spec, counters[-1]["virtual_scope"], step, **kw) + audit_skill_stub(counters, jobs) + audit_real_moves(spec, counters, jobs)
+            + audit_jobs_vs_trace(spec, tr, jobs)
             + audit_coverage(spec, tr, counters, jobs=jobs, final_forced=final_forced, final_marked=final_marked))
 
 
@@ -990,15 +996,144 @@ PRODUCED_LOWER = 0.98     # ... and at least this share of what the statistics l
 COUNT_ABS = 100.0         # absolute slack in items (statistics are sampled at step boundaries, the report at its own time)
 REMOVED_MARGIN = 0.95     # path.daemon_removed of a machine-made item is at least this share of what the machines made that neither the character nor a real cell took out, minus what they can hold in their output slots
 REMOVED_LOWER = 0.75      # the same share when the slots cannot be sized (a trace without machine counts): then of everything made that neither of them took out
+CONSERVATION_UPPER = 0.03  # path.consumed of a solid item is at most (1 + this) x (what the daemon put in + what real cells could have delivered) + the hand's use + 100.  Machines
+#                            can only consume what was delivered to them (no productivity bonus acts on consumption), so this is sampling slack only: it was 0.10 (the productivity
+#                            allowance of the production rules, misapplied).  All 37 genuine counters traces we hold pass at 0.0, 0.02 and 0.03; the next step down from 0.10 that keeps
+#                            a margin is 0.03 (the review's 120 games are not at hand: a game of theirs that needs more shows up as a finding at the first report that does)
 CONSUMED_LOWER = 0.9      # path.consumed of an ingredient is at least this share of what the machine production of the items made from it needs (recipes: the spec's kind_in / kind_out), allowing for productivity
 FINAL_REPORT_GAP_S = 1.0  # a game whose backend forces the last report (``final_report_is_forced``): that report lies at most this far before the end of the game
 CONSUMED_STAT_LOWER = PRODUCED_LOWER  # snapshot version 2: path.consumed is at least this share of the game's own consumption statistic (burnt fuel and fluids included), -100
-# Fluids (snapshot version 2).  The daemon moves fluids and the game's statistic counts their flow, but a fluid can also reach a machine through real pipes that no
-# counter sees, so the shares below are NOT the 1.10 and 0.90 of the solid items: on the 24 genuine games of slices O and E the daemon put in at least 0.49 and took out at
-# least 0.67 of what the statistic says (lubricant of e2b/e2c), and the rules demand 0.45 and 0.60.  Loose by the data's width, and the reason a mod that reports real fluid
-# moves (docs/LOGI_EVAL.md 5.1, "what only the mod can fix") would let them be tightened.
-FLUID_COUNTED_MIN = 0.45  # a fluid's path.consumed is at most daemon_inserted / this + the hand's use + 100
-FLUID_REMOVED_MIN = 0.60  # a fluid that machines make: daemon_removed is at least this share of path.produced less what the hand made, -100
+# Fluids (snapshot version 2).  Adjacent machines whose fluid connections join pass a fluid on directly (the genuine game ``real_polecap_1203_oilf_s3_s7026``: sulfuric acid, the
+# daemon put in 0.40 and took out 0.50 of the flow, and the next-lowest share over the co-owner's 120 games is 0.82), so NO fixed share of a fluid's flow must be counted:
+# the rule is the BALANCE (what machines made and the daemon did not take out is what machines consumed without the daemon, within what the fluid boxes hold) and a
+# cap on the directly passed amount that the machine pairs could carry (``_direct_cap``).  What only the balance leaves a forger: see docs/LOGI_EVAL.md 5.1, "fluids".
+STAT_SLACK = 0.25   # the snapshot statistics are rounded to 0.1 items: a cumulative statistic may look this much lower than the one before it
+AUDIT_REVISION = 2  # the revision of the counters audit (the rule set of snapshot version 2 as of the fourth review's fixes); printed with the result next to the snapshot version
+
+
+def _direct_cap(spec: MacroSpec, kind_names: list[str], mach_max: dict[str, float], ii: int, t: float) -> float | None:
+    """The most of fluid ``ii`` that machines could have passed to each other directly by game time ``t``: the least of what the machine kinds that make it could have
+    made and what the kinds that use it could have taken at their rates (the spec's ``kind_rate`` x ``kind_out`` / ``kind_in``, the machines standing at any time up to
+    the report).  None when no machine kind makes it or none uses it (a fluid from a pump, burnt as steam): the pair cannot be named."""
+    ks = range(len(kind_names))
+    makers = [k for k in ks if float(spec.kind_out[k, ii]) > 0]
+    users = [k for k in ks if float(spec.kind_in[k, ii]) > 0]
+    if not makers or not users:
+        return None
+    cap = lambda group, tab: sum(mach_max.get(kind_names[k], 0.0) * float(spec.kind_rate[k]) * float(tab[k, ii]) for k in group) * max(t, 0.0)
+    return min(cap(makers, spec.kind_out), cap(users, spec.kind_in))
+
+
+# The RESIDUAL of the audit's virtual share: how far below its true value a forger at the rules' minimum can push a game's reported virtual share, by game length.  Measured
+# (docs/LOGI_EVAL.md 5.1, the table of the fourth review's fixes) on our five genuine version-2 games and the simulator's games: 0.22 to 0.40 at 1 h (the `inserters` games, whose cells'
+# capacity is about the whole flow of a short game, are the high end), 0.21 at 4.6 h, 0.15 to 0.23 at 8 h.  The co-owner measured up to 0.32 over his 120 games with master's rules; the table
+# does not shrink after 6 h until that is re-measured on games of 10 h and more.  ``logi_compare`` reads it: a difference of two games' virtual share below it is no evidence.
+RESIDUAL_VIRTUAL_SHARE = ((1.5, 0.45), (6.0, 0.30), (float("inf"), 0.30))  # (game hours up to, residual)
+
+
+def residual_virtual_share(hours: float) -> float:
+    """The residual (``RESIDUAL_VIRTUAL_SHARE``) for a game of ``hours`` game hours."""
+    return next(g for h, g in RESIDUAL_VIRTUAL_SHARE if hours <= h)
+
+
+MEASURED_MAX_HOURS = 8.1  # the longest genuine version-2 game the residual was measured on (8.01 h); the co-owner's 10.8 h game under master's rules reached 0.32, above the 0.30 of the longer classes
+
+
+def check_trace_numbers(tr: "Trace") -> None:
+    """The numbers of the snapshots must be numbers: ``t``, and every entry of ``stock``, ``produced``, ``consumed`` and ``machines``, a finite non-negative number
+    (``json`` reads NaN and Infinity; they compare false with everything, so a NaN in a statistic passed every bound and then ended an audit in a traceback).  A
+    snapshot whose ``produced`` or ``consumed`` is not a table is NOT raised here: ``audit_coverage`` reports it (a version-2 stamp without the table is a finding).
+    A ValueError is a REFUSED trace (exit 2) in every reader.  The header's ``real_builder`` and ``audit_revision`` are read here too, so a value of the wrong kind is refused."""
+    real_builder_setting(tr.meta)
+    trace_audit_revision(tr)
+    for n, s in enumerate([tr.start] + [x["after"] for x in tr.steps]):
+        where = "the start snapshot" if n == 0 else f"the snapshot after decision {n - 1}"
+        t = s.get("t")
+        if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or t < 0:
+            raise ValueError(f"{where}: t must be a finite number of seconds, not {t!r}")
+        for key in ("stock", "produced", "consumed", "machines"):
+            if key not in s:
+                continue
+            tab = s[key]
+            if not isinstance(tab, dict):
+                if key in ("produced", "consumed"):
+                    continue
+                raise ValueError(f"{where}: {key} must be a table of item or kind names to numbers, not {tab!r}")
+            for it, v in tab.items():
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                    raise ValueError(f"{where}: {key}[{it!r}] must be a finite non-negative number, not {v!r}")
+
+
+def audit_statistics(spec: MacroSpec, tr: "Trace", snaps: list[dict], counters: list[dict] | None = None) -> list[str]:
+    """Snapshot version 2: the trace's own statistics must be consistent with each other (``snaps``: the good snapshots in time order, each with ``produced`` and
+    ``consumed`` tables of finite numbers: ``check_trace_numbers``).  A forger who empties or lowers the ``consumed`` tables lowers the floor the counters are held to;
+    these rules do not need the counters at all:
+
+    * both statistics are cumulative: no item's figure falls from one snapshot to the next (``STAT_SLACK``: they are rounded to 0.1);
+    * consumption implies production: an item's ``consumed`` is at most its start stock + ``produced`` x 1.10 + 100 (what was consumed was had or made);
+    * production implies consumption, through the recipes: what the machines' products need (the spec's ``kind_in`` / ``kind_out``, the kind that needs the least
+      when several make an item) less what the character made or mined (the actions of the trace, ``hand_flows``) is consumed: ``consumed`` of an ingredient is at
+      least ``CONSUMED_LOWER`` / 1.10 of it, -100, in EVERY snapshot.  Machines hold ingredients ahead of the craft and consumption is taken at its start, so the
+      floor cannot be too high; it is the same floor ``audit_coverage`` applies to the counters, applied to the statistic that the counters' floor is taken from.
+    * ``counters`` (when given): every item their paths mention with a flow above ``COUNT_ABS`` is in the statistics (the statistic of an item that is not in any snapshot is 0:
+      emptied tables would otherwise be taken for a game that consumed nothing).
+    Returns the findings (at most one per rule)."""
+    from .flow import hand_flows
+    from .spec import START_ITEMS
+    if len(snaps) < 1:
+        return []
+    n, S = spec.n_items, len(snaps)
+    P = np.array([[float(s["produced"].get(it, 0.0)) for it in spec.items] for s in snaps])
+    C = np.array([[float(s["consumed"].get(it, 0.0)) for it in spec.items] for s in snaps])
+    T = np.array([float(s["t"]) for s in snaps])
+    out: list[str] = []
+    for name, A in (("production", P), ("consumption", C)):
+        if S > 1:
+            bad = np.argwhere(np.diff(A, axis=0) < -STAT_SLACK)
+            if len(bad):
+                k, i = bad[0]
+                out.append(f"the trace's {name} statistic of {spec.items[i]} falls from {A[k, i]:g} (t={T[k]:g}s) to {A[k + 1, i]:g} (t={T[k + 1]:g}s): a cumulative statistic cannot decrease")
+    seen: dict[str, tuple[float, float]] = {}
+    for rec in counters or ():
+        for it, d in rec["path"].items():
+            a, b = seen.get(it, (0.0, 0.0))
+            seen[it] = (max(a, float(d.get("produced", 0.0))), max(b, float(d.get("consumed", 0.0))))
+    for it, (pmax, cmax) in sorted(seen.items()):
+        if pmax > COUNT_ABS and not any(it in s["produced"] for s in snaps):
+            out.append(f"the counters' paths mention {it} (produced {pmax:g}) but no snapshot of the trace has it in its production statistic")
+        if cmax > COUNT_ABS and not any(it in s["consumed"] for s in snaps):
+            out.append(f"the counters' paths mention {it} (consumed {cmax:g}) but no snapshot of the trace has it in its consumption statistic")
+    start = np.array([float(START_ITEMS.get(it, 0)) for it in spec.items])
+    over = np.argwhere(C > start + P * (1 + PRODUCED_UPPER) + COUNT_ABS)
+    if len(over):
+        k, i = over[0]
+        out.append(f"the trace's consumption statistic of {spec.items[i]} is {C[k, i]:g} at t={T[k]:g}s but the game had at most {start[i] + P[k, i] * (1 + PRODUCED_UPPER):g} of it (start stock and the production statistic {P[k, i]:g}): "
+                   "consumption without production")
+    stale = terminal_is_stale(tr)
+    steps = sorted(tr.steps[:-1] if stale else tr.steps, key=lambda x: x["after"]["t"])
+    if steps:
+        H = np.zeros((len(steps) + 1, n))
+        for k, st in enumerate(steps):
+            hp, _ = hand_flows(spec, [st])
+            H[k + 1] = H[k]
+            for it, v in hp.items():
+                if it in spec.item_index:
+                    H[k + 1, spec.item_index[it]] += v
+        idx = np.searchsorted(np.array([float(st["after"]["t"]) for st in steps]), T, side="right")
+        HM = H[idx]
+    else:
+        HM = np.zeros_like(P)
+    R = np.zeros((n, n))  # R[x, y]: ingredient y per product x
+    for y, lst in _ingredient_needs(spec).items():
+        for x, r in lst:
+            R[x, y] = r
+    want = np.maximum(P - HM, 0.0) @ R / (1 + PRODUCED_UPPER)
+    low = np.argwhere(C < CONSUMED_LOWER * want - COUNT_ABS)
+    if len(low):
+        k, i = low[0]
+        out.append(f"the trace's consumption statistic of {spec.items[i]} is {C[k, i]:g} at t={T[k]:g}s but the machines' products in its production statistic need {want[k, i]:g} of it through the recipes "
+                   "(the consumption statistic is emptied or lowered, or the production statistic raised)")
+    return out
 
 
 def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: list[dict] | None = None, final_forced: bool = False,
@@ -1040,11 +1175,12 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
       was not recorded) is held to every rule that needs no statistic of its own time: the floors against the last known statistics (cumulative, so they
       hold), the conservation and the removal rules (counter against counter, with the last decision's hand crafts, whose action is known, as allowance);
       only the upper bounds against the statistics are skipped there, and over-reporting gains a forger nothing (it raises what must be inserted)."""
+    check_trace_numbers(tr)  # NaN, Infinity and negative numbers in a snapshot: refused (ValueError), not compared
     stale = terminal_is_stale(tr)
     # the game ended at the last step's time even when its snapshot is stale; a stale snapshot is left out of every comparison below
     # (its counters are those of the step before: it would make an item that grew in the last step look overproduced by the counters)
     good = [tr.start] + [x["after"] for x in (tr.steps[:-1] if stale else tr.steps)]
-    snaps = sorted((s for s in good if "produced" in s), key=lambda s: s["t"])
+    snaps = sorted((s for s in good if isinstance(s.get("produced"), dict)), key=lambda s: s["t"])
     end_t = float(max(snaps[-1]["t"], tr.steps[-1]["after"]["t"] if stale else 0.0))
     ts = [float(s["t"]) for s in snaps]
     last_known_t = ts[-1]  # after it (a report inside a stale terminal step) the game's statistics are not known: no upper bound is checked
@@ -1053,8 +1189,12 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
     if isinstance(version, bool) or not isinstance(version, int) or not 1 <= version <= SNAPSHOT_VERSION:
         raise ValueError(f"the trace's meta snapshot_version must be a whole number from 1 to {SNAPSHOT_VERSION}, not {version!r}")
     use_stat = all(isinstance(s.get("consumed"), dict) for s in snaps)  # every snapshot records the consumption statistic: the version-2 rules
+    if version >= 2 and any(not isinstance(s.get("produced"), dict) for s in good):
+        problems.append(f"the trace is stamped snapshot_version {version} but a snapshot has no produced table (the production statistic): the version-2 rules cannot be applied")
     if version >= 2 and not use_stat:
         problems.append(f"the trace is stamped snapshot_version {version} but a snapshot has no consumed (the consumption statistic): the version-2 rules cannot be applied")
+    elif use_stat and version >= 2 and snaps:
+        problems += audit_statistics(spec, tr, snaps, counters)
     prev = 0.0
     for rec in counters:
         t = float(rec["t"])
@@ -1102,7 +1242,13 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
         if c["kind"] == "rock":
             for item, n in c["yields"].items():
                 rock_max[item] = max(rock_max.get(item, 0.0), float(n))
+    tree_max: dict[str, float] = {}  # the same for trees
+    for c in spec.gd.clearables.values():
+        if c["kind"] != "rock":
+            for item, n_ in c["yields"].items():
+                tree_max[item] = max(tree_max.get(item, 0.0), float(n_))
     have_machines = bool(snaps) and all("machines" in s for s in snaps)  # the machine counts the output slots are sized from (the trace's own snapshots)
+    last_act = tr.steps[-1]["action"] if tr.steps else ""
     mach_max: dict[str, float] = {}  # the most machines of each kind standing in any snapshot up to the one after the report (machines lost keep their count: they held output)
     mach_next = 0
     for rec in counters:
@@ -1133,7 +1279,15 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
         n_cells, belts, cap_in, cap_out, n_in, n_out = caps.at_items(t)
         rmd = rec.get("real_moves", {})
         rocks_ok = min(float((rec.get("cleared") or {}).get("rocks", 0.0)), caps.rocks_by(t))  # rocks the job log shows cleared by now: the claim is believed no further
+        trees_ok = min(float((rec.get("cleared") or {}).get("trees", 0.0)), caps.trees_by(t))
         blind = stale and t > last_known_t + 1e-6  # the report lies in the last decision, whose final statistics were not recorded
+        up_p = None  # a blind report: what an item's path.produced can be at most (the last known statistic, the machines' rates over the time since it, the hand's last craft, the clearing the log shows)
+        if blind:
+            mv = np.array([mach_max.get(nm, 0.0) + (1.0 if last_act == f"build({nm})" else 0.0) for nm in kind_names])  # the last decision's BUILD may have added one
+            rate_p = (mv * np.asarray(spec.kind_rate, float)) @ np.asarray(spec.kind_out, float)
+            dt = max(0.0, t - last_known_t)
+            up_p = lambda it_, phi_: (phi_ * (1 + PRODUCED_UPPER) + COUNT_ABS + float(rate_p[spec.item_index[it_]]) * dt * (1 + PRODUCED_UPPER) + last_hp.get(it_, 0.0)
+                                      + rocks_ok * rock_max.get(it_, 0.0) + trees_ok * tree_max.get(it_, 0.0))
         hm_use, hc_use = hm_hi, hc_hi
         if blind:  # the last decision's hand crafts happened before this report and are in no snapshot: its action is known, so they are an allowance
             hm_use = {k: hm_hi.get(k, 0.0) + last_hp.get(k, 0.0) for k in {*hm_hi, *last_hp}}
@@ -1148,13 +1302,18 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
             plo, phi = min(plo, phi), max(plo, phi)
             d = rec["path"].get(it, {})
             pp, pc = float(d.get("produced", 0.0)), float(d.get("consumed", 0.0))
-            if not blind and pp > phi * (1 + PRODUCED_UPPER) + COUNT_ABS:  # blind: an upper bound against an unknown final statistic is skipped
+            if not blind and pp > phi * (1 + PRODUCED_UPPER) + COUNT_ABS:  # blind: bounded below by what the machines' rates allow since the last known statistic
                 bad.append(f"{it}: path.produced {pp:g} exceeds the game's production statistics {phi:g}")
+            elif blind and pp > up_p(it, phi):
+                bad.append(f"{it}: path.produced {pp:g} in the last decision (its final statistics were not recorded) exceeds {up_p(it, phi):g}: the last known statistic {phi:g} and what the machines' "
+                           f"rates, the hand's last craft and the clearing of the job log allow in the {dt:g} s since")
             elif it in made_by_machines and pp < (plo - hm_total.get(it, 0.0)) * PRODUCED_LOWER - COUNT_ABS:
                 bad.append(f"{it}: path.produced {pp:g} is below {PRODUCED_LOWER:.0%} of what the game's production statistics {plo:g} leave to the machines "
                            f"(minus {hm_total.get(it, 0.0):g} hand-crafted or mined)")
             if not blind and pc > START_ITEMS.get(it, 0) + phi * (1 + PRODUCED_UPPER) + COUNT_ABS:
                 bad.append(f"{it}: path.consumed {pc:g} exceeds start + produced")
+            elif blind and pc > START_ITEMS.get(it, 0) + up_p(it, phi):
+                bad.append(f"{it}: path.consumed {pc:g} in the last decision exceeds start + what could have been produced by then ({up_p(it, phi):g})")
             if use_stat:  # the game's own consumption statistic (fuel burnt and fluids included): the same floor as production, which the recipes never gave
                 clo, chi = (float(lo_s["consumed"].get(it, 0.0)), float(hi_s["consumed"].get(it, 0.0)))
                 clo, chi = min(clo, chi), max(clo, chi)
@@ -1166,19 +1325,19 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
             # put in before; fluids are left out (their statistics are flows, not stocks)
             if not blind and not spec.is_fluid[spec.item_index[it]] and float(d.get("daemon_removed", 0.0)) > phi * (1 + PRODUCED_UPPER) + float(d.get("daemon_inserted", 0.0)) + COUNT_ABS:
                 bad.append(f"{it}: the daemon removed {float(d['daemon_removed']):g} from entities but the game produced {phi:g} and the daemon put in {float(d.get('daemon_inserted', 0.0)):g}")
+            elif blind and not spec.is_fluid[spec.item_index[it]] and float(d.get("daemon_removed", 0.0)) > up_p(it, phi) + float(d.get("daemon_inserted", 0.0)):
+                bad.append(f"{it}: the daemon removed {float(d['daemon_removed']):g} in the last decision, more than could have been produced ({up_p(it, phi):g}) and put in")
             if spec.is_fluid[spec.item_index[it]]:
-                if use_stat:  # fluids (steam, water, the oil products) are bound from snapshot version 2 on, by shares (FLUID_*): see the constants
+                if use_stat:  # fluids (steam, water, the oil products) are bound from snapshot version 2 on, by the balance and the direct-pass cap (see the constants): no fixed share
                     di, dr = float(d.get("daemon_inserted", 0.0)), float(d.get("daemon_removed", 0.0))
-                    if pc > di / FLUID_COUNTED_MIN + hc_use.get(it, 0.0) + COUNT_ABS:
-                        cons_bad.append(f"{it}: path.consumed {pc:g} but the daemon put in only {di:g} (a fluid: at least {FLUID_COUNTED_MIN:.0%} of its consumption must be counted): "
-                                        f"machines consumed a fluid that no counted mover delivered (the daemon's moves are hidden)")
                     if have_machines:  # what machines made and the daemon did not take out is what machines consumed without the daemon (adjacent machines whose fluid connections join pass a fluid on directly), up to what the fluid boxes hold
                         vol = sum(mach_max.get(kind_names[k], 0.0) * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names)))
                         if abs((pp - dr) - (pc - di)) > vol + COUNT_ABS:
                             cons_bad.append(f"{it}: path.produced - daemon_removed = {pp - dr:g} but path.consumed - daemon_inserted = {pc - di:g}: the two should agree (the fluid that machines pass on directly) within the "
                                             f"{vol:g} that their fluid boxes hold")
-                    if it in made_by_machines and dr < FLUID_REMOVED_MIN * (pp - hm_use.get(it, 0.0)) - COUNT_ABS:
-                        cons_bad.append(f"{it}: path.produced {pp:g} but the daemon removed only {dr:g} (a fluid: at least {FLUID_REMOVED_MIN:.0%} of what machines made must be counted)")
+                        pair = _direct_cap(spec, kind_names, mach_max, spec.item_index[it], t)
+                        if pair is not None and pp - dr > pair * (1 + PRODUCED_UPPER) + vol + COUNT_ABS:
+                            cons_bad.append(f"{it}: {pp - dr:g} passed on directly between machines (path.produced - daemon_removed) but the machines that make it and the machines that use it could pass at most {pair:g} by t={t:.0f}s")
             else:
                 ii = spec.item_index[it]
                 rmv = float(rmd.get(it, 0.0))
@@ -1188,7 +1347,7 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
                 cr_in = min(rmv, (1 + PRODUCED_UPPER) * float(cap_in[ii]) + COUNT_ABS * int(n_in[ii]))
                 cr_out = min(rmv, (1 + PRODUCED_UPPER) * float(cap_out[ii]) + COUNT_ABS * int(n_out[ii]))
                 di, dr = float(d.get("daemon_inserted", 0.0)), float(d.get("daemon_removed", 0.0))
-                allowed = (1 + PRODUCED_UPPER) * (di + cr_in) + hc_use.get(it, 0.0) + COUNT_ABS
+                allowed = (1 + CONSERVATION_UPPER) * (di + cr_in) + hc_use.get(it, 0.0) + COUNT_ABS
                 if pc > allowed:
                     cons_bad.append(f"{it}: path.consumed {pc:g} but the daemon put in {di:g}, real cells could have delivered {cr_in:g} (real_moves {rmv:g}) and "
                                     f"the character's hand crafts used {hc_use.get(it, 0.0):g}: machines consumed what no counted mover delivered (the daemon's moves are hidden)")
@@ -1205,7 +1364,7 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
                 # the recipes: what machines made implies what they consumed (consumption is taken when a craft starts, the product appears when it ends)
                 want = sum(r * max(0.0, float(rec["path"].get(spec.items[x], {}).get("produced", 0.0)) - hm_use.get(spec.items[x], 0.0)) for x, r in needs.get(ii, ()))
                 want /= 1 + PRODUCED_UPPER  # a productivity bonus makes more than the recipe: fewer crafts for the same products
-                if not use_stat and pc < CONSUMED_LOWER * want - COUNT_ABS:  # version 2: the statistic's floor above replaces the recipe floor
+                if pc < CONSUMED_LOWER * want - COUNT_ABS:  # version 2 keeps the recipe floor as a second, independent bound beside the statistic's floor (fourth review, A2)
                     cons_bad.append(f"{it}: path.consumed {pc:g} but the machines made {want:g} {it} worth of products (path.produced less what the character made, "
                                     f"through the recipes): production that consumed nothing (the daemon's moves are hidden)")
             if it in need and pc < 0.9 * need[it] - COUNT_ABS:
@@ -1257,22 +1416,27 @@ class _RealCapacity:
     giving ``kind_out`` (the spec's own numbers: crafting speed over recipe time at full power).  ``at(t)`` gives ``(cells, belts, cap_in, cap_out)``:
     the number of cells that began by ``t``, whether a ``connect`` job (belts and pipes) began, and per item index the most the cells could have taken
     in and put out.  A belt adds NO capacity: it carries what the cells at its ends make and take, so the cells' figures bound it as well (and a
-    ``connect`` job alone, with no cell, is not a mover: the reviewer's forgery that one connect job disabled every bound)."""
+    ``connect`` job alone, with no cell, is not a mover: the reviewer's forgery that one connect job disabled every bound).  A cell is counted from the
+    START of its job (``t_start``).  The fourth review asked for its COMPLETION time, but the genuine game ``jobs_s100_3h`` (R1, a real game) moved 6 iron-ore through
+    a cell at t = 5828 s whose job ended later (the cell's inserters work while the job still lays poles and belts), and the audit would refuse it: what stops a log of cells
+    begun at t = 1 is ``audit_jobs_vs_trace`` (a cell needs a BUILD decision of the trace that began before its ``t_start``), not the capacity."""
 
     def __init__(self, spec: MacroSpec, jobs: list[dict] | None):
         self.spec = spec
         self.cells: list[tuple[float, int]] = []
         self.belts: list[float] = []
         self.rocks: list[tuple[float, float]] = []  # (t_start, rocks the job cleared) of every job of the log: what ``cleared.rocks`` can be believed up to
+        self.trees: list[tuple[float, float]] = []  # the same for trees
         for j in jobs or []:
             self.rocks.append((float(j["t_start"]), float((j.get("clearing") or {}).get("rocks", 0.0))))
+            self.trees.append((float(j["t_start"]), float((j.get("clearing") or {}).get("trees", 0.0))))
             if j["status"] == "failed" or not float(j["placements"]) > 0:
                 continue
             jt = j.get("job_type")
             if jt in CELL_JOB_TYPES:
                 if j["kind"] not in spec.kind_index:
                     raise ValueError(f"job {j.get('job')}: kind {j['kind']!r} is not one of the spec's kinds")
-                self.cells.append((float(j["t_start"]), spec.kind_index[j["kind"]]))
+                self.cells.append((float(j["t_start"]), spec.kind_index[j["kind"]]))  # from the START of its job: the genuine game jobs_s100_3h moved 6 iron-ore through a cell before its job ended
             elif jt == "connect":
                 self.belts.append(float(j["t_start"]))
 
@@ -1298,9 +1462,166 @@ class _RealCapacity:
         n, belts, cap_in, cap_out, _, _ = self.at_items(t)
         return n, belts, cap_in, cap_out
 
+    def trees_by(self, t: float) -> float:
+        """The trees the jobs of the log had cleared by game time ``t`` (those that began by it)."""
+        return sum(r for t0, r in self.trees if t0 <= t)
+
     def rocks_by(self, t: float) -> float:
         """The rocks the jobs of the log (every status: a failed job cleared its site too) had cleared by game time ``t`` (those that began by it)."""
         return sum(r for t0, r in self.rocks if t0 <= t)
+
+
+JOB_START_TOL = 1.0  # s: a job may begin this much before the decision that asked for it ended its first game tick (reports and snapshots are rounded)
+
+
+def real_builder_setting(meta: dict | None):
+    """The real builder a game ran with, from its trace meta: ``None`` (the field is absent or false: the R1 stand-in, which every trace before the builder is), ``True`` (a
+    game of the first builder commit: no settings recorded) or the settings dict (place_ticks, tree_walk, margin, radius, reach_margin, facts_hash, tolerances), canonicalised.
+    A game with the builder and one without, or with other settings, are different executors: never one group, never one comparison (``logi_eval``, ``logi_compare``)."""
+    v = (meta or {}).get("real_builder")
+    if v is None or v is False:
+        return None
+    if v is True:
+        return True
+    if isinstance(v, dict):
+        return json.loads(json.dumps(v, sort_keys=True)) if v else True
+    raise ValueError(f"the trace's meta says real_builder = {v!r}: it must be true, false or the builder's settings (a dict); a value that is neither is not read as the real builder")
+
+
+def trace_audit_revision(tr: "Trace") -> int:
+    """The audit revision the trace was RECORDED under: the ``audit_revision`` stamp of its meta, 1 when absent (a trace recorded before the fourth review).  Not the code's
+    ``AUDIT_REVISION``: ``logi_compare`` refuses a game recorded under an older revision, which a constant of the reader could never show."""
+    v = (tr.meta or {}).get("audit_revision", 1)
+    if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+        raise ValueError(f"the header's audit_revision must be a positive integer, not {v!r}")
+    return v
+
+
+def builder_label(setting) -> str:
+    """How the header names the builder setting: 'stand-in (no real builder)', 'REAL BUILDER (settings not recorded)' or 'REAL BUILDER (place_ticks=4, ...)'."""
+    if setting is None:
+        return "stand-in (no real builder)"
+    if setting is True:
+        return "REAL BUILDER (settings not recorded)"
+    return "REAL BUILDER (" + ", ".join(f"{k}={json.dumps(v, sort_keys=True)}" for k, v in sorted(setting.items())) + ")"
+
+
+def jobs_evidence_missing(tr: "Trace", jobs: list[dict] | None) -> list[str]:
+    """Evidence the job-log rules need and the trace does not carry (empty: nothing missing).  The real backend writes the researched technologies (``techs``) in every
+    snapshot; a real game with a job log whose snapshots have no ``techs`` key at all cannot have its jobs checked against what was researched: the manager's ruling
+    is UNAUDITED (``audit_trace.py`` exit 3, ``logi_eval`` status unaudited), missing evidence and not a finding.  A game with the key and an empty list before the first research is fine.
+    A simulator trace researches nothing and records none: not asked."""
+    if not jobs or tr.backend != "real" or not any(j["status"] != "failed" for j in jobs):
+        return []
+    if any("techs" in s for s in [tr.start] + [x["after"] for x in tr.steps]):
+        return []
+    return ["the trace of a real game has no `techs` in any snapshot, so what its job log needed cannot be checked against what was researched (missing evidence)"]
+
+
+def audit_jobs_vs_trace(spec: MacroSpec, tr: "Trace", jobs: list[dict] | None) -> list[str]:
+    """The job log (``X.jobs.jsonl``) against the trace of the same game (fourth review, A3).  The log is written by the executor, and ``_RealCapacity`` takes the cells that
+    back ``real_moves`` and the conservation checks from it alone, so a log forged together with the counters could credit any cell.  The trace is the policy's own record of
+    the game (its actions, the snapshots' machine counts, stock and statistics): every cell the log claims must be consistent with it.
+
+    * **a decision asked for it**: the n-th successful cell job of kind K (``job_type`` build or absent; started in time order) needs at least n valid ``build(K)``
+      decisions of the trace that began at or before its ``t_start`` (+ ``JOB_START_TOL``).  A ``rebuild`` of K needs one such decision.  (Several decisions may end as
+      flat builds without a job: fewer jobs than decisions is fine.)  20 rocket-silo cells in a game that never decided to build a silo, or a cell begun at t = 1, fail here;
+    * **the machines stood**: the cells of kind K cannot outnumber the machines of K in the trace's snapshots (their maximum over the game) + the REMOVE decisions of K
+      + the entities the game lost;
+    * **the technologies were done**: at its ``t_start`` the technologies of the snapshot at or after it (the lenient one) include one that unlocks the recipe of the cell's
+      machine, of its kind's recipe and of every item the job spent, unless the item is in the start inventory or its recipe is enabled from the start;
+    * **the parts were made**: the items the jobs spent (``items_spent``; failed jobs are undone) by the time a job began are at most the start inventory + the production
+      statistic of the snapshot at or after it x 1.10 + 100, cumulatively per item.
+
+    What it does NOT bind: a forger who forges the trace's action record, its snapshots' machine counts and statistics as well (the trace is the policy's own record, written
+    by the same process that writes the counters).  What still binds that forger: the production and consumption statistics the counters are held to, the excess check of
+    ``scripts/audit_trace.py`` (everything placed or in stock was produced), the finished research, and ``tests`` that compare the record with the game
+    (``ground_ore``).  Reports the problems found (at most one per rule and kind)."""
+    if not jobs or spec.logistics is None:
+        return []
+    import bisect
+    from .spec import START_ITEMS
+    gd = spec.gd
+    stale = terminal_is_stale(tr)
+    builds: dict[str, list[float]] = {}
+    removes: dict[str, int] = {}
+    prev = float(tr.start["t"])
+    for s in sorted(tr.steps, key=lambda s: s["after"]["t"]):
+        pre, prev = prev, float(s["after"]["t"])
+        act = s["action"]
+        if not s.get("valid", True):
+            continue
+        if act.startswith("build(") and act.endswith(")"):
+            builds.setdefault(act[6:-1], []).append(pre)
+        elif act.startswith("remove(") and act.endswith(")"):
+            removes[act[7:-1]] = removes.get(act[7:-1], 0) + 1
+    good = [tr.start] + [x["after"] for x in (tr.steps[:-1] if stale else tr.steps)]
+    snaps = sorted((s for s in good if isinstance(s.get("produced"), dict)), key=lambda s: s["t"])
+    ts = [float(s["t"]) for s in snaps]
+    mach_max: dict[str, float] = {}
+    for s in good:
+        for kn, v in (s.get("machines") or {}).items():
+            mach_max[kn] = max(mach_max.get(kn, 0.0), float(v))
+    lost = math.ceil(max([float(s.get("losses", 0.0)) for s in good] + [0.0]))
+    out: list[str] = []
+    builder = real_builder_setting(tr.meta) is not None  # the meta says the real builder ran: every completed build job must say "e3", and no job may say it when the meta does not
+    for j in jobs:
+        done_build = j["status"] != "failed" and float(j["placements"]) > 0 and j.get("job_type") in (None, "build")
+        if builder and done_build and j.get("executor") != "e3":
+            out.append(f"job {j.get('job')}: the trace's meta says the real builder ran, but this completed build job's executor is {j.get('executor')!r}, not 'e3'")
+            break
+    for j in jobs:
+        if not builder and j.get("executor") == "e3":
+            out.append(f"job {j.get('job')}: the job record says executor 'e3' (the real builder), but the trace's meta does not say the real builder ran")
+            break
+    cells = sorted((j for j in jobs if j["status"] != "failed" and float(j["placements"]) > 0 and j.get("job_type") in (None, "build")), key=lambda j: float(j["t_start"]))
+    by_kind: dict[str, list[dict]] = {}
+    for j in cells:
+        by_kind.setdefault(j["kind"], []).append(j)
+    for kind, js in sorted(by_kind.items()):
+        bt = sorted(builds.get(kind, []))
+        for n, j in enumerate(js):
+            have = bisect.bisect_right(bt, float(j["t_start"]) + JOB_START_TOL)
+            if have <= n:
+                out.append(f"job {j.get('job')}: the {n + 1}th cell of {kind} in the job log began at t={float(j['t_start']):.0f}s but the trace records only {have} valid BUILD decisions of it by then: "
+                           "a cell no decision of the policy asked for")
+                break
+        cap = mach_max.get(kind, 0.0) + removes.get(kind, 0) + lost
+        if len(js) > cap:
+            out.append(f"the job log has {len(js)} cells of {kind} but the trace's snapshots never show more than {mach_max.get(kind, 0.0):g} machines of it "
+                       f"({removes.get(kind, 0)} REMOVE decisions, {lost} entities lost)")
+    for j in sorted((j for j in jobs if j["status"] != "failed" and float(j["placements"]) > 0 and j.get("job_type") == "rebuild"), key=lambda j: float(j["t_start"])):
+        if not any(b <= float(j["t_start"]) + JOB_START_TOL for b in builds.get(j["kind"], [])):
+            out.append(f"job {j.get('job')}: a rebuild of {j['kind']} at t={float(j['t_start']):.0f}s but the trace records no BUILD decision of it by then")
+            break
+
+    def unlocked(recipe: str | None, done: set[str]) -> bool:
+        r = gd.recipes.get(recipe) if recipe else None
+        return r is None or bool(r.enabled) or any(recipe in gd.techs[x].unlocks for x in done if x in gd.techs)
+
+    spent: dict[str, float] = {}
+    tech_done = parts_done = False
+    have_techs = any("techs" in s for s in good)  # PRESENT, not non-empty: before the first research the list is empty.  A real game without the key is UNAUDITED (``jobs_evidence_missing``), not a finding
+    for j in sorted((j for j in jobs if j["status"] != "failed"), key=lambda j: float(j["t_start"])):
+        if not snaps:
+            break
+        i = min(bisect.bisect_left(ts, float(j["t_start"]) - 1e-6), len(snaps) - 1)
+        hi = snaps[i]
+        done = set(hi.get("techs", []))
+        k = spec.kind_index.get(j["kind"])
+        need = [] if k is None or j.get("job_type") not in (None, "build", "rebuild") else [spec.kinds[k].machine, spec.kinds[k].recipe]
+        need += [it for it, v in j["items_spent"].items() if float(v) > 0 and it not in START_ITEMS]
+        late = [x for x in need if x and not unlocked(x, done)] if have_techs else []  # a simulator trace records no technologies (it researches nothing): nothing to compare
+        if late and not tech_done:
+            tech_done = True
+            out.append(f"job {j.get('job')} ({j['kind']}) began at t={float(j['t_start']):.0f}s but no technology unlocking {late[:3]} was done by then")
+        for it, v in j["items_spent"].items():
+            spent[it] = spent.get(it, 0.0) + float(v)
+            if not parts_done and spent[it] > START_ITEMS.get(it, 0) + float(hi["produced"].get(it, 0.0)) * (1 + PRODUCED_UPPER) + COUNT_ABS:
+                parts_done = True
+                out.append(f"the jobs of the log had spent {spent[it]:g} {it} by t={float(j['t_start']):.0f}s (job {j.get('job')}) but the game's production statistic has {float(hi['produced'].get(it, 0.0)):g} "
+                           "(and the start inventory the rest): parts that were never made")
+    return out
 
 
 def audit_real_moves(spec: MacroSpec, counters: list[dict], jobs: list[dict] | None) -> list[str]:
@@ -1345,6 +1666,40 @@ MARKER_KEYS = ("what", "error", "last_report_t", "game_t")
 # every file that sits next to a trace X.jsonl and belongs to ONE game of it: ``scripts/play.py`` and ``scripts/logi_eval.py`` delete them before a game
 # of the same name, so that nothing of an earlier game is read with the new trace (a leftover X.jobs.jsonl: issue 13)
 SIDECAR_SUFFIXES = (".logi.json", ".audit.txt", ".counters.jsonl", ".jobs.jsonl", ".counts.json", FINAL_REPORT_SUFFIX)
+
+
+def move_aside(trace_path: str | Path, stamp: str | None = None) -> list[Path]:
+    """Move an earlier game of the same name out of the way, the trace and its sidecars TOGETHER (fourth review, A9): ``scripts/play.py --name old`` used to delete the
+    sidecars of the old game but leave its trace, which then audited as a game without counters.  Everything that exists of ``X.jsonl`` and ``SIDECAR_SUFFIXES`` goes into
+    ``<dir>/replaced/X.<UTC time>/``; returns what was moved (empty: there was no earlier game).  The new trace is written over the (now absent) name at the end of the game."""
+    import shutil
+    import time
+    p = Path(trace_path)
+    found = [q for q in [p] + [sidecar_path(p, s) for s in SIDECAR_SUFFIXES] if q.exists()]
+    if not found:
+        return []
+    base = p.parent / "replaced" / f"{p.stem}.{stamp or time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    dest, n = base, 1
+    while dest.exists():
+        dest, n = base.with_name(f"{base.name}-{n}"), n + 1
+    dest.mkdir(parents=True)
+    done: list[Path] = []
+    for q in found:
+        try:
+            os.replace(q, dest / q.name)  # a rename, never a copy: a file another process holds open fails here and is still in ONE place (shutil.move would copy it and then fail to delete the original)
+        except OSError as e:  # PermissionError: a sidecar open in another process; the earlier files go back so that nothing is half moved
+            for r in reversed(done):
+                try:
+                    os.replace(dest / r.name, r)
+                except OSError:
+                    pass
+            try:
+                dest.rmdir()
+            except OSError:
+                pass
+            raise OSError(f"cannot move the earlier game's file {q} aside ({type(e).__name__}: {e}): is it open in another process?  Nothing was moved; close it and start again") from e
+        done.append(q)
+    return found
 
 
 def _check_marker(raw, name: str) -> dict:
@@ -1406,7 +1761,18 @@ def final_report_is_forced(trace_path: str | Path, tr: "Trace") -> bool:
     lp = sidecar_path(trace_path, ".logi.json")
     if lp.exists():
         settings = json.loads(lp.read_text(encoding="utf-8"))
-    return resolve_forced(tr.meta or {}, settings)
+    return check_stamp(tr, resolve_forced(tr.meta or {}, settings))
+
+
+def check_stamp(tr: "Trace", forced: bool = False) -> bool:
+    """A trace whose header carries ``audit_revision`` (``record_episode`` stamps it together with ``snapshot_version``, in every trace it writes since the fourth review's
+    fixes) but lacks ``snapshot_version`` has had its stamp deleted: the downgrade to the weaker version-1 rules is REFUSED (ValueError), not read as a version-1 trace
+    (fourth review, A6).  The review suggested ``final_report_forced`` as the marker, but 7 of the genuine games we hold (slice P2 and the mw runs) carry it and
+    no ``snapshot_version``: they were recorded by a play.py that stamped one and not the other.  A forger who deletes BOTH stamps still gets a version-1 audit,
+    which never exits 0 (``audit_trace.py`` exit 4, ``logi_eval`` 'AUDITED UNDER VERSION 1 RULES').  Returns ``forced``."""
+    if "audit_revision" in (tr.meta or {}) and "snapshot_version" not in (tr.meta or {}):
+        raise ValueError("the header has an audit_revision (written together with snapshot_version by a version of the recorder that stamps both) but no snapshot_version: the stamp was removed")
+    return forced
 
 
 def forced_flag(src: dict) -> bool:

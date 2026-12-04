@@ -23,7 +23,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv  # noqa: E402
 from factorio_rl.spec import LOGISTICS_SELECTABLE, MacroCodec, MacroSpec  # noqa: E402
-from factorio_rl.trace import SIDECAR_SUFFIXES, record_episode, sidecar_path  # noqa: E402
+from factorio_rl.trace import SIDECAR_SUFFIXES, move_aside, record_episode, sidecar_path  # noqa: E402
 
 
 def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Namespace):
@@ -150,11 +150,14 @@ def main() -> int:
     policy = make_policy(a.policy, spec, env, a)
     name = a.name or f"{a.backend}_{a.policy.split(':')[0]}_s{a.seed}"
     out = Path("runs/play") / f"{name}.jsonl"
-    stale = [p for p in (sidecar_path(out, s) for s in SIDECAR_SUFFIXES) if p.exists()]
-    for p in stale:  # a game of this name that ran before left these: nothing of it may be read with the new trace (a leftover X.jobs.jsonl: issue 13)
-        p.unlink()
+    # a game of this name that ran before left its trace and these files: nothing of it may be read with the new trace (a leftover X.jobs.jsonl: issue 13), and its
+    # TRACE must not stay either (it would audit as a game without counters: fourth review A9).  All of them move, together, to runs/play/replaced/<name>.<UTC time>/.
+    try:
+        stale = move_aside(out)
+    except OSError as e:  # a file of the earlier game is held open by another process: nothing was moved, and no game starts over it
+        raise SystemExit(f"play.py: {e}")
     if stale:
-        print(f"removed the files of an earlier game of this name: {', '.join(p.name for p in stale)}", flush=True)
+        print(f"removed the files of an earlier game of this name (moved together to {out.parent / 'replaced'}): {', '.join(p.name for p in stale)}", flush=True)
 
     t0 = time.time()
     last = [t0]
