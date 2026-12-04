@@ -577,3 +577,13 @@ def test_review_the_fit_never_pools_two_executors(tmp_path):
     td.write_jobs(tmp_path / "old.jobs.jsonl", td.synth_records(600, seed=3))  # records without the field: one executor, the stand-in
     assert script.main([str(tmp_path / "old.jobs.jsonl"), "--out", str(out), "--buckets", "2", "--min-jobs", "20", "--specs", "inserters"]) == 0
     assert DurationTable.load(out).header["executor"] == "standin"
+
+
+def test_review_a_degraded_table_names_the_prior_in_its_meta_and_no_other_table_does(lspec):
+    log = jobs(FURNACE, 5, 8, 2) + jobs(DRILL, 5, 3, 7)
+    t = fit_table(log, n_buckets=1, min_jobs=30, prior_successes=True)
+    assert t.meta()["pool_successes_from_prior"] == "812b17de7b3c"
+    assert lsim(lspec, t).job_meta()["duration_table"]["pool_successes_from_prior"] == "812b17de7b3c"
+    assert "pool_successes_from_prior" not in fit_table(log, n_buckets=1, min_jobs=30).meta()
+    assert DurationTable.load().meta() == {"hash": "812b17de7b3c", "label": "prior", "format": D.FORMAT, "min_jobs": 30, "n_buckets": 4}  # byte for byte as before
+    assert "pool_successes_from_prior" not in lsim(lspec, DurationTable.load()).job_meta()["duration_table"]

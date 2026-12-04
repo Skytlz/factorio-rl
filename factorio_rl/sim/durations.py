@@ -283,8 +283,11 @@ class DurationTable:
         return d["hash"]
 
     def meta(self) -> dict:
-        return {"hash": self.hash or content_hash(self.to_dict()), "label": self.label, "format": FORMAT, "min_jobs": self.min_jobs,
-                "n_buckets": self.n_buckets}
+        m = {"hash": self.hash or content_hash(self.to_dict()), "label": self.label, "format": FORMAT, "min_jobs": self.min_jobs,
+             "n_buckets": self.n_buckets}
+        if self.header.get(PRIOR_SUCCESSES_KEY) is not None:  # a degraded table says so downstream (checkpoints, result headers); no other meta has the key
+            m[PRIOR_SUCCESSES_KEY] = self.header[PRIOR_SUCCESSES_KEY]
+        return m
 
 # ----------------------------------------------------------------------------- the prior (the stub until real job logs exist)
 # Every number is a DESIGNED GUESS of docs/SCRIPTED_EXECUTOR.md section 6 ([designed]: nobody has measured it), with its source.

@@ -932,8 +932,11 @@ pooled `*` row of the builds (never for the items of a class row: the bills of b
 A table is refused at binding when the pool has no bucket with `min_jobs` jobs that connected (there is no success duration to lend), unless it
 was fitted in the **degraded mode** (`fit_table(prior_successes=True)`, `scripts/fit_durations.py --prior-successes`, for the first real logs, which
 are this case): its header then names the shipped prior's hash (`pool_successes_from_prior`, which must be the shipped one), the success durations of the
-pool are the prior's pooled ones (the prior bucket of each bucket's lowest machine count), the pool's rate, failure durations and placements are its
-thinnest measured buckets, and every draw that used any of it is counted as borrowed and `report["prior_successes"]` names the hash.  Where the pool has
+pool are the prior's pooled ones (the prior bucket of each bucket's lowest machine count), only the pool's rate and placements are its thinnest
+measured buckets (any job); its failure durations follow the normal `min_jobs` rule and, with no bucket of failures, fall back to the success durations
+(the prior's).  Every draw that used any of it is counted as borrowed, `report["prior_successes"]` names the hash, and `DurationTable.meta()` (so
+`FactorySim.job_meta()` and the checkpoints) carries `pool_successes_from_prior` for such a table and for no other: the meta of the prior and of every
+other table is unchanged.  Where the pool has
 a bucket of successes the field is inert.  The fit script binds the table to the job specs (`--specs`, default inserters, full, belts) BEFORE it writes
 it, prints what each borrows, and fails with the bind error (exit 2, no file) where training would refuse it.  **Old table files** are read without a
 version bump: `n_ticks` counts the jobs behind `ticks_q` and, in a file fitted before this rule (where it held the failed jobs' ticks if none
