@@ -59,6 +59,8 @@ def main() -> int:
                          "give the --max-steps of their training)")
     ap.add_argument("--no-render", action="store_true")
     a = ap.parse_args()
+    if a.craft_ticks is not None and a.craft_ticks < 1:  # as train_macro.py: 0 is not a way to say "the default"
+        ap.error(f"--craft-ticks must be at least 1, got {a.craft_ticks} (leave the option out for the default)")
     if a.job_materials and not (a.logistics == "inserters" and a.policy == "scripted"):
         ap.error("--job-materials needs --logistics inserters and --policy scripted")
     if a.research_switch and a.policy == "scripted":  # play.py refuses it (see there); say so before a game is started
@@ -98,7 +100,7 @@ def main() -> int:
                 cmd.append("--job-materials")
             if a.step_limit_terminal:
                 cmd.append("--step-limit-terminal")
-            if a.craft_ticks:
+            if a.craft_ticks is not None:
                 cmd += ["--craft-ticks", str(a.craft_ticks)]
             if a.min_wells:
                 cmd += ["--min-wells", str(a.min_wells)]

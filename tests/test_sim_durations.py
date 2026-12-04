@@ -2,9 +2,11 @@
 
 No game needed.  What this file pins:
 
-* the default simulator is bit for bit what it was before slice M: seeded games recorded from the origin code (6026e5f, and 12e48ca for
-  the settings of slice N) in tests/data/sim_durations_reference.json, compared exactly for the integer state and to 1e-5 for the
-  floats, so that they hold on any platform (docs/SIM.md 14.6); the games of every job setting are pinned the same way;
+* the default simulator is what it was before slice M but for the pole stock cap of 200 (issue 18, the one agreed change of the
+  default game; ``record_all``): seeded games in tests/data/sim_durations_reference.json, recorded from the origin code (6026e5f, and
+  12e48ca for the settings of slice N) and again when the cap changed, compared exactly for the integer state and to the float
+  tolerance of ``SUM_RTOL`` (6e-7) for the sums of every float field, plain and weighted by position, and for the stock of every env,
+  so that they hold on any platform (docs/SIM.md 14.6); the games of every job setting are pinned the same way;
 * a duration table is data (file, hash, prior vs measured) and ``fit_durations`` recovers the distribution that generated a log;
 * under ``MacroSpec(builder_jobs=True)`` with a table a BUILD is a job: drawn duration, builder busy, the machine at the due boundary of
   a sub-step (inside the step, so it works for the rest of it), the bill back on a failed draw, housekeeping occupying the builder;
@@ -77,7 +79,10 @@ def bspec(spec):
 # What these tests protect: the default simulator (and the variants that existed before the job settings) plays a seeded game exactly
 # as the code before slice M did, whatever the opt-in settings add.  The reference is a game recorded from the ORIGIN checkouts
 # (6026e5f for the default, the defence and the inserters variants, 12e48ca for the settings of slice N) and kept in
-# tests/data/sim_durations_reference.json.  Two layers:
+# tests/data/sim_durations_reference.json.  One change of the default game has been agreed since (the pole stock cap of 200, issue 18):
+# every game was recorded again from the checkout that made it (``record_all``; the file's meta lists such changes), and what ties the
+# new recording to the origin is that the cap is the only difference (tests/test_spec.py: with ``CAP_POLE`` back at 50 the spec's JSON
+# is the origin's byte for byte; tests/test_sim.py: the peaceful game is the old one).  Two layers:
 #
 # 1. Platform-independent (always runs).
 #    * the actions are chosen from the mask by numpy's PCG64 (``torch.multinomial`` is not the same stream on every platform or version);
@@ -85,70 +90,172 @@ def bspec(spec):
 #      hashed byte for byte: these agree exactly across Windows / Linux and torch 2.11 / 2.15 (the game is played by float32 adds and
 #      compares, and an action is picked from the mask, so one different flag would send the game elsewhere);
 #    * every float (observations, rewards, the float fields of RawObs) is kept as the sum over the batch AT EVERY STEP and compared
-#      to rtol 3e-7 (and 3e-8 of the series' scale): the platforms differ by at most 1.7e-7 of a value and 1e-8 of the scale
-#      (matmul and sum order), a rate that is off by 1e-4 or a clamp by 1.4e-6 moves the sums by more.
-# 2. Byte for byte (runs only on the platform that recorded it): the digest of every float byte of the game of the previous version of
-#    this file (actions from ``torch.multinomial``), recorded on Windows with torch 2.11; skipped, with the reason, elsewhere.
+#      to rtol 6e-7 (and 6e-8 of the series' scale): CPU against CUDA on one PC differ by at most 0.6 of the former tolerance of 3e-7 (the
+#      share used is printed by ``tolerance_share``), so the margin is more than three, and a rate off by 1e-5 moves the sums by more
+#      than twice the tolerance (``test_the_trace_sees_a_change``).
+# There is no byte-for-byte layer: a digest of every float byte also depends on the thread count and on the CPU's vector width
+# (``ATEN_CPU_CAPABILITY``), which no test can pin (CLAUDE.md, "Platform facts"; issue 14).  What stands in its place for "the default
+# path is unchanged" is the integer layer above, the float sums, and the comparisons WITHIN one run (a table-less simulator against
+# ``duration_table=None``, an opt-in set to False against the default spec), which need no recorded number at all.
 ORIGIN_RAW_SKIPPED = ("pending_job", "connect_ok", "connect_need")
 REF_FILE = Path(__file__).with_name("data") / "sim_durations_reference.json"
-SUM_RTOL, SUM_ATOL = 3e-7, 3e-8  # atol is a share of the scale (1 + the largest |sum|) of the series
+SUM_RTOL, SUM_ATOL = 6e-7, 6e-8  # atol is a share of the scale (1 + the largest |sum|) of the series; twice the noise measured on CUDA (see below)
+# The reward is a difference of potentials (the research value, the time), so its noise scales with the POTENTIAL, not with the reward:
+# a float32 value of 6000 research units is off by 1e-7 of 6000 whatever the reward of the step is.  Its scale is the total progress
+# the series pays (the sum of its positive terms: what the potential has gained) plus the time potential, and its tolerance a share
+# (REWARD_ATOL) of that.  (On CUDA the old rule, a share of the largest reward, was exceeded 13 times at step 38 of
+# defence+research_switch.)
+REWARD_ATOL = 1e-7
+# ``raw.stock`` is the stock rounded down to whole items (the codec's ``whole_stock``): a stock of 4e4 items has a float32 spacing of 0.004, so
+# the same game on another implementation can put a stock on the other side of a whole number, and that is a unit of the sum, not a part
+# in 1e-7 of it (one unit in 657 381 at step 74 of ``late-start`` on CUDA).  Its tolerance is two whole items.
+STOCK_FLIPS = 2.0
 
 
-def trace(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, **sim_kw):
-    """A seeded game of ``n`` envs (cpu, float32) played through MacroVecEnv with random masked actions: {"exact": hash of the integer
-    state, "sums": {field: [sum over the batch at every step]}}.  ``all_fields`` also covers the three RawObs fields slice N added."""
-    sim = FactorySim(sp, n, "cpu", SimConfig(), seed=seed, **sim_kw)
+_WEIGHTS: dict = {}
+
+
+def position_weights(n):
+    """[n] float64 weights in [1, 2), one per position of a flattened field and different for any two positions near each other (the
+    fractional parts of the multiples of the golden ratio).  A sum weighted by them changes when a value lands in another env or another
+    column, which the plain sum of a field cannot see (issue 25)."""
+    if n not in _WEIGHTS:
+        _WEIGHTS[n] = 1.0 + np.modf(np.arange(n, dtype=np.float64) * 0.6180339887498949)[0]
+    return _WEIGHTS[n]
+
+
+def trace(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, device="cpu", init=None, prefer=(), per_step=None, max_steps=40,
+          **sim_kw):
+    """A seeded game of ``n`` envs (float32; the CPU unless ``device`` says otherwise) played through MacroVecEnv with random masked
+    actions: {"exact": hash of the integer state, "sums": {field: [sum over the batch at every step]}, "wsums": {field: [the same sum
+    weighted by position (``position_weights``)]}, "stock_env": [[the simulator's stock of every env, fractions included, summed over the
+    items] at every step]}.  ``all_fields`` also covers the
+    three RawObs fields slice N added.  The reference games added after the origin ones start from ``init(sim, sp, e, g)`` (per env, with
+    a numpy generator of its own) instead of the random start, choose with probability 1/2 among the valid actions of ``prefer`` (a
+    strategist that does what the game is about: research, launch) and call ``per_step(sim, i)`` before step ``i`` (an injected attack);
+    their episodes last ``max_steps`` decisions.  With none of these the game is exactly the one the origin checkouts recorded."""
+    sim = FactorySim(sp, n, device, SimConfig(), seed=seed, **sim_kw)
     g = np.random.default_rng(seed)
     for e in range(n):
+        if init is not None:
+            init(sim, sp, e, np.random.default_rng((seed, 2, e)))
+            continue
         techs = [t for t in sp.techs if g.random() < 0.9]
         sim.set_state(e, stock={k: float(g.integers(0, 80)) for k in sp.items}, techs=techs,
                       machines={k.name: int(g.integers(0, 3)) for k in sp.kinds if k.role != "silo"})
     sim.set_state(stock={"coal": 300.0})
-    codec = MacroCodec(sp, reward=rw)
-    env = MacroVecEnv(sim, codec, EnvConfig(max_steps=40, max_game_seconds=1e12))
+    codec = MacroCodec(sp, device, reward=rw)
+    env = MacroVecEnv(sim, codec, EnvConfig(max_steps=max_steps, max_game_seconds=1e12))
     env._raw = sim.raw()
     env._state = codec.init_state(env._raw)
     obs, mask = env._observe()
     h = hashlib.sha256()
     pick = np.random.default_rng(seed + 1)
-    sums = {}
+    sums, wsums, stock_env = {}, {}, []
+    preferred = list(prefer)
 
     def put(name, x):
         x = x.detach().cpu().contiguous().numpy()
         if x.dtype.kind in "biu":
             h.update(name.encode()), h.update(str(x.shape).encode()), h.update(x.astype(np.int64).tobytes())
         else:
-            sums.setdefault(name, []).append(float(x.astype(np.float64).sum()))
+            x = x.astype(np.float64)
+            sums.setdefault(name, []).append(float(x.sum()))
+            wsums.setdefault(name, []).append(float((x.ravel() * position_weights(x.size)).sum()))
+
+    def put_stock():
+        stock_env.append([float(v) for v in sim.stock.detach().double().sum(1).cpu()])
 
     put("mask", mask)
     put("obs", obs)
-    for _ in range(steps):
+    put_stock()
+    events = {"episodes": 0, "launches": 0, "completions": 0}
+    for i in range(steps):
         m = mask.cpu().numpy()
-        a = np.array([pick.choice(np.flatnonzero(r)) for r in m])
+        if preferred:
+            a = np.array([pick.choice(v) if len(v := [x for x in preferred if r[x]]) and pick.random() < 0.5 else pick.choice(np.flatnonzero(r))
+                          for r in m])
+        else:
+            a = np.array([pick.choice(np.flatnonzero(r)) for r in m])
         h.update(a.astype(np.int64).tobytes())
+        if per_step is not None:
+            per_step(sim, i)
+        techs_before = sim.tech_done.sum(1)
         obs, mask, reward, done, info = env.step(torch.as_tensor(a))
+        ended = torch.zeros_like(techs_before, dtype=torch.bool)  # (an env that began a new episode has no completions to count)
+        for ep in info["episodes"]:
+            ended[ep["env"]] = True
+            events["episodes"] += 1
+            events["launches"] += int(ep["launched"])
+        events["completions"] += int((sim.tech_done.sum(1) - techs_before).clamp(min=0)[~ended].sum())
         put("mask", mask), put("obs", obs), put("reward", reward), put("done", done)
         for f in sorted(vars(env.raw)):
             if all_fields or f not in ORIGIN_RAW_SKIPPED:
                 v = getattr(env.raw, f)
                 if torch.is_tensor(v):
                     put("raw." + f, v)
-    return {"exact": h.hexdigest()[:16], "sums": sums}
+        put_stock()
+    return {"exact": h.hexdigest()[:16], "sums": sums, "wsums": wsums, "stock_env": stock_env, **({"events": events} if init is not None else {})}
+
+
+def series_atol(name, ref):
+    """The absolute tolerance of a series of float sums: a share of the scale of what its noise scales with, taken from the REFERENCE
+    (a game that has gone wrong does not widen its own tolerance).  A field or an observation: the largest |sum|.  The reward: the potential
+    it is a difference of (the progress paid, the sum of its positive terms, and the time term of ``raw.t``).  ``raw.stock``: two whole
+    items (STOCK_FLIPS)."""
+    r = np.asarray(ref["sums"][name], np.float64)
+    if name == "raw.stock":
+        return max(SUM_ATOL * (1.0 + float(np.abs(r).max())), STOCK_FLIPS)
+    if name != "reward":
+        return SUM_ATOL * (1.0 + float(np.abs(r).max()))
+    from factorio_rl.spec import RewardConfig
+    t = np.asarray(ref["sums"].get("raw.t", [0.0]), np.float64)
+    return REWARD_ATOL * (1.0 + float(np.clip(r, 0.0, None).sum()) + RewardConfig().time_per_second * float(np.abs(t).max()))
+
+
+def tolerance_share(got, ref):
+    """(the worst share of its tolerance any float sum of ``got`` uses, the series it is in, the step): 1.0 is the edge of a pass."""
+    worst = (0.0, None, None)
+    for name, r in sorted(ref["sums"].items()):
+        r, s = np.asarray(r, np.float64), np.asarray(got["sums"][name], np.float64)
+        use = np.abs(s - r) / (SUM_RTOL * np.abs(r) + series_atol(name, ref))
+        if use.size and float(use.max()) > worst[0]:
+            worst = (float(use.max()), name, int(use.argmax()))
+    return worst
 
 
 def assert_trace_matches(got, ref, what):
     """``got`` (a full ``trace``) against a recorded reference: the integer state exactly, the float sums at every step to SUM_RTOL."""
     assert got["exact"] == ref["exact"], f"{what}: the masks, flags and actions of the game differ from the recorded one"
+    assert got.get("events") == ref.get("events"), f"{what}: another count of episodes, launches or research completions"
     assert set(got["sums"]) == set(ref["sums"]), f"{what}: another set of fields"
     for name, r in sorted(ref["sums"].items()):
         s = np.asarray(got["sums"][name], np.float64)
         assert s.shape == np.shape(r), f"{what}: {name} has another number of steps"
-        np.testing.assert_allclose(s, r, rtol=SUM_RTOL, atol=SUM_ATOL * (1.0 + float(np.abs(s).max())), err_msg=f"{what}: {name}")
+        np.testing.assert_allclose(s, r, rtol=SUM_RTOL, atol=series_atol(name, ref), err_msg=f"{what}: {name}")
+    if "wsums" not in got:  # (a test that builds the plain layer by hand)
+        return
+    assert "wsums" in ref and "stock_env" in ref, f"{what}: the reference has no position-weighted layer (record it: --record-weighted)"
+    assert set(got["wsums"]) == set(ref["wsums"]), f"{what}: another set of weighted fields"
+    for name, r in sorted(ref["wsums"].items()):  # the weights are below 2: twice the plain sum's tolerance
+        np.testing.assert_allclose(np.asarray(got["wsums"][name], np.float64), r, rtol=SUM_RTOL, atol=2.0 * series_atol(name, ref),
+                                   err_msg=f"{what}: {name}, weighted by position (a value in another env or column?)")
+    r, s = np.asarray(ref["stock_env"], np.float64), np.asarray(got["stock_env"], np.float64)
+    assert s.shape == r.shape, f"{what}: the stock per env has another shape"
+    for e in range(r.shape[1]):
+        np.testing.assert_allclose(s[:, e], r[:, e], rtol=SUM_RTOL, atol=stock_env_atol(r[:, e]),
+                                   err_msg=f"{what}: the stock of env {e} (fractions included; one item is far outside the tolerance)")
+
+
+def stock_env_atol(r):
+    """The absolute tolerance of one env's series of stock sums (the simulator's stock with its fractions, so no whole number to fall on
+    the other side of): the share of its scale that every float sum gets."""
+    return SUM_ATOL * (1.0 + float(np.abs(r).max()))
 
 
 def assert_same_run(a, b, what):
     """Two games of one process: byte for byte (they are the same code on the same machine, no tolerance)."""
-    assert a["exact"] == b["exact"] and a["sums"] == b["sums"], what
+    assert a["exact"] == b["exact"] and a["sums"] == b["sums"] and a.get("wsums") == b.get("wsums") and a.get("stock_env") == b.get("stock_env"), what
 
 
 @pytest.fixture(scope="module")
@@ -174,6 +281,70 @@ def origin_case(spec, name):
 
 
 FINGERPRINTS = {"default": "55897a13be6c", "defence": "b6eec2a0d3cf", "inserters": "cf2b31eaa26b"}  # of the origin (spec.py)
+
+# ---- the reference games of issue 14: what the nine above never do.  They play from a start that is built with ``set_state`` only (no
+# edit of the simulator) and are recorded by this file's own ``record_reference``, not by an origin checkout: they pin THIS simulator.
+LATE_UNDONE = ("electric-mining-drill", "research-speed-2")  # the two technologies left to research in the late start
+ATTACKS = (0.0, 20.0, 80.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0)  # pollution worth of the attackers sent at an env
+
+
+def late_init(sim, sp, e, g):
+    """A late start: every technology but two done, labs, a silo and parts in stock, the packs of the two technologies, power.  A quarter
+    of the envs have their drills' ore within reach nearly spent, another quarter their stock at its caps (so that both bind), another
+    quarter a patch of 30 ore a slot (a new drill adds little, and the drills the game builds run dry)."""
+    silo = sp.kinds[sp.silo_kinds[0]].name
+    mach = {k.name: int(g.integers(0, 3)) for k in sp.kinds if k.role != "silo"}
+    mach.update({"lab": int(g.integers(6, 16)), "steam-engine": 6, "boiler": 3, "offshore-pump": 2, silo: 1})
+    stock = {k: float(g.integers(0, 80)) for k in sp.items}
+    stock.update({"automation-science-pack": 400.0, "logistic-science-pack": 400.0, "coal": 300.0,
+                  **{k: float(g.integers(100, 900)) for k in ("low-density-structure", "processing-unit", "rocket-fuel")}})
+    patch = {"slot_ore": {r: 30.0 for r in ("iron-ore", "copper-ore", "coal", "stone")}} if e % 4 == 2 else {}  # a poor patch: new drills add little
+    sim.set_state(e, stock=stock, techs=[t for t in sp.techs if t not in LATE_UNDONE], machines=mach, rocket_parts=float(g.integers(30, 96)),
+                  **patch)
+    if e % 4 == 0:  # the ore within reach of the standing drills is nearly spent
+        sim.set_state(e, reach={k: 3.0 for k in sim.kind_pool_col if mach.get(k, 0) > 0})
+    if e % 4 == 1:  # the stock is at 97 % of every cap that is a number
+        caps = sim.codec.caps(sim.machines[e:e + 1])[0].cpu()
+        sim.set_state(e, stock={sp.items[i]: 0.97 * float(c) for i, c in enumerate(caps) if c < 1e9})
+
+
+def attack_init(sim, sp, e, g):
+    """A defended start: gun turrets and flamethrowers in numbers that grow with the env, ammunition and fluid for them, and an attack
+    of the env's size on the way (from none to one no wall of turrets holds).  A quarter of the envs hold a silo with 50 rocket parts."""
+    mach = {k.name: int(g.integers(0, 3)) for k in sp.kinds if k.role != "silo"}
+    mach.update({"gun-turret": (0, 2, 4, 8)[e % 4], "flamethrower-turret": (0, 0, 2, 2)[e % 4], "lab": 2, "stone-furnace:iron-plate": 6,
+                 "electric-mining-drill:iron-ore": 4})
+    if e % 4 == 3:  # a silo with half a rocket in it, which an attacker can destroy
+        mach[sp.kinds[sp.silo_kinds[0]].name] = 1
+    sim.set_state(e, stock={k: float(g.integers(0, 80)) for k in sp.items}, machines=mach, rocket_parts=50.0 if e % 4 == 3 else None)
+    sim.set_state(e, stock={"firearm-magazine": 300.0, "coal": 300.0, "iron-plate": 400.0, "crude-oil": 400.0, "light-oil": 400.0,
+                            "heavy-oil": 400.0}, attack=ATTACKS[(e // 2) % 8])
+
+
+def attack_step(sim, i):
+    """Two more attacks in the course of the game, of other sizes for every env."""
+    if i in (15, 30):
+        for e in range(sim.num_envs):
+            sim.set_state(e, attack=ATTACKS[(e // 2 + i) % 8])
+
+
+NEW_CASES = ("late-start", "defence+attack")
+
+
+def new_case(spec, name):
+    """name -> (MacroSpec, the keyword arguments of ``trace`` that make the game)."""
+    if name == "late-start":
+        sp = spec
+        res = list(range(sp.research_slice.start, sp.research_slice.stop))
+        drills = [sp.encode_action("build", k.name) for k in sp.kinds if k.role == "miner"]  # new drills over spent ore
+        return sp, dict(init=late_init, prefer=res + drills + [sp.A_LAUNCH, sp.A_WAIT_LONG], max_steps=200)
+    sp = MacroSpec(spec.gd, defence=True)
+    return sp, dict(init=attack_init, per_step=attack_step, max_steps=200)
+
+
+def play_new_case(spec, name, **kw):
+    sp, args = new_case(spec, name)
+    return trace(sp, **{**args, **kw})
 
 
 @pytest.mark.parametrize("name", ["default", "defence", "inserters"])
@@ -217,6 +388,36 @@ def test_the_eight_spec_fingerprints_are_those_of_the_origin(spec):
                                   "cf2b31eaa26b", "5603e85e514b", "9b1b2196068d", "41ddec34a675"]
 
 
+@pytest.mark.parametrize("name", NEW_CASES)
+def test_the_late_start_and_the_defended_game_do_what_the_origin_games_never_do_and_match_their_recording(spec, reference, name):
+    """The nine origin games never complete a research, launch a rocket, or meet an attacker (issue 14): these two do, and the recorded
+    sums and counts say so (a game that stopped doing it would have to be recorded again on purpose)."""
+    got = play_new_case(spec, name)
+    ref = reference[name]
+    assert_trace_matches(got, ref, name)
+    ev, sums = got["events"], got["sums"]
+    if name == "late-start":
+        assert ev["launches"] >= 3 and ev["completions"] >= 3 and sums["raw.working"][-1] > 10
+    else:
+        assert max(sums["raw.kills"]) > 100 and max(sums["raw.losses"]) > 100  # turrets kill and attackers destroy machines
+    assert_same_run(got, play_new_case(spec, name), f"{name}: two games of one process differ")
+
+
+def test_the_reward_is_compared_by_the_scale_of_its_potential_the_others_by_their_own(spec, reference):
+    """A reward off by a share of the progress it pays is noise (the same float32 error on another implementation); a reward off by a
+    thousandth of it is a different model.  The old rule, a share of the largest reward of a step, failed the first on CUDA."""
+    ref = reference["defence+research_switch"]
+    scale = series_atol("reward", ref) / REWARD_ATOL
+    assert scale > 20.0  # the potential's scale is the whole game's progress, far above the biggest reward of one step
+    got = {"exact": ref["exact"], "sums": {k: list(v) for k, v in ref["sums"].items()}}
+    got["sums"]["reward"][38] += 0.5 * REWARD_ATOL * scale
+    assert_trace_matches(got, ref, "noise")
+    assert tolerance_share(got, ref)[1:] == ("reward", 38) and 0.4 < tolerance_share(got, ref)[0] < 0.6
+    got["sums"]["reward"][38] += 1e-3 * scale
+    with pytest.raises(AssertionError, match="reward"):
+        assert_trace_matches(got, ref, "a different model")
+
+
 def test_the_trace_sees_a_change(spec, reference):
     """The guard above is not blind: another seed gives another game, and a perturbed float breaks the sums but not the flags."""
     assert trace(spec, seed=32)["exact"] != reference["default"]["exact"]
@@ -233,60 +434,65 @@ def test_the_trace_sees_a_change(spec, reference):
         assert_trace_matches({"exact": got["exact"], "sums": {**got["sums"], "raw.working": one}}, reference["default"], "one step")
 
 
-def byte_digest(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, **sim_kw):
-    """The digest of the previous version of this file: sha256 over every byte of every observation, mask, reward, done flag and RawObs
-    field of a seeded game, the actions drawn by ``torch.multinomial``.  Exact only on the platform and torch version that recorded it."""
-    sim = FactorySim(sp, n, "cpu", SimConfig(), seed=seed, **sim_kw)
-    g = np.random.default_rng(seed)
-    for e in range(n):
-        techs = [t for t in sp.techs if g.random() < 0.9]
-        sim.set_state(e, stock={k: float(g.integers(0, 80)) for k in sp.items}, techs=techs,
-                      machines={k.name: int(g.integers(0, 3)) for k in sp.kinds if k.role != "silo"})
-    sim.set_state(stock={"coal": 300.0})
-    codec = MacroCodec(sp, reward=rw)
-    env = MacroVecEnv(sim, codec, EnvConfig(max_steps=40, max_game_seconds=1e12))
-    env._raw = sim.raw()
-    env._state = codec.init_state(env._raw)
-    obs, mask = env._observe()
-    h = hashlib.sha256()
-
-    def put(x):
-        h.update(str((tuple(x.shape), str(x.dtype))).encode())
-        h.update(x.detach().cpu().contiguous().numpy().tobytes())
-
-    gen = torch.Generator().manual_seed(seed)
-    put(obs), put(mask)
-    for _ in range(steps):
-        a = torch.multinomial(mask.float().cpu(), 1, generator=gen)[:, 0]
-        obs, mask, reward, done, info = env.step(a)
-        put(obs), put(mask), put(reward), put(done)
-        for f in sorted(vars(env.raw)):
-            if all_fields or f not in ORIGIN_RAW_SKIPPED:
-                put(getattr(env.raw, f))
-    return h.hexdigest()[:16]
+def plain(got):
+    """The layers the file had before issue 25: the integer hash and the plain sums."""
+    return {k: v for k, v in got.items() if k not in ("wsums", "stock_env")}
 
 
-BYTE_CASES = ("default", "defence", "inserters", "research_switch", "defence+research_switch", "force", "belts",
-              "inserters+remove+bill+jobs", "belts+remove+bill+jobs")
+@pytest.mark.parametrize("field,roll", [("ore", 1), ("power_demand", 0), ("power_sat", 0)])
+def test_a_value_in_the_wrong_env_or_column_is_seen_by_the_weighted_sums_only(spec, reference, monkeypatch, field, roll):
+    """Issue 25.  The simulator reports a field with its values moved by one position: the ore of every resource under its neighbour's
+    name, the power of env e as that of env e + 1.  The sum of the field over the batch is the same, so the plain layer passes; the sum
+    weighted by position does not."""
+    orig = FactorySim.raw
+
+    def moved(self):
+        r = orig(self)
+        setattr(r, field, torch.roll(getattr(r, field), 1, roll))
+        return r
+
+    monkeypatch.setattr(FactorySim, "raw", moved)
+    got = trace(spec)
+    ref = reference["default"]
+    if got["exact"] == ref["exact"]:  # (a field the masks do not read: the integer state is the recorded one)
+        assert set(got["sums"]) == set(ref["sums"])
+        np.testing.assert_allclose(got["sums"]["raw." + field], ref["sums"]["raw." + field], rtol=SUM_RTOL, atol=series_atol("raw." + field, ref))
+    with pytest.raises(AssertionError, match="weighted by position|differ from the recorded one"):
+        assert_trace_matches(got, ref, field)
+    w, r = np.asarray(got["wsums"]["raw." + field]), np.asarray(ref["wsums"]["raw." + field])
+    assert float((np.abs(w - r) / (SUM_RTOL * np.abs(r) + 2.0 * series_atol("raw." + field, ref))).max()) > 100.0  # far outside, not at the edge
 
 
-@pytest.mark.parametrize("name", BYTE_CASES)
-def test_the_full_byte_digest_of_the_game_holds_on_the_platform_that_recorded_it(spec, reference_file, name):
-    """The strictest check, the one the file had before it was made portable: every float byte of the game.  It can only hold where the
-    float sums come out bit for bit as they did when it was recorded (the platform and torch version in the reference file), so on
-    any other it is skipped with the reason, and the portable layer above carries the guard."""
-    rec = reference_file["bytes"]
-    here = {"platform": sys.platform, "torch": torch.__version__}
-    if {"platform": rec["platform"], "torch": rec["torch"]} != here:
-        pytest.skip(f"the byte digests were recorded on {rec['platform']} with torch {rec['torch']}, this is {here['platform']} with torch {here['torch']}"
-                    " (the portable layer of this file checks the same games)")
-    if name in ("inserters+remove+bill+jobs", "belts+remove+bill+jobs"):
-        sp = MacroSpec(spec.gd, logistics=name.split("+")[0], remove=True, bill=True, builder_jobs=True)
-        got = byte_digest(sp, duration_table=DurationTable.load(), all_fields=True)
-    else:
-        sp, rw = origin_case(spec, name)
-        got = byte_digest(sp, rw=rw)
-    assert got == rec["digests"][name]
+@pytest.mark.parametrize("item,env,step,d", [("wood", 0, 5, 1.0), ("battery", 12, 6, -1.0), ("inserter", 3, 20, 1.0)])
+def test_one_item_too_many_or_too_few_once_is_seen_by_the_stock_per_env(spec, reference, item, env, step, d):
+    """Issue 25.  One item appears in or vanishes from one env's stock, once (what a refund that is off by one does).  ``raw.stock`` is
+    compared within two whole items over the batch, so the plain layer can pass; the stock of that env, fractions included, cannot."""
+    def once(sim, i):
+        if i == step:
+            assert float(sim.stock[env, spec.item_index[item]]) >= 2.0  # (not a no-op at the floor of an empty stock)
+            sim.stock[env, spec.item_index[item]] += d
+
+    got = trace(spec, per_step=once)
+    ref = reference["default"]
+    with pytest.raises(AssertionError):
+        assert_trace_matches(got, ref, item)
+    if item == "battery":  # the case of the review that every reference game let through: the layers of before pass it here too
+        assert_trace_matches(plain(got), ref, item)
+        with pytest.raises(AssertionError, match=f"the stock of env {env}"):
+            assert_trace_matches(got, ref, item)
+    if got["exact"] == ref["exact"]:  # whatever else sees it, the env's stock is far outside its tolerance at the step it happens
+        s, r = np.asarray(got["stock_env"])[:, env], np.asarray(ref["stock_env"])[:, env]
+        assert float((np.abs(s - r) / (SUM_RTOL * np.abs(r) + stock_env_atol(r)))[step + 1]) > 5.0
+
+
+def test_the_added_layers_of_a_game_played_again_match_and_a_reference_without_them_is_refused(spec, reference):
+    got = trace(spec)
+    assert_trace_matches(got, reference["default"], "default")
+    assert len(got["stock_env"]) == 91 and len(got["stock_env"][0]) == 16 and set(got["wsums"]) == set(got["sums"])
+    with pytest.raises(AssertionError, match="no position-weighted layer"):
+        assert_trace_matches(got, plain(reference["default"]), "an old reference")
+    w = position_weights(1000)
+    assert float(w.min()) >= 1.0 and float(w.max()) < 2.0 and float(np.abs(np.diff(w)).min()) > 0.3  # neighbours never weigh alike
 
 
 # ============================================================================= the table is data
@@ -610,20 +816,40 @@ def test_remove_takes_the_machine_out_when_done_and_pays_its_share_of_the_item(r
     assert float(sim.machines[0, kd]) == 1.0 and float(sim.reach()[0, kd]) == slot and float(sim.stock[0, sp.item_index["electric-mining-drill"]]) == 1.0
 
 
+def test_a_drill_built_after_a_remove_reaches_no_more_ore_than_the_ground_holds_outside_the_other_drills_reach(rspec):
+    """REMOVE then BUILD used to turn a mined-out slot into a fresh one (issue 15): the removed drill left with its share of the reach,
+    and the new one brought a whole slot's ore, more than was in the ground.  A new drill now brings a slot's ore or, if that is less,
+    the ore that no standing drill reaches."""
+    sp = rspec
+    kd, r = sp.kind_index[DRILL], 0  # iron ore
+    for ground_slots, brought in ((1.0, 0.5), (2.5, 1.0)):
+        sim = lsim(sp, hand_table(ticks=(500.0, 500.0), ret=1.0), n=1)
+        slot = float(sim.slot_ore[0, r])
+        # two drills that have mined one of their two slots out: one slot's ore within their reach, ``ground_slots`` slots' in the ground
+        sim.set_state(machines={DRILL: 2}, stock={"electric-mining-drill": 0.0, "wooden-chest": 1.0, "small-electric-pole": 50.0},
+                      ore={"iron-ore": ground_slots * slot}, reach={DRILL: slot})
+        step(sim, sp.remove_slice.start + kd)
+        step(sim, "wait", n=2)
+        assert float(sim.machines[0, kd]) == 1.0 and float(sim.reach()[0, kd]) == 0.5 * slot  # it left with its half of the reach
+        step(sim, "build", DRILL)
+        step(sim, "wait", n=2)
+        assert float(sim.machines[0, kd]) == 2.0
+        assert float(sim.reach()[0, kd]) == (0.5 + brought) * slot  # (it was 1.5 slots in both cases)
+        assert float(sim.reach()[0, kd]) <= float(sim.raw().ore[0, r])
+
+
 def test_under_bill_remove_pays_its_share_of_the_bill_whole_and_the_silo_is_never_removed(fullspec, rspec):
     sp = fullspec
     k, ix = sp.kind_index[FURNACE], sp.item_index
     bill = sp.kind_bill[k]
     assert bill[ix["stone-furnace"]] == 1 and bill[ix["inserter"]] == 2 and bill[ix["wooden-chest"]] == 2  # hand-worked in docs/MACRO_SPEC.md 10.3 (bill v2)
-    for unlocked in (True, False):  # bill v2: before the inserter's recipe is unlocked a BUILD charged no inserter, so a REMOVE returns none
+    for unlocked in (True, False):  # a cell that set_state placed counts as charged in full, whatever the technologies are
         for ret in (1.0, 0.5, 0.7):
             sim = lsim(sp, hand_table(ticks=(500.0, 500.0), ret=ret), n=1)
             sim.set_state(machines={FURNACE: 2}, stock={n: 0.0 for n in sp.items}, **({"techs": list(sp.techs)} if unlocked else {}))
             step(sim, "remove", FURNACE)
             step(sim, "wait", n=2)
             want = np.floor(ret * bill + 1e-4)  # whole items: floor of each item's share
-            if not unlocked:
-                want[ix["inserter"]] = 0.0
             assert sim.stock[0].tolist() == want.tolist() and float(sim.machines[0, k]) == 1.0, (unlocked, ret)
     # without ``bill`` the machine's item alone comes back (a BUILD without it takes nothing else of the cell): nothing is minted
     sim = lsim(rspec, hand_table(ticks=(500.0, 500.0), ret=1.0), n=1)
@@ -673,6 +899,128 @@ def test_under_bill_a_build_takes_what_the_codec_plans_and_the_hand_crafts_lengt
     sim.set_state(stock={"stone-furnace": 1, "wooden-chest": 2, "iron-plate": 0, "wood": 0})
     step(sim, "build", FURNACE, check=False)
     assert not bool(sim.last_valid[0])
+
+
+def _furnace_game(sp, table, **stock):
+    """One env with nothing but the given stock and no technology: a furnace cell's inserters cannot be obtained (bill v2)."""
+    sim = lsim(sp, table, n=1)
+    sim.set_state(stock={**{n: 0.0 for n in sp.items}, **{n.replace("_", "-"): float(v) for n, v in stock.items()}})
+    assert bool(sim.codec.bill_unobtainable(sim.tech_done)[0, sp.item_index["inserter"]])
+    return sim
+
+
+def test_under_bill_a_remove_returns_what_the_build_was_charged_whatever_the_technologies_are_by_then(fullspec):
+    """Bill v2 charges a BUILD no inserter while none can be had.  The refund used to be decided by the technologies at the time of the
+    REMOVE: cells built before ``electronics`` and removed after it returned two inserters each that nobody had paid (30 cells: 60,
+    with no iron or copper spent), and a cell charged one inserter returned none before the technology.  The simulator now keeps what
+    each kind's standing cells were not charged (``FactorySim.unpaid``) and leaves exactly that out of the refund."""
+    sp = fullspec
+    k, ix = sp.kind_index[FURNACE], sp.item_index
+    have = lambda sim, n: float(sim.stock[0, ix[n]])
+    table = hand_table(ticks=(100.0, 100.0), ret=1.0)
+    # three cells built with no inserter to be had: none charged, and none returned after the technology either
+    sim = _furnace_game(sp, table, stone_furnace=3, wood=40)
+    for _ in range(3):
+        step(sim, "build", FURNACE), step(sim, "wait")
+    assert float(sim.machines[0, k]) == 3 and have(sim, "inserter") == 0 and have(sim, "wood") == 40 - 3 * 4
+    assert sim.unpaid[0, k].tolist() == [6.0 if int(c) == ix["inserter"] else 0.0 for c in sim.waiv_cols]
+    sim.set_state(techs=["electronics"])
+    assert not bool(sim.codec.bill_unobtainable(sim.tech_done)[0, ix["inserter"]])
+    for _ in range(3):
+        step(sim, "remove", FURNACE), step(sim, "wait")
+    assert float(sim.machines[0, k]) == 0 and have(sim, "inserter") == 0  # (it was 6)
+    assert have(sim, "stone-furnace") == 3 and have(sim, "wooden-chest") == 6 and float(sim.unpaid.sum()) == 0
+    assert float(sim.produced[0, ix["inserter"]]) == 0  # nothing in the stock that was neither there at the start nor produced
+    # one inserter in stock: the BUILD takes it, and the REMOVE returns it before the technology as after it (it returned 0 and 2)
+    for tech_first in (False, True):
+        sim = _furnace_game(sp, table, stone_furnace=1, wood=40, inserter=1)
+        step(sim, "build", FURNACE), step(sim, "wait")
+        assert have(sim, "inserter") == 0
+        if tech_first:
+            sim.set_state(techs=["electronics"])
+        step(sim, "remove", FURNACE), step(sim, "wait")
+        assert have(sim, "inserter") == 1 and float(sim.unpaid.sum()) == 0, tech_first
+    # an uncharged cell and a charged one of the same kind: the uncharged parts go first, the two REMOVEs return two inserters in all
+    sim = _furnace_game(sp, table, stone_furnace=2, wood=40)
+    step(sim, "build", FURNACE), step(sim, "wait")
+    sim.set_state(techs=["electronics"], stock={"inserter": 2})
+    step(sim, "build", FURNACE), step(sim, "wait")
+    assert float(sim.machines[0, k]) == 2 and have(sim, "inserter") == 0
+    step(sim, "remove", FURNACE), step(sim, "wait")
+    assert have(sim, "inserter") == 0
+    step(sim, "remove", FURNACE), step(sim, "wait")
+    assert have(sim, "inserter") == 2 and float(sim.machines[0, k]) == 0
+    # the share: floor(share x what was charged), per item
+    sim = _furnace_game(sp, hand_table(ticks=(100.0, 100.0), ret=0.5), stone_furnace=1, wood=40, inserter=1)
+    step(sim, "build", FURNACE), step(sim, "wait")
+    step(sim, "remove", FURNACE), step(sim, "wait")
+    assert have(sim, "inserter") == 0 and have(sim, "wooden-chest") == 1  # floor(0.5 x 1) and floor(0.5 x 2)
+
+
+def test_what_a_cell_was_not_charged_is_kept_with_the_cell(fullspec):
+    """A BUILD that fails leaves nothing behind, a reset clears the record, and cells the enemy destroys take theirs with them."""
+    sp = fullspec
+    k, ix = sp.kind_index[FURNACE], sp.item_index
+    ins = int((sim_cols := lsim(sp, hand_table()).waiv_cols).tolist().index(ix["inserter"]))
+    assert sorted(sp.items[int(c)] for c in sim_cols) == ["inserter", "wooden-chest"]
+    sim = _furnace_game(sp, hand_table(ticks=(100.0, 100.0), p=0.0), stone_furnace=1, wood=40)
+    step(sim, "build", FURNACE), step(sim, "wait")
+    assert float(sim.machines[0, k]) == 0 and float(sim.unpaid.sum()) == 0 and float(sim.stock[0, ix["stone-furnace"]]) == 1  # the bill is back
+    sim = _furnace_game(sp, hand_table(ticks=(100.0, 100.0)), stone_furnace=3, wood=40)
+    for _ in range(3):
+        step(sim, "build", FURNACE), step(sim, "wait")
+    assert float(sim.unpaid[0, k, ins]) == 6
+    sim.machines[0, k] = 1.0  # two cells are destroyed
+    step(sim, "wait")
+    assert float(sim.unpaid[0, k, ins]) == 2
+    sim.reset()
+    assert float(sim.unpaid.sum()) == 0 and float(sim.pend_waived.sum()) == 0
+
+
+def test_random_builds_and_removes_never_mint_or_lose_an_inserter(fullspec):
+    """24 random games of BUILD, REMOVE and WAIT on the three stone-furnace cells, with a few inserters in stock, no way to make one, and
+    the technology that unlocks the recipe arriving in the middle: the stock never holds more inserters than at the start, and once
+    every cell is removed again (share 1) it holds exactly as many."""
+    sp = fullspec
+    codec = MacroCodec(sp)
+    ix, n = sp.item_index, 24
+    kinds = [sp.kind_index[f"stone-furnace:{r}"] for r in ("iron-plate", "copper-plate", "stone-brick")]
+    sim = lsim(sp, hand_table(ticks=(100.0, 900.0), p=0.7, ret=1.0), n=n, seed=5, codec=codec, cfg=SimConfig())
+    g = torch.Generator().manual_seed(11)
+    start = torch.randint(0, 6, (n,), generator=g).float()
+    sim.set_state(stock={name: 0.0 for name in sp.items})
+    sim.set_state(stock={"stone-furnace": 30.0, "wood": 600.0})
+    sim.S[:, sim.sXI][:, ix["inserter"]] = start
+    sim.S[:, sim.POOL0:sim.PAD] = 0.0  # no ore: no furnace ever runs, so no copper plate and no technology by itself
+    env = MacroVecEnv(sim, codec, EnvConfig(max_steps=10**9, max_game_seconds=1e12))
+    env._raw = sim.raw()
+    env._state = codec.init_state(env._raw)
+    obs, mask = env._observe()
+    keep = torch.zeros(sp.n_actions, dtype=torch.bool)
+    keep[sp.A_WAIT] = True
+    for kk in kinds:
+        keep[sp.build_slice.start + kk] = keep[sp.remove_slice.start + kk] = True
+    removes = 0
+    for t in range(240):
+        if t == 100:
+            sim.set_state(techs=["electronics"])
+            env._raw = sim.raw()
+            obs, mask = env._observe()
+        if t >= 200:  # only REMOVE and WAIT from here on, until nothing stands
+            keep[sp.build_slice] = False
+        m = mask & keep
+        a = torch.multinomial(m.float(), 1, generator=g)[:, 0]
+        removes += int(((a >= sp.remove_slice.start) & (a < sp.remove_slice.stop)).sum())
+        obs, mask, reward, done, info = env.step(a)
+        assert bool(sim.last_valid.all())
+        assert bool((sim.stock[:, ix["inserter"]] <= start + 1e-6).all()), t
+    for _ in range(80):  # every env removes what is left (a remove can fail its draw: it is tried again)
+        m = mask & keep
+        a = torch.where(m[:, sp.remove_slice].any(1), sp.remove_slice.start + m[:, sp.remove_slice].float().argmax(1), torch.full((n,), sp.A_WAIT))
+        obs, mask, reward, done, info = env.step(a)
+    assert removes > 100 and float(sim.machines[:, kinds].sum()) == 0 and not bool(sim.pend_active.any())
+    assert sim.stock[:, ix["inserter"]].tolist() == start.tolist()
+    assert float(sim.unpaid.sum()) == 0
 
 
 def test_randomized_games_conserve_items_exactly(fullspec):
@@ -933,7 +1281,7 @@ def test_the_game_of_every_job_setting_is_pinned(bspec, fullspec, reference):
     from (the origin does not play these settings), so they pin THIS implementation: a later change to the job path (the bill, the run
     of CONNECT, mid-step completion, the refund) must change them on purpose, and then the reference is recorded again (see
     ``record_reference`` below).  Which part is platform-independent: the integer state (masks, flags, actions, the pending job, the
-    counters) is compared byte for byte, the floats by their sums at rtol 1e-5, as for the origin games; the same-process checks next
+    counters) is compared byte for byte, the floats by their sums at every step to ``series_atol`` and ``SUM_RTOL``, as for the origin games; the same-process checks next
     to it (``test_the_job_path_is_the_setting_and_the_table_one_the_others_condition`` and the compact / masked equality) need no pin."""
     table = DurationTable.load()
     assert table.hash == "812b17de7b3c"  # the stub prior the reference was recorded with
@@ -951,8 +1299,74 @@ def record_reference(path=REF_FILE):
     for name, sp in (("inserters+remove+bill+jobs", MacroSpec(spec_.gd, logistics="inserters", remove=True, bill=True, builder_jobs=True)),
                      ("belts+remove+bill+jobs", MacroSpec(spec_.gd, logistics="belts", remove=True, bill=True, builder_jobs=True))):
         got = trace(sp, duration_table=table, all_fields=True)
-        ref["cases"][name] = {"exact": got["exact"], "sums": {k: [float(f"{x:.10g}") for x in v] for k, v in got["sums"].items()}}
+        ref["cases"][name] = {"exact": got["exact"], "sums": {k: [float(f"{x:.10g}") for x in v] for k, v in got["sums"].items()}, **added_layers(got)}
     ref["meta"]["job_cases_recorded_on"] = {"platform": sys.platform, "torch": torch.__version__}
+    Path(path).write_text(json.dumps(ref, sort_keys=True), encoding="utf-8", newline="\n")
+
+
+def added_layers(got):
+    """The two layers of issue 25 of a trace, as the reference file stores them."""
+    return {"wsums": {k: [float(f"{x:.10g}") for x in v] for k, v in got["wsums"].items()},
+            "stock_env": [[float(f"{x:.10g}") for x in row] for row in got["stock_env"]]}
+
+
+def play_case(spec, name):
+    """Any case of the reference file by name, as its test plays it."""
+    if name in NEW_CASES:
+        return play_new_case(spec, name)
+    if "+jobs" in name:
+        sp = MacroSpec(spec.gd, logistics=name.split("+")[0], remove=True, bill=True, builder_jobs=True)
+        return trace(sp, duration_table=DurationTable.load(), all_fields=True)
+    sp, rw = origin_case(spec, name)
+    return trace(sp, rw=rw)
+
+
+def record_weighted(path=REF_FILE):
+    """``python tests/test_sim_durations.py --record-weighted``: add the position-weighted sums and the stock per env (issue 25) to every
+    case of the reference on THIS platform.  A case gets them only from a game that matches its recorded layers (the integer state exactly,
+    the plain sums to their tolerance), so for the origin cases they are the origin game's too, to that tolerance; the recorded plain layers
+    are not touched."""
+    spec_ = MacroSpec()
+    ref = json.loads(Path(path).read_text(encoding="utf-8"))
+    for name in sorted(ref["cases"]):
+        got = play_case(spec_, name)
+        assert_trace_matches({k: v for k, v in got.items() if k not in ("wsums", "stock_env")}, ref["cases"][name], name)
+        ref["cases"][name].update(added_layers(got))
+    ref["meta"]["weighted_layers_recorded_on"] = {"platform": sys.platform, "torch": torch.__version__, "cpu_threads": torch.get_num_threads(),
+                                                 "note": "wsums and stock_env of every case (issue 25), from games that match the recorded layers"}
+    Path(path).write_text(json.dumps(ref, sort_keys=True), encoding="utf-8", newline="\n")
+
+
+def record_all(path=REF_FILE, why=""):
+    """``python tests/test_sim_durations.py --record-all "why"``: record EVERY case of the reference again from this checkout, the
+    origin games too.  This is for a change of the default game that both owners agreed on (the first: the pole cap of 200, issue 18):
+    from then on the "origin" games pin the default simulator as it was at that change, not as it was at the origin checkouts, and the
+    file's meta says which change and why."""
+    assert why, "say which agreed change of the default game this recording belongs to"
+    spec_ = MacroSpec()
+    ref = json.loads(Path(path).read_text(encoding="utf-8"))
+    for name in sorted(ref["cases"]):
+        got = play_case(spec_, name)
+        ref["cases"][name] = {"exact": got["exact"], **({"events": got["events"]} if "events" in got else {}),
+                              "sums": {k: [float(f"{x:.10g}") for x in v] for k, v in got["sums"].items()}, **added_layers(got)}
+    ref["meta"].setdefault("default_game_changes", []).append(
+        {"why": why, "platform": sys.platform, "torch": torch.__version__, "cpu_threads": torch.get_num_threads(),
+         "note": "every case recorded again from the checkout that makes this change; the entries *_recorded_on above describe the earlier recordings"})
+    Path(path).write_text(json.dumps(ref, sort_keys=True), encoding="utf-8", newline="\n")
+
+
+def record_new_cases(path=REF_FILE):
+    """``python tests/test_sim_durations.py --record-new``: record the reference games of issue 14 (``NEW_CASES``) on THIS platform, say
+    which in the file, and drop the byte digests of the earlier layout."""
+    ref = json.loads(Path(path).read_text(encoding="utf-8"))
+    for name in NEW_CASES:
+        got = play_new_case(MacroSpec(), name)
+        ref["cases"][name] = {"exact": got["exact"], "events": got["events"],
+                              "sums": {k: [float(f"{x:.10g}") for x in v] for k, v in got["sums"].items()}, **added_layers(got)}
+    ref.pop("bytes", None)
+    ref["meta"]["new_cases_recorded_on"] = {"platform": sys.platform, "torch": torch.__version__, "cpu_threads": torch.get_num_threads(),
+                                            "note": "late-start and defence+attack (issue 14): CPU, float32; the integer layer and the events are exact, "
+                                                    "the sums to the tolerance of series_atol"}
     Path(path).write_text(json.dumps(ref, sort_keys=True), encoding="utf-8", newline="\n")
 
 
@@ -1217,6 +1631,137 @@ def test_the_fit_counts_a_timeout_against_p_success_and_min_jobs_protects_the_qu
     assert row.n_jobs.tolist() == [70, 0, 30] and row.n_ticks.tolist() == [3, 0, 30]  # (a bucket between the two machine counts is empty)
     assert DurationTable.from_dict(json.loads(json.dumps(t.to_dict()))).rows["*"].n_ticks.tolist() == [3, 0, 30]
     assert D.BoundDurations._populated(row, 30).tolist() == [False, False, True]  # the first bucket borrows: 70 jobs, 3 quantile samples
+
+
+def jobs(kind, machines, n_ok, n_bad=0, n_cut=0, job_type=None, spent=None):
+    """logi-job records of one kind at one machine count: ``n_ok`` that connected, ``n_bad`` that failed, ``n_cut`` that timed out."""
+    base = synth_records(1)[0]
+    out = []
+    for i, st in enumerate(["connected"] * n_ok + ["failed"] * n_bad + ["timeout"] * n_cut):
+        r = {**base, "job": i, "kind": kind, "machines_at_start": machines, "status": st, "ticks": 10 ** 6 if st == "timeout" else 600,
+             "fail_reason": None if st == "connected" else "x"}
+        if job_type:
+            r["job_type"] = job_type
+        if spent is not None:
+            r["items_spent"] = spent
+        out.append(r)
+    return out
+
+
+def built_success_share(sp, table, kind, n=2000):
+    """The share of ``n`` simulated BUILDs of ``kind`` (at no machines: the first bucket) whose success draw came out connected."""
+    sim = lsim(sp, table, n=n, seed=4)
+    sim.set_state(stock={"electric-mining-drill": 1, "wooden-chest": 1, "small-electric-pole": 50, "stone-furnace": 1})
+    step(sim, "build", kind)
+    return float(sim.pend_ok.float().mean())
+
+
+def test_a_bucket_that_mostly_fails_keeps_its_own_success_rate_and_borrows_only_its_durations(lspec):
+    """Issue 9: a drill row of 100 jobs per bucket of which 5 connected has 5 samples of a duration (they come from the pooled row) but
+    100 samples of whether a job connects: it binds p_success 0.05, not the pooled row's 0.7625 (74.8 % of 2000 builds used to succeed)."""
+    recs = []
+    for m in (5, 500):
+        recs += jobs(DRILL, m, 5, 95) + jobs(FURNACE, m, 300)
+    t = fit_table(recs, n_buckets=2, min_jobs=30)
+    assert t.rows[DRILL].p_success.tolist() == [0.05, 0.05] and t.rows["*"].p_success.tolist() == [0.7625, 0.7625]
+    assert t.rows[DRILL].n_ticks.tolist() == [5, 5] and t.rows[DRILL].n_jobs.tolist() == [100, 100]
+    b = D.BoundDurations(t, lspec, "cpu")
+    k = lspec.kind_index[DRILL]
+    assert DRILL in b.report["row_fallbacks"]  # its durations are the pooled row's ...
+    assert torch.equal(b.tq[k], torch.as_tensor(t.rows["*"].ticks_q, dtype=torch.float32))
+    assert b.pok[k].tolist() == pytest.approx([0.05, 0.05])  # ... its success rate its own
+    assert abs(built_success_share(lspec, t, DRILL) - 0.05) < 0.02
+    assert abs(built_success_share(lspec, t, FURNACE) - 1.0) < 1e-9  # (the well measured furnace row)
+
+
+def test_a_connect_row_of_timeouts_binds_its_own_success_rate(lspec):
+    """Issue 9: 25 connected runs and 200 timeouts fit 0.111, and the simulator binds it (it bound 1.0, the pooled row's)."""
+    recs = jobs(FURNACE, 5, 100) + jobs("-", 5, 25, 0, 200, job_type="connect")
+    t = fit_table(recs, n_buckets=1, min_jobs=30)
+    assert float(t.rows["connect"].p_success[0]) == pytest.approx(25 / 225) and int(t.rows["connect"].n_ticks[0]) == 25
+    b = D.BoundDurations(t, lspec, "cpu")
+    assert "connect" in b.report["row_fallbacks"] and float(b.pok[b.row_connect, 0]) == pytest.approx(25 / 225)
+    assert torch.equal(b.tq[b.row_connect], b.tq[lspec.kind_index[FURNACE]])  # the durations are the pooled row's
+
+
+def test_a_bucket_of_70_jobs_of_which_3_connected_binds_its_share_not_the_neighbours(lspec):
+    """Issue 9, the case of ``test_the_fit_counts_a_timeout_against_p_success...``: the first bucket borrows its quantiles from the third
+    (30 connected), but its own 3 of 70 stand."""
+    few = synth_records(100, seed=6)
+    for i, r in enumerate(few):
+        r.update(machines_at_start=5 if i < 70 else 500, status="connected" if i in (1, 2, 3) or i >= 70 else "failed")
+    t = fit_table(few, n_buckets=10, min_jobs=30)
+    row = t.rows["*"]
+    b = D.BoundDurations(t, lspec, "cpu")
+    k = lspec.kind_index[DRILL]  # a kind without a row: the pooled one
+    assert float(b.pok[k, 0]) == pytest.approx(3 / 70) and float(b.pok[k, 2]) == 1.0
+    assert D.BoundDurations._populated(row, 30).tolist() == [False, False, True]
+    assert D.BoundDurations._p_populated(row, 30).tolist() == [True, False, True]
+    assert float(b.pok[k, 1]) == pytest.approx(3 / 70)  # the empty bucket between them reads the lower one
+    assert torch.equal(b.tq[k, 0], b.tq[k, 2])  # the durations of the first are the third's
+    assert bool(b.borrowed[k, 0]) and bool(b.borrowed[k, 1]) and not bool(b.borrowed[k, 2])
+
+
+def test_the_failures_of_a_bucket_below_min_jobs_are_still_borrowed():
+    """The own rate needs min_jobs jobs of ANY outcome: a bucket of 20 jobs (timeouts included) reads its neighbour's share."""
+    recs = jobs(FURNACE, 5, 2, 8, 10) + jobs(FURNACE, 500, 60, 0, 40)
+    row = fit_table(recs, n_buckets=2, min_jobs=30).rows["*"]
+    assert D.BoundDurations._p_populated(row, 30).tolist() == [False, True]
+    assert D.BoundDurations._populated(row, 30).tolist() == [False, True]
+
+
+def test_the_connect_row_fits_the_pieces_per_target_class():
+    """Issue 9, the smaller part: 180 belt runs that put up 2 poles and 20 power runs of 12 are 12 poles for a power run (the mean over the
+    200 runs that spend poles was 3), 30 belts for a belt run, 20 pipes for a pipe run.  Without a power run in the bucket: no figure (0:
+    the simulator then draws the pole count of the run)."""
+    recs = jobs(FURNACE, 5, 40)
+    runs = (jobs("-", 5, 180, job_type="connect", spent={"transport-belt": 30, "small-electric-pole": 2})
+            + jobs("-", 5, 20, job_type="connect", spent={"small-electric-pole": 12})
+            + jobs("-", 5, 20, job_type="connect", spent={"pipe": 20}))
+    row = fit_table(recs + runs, n_buckets=1, min_jobs=10).rows["connect"]
+    assert float(row.items_mean["small-electric-pole"][0]) == 12.0 and float(row.items_mean["transport-belt"][0]) == 30.0
+    assert float(row.items_mean["pipe"][0]) == 20.0
+    stopped = jobs("-", 5, 0, 100, job_type="connect", spent={"small-electric-pole": 2})  # failed belt runs that only got their poles up
+    assert float(fit_table(recs + runs + stopped, n_buckets=1, min_jobs=10).rows["connect"].items_mean["small-electric-pole"][0]) == 12.0
+    belts_only = jobs("-", 5, 180, job_type="connect", spent={"transport-belt": 30, "small-electric-pole": 2})
+    assert float(fit_table(recs + belts_only, n_buckets=1, min_jobs=10).rows["connect"].items_mean["small-electric-pole"][0]) == 0.0
+
+
+def test_the_bucket_edges_min_jobs_and_every_row_array_of_a_table_are_checked(lspec):
+    """Issue 15, the table items: NaN or infinite edges, ``min_jobs`` of 0 or a fraction, a wrong-length ``n_ticks``, a ``p_success`` above
+    1 or a quantile function that decreases are refused for a table built in memory (binding) and for a file."""
+    def refused(mutate, match):
+        t = hand_table(edges=(10.0,), n_jobs=[100, 100], min_jobs=30)
+        mutate(t)
+        with pytest.raises(DurationError, match=match):
+            D.BoundDurations(t, lspec, "cpu")
+        return t
+
+    refused(lambda t: setattr(t, "bucket_edges", np.array([float("nan")])), "finite")
+    refused(lambda t: setattr(t, "bucket_edges", np.array([float("inf")])), "finite")
+    refused(lambda t: t.rows.pop("*"), "pooled")  # (a DurationError, not the KeyError of the lookup)
+    refused(lambda t: setattr(t, "min_jobs", 0), "min_jobs")
+    refused(lambda t: setattr(t, "min_jobs", -3), "min_jobs")
+    refused(lambda t: setattr(t, "min_jobs", 2.5), "min_jobs")
+    refused(lambda t: setattr(t.rows["*"], "n_ticks", np.array([100])), "n_ticks")
+    refused(lambda t: setattr(t.rows["*"], "n_ticks", np.array([100, -1])), "n_ticks")
+    refused(lambda t: setattr(t.rows["*"], "n_timeout", np.array([1, 2, 3])), "n_timeout")
+    refused(lambda t: setattr(t.rows["*"], "n_jobs", np.array([100])), "n_jobs")
+    refused(lambda t: t.rows["*"].p_success.__setitem__(0, 1.5), "p_success")
+    refused(lambda t: t.rows["*"].p_success.__setitem__(1, -0.1), "p_success")
+    refused(lambda t: setattr(t.rows["*"], "p_success", np.array([0.5])), "p_success")
+    refused(lambda t: t.rows["*"].ticks_q.__setitem__((0, 5), 1e9), "non-decreasing")
+    refused(lambda t: t.rows["*"].ticks_q.__setitem__((1, 0), -1.0), "non-decreasing")
+    refused(lambda t: setattr(t.rows["*"], "ticks_q", np.zeros((2, 5))), "ticks_q")
+    refused(lambda t: setattr(t.rows["*"], "p_partial", np.array([0.1, 2.0])), "p_partial")
+    for key, bad in (("bucket_edges", [float("nan")]), ("bucket_edges", [3.0, 3.0]), ("min_jobs", 0), ("min_jobs", 1.5)):
+        doc = hand_table(edges=(10.0,), n_jobs=[100, 100], min_jobs=30).to_dict()
+        doc[key] = bad
+        doc["hash"] = content_hash(doc)
+        with pytest.raises(DurationError, match="bucket_edges|min_jobs"):
+            DurationTable.from_dict(json.loads(json.dumps(doc, allow_nan=True)))
+    D.BoundDurations(hand_table(edges=(10.0,), n_jobs=[100, 100], min_jobs=30), lspec, "cpu")  # and a good one binds
+    D.BoundDurations(build_prior(0.15), lspec, "cpu")  # (so does the prior)
 
 
 def test_the_connect_row_of_a_fit_is_the_mean_of_the_runs_that_use_the_item():
@@ -1508,7 +2053,19 @@ if __name__ == "__main__":
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--steps", type=int, default=60)
     ap.add_argument("--record-jobs", action="store_true", help="record the reference games of the job settings again, then stop")
+    ap.add_argument("--record-new", action="store_true", help="record the reference games of issue 14 (late start, defended game), then stop")
+    ap.add_argument("--record-weighted", action="store_true", help="add the position-weighted sums and the stock per env (issue 25) to every case, then stop")
+    ap.add_argument("--record-all", metavar="WHY", help="record every reference game again, the origin games too: only for an agreed change of the default game, named here")
     args = ap.parse_args()
+    if args.record_all:
+        record_all(why=args.record_all)
+        raise SystemExit(0)
+    if args.record_new:
+        record_new_cases()
+        raise SystemExit(0)
+    if args.record_weighted:
+        record_weighted()
+        raise SystemExit(0)
     if args.record_jobs:
         record_reference()
         raise SystemExit(0)

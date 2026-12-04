@@ -16,7 +16,7 @@ from factorio_rl.trace import (EXECUTOR_PIECES, UnknownFingerprint, audit_abstra
                                audit_scopes, audit_skill_stub, load_final_report_marker, marker_hides_jobs, scripted_pieces, sidecar_path,
                                spec_for_fingerprint)
 
-from test_trace import _audit_main, _honest, _job, _short_trace, _write
+from test_trace import _audit_main, _honest, _job, _short_trace, _v1, _write
 
 _spec = importlib.util.spec_from_file_location("logi_eval_p2", Path(__file__).resolve().parent.parent / "scripts" / "logi_eval.py")
 le = importlib.util.module_from_spec(_spec)
@@ -350,7 +350,7 @@ def _scaled(good, spec, *, prod=1.0, cons=1.0, ins=1.0, rem=1.0):
     out = copy.deepcopy(good)
     for r in out:
         for it, d in r["path"].items():
-            if it in spec.science_packs:
+            if it in spec.science_packs or spec.is_fluid[spec.item_index[it]]:  # (fluids have their own shares since slice P3, test_audit_p3.py)
                 continue
             d["produced"] *= prod
             d["consumed"] *= cons
@@ -410,17 +410,21 @@ def test_the_yield_of_cleared_rocks_is_not_demanded_back_from_the_daemon(dflt):
             if "coal" in sc["removed"]:
                 sc["removed"]["coal"] -= cut
     assert any("daemon removed only" in p for p in audit_coverage(spec, tr, forged))  # no rock was cleared
+    # since slice P3 a rock is believed only when the job log shows it cleared: the job records' ``clearing`` (test_audit_p3.py)
+    jobs = [_cell(100.0, clearing={"trees": 0, "rocks": 40})]
     for r in forged:
         r["cleared"] = {"trees": 0.0, "rocks": 40.0}  # 40 rocks x 37 coal each (the best rock of the game data) cover what the daemon did not take
-    assert not any("coal: path.produced" in p for p in audit_coverage(spec, tr, forged))
+    assert not any("coal: path.produced" in p for p in audit_coverage(spec, tr, forged, jobs=jobs))
+    assert any("coal: path.produced" in p and "daemon removed only" in p for p in audit_coverage(spec, tr, forged))  # the claim alone is not believed
     for r in forged:
         r["cleared"] = {"trees": 0.0, "rocks": 5.0}  # five rocks cannot
-    assert any("coal: path.produced" in p and "daemon removed only" in p for p in audit_coverage(spec, tr, forged))
+    assert any("coal: path.produced" in p and "daemon removed only" in p for p in audit_coverage(spec, tr, forged, jobs=jobs))
 
 
 def test_production_that_consumed_nothing_is_refused_so_consumption_and_inserts_cannot_be_zeroed(dflt, monkeypatch):
     import factorio_rl.trace as trace_mod
     spec, tr = dflt
+    tr = _v1(tr)  # the recipe floor is the rule of version-1 traces; version 2 has the statistic's floor (test_audit_p3.py)
     good = _honest(tr, spec)
     nothing = _scaled(good, spec, cons=0.0)  # the review's forgery: no consumption and no inserts for every item but the packs (labs consume those)
     monkeypatch.setattr(trace_mod, "CONSUMED_LOWER", 0.0)
@@ -436,6 +440,7 @@ def test_the_strongest_forgery_that_still_passes_hides_only_a_fraction_and_each_
     '''The documented residual (docs/LOGI_EVAL.md 5.1): production at 99 % (the floor is 98 %), consumption at the recipes' lower bound (90 % of it, less 10 % for
     productivity), the inserts at what that consumption demands, the removals at 90 % of what the slots do not hold.  Each axis one step further is refused.'''
     spec, tr = dflt
+    tr = _v1(tr)  # the residual of the traces of version 1; version 2 holds consumption to the statistic (docs/LOGI_EVAL.md 5.1, test_audit_p3.py)
     good = _honest(tr, spec)
     best = dict(prod=0.99, cons=0.83, ins=0.92, rem=0.90)
     assert audit_counters(spec, tr, _scaled(good, spec, **best)) == []
@@ -472,7 +477,9 @@ def test_logi_eval_reads_final_report_forced_from_the_meta_and_refuses_a_non_boo
     res = ev(meta)
     assert res["header"]["audit"]["status"] == "failed" and any("final report is missing" in p for p in res["header"]["audit"]["problems"])
     assert ev(meta, counters=good)["header"]["audit"]["status"] == "audited"
-    assert ev(meta, settings={"final_report_forced": False})["header"]["audit"]["status"] == "audited"  # the settings file wins, as in audit_trace.py
+    with pytest.raises(ValueError, match="stamped it"):  # a settings file cannot switch off what the trace's own stamp says (slice P3; it used to win)
+        ev(meta, settings={"final_report_forced": False})
+    assert ev(meta, settings={"final_report_forced": True})["header"]["audit"]["status"] == "failed"
     for bad in ("yes", 1, None):
         meta.meta["final_report_forced"] = bad
         with pytest.raises(ValueError, match="final_report_forced"):

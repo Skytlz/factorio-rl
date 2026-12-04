@@ -44,6 +44,11 @@ DUR_LAUNCH = 60  # sim only; the real env runs until the rocket has left
 CRAFT_QUEUE_MAX = 8  # pending (non-intermediate) hand crafts
 CAP_SECONDS = 120.0  # dynamic stock cap = this many seconds of full-speed consumption
 CAP_SOLID, CAP_RAW, CAP_PLACEABLE, CAP_FLUID = 200.0, 1000.0, 50.0, 10000.0
+# Electric poles are placeable items, but ONE build can take a whole pole line of them: 6 to 84 for the first pumpjack of a map and up to
+# 168 for the first of a further oil field (scripts/pole_survey.py, 48 real maps).  With the cap of a placeable item (50) the machines
+# that make poles stop below what such a build needs, and the build stays masked until the strategist hand-crafts past the cap, which
+# trained policies do for the first line and often not for a later one (docs/PPO.md section 13).
+CAP_POLE = 200.0
 
 MINE_TARGETS = ("iron-ore", "copper-ore", "coal", "stone", "wood")
 RESOURCES = ("iron-ore", "copper-ore", "coal", "stone", "crude-oil")
@@ -737,7 +742,8 @@ class MacroSpec:
         # stock caps
         placeable = np.array([gd.items[n].place_result is not None for n in self.items])
         raw = np.array([(n in MINE_TARGETS) or (n in RESOURCES) for n in self.items])
-        base = np.where(self.is_fluid, CAP_FLUID, np.where(raw, CAP_RAW, np.where(placeable, CAP_PLACEABLE, CAP_SOLID)))
+        pole = np.array([n in POLE_PRIORITY for n in self.items])
+        base = np.where(self.is_fluid, CAP_FLUID, np.where(raw, CAP_RAW, np.where(pole, CAP_POLE, np.where(placeable, CAP_PLACEABLE, CAP_SOLID))))
         static = 2.0 * np.maximum(self.kind_in.max(0), self.hand_in.max(0) if H else 0)
         self.cap_base = np.maximum(base, static).astype(f32)
         self.kind_cons_rate = (self.kind_rate[:, None] * self.kind_in).astype(f32)  # [K, I] per machine per second
@@ -1148,7 +1154,8 @@ class MacroCodec:
 
     def bill_unobtainable(self, tech_done: torch.Tensor) -> torch.Tensor:
         """[B, I] bool: the parts of a bill that cannot be obtained yet (bill v2): the inserter and the chest (``MacroSpec.bill_waivable``) while no
-        unlocked hand recipe makes them.  Such a part is required only up to what the stock already holds (:meth:`bill_need`); a REMOVE returns none of it."""
+        unlocked hand recipe makes them.  Such a part is required only up to what the stock already holds (:meth:`bill_need`); a REMOVE returns what the
+        BUILD was charged (:meth:`bill_waived` is what it was not)."""
         makes = (self.hand_unlocked(tech_done).float() @ (self.hand_out > 0).float()) > 0  # [B, I]: an unlocked hand recipe makes the item
         return self.bill_waivable.unsqueeze(0) & ~makes
 
@@ -1158,8 +1165,17 @@ class MacroCodec:
         first furnace cell, whose inserters need technology that only copper can pay for, is a cell hand-fed until then (as a player builds it)."""
         need = self.kind_bill.unsqueeze(0).repeat(pole_need.shape[0], 1, 1)
         need[:, :, self.bill_pole] += pole_need.clamp(min=0)
-        held = torch.where(self.bill_unobtainable(tech_done), stock.floor().clamp(min=0), torch.full_like(stock, float("inf")))
-        return torch.minimum(need, held.unsqueeze(1))
+        return torch.minimum(need, self._bill_held(stock, tech_done).unsqueeze(1))
+
+    def _bill_held(self, stock: torch.Tensor, tech_done: torch.Tensor) -> torch.Tensor:
+        """[B, I]: how much of each item a bill may require at most: what the stock holds for a part that cannot be obtained yet, no limit otherwise."""
+        return torch.where(self.bill_unobtainable(tech_done), stock.floor().clamp(min=0), torch.full_like(stock, float("inf")))
+
+    def bill_waived(self, stock: torch.Tensor, tech_done: torch.Tensor, kind: torch.Tensor) -> torch.Tensor:
+        """[B, I]: the parts of the bill of ``kind`` [B] that a BUILD on this stock is NOT charged (bill v2): the bill less :meth:`bill_need`.
+        A backend that returns parts on a REMOVE keeps this per standing cell, so that it returns what was charged and no more."""
+        full = self.kind_bill[kind]
+        return full - torch.minimum(full, self._bill_held(stock, tech_done))
 
     def bill_feasible(self, stock: torch.Tensor, tech_done: torch.Tensor, pole_need: torch.Tensor) -> torch.Tensor:
         """[B, K] bool: the bill of the kind (machine, inserters, chests, poles) is in stock or hand-craftable, planned by :meth:`hand_plan`."""

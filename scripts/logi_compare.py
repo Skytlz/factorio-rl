@@ -81,7 +81,7 @@ def load_for_compare(path: str | Path) -> dict:
             "jobs": load_jobs(jp, spec.items, spec.kind_index) if jp.exists() else [], "game_ticks": float(tr.steps[-1]["after"]["t"]) * TICKS_PER_S,
             "factory_eta": None if isinstance(fe, str) else {k: fe[k]["research"].get("eta") for k in ("w600", "w3600")},
             "idle": None if isinstance(idle, str) else dict(idle), "virtual_share": None if isinstance(vs, str) else vs.get("virtual"),
-            "audit": h["audit"]["status"], "jobs_incomplete": bool(h.get("jobs_incomplete"))}
+            "audit": h["audit"]["status"], "rules_version": h.get("rules_version", 1), "jobs_incomplete": bool(h.get("jobs_incomplete"))}
 
 
 # ------------------------------------------------------------------------------------------------ statistics
@@ -361,6 +361,10 @@ def floor_problems(script: list[dict], learned: list[dict], piece: str, rule: Ru
     inc = [g["name"] for g in script + learned if g.get("jobs_incomplete")]
     if inc:
         out.append(f"the job statistics of {inc} are incomplete (the job abort at the end of the game failed: its final-report marker names it)")
+    vers = {label: sorted({g.get("rules_version", 1) for g in gs}) for label, gs in (("script", script), ("learned", learned))}
+    if vers["script"] != vers["learned"] or any(v != [2] for v in vers.values()):
+        out.append(f"the audit rule sets differ or are weak (snapshot versions: script {vers['script']}, learned {vers['learned']}): a version 1 game has no consumption statistic, so its virtual share can hide far more "
+                   "(docs/LOGI_EVAL.md 5.1); record both sets with the current code")
     off = [g["name"] for g in script + learned if g["enemies"] != rule.enemies]
     if off:
         out.append(f"enemies are not '{rule.enemies}' in {off}")

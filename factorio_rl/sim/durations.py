@@ -15,9 +15,12 @@ Layout of a table, per row (the key is a spec kind name, ``"role:<role>"``, ``"*
 * ``rate_per_machine_hour`` (housekeeping rows only): arrivals per machine and hour; ``return_share`` (``remove`` only): the
   share of the removed entity's item that comes back.
 
-A bucket with fewer than ``min_jobs`` jobs (``n_jobs`` or ``n_ticks``) borrows from the nearest populated bucket of its row, a row
-without a populated bucket from the pooled ``"*"`` row; every draw that used a borrowed bucket is counted
-(``FactorySim.borrowed_draws``).  A thin row keeps its OWN ``rate_per_machine_hour`` and ``return_share`` (only its durations,
+What a bucket borrows depends on what it lacks.  Its durations (``ticks_q``, ``ticks_q_fail``), placements and items need
+``min_jobs`` jobs behind the quantile function (``n_jobs`` and ``n_ticks``: 100 jobs of which 3 connected are 3 samples of a duration);
+its ``p_success`` and ``p_partial`` are shares of ALL the jobs of the bucket, the timed-out ones too, so they stand on their own
+once ``n_jobs + n_timeout`` reaches ``min_jobs``: a kind that mostly fails keeps its measured failure rate and borrows only its ticks.
+A bucket short of either borrows that part from the nearest populated bucket of its row (the lower one on a tie), a row without any
+from the pooled ``"*"`` row; every draw that used a borrowed part is counted (``FactorySim.borrowed_draws``).  A thin row keeps its OWN ``rate_per_machine_hour`` and ``return_share`` (only its durations,
 success and placements are borrowed), and the pooled build row's ``items_mean`` is never used for a job class.
 
 ``prior`` tables (label ``"prior"``) are the stub until real logs exist: every number in them is a designed guess with its
@@ -36,7 +39,7 @@ from statistics import NormalDist
 import numpy as np
 import torch
 
-from ..spec import DUR_BUILD
+from ..spec import BILL_ITEMS, DUR_BUILD
 
 FORMAT = "factorio-durations/1"
 NQ = 33  # knots of every quantile function
@@ -123,9 +126,26 @@ class Row:
         crashes the first Poisson draw of ``step``, and a return share above 1 would mint items."""
         fin = lambda v: np.isfinite(np.asarray(v, np.float64)).all()
         for name, v in (("ticks_q", self.ticks_q), ("p_success", self.p_success), ("placements_mean", self.placements_mean),
-                        ("ticks_q_fail", self.ticks_q_fail), ("p_partial", self.p_partial), *self.items_mean.items()):
+                        ("ticks_q_fail", self.ticks_q_fail), ("eta_q", self.eta_q), ("p_partial", self.p_partial), *self.items_mean.items()):
             if v is not None and not fin(v):
                 raise DurationError(f"{where}: {name} holds a NaN or an infinity")
+        for name, q in (("ticks_q", self.ticks_q), ("ticks_q_fail", self.ticks_q_fail), ("eta_q", self.eta_q)):  # a quantile function
+            if q is None:
+                continue
+            q = np.asarray(q, np.float64)
+            if q.shape != (nb, NQ):
+                raise DurationError(f"{where}: {name} has shape {q.shape}, expected {(nb, NQ)}")
+            if (np.diff(q, axis=1) < -1e-9).any() or (name != "eta_q" and (q < 0).any()):
+                raise DurationError(f"{where}: {name} must be non-decreasing along the quantiles" + ("" if name == "eta_q" else " and >= 0"))
+        ps, pm = np.asarray(self.p_success, np.float64), np.asarray(self.placements_mean, np.float64)
+        if ps.shape != (nb,) or pm.shape != (nb,) or ((ps < 0) | (ps > 1)).any() or (pm < 0).any():
+            raise DurationError(f"{where}: p_success / placements_mean need one value per bucket (0..1, >= 0)")
+        for name, v in self.items_mean.items():
+            if np.shape(v) != (nb,) or (np.asarray(v, np.float64) < 0).any():
+                raise DurationError(f"{where}: items_mean[{name!r}] needs one value >= 0 per bucket")
+        for name, v in (("n_jobs", self.n_jobs), ("n_ticks", self.n_ticks), ("n_timeout", self.n_timeout)):
+            if v is not None and (np.shape(v) != (nb,) or (np.asarray(v) < 0).any()):
+                raise DurationError(f"{where}: {name} needs one value >= 0 per bucket, not {np.shape(v)}")
         if self.p_partial is not None and (((self.p_partial < 0) | (self.p_partial > 1)).any() or np.shape(self.p_partial) != (nb,)):
             raise DurationError(f"{where}: p_partial needs one value in [0, 1] per bucket")
         r, s = self.rate_per_machine_hour, self.return_share
@@ -148,6 +168,26 @@ class DurationTable:
     def n_buckets(self) -> int:
         return len(self.bucket_edges) + 1
 
+    @staticmethod
+    def check_header(edges, min_jobs) -> None:
+        """What the bucket edges and ``min_jobs`` must be: finite and strictly ascending machine counts, a whole ``min_jobs`` >= 1
+        (with 0 every bucket would count as populated, empty ones too)."""
+        e = np.asarray(edges, np.float64)
+        if e.ndim != 1 or not np.isfinite(e).all():
+            raise DurationError("bucket_edges must be a list of finite numbers")
+        if (np.diff(e) <= 0).any():
+            raise DurationError("bucket_edges must be strictly ascending")
+        if isinstance(min_jobs, bool) or not isinstance(min_jobs, (int, np.integer)) or min_jobs < 1:
+            raise DurationError(f"min_jobs must be a whole number >= 1, not {min_jobs!r}")
+
+    def validate(self) -> None:
+        """Everything the simulator needs of a table, for one built in memory as for one read from a file."""
+        self.check_header(self.bucket_edges, self.min_jobs)
+        if POOLED not in self.rows:
+            raise DurationError(f"the pooled row {POOLED!r} (every build) is missing")
+        for name, row in self.rows.items():
+            row.validate(self.n_buckets, f"row {name!r}")
+
     def to_dict(self) -> dict:
         d = {"format": FORMAT, "label": self.label, "header": self.header, "min_jobs": int(self.min_jobs), "n_quantiles": NQ,
              "bucket_edges": [float(x) for x in self.bucket_edges], "rows": {k: r.to_dict() for k, r in sorted(self.rows.items())}}
@@ -163,8 +203,7 @@ class DurationTable:
         if d.get("label") not in LABELS or d.get("n_quantiles") != NQ:
             raise DurationError(f"label must be one of {LABELS} and n_quantiles {NQ}")
         edges = np.asarray(d["bucket_edges"], np.float64)
-        if (np.diff(edges) <= 0).any():
-            raise DurationError("bucket_edges must be strictly ascending")
+        cls.check_header(edges, d.get("min_jobs", DEFAULT_MIN_JOBS))
         nb = len(edges) + 1
         rows = {k: Row.from_dict(v, nb, f"row {k!r}") for k, v in d["rows"].items()}
         if POOLED not in rows:
@@ -261,6 +300,17 @@ def build_prior(running_speed: float, params: dict | None = None) -> DurationTab
 
 
 # ----------------------------------------------------------------------------- fitting a table from logi-job records
+def connect_run_class(spent: dict) -> str:
+    """The target class of a CONNECT run, read from what it spent (a record names no target): a run that used belts is a belt run, one
+    that used pipes a pipe run, one that used only poles a power run.  The poles a belt run puts up on the way are no pole run."""
+    if spent.get(BILL_ITEMS["belt"], 0) > 0:
+        return "belt"
+    return "pipe" if spent.get(BILL_ITEMS["pipe"], 0) > 0 else "power"
+
+
+CONNECT_MOVERS = {BILL_ITEMS["belt"]: "belt", BILL_ITEMS["pipe"]: "pipe", BILL_ITEMS["pole"]: "power"}  # mover item -> its target class
+
+
 def fit_table(records: list[dict], *, n_buckets: int = 6, min_jobs: int = DEFAULT_MIN_JOBS, machine_hours: float | None = None,
               header: dict | None = None) -> DurationTable:
     """Fit a measured table from parsed ``logi-job/2`` records (``trace.load_jobs``).  A record may carry ``job_type`` (one of
@@ -273,8 +323,10 @@ def fit_table(records: list[dict], *, n_buckets: int = 6, min_jobs: int = DEFAUL
     no placements or items, but it did not connect: ``p_success`` = connected / (all jobs of the bucket, the timed-out ones too),
     ``p_partial`` is the share of the ``partial`` ones (which the simulator counts as not connected; its bill comes back), and a
     housekeeping rate counts every arrival.  ``n_jobs`` counts the jobs that did not time out, ``n_timeout`` those that did, and
-    ``n_ticks`` the jobs behind ``ticks_q`` (the connected ones): a bucket borrows from a neighbour unless both ``n_jobs`` and
-    ``n_ticks`` reach ``min_jobs``.  In the ``connect`` row ``items_mean`` is the mean pieces of the runs that use the item."""
+    ``n_ticks`` the jobs behind ``ticks_q`` (the connected ones): a bucket borrows its durations from a neighbour unless both ``n_jobs``
+    and ``n_ticks`` reach ``min_jobs``, and its success shares unless ``n_jobs + n_timeout`` does.  In the ``connect`` row ``items_mean``
+    is the mean pieces of the runs of the item's own target class that use it (belt runs for belts, pipe runs for pipes, connected
+    runs that spent only poles for poles)."""
     if not records:
         raise DurationError("no jobs to fit")
     typ = lambda r: r.get("job_type", "build")
@@ -325,6 +377,13 @@ def fit_table(records: list[dict], *, n_buckets: int = 6, min_jobs: int = DEFAUL
             for it, v in items.items():
                 spent = [r["items_spent"].get(it, 0.0) for r in sel]
                 if cls == "connect":  # the pieces of ONE run that needs the item: 180 belt runs and 20 runs of 20 pipes are 20 pipes, not 2
+                    if it in CONNECT_MOVERS:  # ... and of a run of the item's own target class: the 2 poles of each of 180 belt runs
+                        # are not those of the 20 power runs of 12 (the mean over the runs that spend poles would be 3); no run of
+                        # the class in the bucket: 0, the simulator then draws the run (docs/SIM.md 14.12)
+                        # (a failed or partial belt run that put up only its poles before it stopped looks like a power run: the pole
+                        # figure comes from connected runs alone; the belts and pipes name their own class by being spent)
+                        spent = [x for r, x in zip(sel, spent) if connect_run_class(r["items_spent"]) == CONNECT_MOVERS[it]
+                                 and (CONNECT_MOVERS[it] != "power" or r["status"] == "connected")]
                     spent = [x for x in spent if x > 0] or [0.0]
                 v[b] = np.mean(spent)
         rate = None
@@ -369,9 +428,8 @@ class BoundDurations:
         self.table, self.K, self.R, self.nb = table, K, R, nb
         self.report = {"kind_rows": 0, "role_rows": 0, "pooled_rows": 0, "class_rows_missing": [], "row_fallbacks": [],
                        "borrowed_buckets": 0, "return_share_assumed": False, "housekeeping_rate_missing": []}
+        table.validate()  # a table built in memory has not been through ``from_dict`` (first: a table without the pooled row is its error)
         pooled = table.rows[POOLED]
-        for name, row in table.rows.items():  # a table built in memory has not been through ``Row.from_dict``
-            row.validate(nb, f"row {name!r}")
 
         def pick(names: list[str]) -> tuple[Row, str]:
             for n in names:
@@ -390,7 +448,7 @@ class BoundDurations:
             else:
                 resolved.append((pooled, POOLED))
                 (self.report["housekeeping_rate_missing"] if cls in HOUSEKEEPING else self.report["class_rows_missing"]).append(cls)
-        tq, pok, plc = np.zeros((R, nb, NQ)), np.zeros((R, nb)), np.zeros((R, nb))
+        tq, pok, plc, ppart = np.zeros((R, nb, NQ)), np.zeros((R, nb)), np.zeros((R, nb)), np.zeros((R, nb))
         tqf = np.zeros((R, nb, NQ))
         items, rate, ret = np.zeros((R, nb, I)), np.zeros(R), np.ones(R)
         borrowed = np.zeros((R, nb), bool)
@@ -403,12 +461,16 @@ class BoundDurations:
                 populated = self._populated(row, table.min_jobs)
                 if not populated.any():
                     raise DurationError(f"row {name!r} and the pooled row have no bucket with {table.min_jobs} jobs")
-            src = np.arange(nb)
-            for b in np.nonzero(~populated)[0]:
-                cand = np.nonzero(populated)[0]
-                src[b] = cand[np.argmin(np.abs(cand - b))]  # nearest populated bucket; the lower one on a tie
-                borrowed[r, b] = True
-            tq[r], pok[r], plc[r] = row.ticks_q[src], row.p_success[src], row.placements_mean[src]
+            src = self._nearest(populated)  # durations, placements and items: from the nearest bucket with ``min_jobs`` samples of a duration
+            # What the row says about its success is its own wherever the bucket has min_jobs jobs of any outcome (a row standing in for its
+            # durations does not stand in for its failure rate): the share of 5 connected in 100 jobs is 0.05, and it binds so.
+            p_row = own if self._p_populated(own, table.min_jobs).any() else row
+            psrc = self._nearest(self._p_populated(p_row, table.min_jobs))
+            borrowed[r] = (src != np.arange(nb)) | (psrc != np.arange(nb))
+            tq[r], plc[r] = row.ticks_q[src], row.placements_mean[src]
+            pok[r] = p_row.p_success[psrc]
+            if p_row.p_partial is not None:
+                ppart[r] = p_row.p_partial[psrc]
             tqf[r] = (row.ticks_q if row.ticks_q_fail is None else row.ticks_q_fail)[src]
             for it, v in row.items_mean.items():
                 if it not in spec.item_index:
@@ -430,11 +492,28 @@ class BoundDurations:
         t = lambda a, dtype=torch.float32: torch.as_tensor(np.asarray(a), device=device, dtype=dtype)
         self.edges = t(table.bucket_edges)
         self.tq, self.tqf, self.pok, self.plc, self.items = t(tq), t(tqf), t(pok), t(plc), t(items)
+        self.ppart = t(ppart)  # share of the jobs that ended partial (carried for the evaluation; the simulator draws success only)
         # mean ticks of every (row, bucket): the trapezoid of the knots, which is the exact mean of the interpolated function
         self.mean_ticks = (self.tq[..., 0] + self.tq[..., -1]) / 2 / (NQ - 1) + self.tq[..., 1:-1].sum(-1) / (NQ - 1)
         self.rate, self.ret, self.borrowed = t(rate), t(ret), t(borrowed, torch.bool)
         self.hk_rows = torch.arange(K + JOB_CLASSES.index(HOUSEKEEPING[0]), K + JOB_CLASSES.index(HOUSEKEEPING[-1]) + 1, device=device)
         self.row_connect, self.row_remove = K + JOB_CLASSES.index("connect"), K + JOB_CLASSES.index("remove")
+
+    @staticmethod
+    def _nearest(populated: np.ndarray) -> np.ndarray:
+        """[B] the bucket each one reads from: itself when populated, else the nearest populated one (the lower on a tie)."""
+        src, cand = np.arange(len(populated)), np.nonzero(populated)[0]
+        for b in np.nonzero(~populated)[0]:
+            src[b] = cand[np.argmin(np.abs(cand - b))]
+        return src
+
+    @staticmethod
+    def _p_populated(row: Row, min_jobs: int) -> np.ndarray:
+        """Buckets whose success shares (``p_success``, ``p_partial``) stand on ``min_jobs`` jobs: every job of the bucket counts, the
+        timed-out ones too (a share is over all of them).  A prior counts nothing and is populated everywhere."""
+        if row.n_jobs is None:
+            return np.ones(len(row.p_success), bool)
+        return row.n_jobs + (0 if row.n_timeout is None else row.n_timeout) >= min_jobs
 
     @staticmethod
     def _populated(row: Row, min_jobs: int) -> np.ndarray:

@@ -498,10 +498,11 @@ on the first command of a decision (RCON round trip 0.16 ms instead of 0.06 ms).
   build 17 (need 2) puts a small pole at (-408.5, -531.5), inside the 3x3 footprint of the free well at (-409.5, -530.5), and 21 of the
   22 wells can be built on (`test_pumpjacks_on_the_22_wells_of_the_default_search`); the planner does not reserve unused wells.
   (2) Wells are built in order of distance from the spawn, not by pole cost, so more known wells can put a far-field well ahead of
-  cheap ones and keep BUILD masked under the pole cap of 50 (read from the code, not observed).
+  cheap ones and keep BUILD masked while the pole stock is short of a long line (read from the code, not observed; the pole cap was 50 when this
+  was written and is 200 since issue 18).
   (3) The stock cap of crude oil (CAP_FLUID 10 000) stops the daemon's drain when nothing consumes oil, so most pumpjacks read
   `waiting_for_space_in_destination` (17 of 21 in the test above, 60 % of the uncapped rate; the 30-tick drain itself keeps up).
-  (4) Under the default pole cap seed 1234 stops at 14 pumpjacks, because build 15 needs 129 poles (proposal 1 of issue 18).
+  (4) Under the former pole cap of 50 seed 1234 stopped at 14 pumpjacks, because build 15 needs 129 poles (proposal 1 of issue 18, now `CAP_POLE` 200).
   (5) The simulator's `oil_wells` range (5, 18) no longer covers the real maps: up to 24 wells are known, and 21 of 48 surveyed maps are
   above 18.
 
@@ -883,8 +884,13 @@ running job its record.  **The audit reads the marker (slice P2, `trace.load_fin
 `final_report_missing` in its meta's `job_stats`, is UNAUDITED (`audit_trace.py` exit 3, never `audited`), the marker's fields are printed, a malformed marker
 is refused (exit 2), and a marker that names the job abort (or comes from the meta alone) flags the job statistics INCOMPLETE.  `scripts/play.py` stamps
 `final_report_forced` in the real game's trace meta: for such a trace the last counters report must lie within 1 s of the end of the game, which catches a
-final report that went missing without a marker (docs/LOGI_EVAL.md section 5.1).  `scripts/play.py` writes `X.counters.jsonl` (and
-`X.jobs.jsonl` when jobs ran, a later stage) beside the trace, **before** it reads the job records for the piece table and the job statistics (the write ends a job still running with its record, so that job's `skill_hash` is in them).  A consequence: the sidecars are written before the trace is saved, so if the forced final report raises while a game is still running, no trace is saved at all (safer for the audit, which then never sees a trace without its counters; a long game is lost).  **Follow-up for `RealBackend.write_sidecars`** (`real_backend.py`, not changed by slice P2): when its own forced report (`episode_counters`) or its job abort raises, it should write the marker `X.final_report_missing.json` (`{what, error, last_report_t, game_t}`, as `_close_game_records` does) instead of letting the exception end `play.py`, so the trace is saved with the marker and audits as UNAUDITED.  Emitting counters changes nothing in the game: the counters are additions in Lua tables,
+final report that went missing without a marker (docs/LOGI_EVAL.md section 5.1).  **A game that HAS the marker is UNAUDITED whatever the stamp says (slice P3):** the marker
+explains why the last report is missing, so the one-second rule is not applied to it (`audit_coverage(..., final_marked=True)`; before, the stamp made the rule fail
+the game and `audit_trace.py` exited 1 where this text promised 3); a finding elsewhere in the same game still gives 1.  The stamp cannot be switched off from outside: a
+settings file `X.logi.json` whose `final_report_forced` contradicts the trace's own stamp is refused (exit 2).  `scripts/play.py` deletes the files of an earlier game of
+the same `--name` (`trace.SIDECAR_SUFFIXES`: counters, jobs, marker, counts, settings, audit text) before it starts (a `--name` with a path separator or `..` is refused, so the deletion cannot leave `runs/play`), so a leftover `X.jobs.jsonl` is never read with the new
+trace.  `scripts/play.py` writes `X.counters.jsonl` (and
+`X.jobs.jsonl` when jobs ran, a later stage) beside the trace, **before** it reads the job records for the piece table and the job statistics (the write ends a job still running with its record, so that job's `skill_hash` is in them).  A consequence: the sidecars are written before the trace is saved.  **Since slice P3 `RealBackend.write_sidecars` of a game that is still running guards its two calls** (the job abort and the forced report, `episode_counters`): when either raises it logs a WARNING, writes the marker `X.final_report_missing.json` (`{what, error, last_report_t, game_t}`, built by the same `_final_marker` as in `_close_game_records`), puts the error text into the game's `job_stats` as `final_report_missing`, writes the counters it has, and returns, so `play.py` saves the trace with the marker and the game audits as UNAUDITED instead of being lost.  A failure for a game that is not the one in progress (a bad `episode` number) is still raised: that is a bug, not a marker.  Emitting counters changes nothing in the game: the counters are additions in Lua tables,
 the reports are read-only calls between steps.
 
 
