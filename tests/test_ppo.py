@@ -873,3 +873,91 @@ def test_train_macro_cli_research_switch_is_a_setting_of_the_run(tmp_path):
     with pytest.raises(ValueError):  # ... but no other change of the MDP: a research-switching checkpoint is refused
         train_macro.main(["--resume", str(tmp_path / "switch"), "--no-research-switch", "--force-research",
                           "--total-steps", "512", "--run-name", "forced2", *common])
+
+
+def test_train_macro_job_settings_are_options_of_the_run(tmp_path):
+    """--builder-jobs, --remove, --bill, --cliffs, --caps-off and --duration-table (docs/PPO.md section 5): parser, the
+    spec of build_env, errors for combinations the spec refuses, run.json, inheritance on resume and refusals."""
+    import json
+
+    import torch
+
+    from factorio_rl import train_macro
+    from factorio_rl.sim.durations import PRIOR_FILE, DurationTable, content_hash
+    from factorio_rl.spec import JOB_SETTINGS, MacroSpec
+
+    # parser: every job setting is an option; absent options stay absent (a resumed run keeps its settings)
+    parser = train_macro.build_parser()
+    assert all("--" + n.replace("_", "-") in parser._option_string_actions for n in JOB_SETTINGS)
+    assert not {n for n in (*JOB_SETTINGS, "duration_table") if n in vars(parser.parse_args([]))}
+    got = vars(parser.parse_args(["--builder-jobs", "--remove", "--no-bill", "--cliffs", "--no-caps-off", "--duration-table", "t.json"]))
+    assert (got["builder_jobs"], got["remove"], got["bill"], got["cliffs"], got["caps_off"], got["duration_table"]) == \
+        (True, True, False, True, False, "t.json")
+
+    # build_env: the spec (fingerprints of docs/MACRO_SPEC.md section 10.1) and the table of the simulator
+    def env_of(**flags):
+        return train_macro.build_env({"backend": "sim", **flags}, 2, torch.device("cpu"), 1)
+
+    assert env_of().spec.fingerprint == MacroSpec().fingerprint == "55897a13be6c"
+    for flags, fp in (({"builder_jobs": True}, "ef49674aaae2"), ({"builder_jobs": True, "remove": True}, "c44ad37ce7cb"),
+                      ({"builder_jobs": True, "bill": True}, "1c4b6e11abcc")):
+        env = env_of(**flags)
+        assert env.spec.fingerprint == fp
+        assert env.backend.duration_table.hash == DurationTable.load().hash  # the shipped prior
+        assert env_of(**flags).spec.fingerprint == fp
+    # combinations the spec refuses are a command-line error, not a traceback
+    for argv in (["--remove"], ["--bill"], ["--remove", "--bill"]):
+        with pytest.raises(SystemExit, match="builder_jobs"):
+            train_macro.main(["--backend", "sim", "--num-envs", "2", "--device", "cpu", "--total-steps", "8", "--runs-dir",
+                              str(tmp_path / "x"), *argv])
+    for argv in (["--duration-table", "t.json"], ["--no-builder-jobs", "--duration-table", "t.json"]):
+        with pytest.raises(SystemExit, match="--duration-table"):
+            train_macro.main(["--backend", "sim", "--num-envs", "2", "--device", "cpu", "--total-steps", "8", "--runs-dir",
+                              str(tmp_path / "x"), *argv])
+    with pytest.raises(SystemExit, match="--duration-table"):  # a table that is not there
+        train_macro.main(["--backend", "sim", "--num-envs", "2", "--device", "cpu", "--total-steps", "8", "--builder-jobs",
+                          "--duration-table", str(tmp_path / "missing.json"), "--runs-dir", str(tmp_path / "x")])
+
+    common = ["--runs-dir", str(tmp_path), "--device", "cpu", "--no-tensorboard"]
+    tiny = ["--backend", "sim", "--num-envs", "8", "--rollout-len", "8", "--hidden-size", "32", "--num-layers", "1",
+            "--minibatch-size", "32", "--max-steps", "50", "--seed", "1"]
+    run = lambda name: json.loads((tmp_path / name / "run.json").read_text())
+    prior = DurationTable.load()
+    # a default run has none of it in run.json
+    train_macro.main([*tiny, "--total-steps", "64", "--run-name", "plain", *common])
+    assert not {n for n in (*JOB_SETTINGS, "duration_table") if n in run("plain")["settings"]} and "duration_table_meta" not in run("plain")
+    # a builder_jobs run stores the settings and the table's meta, and a resumed run inherits them
+    res = train_macro.main([*tiny, "--builder-jobs", "--total-steps", "64", "--run-name", "jobs", *common])
+    assert res["global_step"] == 64 and run("jobs")["settings"]["builder_jobs"] is True
+    assert run("jobs")["duration_table_meta"] == prior.meta() and "duration_table" not in run("jobs")["settings"]
+    policy = Policy.load(tmp_path / "jobs" / "ckpt_latest.pt", "cpu", spec=MacroSpec(builder_jobs=True))
+    assert policy.spec_fingerprint == "ef49674aaae2"
+    res = train_macro.main(["--resume", str(tmp_path / "jobs"), "--total-steps", "128", *common])
+    assert res["global_step"] == 128 and run("jobs")["settings"]["builder_jobs"] is True and run("jobs")["duration_table_meta"] == prior.meta()
+    ev = train_macro.main(["--resume", str(tmp_path / "jobs"), "--eval-only", "--eval-episodes", "2", "--eval-envs", "2",
+                           "--eval-mode", "stochastic", *common])
+    assert "stochastic" in ev["eval"]
+    # refused: another MDP, another table
+    with pytest.raises(ValueError, match="spec"):
+        train_macro.main(["--resume", str(tmp_path / "jobs"), "--no-builder-jobs", "--total-steps", "192", *common])
+    with pytest.raises(ValueError, match="spec"):
+        train_macro.main(["--resume", str(tmp_path / "jobs"), "--cliffs", "--total-steps", "192", *common])
+    with pytest.raises(ValueError, match="spec"):
+        train_macro.main(["--resume", str(tmp_path / "plain"), "--builder-jobs", "--total-steps", "192", *common])
+    doc = prior.to_dict()
+    doc["min_jobs"] = prior.min_jobs + 1
+    doc["hash"] = content_hash(doc)
+    other = tmp_path / "other_table.json"
+    other.write_text(json.dumps(doc))
+    assert DurationTable.load(other).hash != prior.hash
+    with pytest.raises(ValueError, match="duration table"):
+        train_macro.main(["--resume", str(tmp_path / "jobs"), "--duration-table", str(other), "--total-steps", "192", *common])
+    with pytest.raises(ValueError, match="duration table"):  # --eval-only too
+        train_macro.main(["--resume", str(tmp_path / "jobs"), "--eval-only", "--duration-table", str(other), *common])
+    # a run with an explicit table stores its path; the resumed run uses it again
+    train_macro.main([*tiny, "--builder-jobs", "--duration-table", str(other), "--total-steps", "64", "--run-name", "own", *common])
+    assert run("own")["settings"]["duration_table"] == str(other) and run("own")["duration_table_meta"]["hash"] == DurationTable.load(other).hash
+    train_macro.main(["--resume", str(tmp_path / "own"), "--total-steps", "128", *common])
+    assert run("own")["duration_table_meta"]["hash"] == DurationTable.load(other).hash
+    with pytest.raises(ValueError, match="duration table"):  # ... and the shipped prior is another table
+        train_macro.main(["--resume", str(tmp_path / "own"), "--duration-table", str(PRIOR_FILE), "--total-steps", "192", *common])

@@ -286,6 +286,21 @@ the staggered resets spread the envs over the phases of a game; that takes about
 decisions as the episode limit (`--max-steps`).  Neither the step counter nor the schedules move
 during the warm-up (the reward-scaling statistics do, and the value head follows them).
 
+**Job settings.**  `train_macro` selects the opt-in job settings of `MacroSpec` (docs/MACRO_SPEC.md
+section 10.1) with `--builder-jobs`, `--remove`, `--bill`, `--cliffs` and `--caps-off` (each also as
+`--no-...`) and the duration table of the builder with `--duration-table PATH` (default: the shipped prior
+`factorio_rl/sim/data/duration_prior.json`; an error without `--builder-jobs`).  They change the MDP, so
+they are never mask-only: each has its own fingerprint (builder jobs `ef49674aaae2`, with remove
+`c44ad37ce7cb`, with bill `1c4b6e11abcc`; the default stays `55897a13be6c`), they are stored in `run.json`
+and inherited on resume, and a checkpoint of another setting is refused like any other spec mismatch.  The
+duration table is simulator data and not part of the fingerprint, so `run.json` also records its
+`DurationTable.meta()` (`duration_table_meta`: hash, label, and `pool_successes_from_prior` when the table
+has it) and a resume (or `--eval-only`) with a table of another hash is refused.  `--remove` and `--bill`
+need `--builder-jobs`; `MacroSpec` refuses the other combinations it cannot build and `train_macro` reports
+that as a command-line error.  A run with `--builder-jobs` is a result of the simulator with virtual
+logistics, and, unless `--duration-table` names a measured table, of the prior duration table, which is a
+designed guess (docs/SIM.md section 14); say so with every number taken from it.
+
 `Policy.load(path, device, spec=...)` rebuilds the default MLP from the checkpoint alone and
 refuses a checkpoint trained for a different spec fingerprint (`strict_spec=False` overrides).
 A checkpoint of a custom network needs the network: `Policy.load(path, model=MyNet(...))` or

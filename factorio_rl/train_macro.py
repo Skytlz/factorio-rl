@@ -24,7 +24,7 @@ from pathlib import Path
 import torch
 
 from . import paths
-from .spec import LOGISTICS_SELECTABLE
+from .spec import JOB_SETTINGS, LOGISTICS_SELECTABLE
 from .agent import PPO, Policy, PPOConfig, evaluate, summarize_episodes
 
 TOY_BACKENDS = ("toy-techtree", "toy-sometimes", "toy-rate", "dummy")
@@ -98,6 +98,26 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--craft-ticks", type=int, default=S, metavar="TICKS",
                    help="MacroSpec(craft_ticks=TICKS): game ticks a CRAFT decision lasts (default 30; 120 = as long as a "
                         "BUILD, so that no decision is a half-second filler); stored in run.json and inherited on resume")
+    g.add_argument("--builder-jobs", action=argparse.BooleanOptionalAction, default=S,
+                   help="MacroSpec(builder_jobs=True) (docs/MACRO_SPEC.md section 10.4): BUILD returns after a duration drawn from a "
+                        "duration table and the job runs on beside the strategist.  Results are simulator results with virtual "
+                        "logistics and the shipped PRIOR table (a designed guess) unless --duration-table names a measured one; "
+                        "stored in run.json and inherited on resume; changes the MDP (fingerprint)")
+    g.add_argument("--duration-table", default=S, metavar="PATH",
+                   help="duration table (JSON, factorio_rl/sim/durations.py) of --builder-jobs; default: the shipped prior; an error "
+                        "without --builder-jobs; its hash is stored in run.json and a resume with another table is refused")
+    g.add_argument("--remove", action=argparse.BooleanOptionalAction, default=S,
+                   help="MacroSpec(remove=True) (docs/MACRO_SPEC.md section 10.2): REMOVE(kind) actions; needs --builder-jobs; "
+                        "stored in run.json and inherited on resume; changes the MDP (fingerprint)")
+    g.add_argument("--bill", action=argparse.BooleanOptionalAction, default=S,
+                   help="MacroSpec(bill=True) (docs/MACRO_SPEC.md section 10.3): a BUILD takes the bill of materials of its kind; needs "
+                        "--builder-jobs; stored in run.json and inherited on resume; changes the MDP (fingerprint)")
+    g.add_argument("--cliffs", action=argparse.BooleanOptionalAction, default=S,
+                   help="MacroSpec(cliffs=True) (docs/MACRO_SPEC.md section 10.6); stored in run.json and inherited on resume; "
+                        "changes the MDP (fingerprint)")
+    g.add_argument("--caps-off", action=argparse.BooleanOptionalAction, default=S,
+                   help="MacroSpec(caps_off=True) (docs/MACRO_SPEC.md section 10.7); stored in run.json and inherited on resume; "
+                        "changes the MDP (fingerprint)")
     g.add_argument("--env-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="further EnvConfig fields, e.g. mask_in_obs=False")
     g.add_argument("--sim-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="fields of the simulator's config dataclass")
     g.add_argument("--reward-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="fields of RewardConfig, e.g. decision=0.002")
@@ -119,6 +139,19 @@ def _dataclass_from(cls, values: dict, what: str):
     if unknown:
         raise SystemExit(f"unknown {what} field(s) {unknown}; available: {sorted(names)}")
     return cls(**values)
+
+
+def _duration_table(settings: dict):
+    """The duration table of a builder_jobs run (the shipped prior unless ``--duration-table`` names a file); None without builder_jobs."""
+    if not settings.get("builder_jobs"):
+        return None
+    from .sim.durations import DurationTable
+
+    path = settings.get("duration_table")
+    try:
+        return DurationTable.load(path)
+    except (OSError, ValueError) as e:  # a missing file, bad JSON, a DurationError
+        raise SystemExit(f"--duration-table {path or '(the shipped prior)'}: {e}") from e
 
 
 def build_env(settings: dict, num_envs: int, device: torch.device, seed: int, *, evaluation: bool = False):
@@ -161,11 +194,18 @@ def build_env(settings: dict, num_envs: int, device: torch.device, seed: int, *,
             raise SystemExit("--sim-cfg given, but factory_sim defines no config dataclass")
         sim_cfg = _dataclass_from(cfg_cls, sim_kw, cfg_cls.__name__)
     logistics = settings.get("logistics")
-    spec = MacroSpec(defence=bool(settings.get("defence", False)), research_switch=bool(settings.get("research_switch", False)),
-                     logistics=None if logistics in (None, "none") else logistics,
-                     force_research=bool(settings.get("force_research", False)), craft_cap=bool(settings.get("craft_cap", False)),
-                     force_launch=bool(settings.get("force_launch", False)),
-                     **({"craft_ticks": int(settings["craft_ticks"])} if settings.get("craft_ticks") is not None else {}))
+    jobs = {n: bool(settings.get(n, False)) for n in JOB_SETTINGS}
+    try:
+        spec = MacroSpec(defence=bool(settings.get("defence", False)), research_switch=bool(settings.get("research_switch", False)),
+                         logistics=None if logistics in (None, "none") else logistics,
+                         force_research=bool(settings.get("force_research", False)), craft_cap=bool(settings.get("craft_cap", False)),
+                         force_launch=bool(settings.get("force_launch", False)), **jobs,
+                         **({"craft_ticks": int(settings["craft_ticks"])} if settings.get("craft_ticks") is not None else {}))
+    except ValueError as e:
+        if not any(jobs.values()):
+            raise
+        raise SystemExit(f"invalid combination of {', '.join('--' + n.replace('_', '-') for n in jobs if jobs[n])}: {e}") from e
+    table = _duration_table(settings)
     reward_kw = dict(settings.get("reward_cfg") or {})
     if evaluation:
         reward_kw.pop("decision", None)  # evaluation returns stay comparable between runs: the documented reward
@@ -174,7 +214,7 @@ def build_env(settings: dict, num_envs: int, device: torch.device, seed: int, *,
     from .spec import RewardConfig
 
     codec = MacroCodec(spec, device, _dataclass_from(RewardConfig, reward_kw, "RewardConfig") if reward_kw else None)
-    sim = factory_sim.FactorySim(spec, num_envs, device, sim_cfg, seed)
+    sim = factory_sim.FactorySim(spec, num_envs, device, sim_cfg, seed, **({"duration_table": table} if table is not None else {}))
     return MacroVecEnv(sim, codec, env_cfg)
 
 
@@ -258,7 +298,8 @@ def main(argv: list[str] | None = None) -> dict:
     given = vars(build_parser().parse_args(argv))
     ppo_fields = {f.name for f in dataclasses.fields(PPOConfig)}
     run_keys = ("backend", "num_envs", "max_game_hours", "max_steps", "stall_minutes", "defence", "research_switch", "logistics",
-                "force_research", "craft_cap", "force_launch", "craft_ticks")
+                "force_research", "craft_cap", "force_launch", "craft_ticks",
+                "remove", "bill", "builder_jobs", "cliffs", "caps_off", "duration_table")
 
     ckpt_path, saved = None, {}
     if given["resume"]:
@@ -276,6 +317,15 @@ def main(argv: list[str] | None = None) -> dict:
     for k in ("env_cfg", "sim_cfg", "reward_cfg"):
         if k in given:
             settings[k] = {**(settings.get(k) or {}), **_kv(given[k])}
+    if "duration_table" in given and not settings.get("builder_jobs"):
+        raise SystemExit("--duration-table is the duration table of --builder-jobs: without --builder-jobs the simulator has none")
+    if not settings.get("builder_jobs"):
+        settings.pop("duration_table", None)  # the table of a resumed builder_jobs run does not outlive that setting
+    table = _duration_table(settings)
+    if table is not None and (saved.get("duration_table_meta") or {}).get("hash", table.meta()["hash"]) != table.meta()["hash"]:
+        was, now = saved["duration_table_meta"], table.meta()
+        raise ValueError(f"checkpoint {ckpt_path} was trained with the duration table {was.get('label')} {was['hash']}, "
+                         f"the environment has {now['label']} {now['hash']} (--duration-table)")
     cfg_dict = dataclasses.asdict(PPOConfig())
     cfg_dict.update(saved.get("ppo", {}))
     if ckpt_path is not None and not saved:
@@ -320,9 +370,10 @@ def main(argv: list[str] | None = None) -> dict:
             n = trainer.warm_up(given["resume_warmup"])
             print(f"warm-up: {n} rollouts of {cfg.rollout_len} decisions per env without learning ({time.time() - t0:.0f} s)", flush=True)
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "run.json").write_text(json.dumps(
-        {"settings": settings, "ppo": dataclasses.asdict(cfg), "device": str(device), "argv": list(sys.argv if argv is None else argv)},
-        indent=1, sort_keys=True))
+    run_json = {"settings": settings, "ppo": dataclasses.asdict(cfg), "device": str(device), "argv": list(sys.argv if argv is None else argv)}
+    if table is not None:
+        run_json["duration_table_meta"] = table.meta()  # hash, label (and pool_successes_from_prior): the table is simulator data, not in the fingerprint
+    (run_dir / "run.json").write_text(json.dumps(run_json, indent=1, sort_keys=True))
     info = trainer.describe()
     print(f"run {run_dir} | env {info['env']} x{info['num_envs']} obs {info['obs_dim']} actions {info['n_actions']} "
           f"device {device} | params {info['parameters']:,} | batch {trainer.buffer.size:,} "
