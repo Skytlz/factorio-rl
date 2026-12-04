@@ -110,6 +110,10 @@ REWARD_ATOL = 1e-7
 # the same game on another implementation can put a stock on the other side of a whole number, and that is a unit of the sum, not a part
 # in 1e-7 of it (one unit in 657 381 at step 74 of ``late-start`` on CUDA).  Its tolerance is two whole items.
 STOCK_FLIPS = 2.0
+# The reference games are played on the maps they were recorded on.  A default range of SimConfig that has changed since the recording is
+# written out here, so that the games go on pinning the simulator's RULES against the recording while the default MAPS are free to
+# follow the real game.  ``oil_wells``: (5, 18) until issue 31, then (8, 24) (the wells the executor knows with ``min_wells`` 8).
+REFERENCE_MAPS = dict(oil_wells=(5, 18))
 
 
 _WEIGHTS: dict = {}
@@ -134,7 +138,7 @@ def trace(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, device="cpu", 
     a numpy generator of its own) instead of the random start, choose with probability 1/2 among the valid actions of ``prefer`` (a
     strategist that does what the game is about: research, launch) and call ``per_step(sim, i)`` before step ``i`` (an injected attack);
     their episodes last ``max_steps`` decisions.  With none of these the game is exactly the one the origin checkouts recorded."""
-    sim = FactorySim(sp, n, device, SimConfig(), seed=seed, **sim_kw)
+    sim = FactorySim(sp, n, device, SimConfig(**REFERENCE_MAPS), seed=seed, **sim_kw)
     g = np.random.default_rng(seed)
     for e in range(n):
         if init is not None:
