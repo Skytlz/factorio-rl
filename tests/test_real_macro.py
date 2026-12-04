@@ -437,19 +437,60 @@ def test_pumpjacks_on_every_well_with_a_pole_line(narrow_game, spec):
     assert game.tech("oil-processing")  # the "mine crude oil" trigger technology
 
 
+POLES_IN_WELLS = r"""
+local S = storage.macro
+local out = { wells = 0, used = 0, poles = {} }
+for _, w in ipairs(S.P.wells) do
+  out.wells = out.wells + 1
+  if w.used then out.used = out.used + 1 end
+  local x, y = math.floor(w.e.position.x), math.floor(w.e.position.y)
+  for _, e in ipairs(S.surface.find_entities_filtered{ area = { { x - 0.9, y - 0.9 }, { x + 1.9, y + 1.9 } }, type = "electric-pole" }) do
+    out.poles[#out.poles + 1] = { e.position.x, e.position.y, w.e.position.x, w.e.position.y }
+  end
+end
+rcon.print(helpers.table_to_json(out))
+"""
+
+
+def test_no_pole_is_planned_inside_the_footprint_of_a_well(spec, codec):
+    """A pole does not collide with a resource, so the game accepts one on a tile of a well's 3x3 footprint, and no pumpjack fits
+    there afterwards (issue 30).  On seed 3002 the executor knows 24 wells in fields whose wells stand a few tiles apart; before the
+    planner kept poles out of the footprints, three poles of the lines to other pumpjacks took a well each (21 of 24 built)."""
+    be = RealBackend(spec, 1, instance_ids=[22], seed=3002, cfg=RealConfig(reseed=False))
+    try:
+        be.reset()
+        game = Game(be, codec)
+        wells = int(game.raw.spots_free[0, RESOURCES.index("crude-oil")])
+        assert wells == be.reset_info[0]["wells"] == 24
+        be.cheat(0, all_techs=True, items={"pumpjack": wells + 1, "small-electric-pole": 2000, "offshore-pump": 1, "boiler": 1,
+                                           "steam-engine": 2, "coal": 200, "lab": 1})
+        for kind in ("offshore-pump", "boiler", "steam-engine", "steam-engine", "lab"):
+            game.build(kind)
+        kp = "pumpjack:crude-oil"
+        built = 0
+        while game.valid("build", kp):
+            game.build(kp)
+            built += 1
+        got = json.loads(be.instances[0].command("/sc __factorio_rl_bridge__ " + POLES_IN_WELLS, timeout=60))
+        assert got["poles"] == {} or got["poles"] == [], f"poles inside a well's footprint (pole x, y, well x, y): {got['poles']}"
+        assert built == got["used"] == got["wells"] == wells  # every known well got its pumpjack
+        assert game.raw.spots_free[0, RESOURCES.index("crude-oil")] == 0 and be.rejected_actions[0] == 0
+    finally:
+        be.close()
+
+
 def test_pumpjacks_on_the_22_wells_of_the_default_search(game, spec):
     """The same map with the executor's default search (`min_wells` 8): the survey reaches the second ring and knows 22 wells in
     several fields, so a later field costs a new pole line (129 poles for the 15th pumpjack).  The game is deterministic per seed,
     so the values are exact.
 
-    KNOWN LIMIT, not a wish: 21 of the 22 wells can be built on.  Build 17 (need 2) places a small pole at (-408.5, -531.5), inside the
-    3x3 footprint of the free well at (-409.5, -530.5), and the well is lost (spots_free goes 5 -> 3).  The pole planner does not reserve the
-    footprints of wells that have no pumpjack yet; a pole lattice or a connection of 2 poles can land on one.  This test records it and
-    must be changed when the planner keeps poles off unused wells (it is not the executor's survey that loses the well).
+    All 22 wells are built on.  Before the planner kept poles out of the footprints of wells (issue 30) this test recorded 21: build 17
+    placed a small pole at (-408.5, -531.5), inside the 3x3 footprint of the free well at (-409.5, -530.5), and that well was lost.  With
+    the rule that build needs 3 poles instead of 2, and the well is the last one built (4 poles).
 
     Production is measured across the wait only: with nothing consuming crude oil in this test the stock reaches its cap (CAP_FLUID
-    10 000), the daemon's drain stops, and 17 of the 21 pumpjacks read `waiting_for_space_in_destination`, so the rate is about
-    60 % of the uncapped 10 per second and per 100 % of yield.  (The 30-tick drain itself keeps up: with 5 pumpjacks the rate is 99.9 %.)"""
+    10 000), the daemon's drain stops, and most pumpjacks read `waiting_for_space_in_destination`, so the rate is about
+    55 % of the uncapped 10 per second and per 100 % of yield.  (The 30-tick drain itself keeps up: with 5 pumpjacks the rate is 99.9 %.)"""
     be = game.be
     wells = int(game.raw.spots_free[0, RESOURCES.index("crude-oil")])
     assert wells == be.reset_info[0]["wells"] == 22
@@ -464,9 +505,9 @@ def test_pumpjacks_on_the_22_wells_of_the_default_search(game, spec):
     while game.valid("build", kp):
         needs.append(game.pole_need(kp))
         game.build(kp)  # checks that exactly pole_need poles are consumed
-    assert needs == [60, 2, 1, 2, 1, 27, 0, 1, 1, 1, 1, 1, 1, 3, 129, 3, 2, 1, 1, 1, 2], needs
+    assert needs == [60, 2, 1, 2, 1, 27, 0, 1, 1, 1, 1, 1, 1, 3, 129, 3, 3, 1, 0, 1, 0, 4], needs
     built = len(needs)
-    assert built == 21 == wells - 1  # the known limit above
+    assert built == 22 == wells  # every known well (issue 30)
     assert not game.raw.site_ok[0, spec.kind_index[kp]]
     assert game.raw.spots_free[0, RESOURCES.index("crude-oil")] == 0
     yield0 = game.raw.ore[0, RESOURCES.index("crude-oil")].item()
@@ -476,8 +517,8 @@ def test_pumpjacks_on_the_22_wells_of_the_default_search(game, spec):
     info = be.info(0, entities=True)
     jacks = [e for e in info["entities"] if e["kind"] == kp]
     assert len(jacks) == built and all(e["connected"] and e["moved"] > 0 for e in jacks)
-    assert info["extra_poles"] == 5 and info["pending"] == 0
-    # the rate across the wait: capped by the stock cap, about 60 % of the uncapped rate (see the docstring)
+    assert info["extra_poles"] == 6 and info["pending"] == 0
+    # the rate across the wait: capped by the stock cap, about 55 % of the uncapped rate (see the docstring)
     rate = (game.produced("crude-oil") - oil0) / (10 * yield0 * (game.t() - t0))
     assert 0.45 < rate < 0.75, rate
     assert raw.ore[0, RESOURCES.index("crude-oil")].item() < yield0
