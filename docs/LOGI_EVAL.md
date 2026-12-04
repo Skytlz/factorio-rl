@@ -375,10 +375,9 @@ out of the spec-based figures (the statistics cover the spec's items only).
   both sides of the report are known.  It **replaces** rule (3), whose recipe arithmetic left fuel and fluids unbounded.  A trace stamped 2 whose snapshots lack
   `consumed` is a finding; a stamp that is not an integer from 1 to 2 is refused (exit 2).  A trace with no stamp (every game recorded before this change) is version 1:
   no `consumed`, rule (3) as before.  The limit: a forger who deletes the stamp and the `consumed` keys together gets the version 1 rules; the stamp is the only gate.
-  (6) *fluids* (version 2 only): `path.consumed <= daemon_inserted / 0.45 + H + 100` and, for a fluid that machines make, `daemon_removed >= 0.60 x (path.produced - H') - 100`.
-  Both are loose on purpose: in the genuine games the machines pass part of a fluid on directly (adjacent machines whose fluid connections join), which no counter sees, and the ratios are at least 0.49
-  (inserts to consumption) and 0.67 (removals to production): the lubricant of two games and the light oil of one.  **The shares rest on effectively one game**: the counters files of `e2b_off` and `e2c_off` are
-  identical.  (7) *the fluid balance*, next to the shares (version 2, and the trace has machine counts): `|(path.produced - daemon_removed) - (path.consumed - daemon_inserted)| <= V + 100`, `V` the total
+  (6) *fluids*: the first version of this rule used fixed shares (`path.consumed <= daemon_inserted / 0.45 + H + 100`, `daemon_removed >= 0.60 x (path.produced - H') - 100`).  **They are gone** (fourth review, A1: the
+  genuine seed-7026 game's acid was put in at 0.40 and taken out at 0.50, so no fixed share fits every game); a fluid is bound by the balance (7), the pair cap and, since the fifth review, the floors of 5.7.
+  (7) *the fluid balance*, next to the shares (version 2, and the trace has machine counts): `|(path.produced - daemon_removed) - (path.consumed - daemon_inserted)| <= V + 100`, `V` the total
   volume of the fluid boxes of the machines standing (the game data's `fluid_boxes` x the machine counts of the snapshots).  What machines made and the daemon did not take out is what machines consumed without the
   daemon, so the two differences agree up to what the boxes hold.  In the genuine games the two differences agree to within about 1 % (lubricant 9389 against 9336, sulfuric acid 6974 against 6854 and 9395 against 9290, light oil 3660 against 3600), and the
   worst gap over the 31 genuine counters files is 7 % of `V` (water and crude oil), so the rule has room.  It does not stop a forger from lowering both counts together by the same amount; it stops the shares from being met by one count alone.
@@ -630,7 +629,7 @@ Column A below is a forger who may rewrite the trace and the counters but cannot
 without it (or of the simulator) is version 2 and audits exactly as before. `record_episode` stamps `snapshot_version` 3 when the START snapshot has evidence; it looks at that snapshot only, and the audit catches the rest (a stamp of 3 with a later snapshot without evidence is a finding, `rules_version` falls back to 2).
 
 **The mod's log** (`scripts/macro_log.lua`, `helpers.write_file` in append mode to `script-output/macro_log.jsonl` inside the repo's instance folder, never `%APPDATA%`). The API has no hash function: the mod computes SHA-256 itself with `bit32` (the audit recomputes it with `hashlib`, so a mistake in the
-Lua shows at once). Every line is `<hash> <json>` with hash = SHA-256 of the previous hash and this line's json (64 zeros before the first), so a line cannot be dropped, inserted or changed without breaking the lines after it. Lines: `start` (format 1), `action` (one per
+Lua shows at once). Every line is `<hash> <json>` with hash = SHA-256 of the previous hash and this line's json (64 zeros before the first), so a line cannot be dropped, inserted or changed without breaking the lines after it. Lines: `start` (format 2: format 1 is still read), `action` (one per
 `macro_step`: the verb and argument the mod was asked to run, its tick and game time), `evidence` (one per `macro_evidence` call), `op` and `console` (what ran outside the protocol, next paragraph). Lines are written in blocks of 64 and when the Python side asks (`macro_log_flush`, before it reads the file at the end of a game:
 `RealBackend._read_modlog`, at the close of each game and at every `write_sidecars`): one `write_file` costs about 3 ms, 30 % of an 8 h game when every line was written at once. `X.modlog.jsonl` is a sidecar (`SIDECAR_SUFFIXES`: `move_aside` carries it with the others).
 
@@ -681,6 +680,78 @@ blocks. A game that **loses cells** (one destroyed with the engine's destroy eve
 
 **Not done, and why.** (3) Fluid flow per pipe or between machine pairs: the Factorio API (`tools/apidoc.py`) has no flow statistic for a pipe or a segment, only contents, capacity and neighbours; the pair cap `trace._direct_cap` stays a derived bound. The log is
 not signed: see "What the audit guards against".
+
+### 5.7 The fifth review's audit fixes (issue 40; audit revision 2 stays, the rules below apply to every game)
+
+**A1: fluids can no longer be hidden together.**  The balance of (7) held when a forger lowered `daemon_inserted` and `daemon_removed` of a fluid by the same amount, and the pair cap never binds (what the
+machines COULD pass is many times what they made), so the oil chain could be hidden whole at exit 0 (the co-owner's seed-7026 12 h game: 626 600 crude oil, 428 170 petroleum gas, 188 680 light oil, 80 550 heavy
+oil, 25 030 sulfuric acid, 12 315 lubricant).  Two new bounds, both from the game's own statistics, work **on every snapshot version**:
+
+* the inserts of a fluid are at least `share x (the consumption statistic of the snapshot at or before the report)`, and the removals of a fluid that machines make at least `share x (the production statistic
+  - what their boxes hold)` (`audit_coverage`, `FLUID_FLOOR_UNMEASURED` = 0.25).  No pipe is built by the executor, so a fluid a machine consumed arrived in its box by a counted move unless an adjacent
+  maker passed it on; the share is below every genuine game we hold: over the 89 counters files the lowest are lubricant 0.487 / 0.668, light oil 0.772 / 0.815 and sulfuric acid 0.779 / 0.82 (the seed-7026
+  game's 0.40 / 0.50 is not in this corpus: **run the audit on it**), and 0.25 leaves their margin.  A forger at the floor still hides 75 % of each fluid's moves (table below); what that does to the virtual
+  share is the residual of 5.1, re-measured here.  Crude oil is held to the **full** floor (0.98): only pumpjacks make it, they stand at the wells, nothing there uses it (`pumpjack_only_fluids`), so no direct
+  pass exists.
+* **Evidence `lua_version` 3 measures the segments** (`links` in `macro_evidence`): per fluid, the fluid segments (`get_fluid_segment_id` of each fluid box with a filter, split by `production_type`) that
+  join a machine making the fluid to a machine using it, with the kinds and counts on both sides.  `fluid_link_cum` integrates what those segments could pass (the lesser of makers' and users' rates, from the
+  spec) over the snapshots; a version 3 game with links is held to the full 0.98 floor less that amount, and the pair check uses it instead of the machine-pair cap.  The reader knows **lua versions 2 and 3,
+  each with its own rules**: the 18 log-consistent games recorded by the mod of lua 2 still audit (no links: the 0.25 floor).  What the executor needs the day it builds pipes (CONNECT with pipes): the segments
+  are measured per fluid box by id, so a pipe network that joins a maker to a user shows as a link and credits its direct passing; the game has **no flow statistic for a pipe**, so the credit is the rates of the
+  machines at its ends, a bound and not a measurement, and the executor must report what its pipes carried (the "should report real fluid moves" follow-up of section 8) to be credited as a real move.
+
+Hidden fluid moves of the forger who lowers every side together (`tests/forger_p3.py`, `forge(..., new_floors=False)`), by genuine oil game: before = the audit of master (exit 0 on all), after = this slice
+(refused on all); and what the forger at the new floors still hides:
+
+| game | hours | all sides hidden: crude / gas / light / heavy / acid / lubricant (items) | audit before -> after | at the floor (hidden): crude / gas / light / heavy / acid / lubricant |
+|---|---|---|---|---|
+| `p3rev_def_8h` (v2) | 8.0 | 1 544 401 / 1 242 405 / 660 902 / 269 750 / 74 739 / 36 441 | 0 -> 1 | 125 618 / 964 329 / 527 729 / 234 111 / 65 502 / 32 004 |
+| `p3rev_ins_8h` (v2) | 8.01 | 1 460 838 / 1 235 326 / 696 001 / 291 292 / 74 134 / 36 561 | 0 -> 1 | 117 559 / 957 222 / 552 351 / 242 811 / 64 976 / 32 109 |
+| `mf8_8h_A1` (v3, lua 2) | 8.0 | 668 810 / 451 729 / 194 123 / 85 711 / 4 059 / 12 199 | 0 -> 1 | 14 165 / 340 449 / 146 202 / 64 535 / 3 481 / 9 545 |
+| `mf8_20h_A` (v3, lua 2) | 13.48 | 2 080 561 / 1 598 608 / 800 191 / 337 047 / 65 239 / 30 679 | 0 -> 1 | 43 250 / 1 215 910 / 616 480 / 253 097 / 49 384 / 23 413 |
+
+(`mf7_8h_A1` is the same game as `mf8_8h_A1`.  The genuine games all pass at both: exit 0.  Crude oil at the floor: the full floor of the pumpjack-only rule leaves 1 % to 10 % of it.  The 12 h seed-7026
+game is not on this PC; the games above are the genuine oil games we hold.)
+
+**A2: machine counts of every snapshot.**  `audit_snapshot_counts` (in `audit_counters`) checks EVERY snapshot, not the last: a kind stands at most as often as the trace has valid BUILD decisions of it by then, and
+`stock + machines placed + the consumption statistic <= start + produced` per item, solids only, with **one unit** of slack (`SNAPSHOT_PLACED_SLACK` 1.001).  The slack is not a round number: over the genuine
+games `stock + placed + consumed - (start + produced)` is exactly 1.0 at most, in 14 to 103 snapshots per game, for crafted and built items, around craft and build decisions: the production statistic is sampled at
+a step boundary and the craft that made the unit has ended in the game but is not in the sampled flow yet (one craft in flight).  One snapshot with `machines` = 1e6 is refused (it gave every allowance of the
+removal floor the largest count); five of every item added to the stock is refused (the first version of this slice allowed 5 and accepted it).  With the mod's log the decisions are the mod's own record
+(`audit_modlog`), which ties the counts to what the mod ran; the BUILD validity is the trace's.
+
+**A3: what the job log can be trusted for.**  `X.jobs.jsonl` is written by the Python process that also writes the trace and the counters, so on its own it witnesses nothing: a job log with one cell per
+valid BUILD of a simulator trace credited the cells' capacity and `real_moves` and lowered the virtual share from 0.937 to 0.106 with no edit to the trace.  Now: (1) the mod's log (format 2) has a `job_start`
+and a `job` line (kind, status, `t_start`, `t_end`) for every skill job, written from `macro_skill.lua` (`finish` and the job start; the job log itself is byte-identical, checked below); `audit_modlog` refuses a job
+record the mod did not log, and `trace.jobs_witness` says "witnessed" only for a REAL game whose log agrees; (2) a **simulator** trace gets no cell credit from its job log (`audit_counters`: the cells are
+passed as no job log to the coverage and the `real_moves` rules), so claimed real moves are refused; an honest simulator game claims none; (3) a real game without job lines (format 1, or no log) is
+"job log not independently witnessed" (`audit_trace.py` prints it) and keeps its credit, covered by the residual; (4) `logi_eval` carries `jobs_witnessed` and `job_credit_unwitnessed` (the audit passes only on the
+cells of an unwitnessed job log), and `logi_compare` then reports the **virtual share as not measured**, which blocks a win: an unwitnessed job log can never lower the virtual share below what the counters alone support.
+
+**A4: the version is decided by content.**  `check_content_stamp` (`check_trace_numbers`): a trace whose snapshots carry `consumed` but whose header has no `snapshot_version` of at least 2, or carry the mod's
+evidence but no stamp of 3, is refused (exit 2) with the message that the stamp was removed; `rules_version` (the version printed) was already decided by content.
+
+**A5: the virtual-share guard of `logi_compare` can fail.**  The limit was `script + residual`; with shares of 0.85 to 0.98 and a residual of 0.25 that is above 1, so the guard could never fail.  When the limit
+reaches 1 the learned set may take at most half of the headroom the script leaves (`0.85 -> 0.925`, `0.98 -> 0.99`); a lower learned share is never support by itself.
+
+**A6: the residual at the longest game.**  Measured after these rules, with the three forgers of the reviews (mine at the rules' minimum; the reviewer's `inflate_evidence`; column C, the evidence swapped
+for a block the mod logged):
+
+| game | hours | genuine virtual | mine: gap | evidence at the bounds: gap | column C: gap |
+|---|---|---|---|---|---|
+| `mf7_def_1h` | 1.0 | 0.946 | 0.101 | 0.211 | refused by the log (4 findings) |
+| `mf7_ins_1h_a` | 1.01 | 0.944 | 0.168 | 0.317 | refused by the log (4 findings) |
+| `mf7_rb_1h` | 1.0 | 0.939 | 0.184 | 0.345 | refused by the log (4 findings) |
+| `mf7_def_300` | 0.42 | 0.808 | 0.179 | 0.382 | refused by the log (4 findings) |
+| `mf8_8h_A1` | 8.0 | 0.977 | 0.171 (was 0.198) | 0.269 (was 0.293) | refused by the log (4 findings) |
+| `mf8_20h_A` | 13.48 | 0.981 | 0.148 | 0.218 | refused by the log (4 findings) |
+
+`MEASURED_MAX_HOURS_V3` = 13.5 (`trace.measured_max_hours(version)`): version 3 games are measured to 13.48 h; version 1 and 2 stay at 8.1 (the co-owner's 10.8 h version 2 game, 0.32 under master's rules, is not
+on this PC).  There is no 20 h version 3 game: `mf8_20h_A` ended at 13.48 h with the rocket launched.
+
+**A7.**  A `ground_ore` of the header with a NaN, infinity or text value is refused (exit 2), not a traceback.  `move_aside` carries the picture (`X.png`) and the game's log (`X.log`) with the other sidecars.
+`play.py --render` dumps the world through the mod's read-only op `macro_world_dump` (it used to be a `/sc`, a console line in the mod's log, which refused every render game).  The stale lines of (6) above are
+replaced.
 
 ## 6. The minimum `virtual_scope` per variant
 
