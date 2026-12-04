@@ -816,6 +816,28 @@ def test_remove_takes_the_machine_out_when_done_and_pays_its_share_of_the_item(r
     assert float(sim.machines[0, kd]) == 1.0 and float(sim.reach()[0, kd]) == slot and float(sim.stock[0, sp.item_index["electric-mining-drill"]]) == 1.0
 
 
+def test_a_drill_built_after_a_remove_reaches_no_more_ore_than_the_ground_holds_outside_the_other_drills_reach(rspec):
+    """REMOVE then BUILD used to turn a mined-out slot into a fresh one (issue 15): the removed drill left with its share of the reach,
+    and the new one brought a whole slot's ore, more than was in the ground.  A new drill now brings a slot's ore or, if that is less,
+    the ore that no standing drill reaches."""
+    sp = rspec
+    kd, r = sp.kind_index[DRILL], 0  # iron ore
+    for ground_slots, brought in ((1.0, 0.5), (2.5, 1.0)):
+        sim = lsim(sp, hand_table(ticks=(500.0, 500.0), ret=1.0), n=1)
+        slot = float(sim.slot_ore[0, r])
+        # two drills that have mined one of their two slots out: one slot's ore within their reach, ``ground_slots`` slots' in the ground
+        sim.set_state(machines={DRILL: 2}, stock={"electric-mining-drill": 0.0, "wooden-chest": 1.0, "small-electric-pole": 50.0},
+                      ore={"iron-ore": ground_slots * slot}, reach={DRILL: slot})
+        step(sim, sp.remove_slice.start + kd)
+        step(sim, "wait", n=2)
+        assert float(sim.machines[0, kd]) == 1.0 and float(sim.reach()[0, kd]) == 0.5 * slot  # it left with its half of the reach
+        step(sim, "build", DRILL)
+        step(sim, "wait", n=2)
+        assert float(sim.machines[0, kd]) == 2.0
+        assert float(sim.reach()[0, kd]) == (0.5 + brought) * slot  # (it was 1.5 slots in both cases)
+        assert float(sim.reach()[0, kd]) <= float(sim.raw().ore[0, r])
+
+
 def test_under_bill_remove_pays_its_share_of_the_bill_whole_and_the_silo_is_never_removed(fullspec, rspec):
     sp = fullspec
     k, ix = sp.kind_index[FURNACE], sp.item_index
