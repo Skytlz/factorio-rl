@@ -249,7 +249,11 @@ around a node form a block; node tiles are never used for machines.
 plan of a placement is the cheapest path over usable nodes (A* over the lattice, around
 water) from the existing poles to a node whose supply square touches the new entity; if
 the only such node is unusable (under the entity itself, or water) one pole goes on a free
-tile next to the entity.  `pole_need[kind]` is the length of that plan and exactly what the
+tile next to the entity.  No pole, on the lattice or off it, goes on a tile of the 3×3
+footprint of a known well: the game would accept it (a pole does not collide with a
+resource), and no pumpjack fits on that well afterwards.  Before this rule (issue 30) 30 of
+812 known wells on 48 surveyed maps were lost that way, on 23 of the maps
+(`min_wells` 8; one game per map).  `pole_need[kind]` is the length of that plan and exactly what the
 BUILD consumes (checked on every build in the tests).  With no pole anywhere, the first
 electric consumer starts the network with a single pole wherever it is placed.
 
@@ -450,6 +454,7 @@ on the first command of a decision (RCON round trip 0.16 ms instead of 0.06 ms).
 | `test_a_burner_drill_gets_at_the_whole_slot` | a burner drill mines its whole slot; the ore is conserved exactly |
 | `test_power_research_and_brownout` | pending engine, pole plan, 0.9 MW per engine, research at 0.1 unit/s per lab, medium poles, brown-out numbers, fuel = electricity |
 | `test_pumpjacks_on_every_well_with_a_pole_line` | the pole line to the oil field (354 tiles), a pole off the lattice, 10 crude/s per 100 % yield, the "mine crude oil" trigger technology |
+| `test_no_pole_is_planned_inside_the_footprint_of_a_well` | seed 3002, 24 wells a few tiles apart: no pole on a well's footprint, a pumpjack on every well (issue 30) |
 | `test_stock_caps_stall_machines` | caps, stalling, resuming, multi-product blocking |
 | `test_every_kind_can_be_built_and_works` | all 116 kinds (section 5) |
 | `test_silo_rocket_and_launch_end_the_episode` | 100 parts from exactly 1000 of each ingredient, LAUNCH only when ready, the game's victory state, termination and auto-reset of `MacroVecEnv` |
@@ -494,9 +499,10 @@ on the first command of a decision (RCON round trip 0.16 ms instead of 0.06 ms).
   poles for the hook-up or an electric consumer is built.
 * With enemies: section 11.7.
 * Oil, found with `min_wells` 8 (issue 18; for the owner of the pole lattice and the real-game evaluation, not changed here):
-  (1) the pole planner can place a pole inside the footprint of a well that has no pumpjack yet, and the well is lost: on seed 1234
-  build 17 (need 2) puts a small pole at (-408.5, -531.5), inside the 3x3 footprint of the free well at (-409.5, -530.5), and 21 of the
-  22 wells can be built on (`test_pumpjacks_on_the_22_wells_of_the_default_search`); the planner does not reserve unused wells.
+  (1) FIXED (issue 30, section 5): the pole planner could place a pole inside the footprint of a well that has no pumpjack yet, and
+  the well was lost; on seed 1234 that was build 17, and 21 of the 22 wells could be built on.  The planner now keeps poles out of
+  every known well's footprint and all 22 are built (`test_pumpjacks_on_the_22_wells_of_the_default_search`).  Still open: wells
+  that no pole line reaches across water are counted in `spots_free` (issue 36).
   (2) Wells are built in order of distance from the spawn, not by pole cost, so more known wells can put a far-field well ahead of
   cheap ones and keep BUILD masked while the pole stock is short of a long line (read from the code, not observed; the pole cap was 50 when this
   was written and is 200 since issue 18).

@@ -1089,6 +1089,7 @@ def test_oil_fields_give_the_first_pumpjack_of_every_field_a_pole_line_of_its_ow
 
 def test_domain_randomisation_ranges_and_deterministic_preset(spec):
     cfg = SimConfig()
+    assert cfg.oil_wells == (8, 24)  # what the executor knows with min_wells 8 on 48 real maps (issue 31; docs/SIM.md section 5)
     sim = make(spec, 512, seed=1, cfg=cfg)
     raw = sim.raw()
     for r, name in enumerate(RESOURCES):
@@ -1135,9 +1136,9 @@ def test_domain_randomisation_ranges_and_deterministic_preset(spec):
         make(spec, 1, cfg=SimConfig(burner_share=(0.5, 1.5)))
 
 
-def run_fixed(spec, device, seed, steps=120, n=24, compact=None, actions=None):
-    """Play a recorded (or freshly sampled) action sequence from a rich state."""
-    sim = make(spec, n, device=device, seed=seed, cfg=SimConfig(compact_fraction=compact))
+def run_fixed(spec, device, seed, steps=120, n=24, compact=None, actions=None, **maps):
+    """Play a recorded (or freshly sampled) action sequence from a rich state.  ``maps``: ranges of SimConfig other than the defaults."""
+    sim = make(spec, n, device=device, seed=seed, cfg=SimConfig(compact_fraction=compact, **maps))
     rich_state(sim, spec, seed=3)
     g = torch.Generator().manual_seed(seed)
     out = []
@@ -1261,7 +1262,7 @@ def bullets(dspec, ammo, unit, mult=1.0):
 
 
 def peaceful_game(sp):
-    sim, acts = run_fixed(sp, "cpu", seed=21, steps=150)
+    sim, acts = run_fixed(sp, "cpu", seed=21, steps=150, oil_wells=(5, 18))  # the maps of the recording (issue 31 changed the default)
     raw = sim.raw()
     return sim, {"actions": float(torch.stack(acts).double().sum()), "t": float(raw.t.double().sum()), "stock": float(raw.stock.double().sum()),
                  "produced": float(raw.produced.double().sum()), "consumed": float(raw.consumed.double().sum()),
