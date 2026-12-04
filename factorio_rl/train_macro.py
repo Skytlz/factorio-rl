@@ -105,7 +105,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "stored in run.json and inherited on resume; changes the MDP (fingerprint)")
     g.add_argument("--duration-table", default=S, metavar="PATH",
                    help="duration table (JSON, factorio_rl/sim/durations.py) of --builder-jobs; default: the shipped prior; an error "
-                        "without --builder-jobs; its hash is stored in run.json and a resume with another table is refused")
+                        "without --builder-jobs; its hash is stored in run.json, and a resume or an --eval-only with another table warns and "
+                        "goes on (the table is simulator data, not part of the fingerprint)")
     g.add_argument("--remove", action=argparse.BooleanOptionalAction, default=S,
                    help="MacroSpec(remove=True) (docs/MACRO_SPEC.md section 10.2): REMOVE(kind) actions; needs --builder-jobs; "
                         "stored in run.json and inherited on resume; changes the MDP (fingerprint)")
@@ -336,6 +337,11 @@ def main(argv: list[str] | None = None) -> dict:
     for k in ("env_cfg", "sim_cfg", "reward_cfg"):
         if k in given:
             settings[k] = {**(settings.get(k) or {}), **_kv(given[k])}
+    if settings["backend"] in TOY_BACKENDS:
+        jobs_set = [n for n in (*JOB_SETTINGS, "duration_table") if settings.get(n)]
+        if jobs_set:  # they are settings of MacroSpec and of the simulator, which a toy env does not have
+            raise SystemExit(f"{', '.join('--' + n.replace('_', '-') for n in jobs_set)}: a job setting of the simulator's MDP, "
+                             f"which the backend {settings['backend']} does not have")
     if "duration_table" in given:
         settings["duration_table"] = str(Path(given["duration_table"]).resolve())  # absolute: a resume may start in another directory
     if "duration_table" in given and not settings.get("builder_jobs"):
@@ -378,7 +384,7 @@ def main(argv: list[str] | None = None) -> dict:
     else:
         run_dir = Path(given["runs_dir"]) / f"{settings['backend']}_{time.strftime('%Y%m%d_%H%M%S')}"
     env = build_env(settings, settings["num_envs"], device, cfg.seed, duration_table=table)
-    job_meta = None
+    job_meta, idle = None, False
     trainer = PPO(env, cfg, run_dir=run_dir, action_groups=macro_action_groups(env), stats_hook=macro_live_stats,
                   tensorboard=not given["no_tensorboard"])
     if ckpt_path is not None:
@@ -386,7 +392,9 @@ def main(argv: list[str] | None = None) -> dict:
         job_meta = _check_job_meta(saved.get("job_meta"), env, table, f"resume {ckpt_path}")
         print(f"resumed {ckpt_path} at step {trainer.global_step} (update {trainer.update_idx})", flush=True)
         if trainer.global_step >= cfg.total_steps:
-            print(f"nothing to do: --total-steps {cfg.total_steps} is not beyond the checkpoint's {trainer.global_step} steps", flush=True)
+            idle = (run_dir / "run.json").exists()  # nothing is trained, so what the run says it was trained under stays
+            print(f"nothing to do: --total-steps {cfg.total_steps} is not beyond the checkpoint's {trainer.global_step} steps"
+                  + ("; its run.json is left as it is" if idle else ""), flush=True)
         elif given["resume_warmup"] > 0:
             t0 = time.time()
             n = trainer.warm_up(given["resume_warmup"])
@@ -404,7 +412,8 @@ def main(argv: list[str] | None = None) -> dict:
                       [{"from_step": trainer.global_step, "job_meta": run_json["job_meta"]}]
     if history:
         run_json["job_meta_history"] = history
-    (run_dir / "run.json").write_text(json.dumps(run_json, indent=1, sort_keys=True))
+    if not idle:  # (an idle resume with other settings or another duration table would record what no step was trained under)
+        (run_dir / "run.json").write_text(json.dumps(run_json, indent=1, sort_keys=True))
     info = trainer.describe()
     print(f"run {run_dir} | env {info['env']} x{info['num_envs']} obs {info['obs_dim']} actions {info['n_actions']} "
           f"device {device} | params {info['parameters']:,} | batch {trainer.buffer.size:,} "
