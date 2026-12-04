@@ -30,6 +30,13 @@ sys.modules["logi_eval_a4"] = le
 _spec.loader.exec_module(le)
 
 
+@pytest.fixture(autouse=True)
+def _synthetic_machine_counts(monkeypatch):
+    """These tests edit ``machines`` of the snapshots freely (a cell kind standing from the start, a machine count without BUILD decisions): the per-snapshot machine rule of
+    the fifth review (A2, ``audit_snapshot_counts``; tested in ``test_audit_a5.py``) is switched off here so that each test still checks the rule it is about."""
+    monkeypatch.setattr(T, "audit_snapshot_counts", lambda *a, **k: [])
+
+
 @pytest.fixture(scope="module")
 def dflt():
     import tempfile
@@ -43,6 +50,7 @@ def logi():
     import tempfile
     spec = _logi()
     tr, _ = _short_trace(Path(tempfile.mkdtemp()), spec, hours=0.6)
+    tr.backend = "real"  # a cell-credit test needs a game whose job log can count (fifth review, A3: a simulator trace's job log is no witness of a cell; test_audit_a5.py)
     return spec, tr
 
 
@@ -115,13 +123,17 @@ def test_a1_the_balance_still_binds_and_the_machine_pairs_cap_the_direct_flow(df
     assert T._direct_cap(sp, kn, {"pump": 4.0}, 0, 100.0) is None  # item 0: no maker, no user: the pair cannot be named
 
 
-def test_a1_with_the_balance_alone_a_forger_hides_a_fluids_inserts_and_removals_together(dflt):
-    """What the rule leaves (docs/LOGI_EVAL.md 5.1): nothing but the balance and the pair cap bound a fluid, so a forger passes it 'directly' and hides both sides."""
+def test_a1_with_the_balance_alone_a_forger_hides_a_fluids_inserts_and_removals_together(dflt, monkeypatch):
+    """What the fourth review's rule left (docs/LOGI_EVAL.md 5.1): nothing but the balance and the pair cap bound a fluid, so a forger passes it 'directly' and hides both sides.
+    The fifth review's floors (``FLUID_FLOOR_UNMEASURED``) close it; with them off (master) the forgery passes again."""
     spec, tr = dflt
     tr = _with_pair(tr, spec)
     honest = _honest(tr, spec)
-    forged = forge(spec, tr, honest, None, rules="new")
+    forged = forge(spec, tr, honest, None, rules="new", new_floors=False)
+    monkeypatch.setattr(T, "FLUID_FLOOR_UNMEASURED", 0.0)
     assert audit_counters(spec, tr, forged) == []
+    monkeypatch.undo()
+    assert any("water" in p and "hidden" in p for p in audit_counters(spec, tr, forged))
     w = forged[-1]["path"]["water"]
     assert w["daemon_inserted"] + w["daemon_removed"] < 0.10 * (w["consumed"] + w["produced"])  # both sides hidden: (water has no raw-material value, so hidden_share cannot weigh it)
 

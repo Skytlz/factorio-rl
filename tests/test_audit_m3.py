@@ -19,13 +19,22 @@ from test_audit_p3 import dflt  # noqa: F401  (fixture)
 from test_trace import _honest
 
 
-def _v3(tr, held=None, fluid=None, real=None, real_in=None, real_out=None):
+def _v3(tr, held=None, fluid=None, real=None, real_in=None, real_out=None, links=None, lua_version=None):
     """The trace as the version 3 recorder writes it: every snapshot carries the mod's measurement (here: the same contents all game long)."""
     out = copy.deepcopy(tr)
     for s in _snaps(out):
-        s["evidence"] = {"lua_version": T.EVIDENCE_LUA_VERSION, "t": s["t"], "held": dict(held or {}), "held_fluid": dict(fluid or {}), "real": dict(real or {}), "real_in": dict((real if real_in is None else real_in) or {}), "real_out": dict((real if real_out is None else real_out) or {})}
+        s["evidence"] = {"lua_version": lua_version or T.EVIDENCE_LUA_VERSION, "t": s["t"], "held": dict(held or {}), "held_fluid": dict(fluid or {}), "real": dict(real or {}), "real_in": dict((real if real_in is None else real_in) or {}), "real_out": dict((real if real_out is None else real_out) or {})}
+        if (lua_version or T.EVIDENCE_LUA_VERSION) >= 3:
+            s["evidence"]["links"] = copy.deepcopy(links or {})  # which fluid segments join a maker to a user (the mod's measurement; none by default)
     out.meta["snapshot_version"] = 3
     return out
+
+
+@pytest.fixture(autouse=True)
+def _synthetic_machine_counts(monkeypatch):
+    """These tests edit ``machines`` of the snapshots freely (a cell kind standing from the start, a machine count without BUILD decisions): the per-snapshot machine rule of
+    the fifth review (A2, ``audit_snapshot_counts``; tested in ``test_audit_a5.py``) is switched off here so that each test still checks the rule it is about."""
+    monkeypatch.setattr(T, "audit_snapshot_counts", lambda *a, **k: [])
 
 
 def test_a_genuine_version_3_game_passes_and_says_version_3(dflt):

@@ -198,7 +198,8 @@ def _logistics_block(spec: MacroSpec, raw: RawObs, i: int) -> dict:
 # is written by the recorder, not by whoever writes the counters file, so the audit holds the counters to what the game measured instead of to the stack size x machines
 # and fluid box volume bounds (docs/LOGI_EVAL.md 5.6).  A stamp of 3 with a snapshot that lacks ``evidence`` is a finding; a trace of an older mod stays version 2.
 SNAPSHOT_VERSION = 3
-EVIDENCE_LUA_VERSION = 2  # the format of the mod's report that this reader knows (the mod bumps it whenever the table changes; 1 had a differently split `real_in`/`real_out`)
+EVIDENCE_LUA_VERSION = 3  # the format of the mod's report that this reader knows (the mod bumps it whenever the table changes; 1 had a differently split `real_in`/`real_out`; 3 added `links`)
+EVIDENCE_LUA_VERSIONS = (2, 3)  # the formats this reader accepts: 2 has no ``links`` (which machines' fluid boxes join: unmeasured, so a fluid's direct passing is bounded by the machine-pair cap only)
 
 
 def snapshot(spec: MacroSpec, raw: RawObs, i: int = 0) -> dict:
@@ -243,7 +244,39 @@ def _evidence_block(ev: dict) -> dict:
     """The mod's ``macro_evidence`` as the snapshot keeps it: its own ``lua_version``, the game time it was taken at, and the nonzero ``held`` / ``held_fluid`` tables
     (numbers rounded to 0.1; an empty table is a measured zero)."""
     tab = lambda d: {str(k): round(float(v), 1) for k, v in sorted((d or {}).items()) if float(v) != 0.0}
-    return {"lua_version": ev.get("lua_version"), "t": round(float(ev.get("t", 0.0)), 2), "held": tab(ev.get("held")), "held_fluid": tab(ev.get("held_fluid")), "real": tab(ev.get("real")), "real_in": tab(ev.get("real_in")), "real_out": tab(ev.get("real_out"))}
+    out = {"lua_version": ev.get("lua_version"), "t": round(float(ev.get("t", 0.0)), 2), "held": tab(ev.get("held")), "held_fluid": tab(ev.get("held_fluid")), "real": tab(ev.get("real")), "real_in": tab(ev.get("real_in")), "real_out": tab(ev.get("real_out"))}
+    if (ev.get("lua_version") or 0) >= 3 or "links" in ev:
+        out["links"] = _norm_links(ev.get("links"))
+    return out
+
+
+def _norm_links(links) -> dict:
+    """``links`` of the mod's report (lua_version 3): per fluid, the fluid segments that join a machine making it (``m``: kind -> count) to a machine using it (``u``).  The
+    Lua encodes an empty table as ``[]``; a segment list comes in any order: both are normalised, so that the log's block and the trace's evidence compare equal."""
+    if not links:
+        return {}
+    if not isinstance(links, dict):
+        raise ValueError(f"evidence.links must be a table of fluid names to lists of segments, not {links!r}")
+    out: dict = {}
+    for f, segs in links.items():
+        if not isinstance(segs, (list, dict)):
+            raise ValueError(f"evidence.links[{f!r}] must be a list of segments, not {segs!r}")
+        norm = []
+        for sg in (segs.values() if isinstance(segs, dict) else segs):
+            if not isinstance(sg, dict):
+                raise ValueError(f"evidence.links[{f!r}]: a segment must be a table with m and u, not {sg!r}")
+            row = {}
+            for side in ("m", "u"):
+                tab = sg.get(side) or {}
+                if not isinstance(tab, dict):
+                    raise ValueError(f"evidence.links[{f!r}].{side} must be a table of machine kinds to counts, not {tab!r}")
+                for k, v in tab.items():
+                    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                        raise ValueError(f"evidence.links[{f!r}].{side}[{k!r}] must be a finite non-negative number, not {v!r}")
+                row[side] = {str(k): float(v) for k, v in sorted(tab.items())}
+            norm.append(row)
+        out[str(f)] = sorted(norm, key=lambda r: json.dumps(r, sort_keys=True))
+    return out
 
 
 @dataclass
@@ -987,7 +1020,9 @@ def rules_version(tr: "Trace") -> int:
 
 
 # ------------------------------------------------------------------------------------------------ the mod's own log (snapshot version 3)
-MODLOG_FORMAT = 1  # the first line of the mod's log says which format it is (scripts/macro_log.lua)
+MODLOG_FORMAT = 2  # the first line of the mod's log says which format it is (scripts/macro_log.lua); 2 adds the job_start / job lines (fifth review, A3)
+MODLOG_FORMATS = (1, 2)
+MODLOG_JOB_TOL_S = 0.05  # a job record's t_start / t_end against the mod's job line (both are tick / 60: the same number)
 MODLOG_TICK_TOL = 1.0  # s: an action's game time against the end of the decision before it
 _MODLOG_ZERO = "0" * 64
 
@@ -1020,7 +1055,57 @@ def parse_modlog(text: str) -> tuple[list[dict], list[str]]:
     return recs, []
 
 
-def audit_modlog(spec: MacroSpec, tr: "Trace", text: str) -> list[str]:
+def modlog_jobs_problems(recs: list[dict], jobs: list[dict]) -> list[str]:
+    """The job log (X.jobs.jsonl) against the job lines of the mod's log (format 2, fifth review A3): every record of the file is the job, kind, status and times the
+    mod logged when that job ended, and began with a job_start line.  The file may hold FEWER jobs than the log (a job that ended after the last collection), never
+    more or different ones.  The job records are the python side's copy of what the mod's skill wrote; with the log they are witnessed, without it they are not."""
+    starts = {r.get("job"): r for r in recs if r.get("k") == "job_start"}
+    lines = [r for r in recs if r.get("k") == "job"]
+    out: list[str] = []
+    if len(jobs) > len(lines):
+        out.append(f"the job log has {len(jobs)} records but the mod's log has {len(lines)} job lines: records the mod never logged")
+    bad = 0
+    for n, (j, ln) in enumerate(zip(jobs, lines)):
+        try:
+            same = (j.get("job") == ln.get("job") and j.get("kind") == ln.get("kind") and j.get("status") == ln.get("status")
+                    and abs(float(j.get("t_start")) - float(ln.get("t_start"))) <= MODLOG_JOB_TOL_S and abs(float(j.get("t_end")) - float(ln.get("t_end"))) <= MODLOG_JOB_TOL_S)
+        except (TypeError, ValueError):
+            same = False
+        if not same:
+            bad += 1
+            if bad <= 3:
+                out.append(f"job record {n} ({j.get('kind')} #{j.get('job')}, {j.get('status')}, t={j.get('t_start')}..{j.get('t_end')}) is not what the mod logged "
+                           f"({ln.get('kind')} #{ln.get('job')}, {ln.get('status')}, t={ln.get('t_start')}..{ln.get('t_end')})")
+    if bad > 3:
+        out.append(f"... {bad} job records in all differ from the mod's log")
+    for ln in lines[:len(jobs)]:
+        if ln.get("job") not in starts:
+            out.append(f"the mod's log has the end of job #{ln.get('job')} but not its start")
+            break
+    return out
+
+
+def jobs_witness(tr: "Trace", jobs: list[dict] | None, modlog: str | None) -> tuple[bool, str]:
+    """Is the job log independently witnessed?  -> (witnessed, why).  Only a REAL game whose mod log is of format 2, intact, and agrees with the job log is: the
+    job records then are what the mod's skill logged.  A simulator trace's job log is written by the same Python process as the trace and the counters, so it
+    witnesses nothing (docs/LOGI_EVAL.md 5.6, fifth review A3: a job log with one cell per valid BUILD in a simulator trace lowered the virtual share from 0.937 to
+    0.106 with no edit to the trace).  A real game without job lines (a game of before format 2, or without a mod log) is 'not independently witnessed' and keeps
+    the credit it had: the residual covers it."""
+    if jobs is None:
+        return False, "there is no job log"
+    if tr.backend != "real":
+        return False, f"the trace is of the {tr.backend!r} backend: its job log is written by the process that wrote the trace, not witnessed by the mod"
+    if modlog is None:
+        return False, "no mod log: the job log is not independently witnessed"
+    recs, problems = parse_modlog(modlog)
+    if problems or not recs or recs[0].get("v", 0) < 2:
+        return False, "the mod's log has no job lines (format 1 or unreadable): the job log is not independently witnessed"
+    if modlog_jobs_problems(recs, jobs):
+        return False, "the job log disagrees with the mod's log"
+    return True, "every job record is a job the mod logged (format 2)"
+
+
+def audit_modlog(spec: MacroSpec, tr: "Trace", text: str, jobs: list[dict] | None = None) -> list[str]:
     """The trace against the mod's own log of the game (docs/LOGI_EVAL.md 5.6): the chain is intact, the format is known, the mod ran exactly the trace's decisions
     (count, order, verb and argument, and the game time each began at), every snapshot's evidence is the block the mod logged AT THAT SNAPSHOT'S TIME (within
     ``MODLOG_TICK_TOL``; the blocks are taken in the order they were logged, so evidence swapped between snapshots, or one block repeated, is refused), and the
@@ -1032,11 +1117,11 @@ def audit_modlog(spec: MacroSpec, tr: "Trace", text: str) -> list[str]:
         return problems
     if not recs or recs[0].get("k") != "start":
         return ["the mod's log has no start line"]
-    if recs[0].get("v") != MODLOG_FORMAT:
-        return [f"the mod's log is of format {recs[0].get('v')!r}; this reader knows format {MODLOG_FORMAT}"]
+    if recs[0].get("v") not in MODLOG_FORMATS:
+        return [f"the mod's log is of format {recs[0].get('v')!r}; this reader knows formats {MODLOG_FORMATS}"]
     acts = [r for r in recs if r.get("k") == "action"]
     evs = [r for r in recs if r.get("k") == "evidence"]
-    other = [r.get("k") for r in recs[1:] if r.get("k") not in ("action", "evidence", "op", "console")]
+    other = [r.get("k") for r in recs[1:] if r.get("k") not in ("action", "evidence", "op", "console") + (("job_start", "job") if recs[0].get("v") >= 2 else ())]
     if other:
         problems.append(f"the mod's log has a line of kind {other[0]!r}, which this reader does not know")
     outside = [r for r in recs[1:] if r.get("k") in ("op", "console")]
@@ -1045,6 +1130,8 @@ def audit_modlog(spec: MacroSpec, tr: "Trace", text: str) -> list[str]:
         problems.append(f"the mod's log has {what} at t={float(r.get('t', 0.0)):.1f}s (tick {r.get('tick')}): something outside the executor's protocol ran in this game")
     if len(outside) > 3:
         problems.append(f"... {len(outside)} such lines in all (state-changing ops and console commands outside the protocol)")
+    if jobs is not None and recs[0].get("v") >= 2:
+        problems += modlog_jobs_problems(recs, jobs)
     if len(acts) != len(tr.steps):
         problems.append(f"the mod ran {len(acts)} actions but the trace has {len(tr.steps)} decisions")
     desc = {spec.decode_action(a): spec.describe_action(a) for a in range(spec.n_actions)}
@@ -1066,8 +1153,8 @@ def audit_modlog(spec: MacroSpec, tr: "Trace", text: str) -> list[str]:
         problems.append(f"... {bad} decisions in all differ between the trace and the mod's log")
     blocks: list[dict] = []
     for r in evs:
-        if r.get("lua_version") != EVIDENCE_LUA_VERSION:
-            return problems + [f"the mod's log has evidence of lua_version {r.get('lua_version')!r}; this reader knows {EVIDENCE_LUA_VERSION}"]
+        if r.get("lua_version") not in EVIDENCE_LUA_VERSIONS:
+            return problems + [f"the mod's log has evidence of lua_version {r.get('lua_version')!r}; this reader knows {EVIDENCE_LUA_VERSIONS}"]
         try:
             blk = _evidence_block(r)
         except (TypeError, ValueError):
@@ -1127,13 +1214,14 @@ def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str
     the end of the game.  ``final_marked``: the game's final-report marker exists (``load_final_report_marker``): the marker explains why the counters end
     early, so no rule is made of how far before the end the last report lies (the verdict of such a game is UNAUDITED, never a pass: the callers say so)."""
     bad = cannot_occur(spec)
+    cells = jobs if (jobs is None or tr.backend == "real") else None  # fifth review, A3: a simulator trace's job log is no witness of a cell that stood (the process that wrote the trace wrote it): no capacity, no real_moves
     # a class the variant cannot have is audited by its own rule, declared or not: take it out of the scope rule (no double report)
     declared_plus = [{**r, "virtual_scope": list(r["virtual_scope"]) + sorted(bad)} for r in counters]
     return (audit_scopes(declared_plus) + audit_cannot_occur(spec, counters) + audit_abstractions(counters)
-            + audit_virtual_scope(spec, counters[-1]["virtual_scope"], step, **kw) + audit_skill_stub(counters, jobs) + audit_real_moves(spec, counters, jobs)
-            + audit_jobs_vs_trace(spec, tr, jobs)
-            + audit_coverage(spec, tr, counters, jobs=jobs, final_forced=final_forced, final_marked=final_marked)
-            + (audit_modlog(spec, tr, modlog) if modlog is not None and rules_version(tr) >= 3 else []))
+            + audit_virtual_scope(spec, counters[-1]["virtual_scope"], step, **kw) + audit_skill_stub(counters, jobs) + audit_real_moves(spec, counters, cells)
+            + audit_jobs_vs_trace(spec, tr, jobs) + audit_snapshot_counts(spec, tr)
+            + audit_coverage(spec, tr, counters, jobs=cells, final_forced=final_forced, final_marked=final_marked)
+            + (audit_modlog(spec, tr, modlog, jobs) if modlog is not None and rules_version(tr) >= 3 else []))
 
 
 # ------------------------------------------------------------------------------------------------ coverage of the game
@@ -1142,6 +1230,12 @@ PRODUCED_UPPER = 0.10     # path.produced may exceed the trace's production stat
 PRODUCED_LOWER = 0.98     # ... and at least this share of what the statistics leave to the machines (statistic minus hand crafts and MINE yields; items no machine makes are exempt)
 COUNT_ABS = 100.0         # absolute slack in items (statistics are sampled at step boundaries, the report at its own time)
 REMOVED_MARGIN_V3 = 0.98  # version 3: the same floor, with the output slots measured instead of bounded by stack sizes, so the share the daemon may leave out shrinks from 5 % to 2 %.  Genuine version 3 games pass up to 1.00 and the tightest (8 h) fails at 1.005, so 0.98 keeps 2 % of headroom (0.99 kept 1 %: docs/LOGI_EVAL.md 5.6)
+FLUID_FLOOR = 0.98  # fluids: the same share as the solids' consumption floor (fifth review, A1).  With no pipe built by the executor, every unit of a fluid that a machine consumed
+#                     (the statistic) arrived in its box by a counted move, so ``daemon_inserted`` is at least this share of the consumption statistic, and every unit that machines made left
+#                     them by a counted move or still sits in a box, so ``daemon_removed`` is at least this share of the production statistic less what the boxes hold
+FLUID_FLOOR_UNMEASURED = 0.25  # fluids whose direct passing between machines is NOT measured (evidence version 2 or none, a fluid that machines other than pumpjacks make): the least share of the
+#                     consumption statistic the daemon put in, and of the production statistic (less the boxes) it took out.  The genuine game that passed a fluid on directly the most (real_polecap_1203_oilf_s3_s7026,
+#                     sulfuric acid) had 0.40 and 0.50; every genuine game of the corpus is above (docs/LOGI_EVAL.md 5.6, the table of shares).  A forger can still hide the rest: 75 % of a fluid's moves
 REMOVED_MARGIN = 0.95     # path.daemon_removed of a machine-made item is at least this share of what the machines made that neither the character nor a real cell took out, minus what they can hold in their output slots
 REMOVED_LOWER = 0.75      # the same share when the slots cannot be sized (a trace without machine counts): then of everything made that neither of them took out
 CONSERVATION_UPPER = 0.03  # path.consumed of a solid item is at most (1 + this) x (what the daemon put in + what real cells could have delivered) + the hand's use + 100.  Machines
@@ -1192,7 +1286,31 @@ def residual_virtual_share(hours: float, version: int = 2, log_consistent: bool 
     return next(g for h, g in (RESIDUAL_VIRTUAL_SHARE_V3 if version >= 3 and log_consistent and out_of_process else RESIDUAL_VIRTUAL_SHARE) if hours <= h)
 
 
-MEASURED_MAX_HOURS = 8.1  # the longest genuine version-2 game the residual was measured on (8.01 h); the co-owner's 10.8 h game under master's rules reached 0.32, above the 0.30 of the longer classes
+MEASURED_MAX_HOURS = 8.1  # the longest genuine game of snapshot version 1 or 2 the residual was measured on (8.01 h); the co-owner's 10.8 h game under master's rules reached 0.32, above the 0.30 of the longer classes
+MEASURED_MAX_HOURS_V3 = 13.5  # version 3: the 13.48 h game (``mf8_20h_A``, the rocket launched) measured with the three forgers after the fifth review's rules: 0.148 (the rules' minimum), 0.218 (evidence at the bounds), below the 0.30 of the long classes
+
+
+def measured_max_hours(version: int = 2) -> float:
+    """The longest game (hours) the residual of the virtual share was measured on for a game of this snapshot version: a longer game's threshold is a guess, not a guard."""
+    return MEASURED_MAX_HOURS_V3 if version >= 3 else MEASURED_MAX_HOURS
+
+
+def check_content_stamp(tr: "Trace") -> None:
+    """The snapshot version is decided by what the trace CONTAINS as well as by its stamp (fifth review, A4: deleting ``snapshot_version`` and ``audit_revision`` from the header
+    while keeping the ``consumed`` tables skipped the statistics check and printed "snapshot version 2" all the same).  A trace whose snapshots carry the game's consumption
+    statistic (version 2) or the mod's evidence (version 3) under a stamp that is missing or lower is REFUSED (ValueError, exit 2): the stamp was removed or the content was
+    added.  A trace with no such content is version 1 whatever else it carries; its stamp is not the question here (``check_stamp``, ``audit_coverage``)."""
+    meta = tr.meta or {}
+    stamp = meta.get("snapshot_version")
+    stamp = stamp if isinstance(stamp, int) and not isinstance(stamp, bool) else 1
+    snaps = [tr.start] + [x["after"] for x in tr.steps]
+    has_stat = any(isinstance(s.get("consumed"), dict) for s in snaps)
+    has_ev = any(isinstance(s.get("evidence"), dict) for s in snaps)
+    if has_ev and stamp < 3:
+        raise ValueError(f"the snapshots carry the mod's evidence (snapshot version 3 content) but the header says snapshot_version {meta.get('snapshot_version')!r}: the stamp was removed or lowered")
+    if has_stat and stamp < 2:
+        raise ValueError(f"the snapshots carry the game's consumption statistic (snapshot version 2 content) but the header says snapshot_version {meta.get('snapshot_version')!r}: the stamp was removed or lowered "
+                         "(the version-1 rules would skip the statistics check)")
 
 
 def check_trace_numbers(tr: "Trace") -> None:
@@ -1202,6 +1320,7 @@ def check_trace_numbers(tr: "Trace") -> None:
     A ValueError is a REFUSED trace (exit 2) in every reader.  The header's ``real_builder`` and ``audit_revision`` are read here too, so a value of the wrong kind is refused."""
     real_builder_setting(tr.meta)
     trace_audit_revision(tr)
+    check_content_stamp(tr)
     for n, s in enumerate([tr.start] + [x["after"] for x in tr.steps]):
         where = "the start snapshot" if n == 0 else f"the snapshot after decision {n - 1}"
         t = s.get("t")
@@ -1211,8 +1330,8 @@ def check_trace_numbers(tr: "Trace") -> None:
         if ev is not None:
             if not isinstance(ev, dict) or isinstance(ev.get("lua_version"), bool) or not isinstance(ev.get("lua_version"), int):
                 raise ValueError(f"{where}: evidence must be a table with the integer lua_version the mod tagged it with, not {ev!r}")
-            if ev["lua_version"] != EVIDENCE_LUA_VERSION:
-                raise ValueError(f"{where}: evidence of lua_version {ev['lua_version']}, but this reader knows only the format of lua_version {EVIDENCE_LUA_VERSION}: "
+            if ev["lua_version"] not in EVIDENCE_LUA_VERSIONS:
+                raise ValueError(f"{where}: evidence of lua_version {ev['lua_version']}, but this reader knows only the format of lua_version {' and '.join(map(str, EVIDENCE_LUA_VERSIONS))}: "
                                  "the mod that played this game reports another format (a trace of an older or newer mod is not audited with these rules)")
             for key in ("held", "held_fluid", "real", "real_in", "real_out"):
                 if not isinstance(ev.get(key), dict):
@@ -1220,6 +1339,11 @@ def check_trace_numbers(tr: "Trace") -> None:
                 for it, v in ev[key].items():
                     if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
                         raise ValueError(f"{where}: evidence.{key}[{it!r}] must be a finite non-negative number, not {v!r}")
+            if ev["lua_version"] >= 3:
+                try:
+                    _norm_links(ev.get("links"))
+                except ValueError as e:
+                    raise ValueError(f"{where}: {e}") from None
         for key in ("stock", "produced", "consumed", "machines"):
             if key not in s:
                 continue
@@ -1305,6 +1429,95 @@ def audit_statistics(spec: MacroSpec, tr: "Trace", snaps: list[dict], counters: 
     return out
 
 
+def pumpjack_only_fluids(spec: MacroSpec) -> dict[str, bool]:
+    """Per fluid: only pumpjacks make it (crude oil).  A pumpjack stands at its well and the executor places no consumer there, so nothing of such a fluid is passed on
+    directly between machines, whatever the machine-pair cap says."""
+    return {spec.items[i]: all(spec.kinds[k].machine == "pumpjack" for k in range(len(spec.kinds)) if float(spec.kind_out[k, i]) > 0) and any(float(spec.kind_out[k, i]) > 0 for k in range(len(spec.kinds)))
+            for i in range(spec.n_items) if spec.is_fluid[i]}
+
+
+def fluid_link_cum(spec: MacroSpec, snaps: list[dict]) -> dict[str, list[float]] | None:
+    """Per fluid, the most that machines could have passed on directly by each snapshot of ``snaps`` (time order): the rate of the fluid segments that join its makers to its
+    users (``_link_rate``, from the mod's ``evidence.links``), integrated over the time with the larger of both ends of each interval.  None unless every snapshot has evidence of
+    lua_version 3 (the mod measured the links): then nothing is known and the machine-pair cap is the only bound."""
+    if not snaps or not all(isinstance(s.get("evidence"), dict) and int(s["evidence"].get("lua_version", 0)) >= 3 for s in snaps):
+        return None
+    out: dict[str, list[float]] = {}
+    for it in spec.items:
+        ii = spec.item_index[it]
+        if not spec.is_fluid[ii]:
+            continue
+        rates = [_link_rate(spec, _norm_links(s["evidence"].get("links")).get(it, []), ii) for s in snaps]
+        cum = [0.0]
+        for k in range(1, len(snaps)):
+            cum.append(cum[-1] + max(rates[k - 1], rates[k]) * max(0.0, float(snaps[k]["t"]) - float(snaps[k - 1]["t"])))
+        out[it] = cum
+    return out
+
+
+def _link_rate(spec: MacroSpec, segments: list[dict], ii: int) -> float:
+    """What the fluid segments that join machines making fluid ``ii`` to machines using it could pass per second (``evidence.links``, lua_version 3): per segment, the least of
+    what its makers could make and what its users could take at the spec's rates (``kind_rate`` x ``kind_out`` / ``kind_in``)."""
+    tot = 0.0
+    for sg in segments:
+        mk = sum(float(n) * float(spec.kind_rate[spec.kind_index[k]]) * float(spec.kind_out[spec.kind_index[k], ii]) for k, n in sg["m"].items() if k in spec.kind_index)
+        us = sum(float(n) * float(spec.kind_rate[spec.kind_index[k]]) * float(spec.kind_in[spec.kind_index[k], ii]) for k, n in sg["u"].items() if k in spec.kind_index)
+        tot += min(mk, us)
+    return tot
+
+
+SNAPSHOT_PLACED_SLACK = 1.001  # items: ONE unit.  A genuine game has, in 14 to 103 snapshots, an item that stands as a machine or lies in stock one unit before the production statistic counts it: the
+#   statistic is sampled at a step boundary and the craft that made the unit has ended in the game but is not yet in the sampled flow (measured over p3rev_def_8h, p3rev_ins_8h, mf8_8h_A1:
+#   stock + placed + consumed - (start + produced) is exactly 1.0 at most, for every item and snapshot; the cause is one craft in flight, not a rounding or a hand craft)
+
+
+def audit_snapshot_counts(spec: MacroSpec, tr: "Trace") -> list[str]:
+    """The machine counts of EVERY snapshot (fifth review, A2: one early snapshot with ``machines`` set to 1e6 inflated every allowance of the removal floor, because the allowances
+    take the largest count over the snapshots and only the last one was checked, by ``scripts/audit_trace.py``).  Two rules, applied to each snapshot:
+
+    * a machine kind stands at most as often as the trace has valid BUILD decisions of it up to that snapshot (a machine needs a decision; one lost and rebuilt stands once);
+    * what stands and what is in the stockpile was produced: ``stock + machines placed`` of an item (+ what the game's statistic says was consumed, from snapshot version 2) is at most its start stock + ``produced`` (+ one unit in flight, ``SNAPSHOT_PLACED_SLACK``).
+
+    With the mod's log (version 3) the decisions themselves are the mod's own record (``audit_modlog``), so the first rule is then tied to what the mod ran.  Returns the
+    first finding of each rule."""
+    from .spec import START_ITEMS
+    out: list[str] = []
+    builds: dict[str, int] = {}
+    over_b = over_p = False
+    snaps = [(tr.start, None)] + [(x["after"], x) for x in tr.steps]
+    for n, (snap, st) in enumerate(snaps):
+        if st is not None and st.get("valid", True):
+            act = st["action"]
+            if act.startswith("build(") and act.endswith(")"):
+                builds[act[6:-1]] = builds.get(act[6:-1], 0) + 1
+        mach = snap.get("machines")
+        if not isinstance(mach, dict):
+            continue
+        where = "the start snapshot" if n == 0 else f"the snapshot after decision {n - 1}"
+        if not over_b:
+            for kn, v in mach.items():
+                if float(v) > builds.get(kn, 0):
+                    over_b = True
+                    out.append(f"{where} (t={float(snap['t']):g}s) has {float(v):g} machines of {kn} but the trace records only {builds.get(kn, 0)} valid BUILD decisions of it by then")
+                    break
+        if not over_p and isinstance(snap.get("produced"), dict) and isinstance(snap.get("stock"), dict):
+            placed: dict[str, float] = {}
+            for kn, v in mach.items():
+                placed[kn.split(":")[0]] = placed.get(kn.split(":")[0], 0.0) + float(v)
+            for it in spec.items:
+                if spec.gd.items[it].is_fluid:  # a fluid has no stock or standing count: its flows are bound by the balance and the floors
+                    continue
+                got = float(START_ITEMS.get(it, 0)) + float(snap["produced"].get(it, 0.0))
+                used = float(snap["stock"].get(it, 0.0)) + placed.get(it, 0.0) + (float(snap["consumed"].get(it, 0.0)) if isinstance(snap.get("consumed"), dict) else 0.0)
+                if used > got + SNAPSHOT_PLACED_SLACK:
+                    over_p = True
+                    out.append(f"{where} (t={float(snap['t']):g}s) has {used:g} {it} in stock, standing as machines and consumed (the statistic) but the game's production statistic and the start stock give {got:g}")
+                    break
+        if over_b and over_p:
+            break
+    return out
+
+
 def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: list[dict] | None = None, final_forced: bool = False,
                    final_marked: bool = False) -> list[str]:
     """Problems that make counters unfit as evidence about THIS game (empty list: fine).
@@ -1366,11 +1579,18 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
         problems += audit_statistics(spec, tr, snaps, counters)
     use_ev = version >= 3 and use_stat
     if version >= 3:
-        bad_ev = [n for n, s in enumerate(good) if not (isinstance(s.get("evidence"), dict) and s["evidence"].get("lua_version") == EVIDENCE_LUA_VERSION)]
+        bad_ev = [n for n, s in enumerate(good) if not (isinstance(s.get("evidence"), dict) and s["evidence"].get("lua_version") in EVIDENCE_LUA_VERSIONS)]
         if bad_ev:
             problems.append(f"the trace is stamped snapshot_version 3 but {len(bad_ev)} of its {len(good)} snapshots (the first: {bad_ev[0]}) have no evidence from the mod (lua_version {EVIDENCE_LUA_VERSION}): "
                             "the version-3 rules cannot be applied")
             use_ev = False
+    # Fluids that machines pass on directly (adjacent machines whose boxes join, later pipes) are the only fluid moves no counter sees.  With the mod's measurement of which fluid
+    # segments join a maker to a user (evidence lua_version 3) the most that could have passed by each snapshot is known: the segments' rate, integrated over the time (the larger
+    # of both ends of each interval).  Without it (lua_version 2, version 2 traces) only the machine-pair cap bounds it, and a fluid that only pumpjacks make (crude oil: the wells
+    # stand where the oil is, no consumer is placed there) is credited none.
+    link_cum = fluid_link_cum(spec, snaps) if use_ev else None
+    use_links = link_cum is not None
+    pumpjack_only = pumpjack_only_fluids(spec)
     prev = 0.0
     for rec in counters:
         t = float(rec["t"])
@@ -1513,9 +1733,39 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
                         if abs((pp - dr) - (pc - di)) > vol + COUNT_ABS:
                             cons_bad.append(f"{it}: path.produced - daemon_removed = {pp - dr:g} but path.consumed - daemon_inserted = {pc - di:g}: the two should agree (the fluid that machines pass on directly) within the "
                                             f"{vol:g} that their fluid boxes hold")
-                        pair = _direct_cap(spec, kind_names, mach_max, spec.item_index[it], t)
-                        if pair is not None and pp - dr > pair * (1 + PRODUCED_UPPER) + vol + COUNT_ABS:
-                            cons_bad.append(f"{it}: {pp - dr:g} passed on directly between machines (path.produced - daemon_removed) but the machines that make it and the machines that use it could pass at most {pair:g} by t={t:.0f}s")
+                        if use_links:  # version 3 evidence with links: what the segments the mod saw could have passed by the snapshot at or after the report
+                            pair = link_cum[it][min(j, len(snaps) - 1)] if it in link_cum else 0.0
+                            if pp - dr > pair * (1 + PRODUCED_UPPER) + vol + COUNT_ABS:
+                                cons_bad.append(f"{it}: {pp - dr:g} passed on directly between machines (path.produced - daemon_removed) but the mod measured that the fluid segments joining the machines that make it "
+                                                f"to those that use it could pass at most {pair:g} by t={t:.0f}s")
+                        elif pumpjack_only.get(it):
+                            if pp - dr > vol + COUNT_ABS:
+                                cons_bad.append(f"{it}: {pp - dr:g} passed on directly between machines (path.produced - daemon_removed) but only pumpjacks make it: they stand at the wells and nothing there uses it")
+                        else:
+                            pair = _direct_cap(spec, kind_names, mach_max, spec.item_index[it], t)
+                            if pair is not None and pp - dr > pair * (1 + PRODUCED_UPPER) + vol + COUNT_ABS:
+                                cons_bad.append(f"{it}: {pp - dr:g} passed on directly between machines (path.produced - daemon_removed) but the machines that make it and the machines that use it could pass at most {pair:g} by t={t:.0f}s")
+                    # the floors (fifth review, A1): the balance alone leaves a forger who lowers daemon_inserted and daemon_removed TOGETHER every unit of a fluid, and the pair cap never
+                    # binds (what the machines COULD pass is many times what they made).  No pipe is built by the executor, so a fluid that a machine consumed was put into its box by a
+                    # counted move: the inserts are at least the consumption statistic of the snapshot at or before the report; and what machines made left them by a counted move or sits in a box
+                    clo_f = float(lo_s["consumed"].get(it, 0.0))
+                    if use_links:  # what could have passed directly by the snapshot at or before the report (the mod measured the segments)
+                        pass_lo = link_cum[it][max(j - 1, 0)] * (1 + PRODUCED_UPPER) if it in link_cum else 0.0
+                    else:  # unmeasured (version 2 evidence, or none): a fluid that pumpjacks alone make is known not to pass directly (the full floor); for the others the floor is the share
+                        # that the genuine games passed on directly could stay under (``FLUID_FLOOR_UNMEASURED``): hiding every unit is refused, hiding less than that is left to the residual
+                        pass_lo = 0.0
+                        floor_share = FLUID_FLOOR if pumpjack_only.get(it) else FLUID_FLOOR_UNMEASURED
+                    if use_links:
+                        floor_share = FLUID_FLOOR
+                    if di < floor_share * (clo_f - pass_lo) - COUNT_ABS:
+                        cons_bad.append(f"{it}: the machines consumed {clo_f:g} by t={float(lo_s['t']):.0f}s (the game's statistic) but the daemon put in only {di:g}, and the machines could have passed at most {pass_lo:g} of it directly: the daemon's moves of it are hidden")
+                    if have_machines and it in made_by_machines:
+                        plo_f = float(lo_s["produced"].get(it, 0.0))
+                        vol_b = sum(mach_max.get(kind_names[k], 0.0) * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names)))
+                        if use_ev:
+                            vol_b = min(vol_b, float(lo_s["evidence"]["held_fluid"].get(it, 0.0)))
+                        if dr < floor_share * (plo_f - vol_b - pass_lo) - COUNT_ABS:
+                            cons_bad.append(f"{it}: the machines made {plo_f:g} by t={float(lo_s['t']):.0f}s (the game's statistic), their boxes hold at most {vol_b:g} and at most {pass_lo:g} passed directly, but the daemon took out only {dr:g}: the daemon's moves of it are hidden")
             else:
                 ii = spec.item_index[it]
                 rmv = float(rmd.get(it, 0.0))
@@ -1854,7 +2104,7 @@ FINAL_REPORT_SUFFIX = ".final_report_missing.json"
 MARKER_KEYS = ("what", "error", "last_report_t", "game_t")
 # every file that sits next to a trace X.jsonl and belongs to ONE game of it: ``scripts/play.py`` and ``scripts/logi_eval.py`` delete them before a game
 # of the same name, so that nothing of an earlier game is read with the new trace (a leftover X.jobs.jsonl: issue 13)
-SIDECAR_SUFFIXES = (".logi.json", ".audit.txt", ".counters.jsonl", ".jobs.jsonl", ".counts.json", ".modlog.jsonl", FINAL_REPORT_SUFFIX)
+SIDECAR_SUFFIXES = (".logi.json", ".audit.txt", ".counters.jsonl", ".jobs.jsonl", ".counts.json", ".modlog.jsonl", FINAL_REPORT_SUFFIX, ".png", ".log")  # .png: play.py --render; .log: logi_eval's own log (fifth review, A7)
 
 
 def move_aside(trace_path: str | Path, stamp: str | None = None) -> list[Path]:

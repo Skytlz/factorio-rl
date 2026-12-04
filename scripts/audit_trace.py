@@ -70,7 +70,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.spec import START_ITEMS  # noqa: E402
-from factorio_rl.trace import (Trace, UnknownFingerprint, audit_counters, check_trace_numbers, jobs_evidence_missing, rules_version, evidence_log_consistent, counters_state, describe_variant, final_report_is_forced,  # noqa: E402
+from factorio_rl.trace import (jobs_witness, Trace, UnknownFingerprint, audit_counters, check_trace_numbers, jobs_evidence_missing, rules_version, evidence_log_consistent, counters_state, describe_variant, final_report_is_forced,  # noqa: E402
                                load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, run_settings, sidecar_path,
                                spec_for_trace, spec_variants, terminal_is_stale, AUDIT_REVISION)
 
@@ -156,6 +156,12 @@ def main() -> int:
               + " | rocket inputs: " + ", ".join(f"{i} {int(end['produced'].get(i, 0))}" for i in ("processing-unit", "low-density-structure", "rocket-fuel")))
         g = tr.meta.get("ground_ore") or {}
         bad_ground = False
+        import math as _math
+        _ground_vals = [v for k in ("start", "end") for v in (g.get(k) or {}).values()] if isinstance(g, dict) else []
+        if any(not isinstance(v, (int, float)) or isinstance(v, bool) or not _math.isfinite(v) for v in _ground_vals) or (isinstance(g, dict) and any(k in g and not isinstance(g[k], dict) for k in ("start", "end"))):
+            print("  ground truth: REFUSED: meta.ground_ore holds a value that is not a finite number (NaN, infinity or text): the header was edited")  # fifth review, A7: a NaN used to end in a traceback
+            worst = bump(worst, 2)
+            g = {}
         if "start" in g and "end" in g:
             # executor-independent: what left the ground (the game's resource entities) vs what the agent says it mined
             rows = []
@@ -203,6 +209,10 @@ def main() -> int:
                 print("  note: no repairs (an operator label until the executor writes it: the game is labelled so, the audit relaxes `repairs` at R5 on it)")
             rv = rules_version(tr)
             print(f"  audit rule set: snapshot version {rv}, revision {AUDIT_REVISION} (" + ("the game's own consumption statistic bounds consumption, fuel and fluids included" + ("; the mod's measured output-slot and fluid-box contents bound the removals and the fluid balance" if rv >= 3 else "") if rv >= 2 else "the recipe floor; fuel and fluids unbounded: a game recorded before `consumed`, weaker evidence") + ")")
+            if jobs is not None:  # fifth review, A3: what the job log can be trusted for
+                _w, _why = jobs_witness(tr, jobs, modlog)
+                print("  job log: " + ("witnessed by the mod's own log (job_start / job lines agree with X.jobs.jsonl)" if _w else f"job log not independently witnessed ({_why}); "
+                                       + ("the cells it lists are credited for real_moves only as before, and the residual of the virtual share covers it" if tr.backend == "real" else "no cell is credited from it")))
             if rv >= 3:
                 print("  evidence: " + ("consistent with the mod's unsigned log (X.modlog.jsonl): the trace's decisions and evidence agree with it; the log is not signed and was collected by the recorder's own process, so the version 2 residual thresholds apply (docs/LOGI_EVAL.md 5.6)" if evidence_log_consistent(spec, tr, modlog)
                                         else ("NOT LOG-CONSISTENT: there is no mod log (X.modlog.jsonl) to compare the trace's evidence with" if modlog is None else "NOT LOG-CONSISTENT: the mod's log disagrees with the trace (the findings above)")

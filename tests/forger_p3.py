@@ -13,8 +13,8 @@ import copy
 
 from factorio_rl.flow import hand_flows
 from factorio_rl.spec import START_ITEMS
-from factorio_rl.trace import (CONSERVATION_UPPER, CONSUMED_LOWER, CONSUMED_STAT_LOWER, COUNT_ABS, PRODUCED_LOWER, PRODUCED_UPPER, REMOVED_MARGIN, REMOVED_MARGIN_V3,
-                               REMOVED_LOWER, _direct_cap, _ingredient_needs, _RealCapacity, terminal_is_stale)
+from factorio_rl.trace import (CONSERVATION_UPPER, CONSUMED_LOWER, CONSUMED_STAT_LOWER, COUNT_ABS, FLUID_FLOOR, FLUID_FLOOR_UNMEASURED, PRODUCED_LOWER, PRODUCED_UPPER, REMOVED_MARGIN, REMOVED_MARGIN_V3,
+                               REMOVED_LOWER, _direct_cap, _ingredient_needs, _RealCapacity, fluid_link_cum, pumpjack_only_fluids, terminal_is_stale)
 
 FEED = ("ingredients", "fuel", "lab_packs", "depot_hauling")
 SINK = ("products", "drill_output", "ingredients", "fuel")
@@ -22,7 +22,7 @@ EPS = 1e-6
 
 
 def forge(spec, tr, honest, jobs=None, *, rules: str = "new", rocks_claim: float = 0.0, use_real: bool = True, hide_fluids: bool = True, terms: dict | None = None,
-          recipe_floor: bool = True) -> list[dict]:
+          recipe_floor: bool = True, new_floors: bool = True) -> list[dict]:
     """``terms`` (a dict, optional): filled with the last report's terms per item (what the removal floor is made of), for the residual tables of docs/LOGI_EVAL.md."""
     assert rules in ("old", "new")
     new = rules == "new"
@@ -45,6 +45,8 @@ def forge(spec, tr, honest, jobs=None, *, rules: str = "new", rocks_claim: float
     fluid_vol_of = {k: sum(float(b.volume or 0.0) for b in spec.gd.fluid_boxes.get(spec.kinds[k].machine, ())) for k in range(len(kind_names))}
     use_stat = new and all(isinstance(s.get("consumed"), dict) for s in snaps)
     use_ev = use_stat and (tr.meta or {}).get("snapshot_version") == 3 and all(isinstance(s.get("evidence"), dict) for s in snaps)  # version 3: the mod measured what the machines hold
+    link_cum = fluid_link_cum(spec, snaps) if use_ev else None  # version 3 evidence with links: what the mod measured the machines could pass directly
+    pj_only = pumpjack_only_fluids(spec)
     flows: dict[int, tuple] = {}
 
     def fl(n):
@@ -166,6 +168,26 @@ def forge(spec, tr, honest, jobs=None, *, rules: str = "new", rocks_claim: float
                     dr += gap - vol + EPS
                 elif -gap > vol:
                     di += -gap - vol + EPS
+            if fluid and use_stat and hide_fluids and new_floors:  # the floors of the fifth review (A1): the inserts and removals cannot fall below the statistics less what could pass directly
+                clo_f = float(lo_s["consumed"].get(it, 0.0))
+                pass_lo = link_cum[it][max(j - 1, 0)] * (1 + PRODUCED_UPPER) if link_cum is not None and it in link_cum else 0.0
+                fshare = FLUID_FLOOR if (link_cum is not None or pj_only.get(it)) else FLUID_FLOOR_UNMEASURED  # the unmeasured share: the forger sits exactly on it
+                di = max(di, fshare * (clo_f - pass_lo) - COUNT_ABS + EPS)
+                if have_machines and it in made:
+                    plo_f = float(lo_s["produced"].get(it, 0.0))
+                    vol_b = sum(mach_max.get(kind_names[k], 0.0) * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names)))
+                    if use_ev:
+                        vol_b = min(vol_b, float(lo_s["evidence"]["held_fluid"].get(it, 0.0)))
+                    dr = max(dr, fshare * (plo_f - vol_b - pass_lo) - COUNT_ABS + EPS)
+                if have_machines:  # raising one side raised the balance gap: the other side follows, as the balance rule demands
+                    vol2 = sum(mach_max.get(kind_names[k], 0.0) * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names))) + COUNT_ABS - EPS
+                    if use_ev:
+                        vol2 = min(vol2, max(float(s["evidence"]["held_fluid"].get(it, 0.0)) for s in (lo_s, hi_s)) + COUNT_ABS - EPS)
+                    gap = (ppi - dr) - (pci - di)
+                    if gap > vol2:
+                        dr += gap - vol2 + EPS
+                    elif -gap > vol2:
+                        di += -gap - vol2 + EPS
             path[it] = {"consumed": pci, "daemon_inserted": di, "produced": ppi, "daemon_removed": dr}
             if rmv > 0:
                 real[it] = rmv
