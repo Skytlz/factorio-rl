@@ -775,7 +775,8 @@ bridge.register("macro_jobs", function(req)
   local st = S.job_stats or {}
   return { n = #(S.job_log or {}), new = new, busy = skill.busy_seconds(S), running = S.job ~= nil,
            phase = S.job and S.job.phase or "", clock = S.job and (S.job.clock or S.job.due) or 0, now = game.tick,
-           started = st.started or 0, blocked = st.blocked or 0, flat = st.flat or 0, depots = st.depots or 0 }
+           started = st.started or 0, blocked = st.blocked or 0, flat = st.flat or 0, depots = st.depots or 0,
+           builder = st.builder or 0, flat_why = st.flat_why or {} }
 end)
 
 return skill

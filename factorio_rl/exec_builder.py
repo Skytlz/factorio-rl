@@ -42,6 +42,7 @@ class BuilderConfig:
     tree_walk: str = "avoid"                 # "avoid": plan the walks around trees (a tree's tile is blocked), and through them only when that finds no way;
                                              # "weighted": the solver's designed weight of a tree tile.  The real character cannot walk through a tree.
     tree_tile_cost: float | None = None      # override of the walking weight of a tree tile for the "weighted" plan
+    place_ticks: int | None = None           # ticks a placement is charged (a header parameter): None takes the data file's designed value (30)
     lua: dict = field(default_factory=dict)  # overrides of the mod's tolerances (macro_builder.lua DEFAULTS)
 
 
@@ -53,8 +54,11 @@ class RealBuilder:
         self.gd = spec.gd
         self.kit = kit or CellKit.load()
         over = {"tree_tile_cost": self.cfg.tree_tile_cost} if self.cfg.tree_tile_cost is not None else {}
+        if self.cfg.place_ticks is not None:
+            over["place_ticks"] = int(self.cfg.place_ticks)
         self.params = Params.load(self.gd, **over)
-        self.params_avoid = Params.load(self.gd, tree_tile_cost=float("inf"))
+        self.params_avoid = Params.load(self.gd, **{**over, "tree_tile_cost": float("inf")})
+        self.lua_tol: dict = {}      # the mod's tolerances in force, from the first prepare
         self.log: list = []          # one dict per prepared BUILD: what was planned, or why not
         self.last_plan: dict | None = None   # the plan of the last prepared BUILD, as sent to the mod
 
@@ -74,12 +78,33 @@ class RealBuilder:
         row = self.spec.kind_bill[k.index]
         return sorted({self.spec.items[i] for i in range(len(row)) if row[i] > 0} | {BILL_ITEMS["pole"]})
 
+    def settings(self) -> dict:
+        """The builder's settings, for the trace's meta (``real_builder``)."""
+        p, c = self.params, self.cfg
+        return {"hash": BUILDER_HASH, "place_ticks": p.place_ticks, "tree_walk": c.tree_walk, "margin": c.margin, "radius": c.radius, "fuel": c.fuel,
+                "mode": c.mode, "power": c.power, "reach_margin": p.reach_margin, "build_reach": p.build_reach, "facts_hash": p.facts_hash,
+                "tree_tile_cost": p.tree_tile_cost, "lua": dict(self.lua_tol)}
+
+    def summary(self) -> dict:
+        """What the planning side did over the game: BUILDs prepared, planned, refused with a reason, and planning errors (counted apart)."""
+        out: dict = {"prepared": len(self.log), "planned": 0, "refused": {}, "errors": {}}
+        for r in self.log:
+            if r.get("ok"):
+                out["planned"] += 1
+            else:
+                bucket = out["errors"] if r.get("error") else out["refused"]
+                key = str(r.get("why"))[:90]
+                bucket[key] = bucket.get(key, 0) + 1
+        return out
+
     # ----------------------------------------------------------------------------------------------------------------- one BUILD
     def prepare(self, inst, kind: str) -> dict:
         """Plan the next BUILD of ``kind`` and send the plan (or the reason) to the mod.  -> the log entry (``ok``, ``why``, ``plan``...)."""
         t0 = time.perf_counter()
         rec: dict = {"kind": kind}
         prep = inst.call("macro_builder_prepare", kind=kind, items=self.bill_items(kind))
+        if prep.get("tol") and not self.lua_tol:
+            self.lua_tol = dict(prep["tol"])
         if not prep.get("ok"):
             rec.update(ok=False, why=str(prep.get("why")), skipped=True)  # not a job kind / busy / no power: macro_step decides and says why
             return rec
@@ -94,7 +119,7 @@ class RealBuilder:
         if rec["ok"]:
             inst.call("macro_builder_plan", kind=kind, plan=rec.pop("lua_plan"))
         else:
-            inst.call("macro_builder_plan", kind=kind, fail=rec["why"])
+            inst.call("macro_builder_plan", kind=kind, fail=("planning error: " if rec.get("error") else "") + rec["why"])
         rec.pop("lua_plan", None)
         self.log.append(rec)
         return rec

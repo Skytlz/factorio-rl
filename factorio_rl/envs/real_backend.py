@@ -481,6 +481,7 @@ class RealBackend:
     def _poll_jobs(self, i: int, abort: bool = False) -> None:
         """Take the jobs the mod has finished since the last call (``macro_jobs``) as logi-job/2 lines, and note how long the builder
         is busy (what ``RawObs.builder_busy`` reports)."""
+        from ..exec_builder import BUILDER_HASH
         from ..skills import ORACLE_SKILL_HASH, job_record
 
         inst = self.instances[i]
@@ -488,12 +489,17 @@ class RealBackend:
         res = inst.call("macro_jobs", since=self._jobs_seen[i], **({"abort": True} if abort else {}))
         self._job_running[i] = bool(res.get("running"))
         self.job_stats[i] = {k: int(res.get(k) or 0) for k in ("started", "blocked", "flat", "depots")}
+        if self._builder is not None:  # the real builder: jobs it ran, and why a BUILD of a job kind was the flat build instead (counts per reason)
+            fw = res.get("flat_why")
+            self.job_stats[i]["builder"] = int(res.get("builder") or 0)
+            self.job_stats[i]["flat_why"] = {str(k): int(v) for k, v in fw.items()} if isinstance(fw, dict) else {}
         self._jobs_seen[i] = int(res["n"])
         self._builder_busy[i] = float(res.get("busy") or 0.0)
         for raw in res["new"] if isinstance(res.get("new"), list) else []:
             # a real-builder job keeps the skill hash of the scripted skill ("oracle": scripted, not learned: trace.scripted_pieces); the record's own
             # ``executor: "e3"`` says that the character walked, mined and placed it
-            self.job_records[i].append(job_record(self.spec, raw, drv.skill_hash if drv is not None else ORACLE_SKILL_HASH, *self._job_geometry()))
+            hash_ = BUILDER_HASH if raw.get("executor") == "e3" else (drv.skill_hash if drv is not None else ORACLE_SKILL_HASH)
+            self.job_records[i].append(job_record(self.spec, raw, hash_, *self._job_geometry()))
 
     def counters_report(self, i: int = 0, force: bool = False, obs: dict | None = None) -> dict | None:
         """Ask the game for its counters and append one logi-counters/3 line to the env's list (always when the list is empty or

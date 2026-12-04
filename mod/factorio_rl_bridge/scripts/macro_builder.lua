@@ -43,7 +43,7 @@ local DEFAULTS = {
   unstick_tries = 4, unstick_max = 12, unstick_radius = 2.5,  -- a stalled walk mines the tree or rock in its way (per walk, per job, how near)
   reactive_max = 12,   -- trees and rocks mined because the game said they stand where an entity goes (not in the plan), per job
   adjust_ticks = 60,   -- an adjust walk (a step of under two tiles) is given up after this many ticks
-  adjust_max = 1.5,    -- a placement this far beyond the reach gets a short walk of its own instead of failing the job
+  adjust_max = 3.0,    -- a placement this far beyond the reach gets a short walk of its own instead of failing the job
 }
 
 local function dist(ax, ay, bx, by) return sqrt((ax - bx) ^ 2 + (ay - by) ^ 2) end
@@ -283,9 +283,12 @@ init_step = function(S, J, st)
       return "again"
     end
     local d = dist(p.x, p.y, st.x, st.y)
-    if d > B.reach then
-      -- the solver measures from the tile centre of where a walk ends (and keeps `reach_margin` inside the reach), the character stands where it stands: a
-      -- placement that is a little out of reach gets a short walk of its own (recorded as an adjust step, J.adjust_steps), a far one fails the job
+    local dir0 = (st.d and st.d >= 0) and DIRS[st.d + 1] or D.north
+    -- the game's own rule: the build reach is measured to the nearest point of the entity's collision box (probed by the review of E3), and
+    -- LuaControl.can_place_entity applies reach and collision together.  When it refuses a placement that the world allows (skill.legal), it is the reach.
+    local reach_ok = c.can_place_entity{ name = st.name, position = { st.x, st.y }, direction = dir0 }
+    if not reach_ok and skill.legal(S, st.name, { st.x, st.y }, dir0) then
+      -- a short walk of its own (recorded as an adjust step, J.adjust_steps) only when the game itself refuses, a far one fails the job
       if d <= B.reach + B.adjust_max and (st.adj or 0) < 2 then
         st.adj = (st.adj or 0) + 1
         local f = (d - (B.reach - 0.8)) / d
@@ -519,7 +522,8 @@ end
 local flat_reason = function(S, why)
   local st = S.job_stats
   st.flat_why = st.flat_why or {}
-  if #st.flat_why < 12 then st.flat_why[#st.flat_why + 1] = why end
+  local key = string.sub(tostring(why), 1, 90) -- counts per reason (a planning error of the Python side starts "planning error")
+  st.flat_why[key] = (st.flat_why[key] or 0) + 1
   return nil, why
 end
 
@@ -597,8 +601,12 @@ bridge.register("macro_builder_prepare", function(req)
   for _, name in ipairs(req.items or {}) do stock[name] = S.inv.get_item_count(name) end
   local cp = S.char.position
   local fp = c.site.fp
+  local tol = {}
+  for k, v in pairs(B) do
+    if type(v) == "number" then tol[k] = v end -- the tolerances in force (DEFAULTS and cfg.builder overrides): the trace's meta records them
+  end
   return { ok = true, hint = { fp[1], fp[2], fp[3], fp[4] }, home = B.home, char = { cp.x, cp.y }, stock = stock, tick = game.tick,
-           origin = { S.P.ox, S.P.oy }, reach = B.reach }
+           origin = { S.P.ox, S.P.oy }, reach = B.reach, tol = tol }
 end)
 
 --- The plan of the next BUILD (or the reason there is none): valid for the tick it was made in.
