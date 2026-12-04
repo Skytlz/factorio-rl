@@ -616,7 +616,7 @@ nothing signs the file. Where the evidence is not log-consistent (below), versio
 Column A below is a forger who may rewrite the trace and the counters but cannot touch the log, that is, one **outside** the recorder's process. The rule that follows: **where the learned side's code runs inside the recorder's process** (any comparison under the replacement rule in which a learned policy's own wrapper code runs in `play.py`: a checkpoint's policy and skill are Python in the same process and could open the log file), **the version 2 table applies, however consistent the log is, unless the log is collected by a separate process.** Implementation: `residual_virtual_share(hours, version, log_consistent, out_of_process)` takes the 0.25 table only for a version 3 game that is log-consistent AND recorded as `modlog_out_of_process`; `logi_eval` writes the field from its `modlog_out_of_process` argument, `logi_compare` reads it per game, and a comparison with one game that lacks either takes the version 2 table for both sets. **Nothing sets it today, so every comparison uses the version 2 table (0.45 / 0.30 / 0.30)**; the measured 0.25 column stays here for the day something does. What would switch it on: an audit that reads `script-output/macro_log.jsonl` from the instance folder itself, in a process the recorder never starts and before the recorder touches it, or a key the executor never sees (the mod signing its lines with a secret that is not in the recorder's process or in the repository; neither exists, and the second needs the mod started by something other than the recorder).
 
 **The evidence.** The mod's RCON op `macro_evidence` (`mod/factorio_rl_bridge/scripts/macro.lua`; a separate op, not a field of the compact `observe` string; it assigns nothing, so the counters cannot depend on whether it was called) returns a table tagged
-`lua_version` (**2**; the mod bumps it whenever the table changes, and the reader refuses a version it does not know, with a message: `check_trace_numbers`; the early development format 1 is refused the same way). The fields:
+`lua_version` (**4**; the reader also knows 2 and 3, each with its own rules, 5.7 and 5.8; the mod bumps it whenever the table changes, and the reader refuses a version it does not know, with a message: `check_trace_numbers`; the early development format 1 is refused the same way). The fields:
 
 | field of `evidence` | what the mod measured | how the version 3 audit uses it |
 |---|---|---|
@@ -734,8 +734,8 @@ cells of an unwitnessed job log), and `logi_compare` then reports the **virtual 
 **A4: the version is decided by content.**  `check_content_stamp` (`check_trace_numbers`): a trace whose snapshots carry `consumed` but whose header has no `snapshot_version` of at least 2, or carry the mod's
 evidence but no stamp of 3, is refused (exit 2) with the message that the stamp was removed; `rules_version` (the version printed) was already decided by content.
 
-**A5: the virtual-share guard of `logi_compare` can fail.**  The limit was `script + residual`; with shares of 0.85 to 0.98 and a residual of 0.25 that is above 1, so the guard could never fail.  When the limit
-reaches 1 the learned set may take at most half of the headroom the script leaves (`0.85 -> 0.925`, `0.98 -> 0.99`); a lower learned share is never support by itself.
+**A5: the virtual-share guard of `logi_compare` can fail.**  The limit was `script + residual`; with shares of 0.85 to 0.98 and a residual of 0.25 that is above 1, so the guard could never fail.  (The first restatement,
+the half of the headroom, was a number chosen to be reachable and is replaced: 5.8, fix 6: a non-inferiority check with the measured spread between seeds.)
 
 **A6: the residual at the longest game.**  Measured after these rules, with the three forgers of the reviews (mine at the rules' minimum; the reviewer's `inflate_evidence`; column C, the evidence swapped
 for a block the mod logged):
@@ -755,6 +755,82 @@ on this PC).  There is no 20 h version 3 game: `mf8_20h_A` ended at 13.48 h with
 **A7.**  A `ground_ore` of the header with a NaN, infinity or text value is refused (exit 2), not a traceback.  `move_aside` carries the picture (`X.png`) and the game's log (`X.log`) with the other sidecars.
 `play.py --render` dumps the world through the mod's read-only op `macro_world_dump` (it used to be a `/sc`, a console line in the mod's log, which refused every render game).  The stale lines of (6) above are
 replaced.
+
+### 5.8 The review of the fifth-review fixes (issue 40, fixes 1 to 7; audit revision 2 stays)
+
+**Fix 1: the slack of the per-snapshot rule is the craft in flight.**  A genuine game (inserters, job materials, enemies, defence) holds 2 small electric poles in stock right after `craft(small-electric-pole)`, before the
+production statistic counts them (that recipe yields 2); the first version allowed 1.001 and refused it.  `audit_snapshot_counts` now allows, per item, the products of the LAST decision's hand craft (`flow._craft_totals`,
+intermediates included: a stock-free upper bound) and at least the old one unit.  All 112 traces on this PC (every worktree's `runs/play`, the reviewers' folders) pass; five of every item added to the stock, and 2.6 after a
+2-yield craft, are refused.
+
+**Fix 2: the job log is witnessed whole (mod log format 3).**  The job line carries `rh`, the SHA-256 the mod computes (`mlog.sha256`) of the record's canonical text (`canon_job` in `macro_skill.lua`: the fields the
+python side copies unchanged from the mod's raw record, every number printed `%.14g`, a fixed order, `items_spent` sorted by name); `trace.job_canon` builds the same text from the `X.jobs.jsonl` record.  The `skill_hash`
+is not the mod's to know (the executor assigns it), so the real backend tells the mod (`macro_job_skills`, called when it takes the finished jobs) and the mod logs a `job_skill` line; the audit compares it with the record.
+`job_eta` must be `flow / ideal` (clipped to 2) of the record's own flow, and `ideal` one of the reference rates of the kind's products (the python side's reference, which the mod does not compute).  Altering `skill_hash`,
+`items_spent` x50, `placements` x3, or `job_eta` 1.5 on a witnessed game is refused (a forged-record test each); the jobs file stays byte-identical to master's (checked: the 1 h `--render --job-materials` game has the same
+SHA-256 as the same game on e995dd6).  What it rests on: the mod's log is unsigned; a forger who rewrites the log and recomputes its chain defeats it (5.6).  A log of format 2 witnesses kind, status and times only.
+
+**Fix 3: the fluids are measured where they can be (evidence `lua_version` 4).**  The reviewer measured on every genuine oil game that each fluid's honest share is 1.000; direct passing happens only where a producer is
+placed next to a consumer whose fluid connections join (the co-owner's seed-7026 game: acid 0.40 / 0.50), so no statistics-only rule tighter than a flat share exists.  `macro_evidence` therefore reports, per fluid, `direct`:
+for every machine C whose INPUT box of fluid F meets a machine's OUTPUT box of F (`LuaEntity.get_fluid_box_neighbours(i)` gives the neighbour entity and its box index; `get_fluid_filter` the fluid and
+`get_fluid_box_prototype(i).production_type` the side; for a crafting machine the prototype is an ARRAY, so its first element is read), `(C.products_finished + 1) x` the amount of F in the ingredients of `C.get_recipe()` (the +1: a
+craft in progress has taken its ingredients), summed once per consumer.  `direct_unmeasured` lists the fluids with a pipe, a tank, a pump or a consumer without a recipe (a boiler) in the way (they could carry F anywhere).
+The audit (`fluid_direct_cum`: the largest `direct` over the snapshots, per fluid, at the snapshot before the report) then requires `inserted >= 0.98 x (consumed - direct) - 100` and
+`removed >= 0.98 x (produced - direct - held) - 100`; a trace without it (snapshot version 2, evidence `lua_version` 2 or 3, or a fluid listed as unmeasured) keeps the 0.25 floor, and for those the **audit output** says
+"up to 75 % of each oil-chain fluid (...) can be hidden under these rules" (`fluid_hiding_note`, printed by `audit_trace.py`).  The mod's number is only as strong as the mod's log: the trace's `direct` must equal the block the mod
+logged (`audit_modlog`), so a log-consistent game gets the measured rule; a forger who edits `direct` in the trace is refused by the log (tested), one who edits both and recomputes the chain is not (5.6).
+A consumer lost and rebuilt starts `products_finished` again; the audit takes the largest value.  `FLUID_LINKS_TRUSTED` stays False: the segment ids of 5.7 are no use for machines.
+
+Verified live (instance 30, `tests/test_direct_scan_real.py`, probe in the notes): two chemical plants placed by script, an acid maker directly north of a battery maker, report `direct` = `{sulfuric-acid: 20}`
+(0 crafts finished + 1 in progress, 20 acid a battery); a lone maker reports nothing; a maker with a pipe on its output box reports `direct_unmeasured` = `[sulfuric-acid]`.  A genuine oil game with no joined
+machines (`f3_oil`, 8 h, instance 31): `direct` is 0 for every fluid, the audit exits 0, and the share of each fluid's moves that the forger at the floors hides is **2.0 to 3.4 %** (was 73.5 to 75.2 % of heavy oil, light
+oil, petroleum gas and water, 43 % of lubricant and 25 % of acid under the 0.25 floor, same game, measured rule switched off; crude oil 2 % at both):
+
+| game (8 h, lua 4, no joined machines) | crude | gas | light | heavy | acid | lubricant | water |
+|---|---|---|---|---|---|---|---|
+| all sides hidden together (the forger of the review): hidden share, audit | 0.955 -> refused | 0.975 | 0.997 | 0.999 | 0.287 | 0.553 | 0.908 |
+| at the 0.25 floor (unmeasured rule) | 0.020 | 0.735 | 0.751 | 0.752 | 0.246 | 0.432 | 0.739 |
+| at the measured floors (this fix) | 0.020 | 0.020 | 0.021 | 0.022 | 0.034 | 0.029 | 0.022 |
+
+Games recorded by the earlier mods (`a5_oil` lua 3, the 18 log-consistent games of lua 2, snapshot version 2) keep the 0.25 floor and the table of 5.7.  A joined case in a REAL game is not in our corpus (the flat
+builder never places a producer next to a consumer); the rule for it is tested with `direct` given (`test_fix3_a_joined_pair_lets_the_honest_game_pass_with_a_share_below_one`: honest game with 0.40 / 0.50 passes, a forger who
+hides 95 % of the flow with only 70 % of it explained is refused).  **The seed-7026 game is not on this PC**: run `scripts/audit_trace.py` on it (it must exit 0, with the shares of acid above the 0.25 floor), then the forger of
+`tests/forger_p3.py` at the floors.
+
+**Fix 4: a version 3 game cannot be audited as version 2.**  A trace that audits as version 2 (its evidence deleted, its stamp set to 2) beside a mod log that has evidence lines is a finding
+(`modlog_downgrade`), not a quiet downgrade.  A stamp finding prints the STAMP's version (`audit_trace.py`: "snapshot version 3 (stamped; the content is of version 2: a finding)"), not the content's.
+
+**Fix 5: tests for three rules that no test pinned** (evidence half of the content-stamp check; crude oil at the full floor; the fluid removal floor): `test_fix5_*`; each fails with its rule taken out
+(mutation list in the pull request notes).
+
+**Fix 6: what the virtual-share guard of `logi_compare` is for.**  It is a **non-inferiority check**, nothing more.  A forger lowers the LEARNED side's virtual share (it hides virtual moves in the counters), so a guard that
+says "the learned share may not exceed the script's" cannot catch forgery; it catches an honest regression (a piece that leans on more virtual moves than the script).  The tolerance is therefore the honest spread of the
+share between seeds, not the audit's residual: `max(spread_k x std of the script's per-game shares, VIRTUAL_SPREAD_FLOOR)` with the floor by length class, measured over the 52 genuine audited games on this PC (std of the
+share: 0.0020 over 11 games of 8 h with inserters, range 0.007; 0.028 over 24 games of 1 h with inserters; 0.048 over 15 games of 1 h of the default variant): 0.05 up to 1.5 h, 0.01 beyond.  The residual is printed
+beside the row and a lower learned share is never support.  The `s + (1 - s)/2` limit of 5.7 is gone (it was a number chosen to be reachable).  A record without `game_hours` has no floor.
+
+**Fix 7: `play.py --render --job-materials`.**  The game exited 1 on "iron-chest 10 placed, 0 produced" (also on e995dd6).  The cause is ours: the job protocol grants, at every job, a depot chest of the level's scenery
+type (`iron-chest`, `micro_levels.SCENERY_CHEST`; docs/EXECUTOR.md 14.3), which stands in the cell and shows in the render's entity count (`X.counts.json`) with nothing producing it.  `audit_trace.py` allows one such chest per
+job record (a game with 10 jobs: 10), no more (tested: 13 chests with 10 jobs, or any with no job log, still exceed).  `render.py` (the co-owner's file): the unused `_DUMP` string is removed.
+
+**Corpus, identity, residual.**  Re-audit of the 98 traces of this PC (the 95 of 5.7 and 3 new games): baseline 41 unchanged ({0: 6, 1: 1, 2: 4, 4: 30}); of the others, `a5_idj` (the iron-chest finding) now exits 0; the
+exits 1 are `fix_r` (a console command in its mod log) and `t5cdefm` (its trace is not on this PC); the five `lua_version 1` development games are refused as before.  The default game's 300 decisions are identical to
+the earlier slice's (`f_idd` against `a5_idd`: 300 of 300 steps equal; `a5_idd` was compared with a game on e995dd6 in the slice's identity check).  Residual of the virtual share, re-measured with the three forgers
+(mine at the rules' minimum; `inflate_evidence` bounds and big; column C), the fluids hidden to the floors and not hidden:
+
+| game | fluids hidden | honest virtual share | share left by the forger at the floors | gap | fluid inserts / removals hidden | gap, evidence bounds | gap, evidence big |
+|---|---|---|---|---|---|---|---|
+| f3_oil | no | 0.977 | 0.819 | 0.157 | 0.021 / 0.018 | 0.252 | 0.252 |
+| f3_oil | yes | 0.977 | 0.819 | 0.157 | 0.021 / 0.021 | 0.259 | 0.259 |
+| mf7_def_1h | no | 0.946 | 0.845 | 0.101 | - / 0.045 | 0.211 | 0.211 |
+| mf7_def_1h | yes | 0.946 | 0.845 | 0.101 | - / 0.045 | 0.211 | 0.211 |
+| mf7_ins_1h_a | no | 0.944 | 0.776 | 0.168 | - / - | 0.317 | 0.317 |
+| mf7_ins_1h_a | yes | 0.944 | 0.776 | 0.168 | - / - | 0.317 | 0.317 |
+| mf8_20h_A | no | 0.981 | 0.857 | 0.125 | 0.021 / 0.020 | 0.191 | 0.191 |
+| mf8_20h_A | yes | 0.981 | 0.834 | 0.148 | 0.393 / 0.389 | 0.218 | 0.218 |
+| mf8_8h_A1 | no | 0.977 | 0.819 | 0.157 | 0.021 / 0.018 | 0.252 | 0.252 |
+| mf8_8h_A1 | yes | 0.977 | 0.805 | 0.171 | 0.351 / 0.331 | 0.269 | 0.269 |
+
 
 ## 6. The minimum `virtual_scope` per variant
 
