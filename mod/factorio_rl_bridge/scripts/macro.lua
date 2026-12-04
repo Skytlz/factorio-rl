@@ -619,11 +619,15 @@ local function do_build(S, name)
     S.job_stats.blocked = S.job_stats.blocked + 1
     return blocked(S, "builder_busy: the builder is busy with job " .. S.job.id)
   end
+  local counted = false -- the real builder counts the reason of every flat build of a job kind (job_stats.flat_why sums to job_stats.flat)
   if job and S.builder then -- the real builder: the plan Python made for this BUILD, or the flat build with the reason counted
     if builder.begin(S, K, k) then return true end
-    job = false
+    job, counted = false, true
   end
   if S.job_kinds[name] and not job then S.job_stats.flat = S.job_stats.flat + 1 end -- the cell cannot be built yet: the flat build
+  if S.builder and S.job_kinds[name] and not job and not counted then
+    builder.count_flat(S, S.cell_ok[k] ~= 1 and "no cell site" or (#S.engines == 0 and "no power: no steam engine" or "the bill is not in stock"))
+  end
   local cleared0 -- taken before each prepare_site: the trees of a site given up because enemies stand on it are not the job's clearing
   if K.role == "silo" and S.silo then return fail(S, "build " .. name .. ": only one silo") end
   local site, poles, pole_item, chest_item

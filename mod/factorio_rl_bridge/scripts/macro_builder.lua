@@ -527,6 +527,12 @@ local flat_reason = function(S, why)
   return nil, why
 end
 
+--- Count a flat build that did not come through `begin` (the cell cannot be built yet: macro.lua do_build asks use_cell first); every flat build of a job
+--- kind under the real builder has a reason in job_stats.flat_why, so that the reasons sum to job_stats.flat.
+function builder.count_flat(S, why)
+  flat_reason(S, why)
+end
+
 --- BUILD of job kind `K` under the real builder (macro.lua do_build, after the builder was found idle).  -> true | nil, why (nil: no job
 --- starts and the BUILD is the flat build of the default game, which flat_build_time declares; `why` is counted in job_stats.flat_why).
 function builder.begin(S, K, k)

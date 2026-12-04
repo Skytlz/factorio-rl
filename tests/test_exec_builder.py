@@ -135,3 +135,26 @@ def test_the_job_record_passes_the_builders_extras_through_and_only_then(spec):
 def test_the_lua_config_carries_the_specs_bill(spec):
     cfg = RealBuilder(spec).cfg_for_lua()
     assert cfg["bills"][KIND] == {"stone-furnace": 1.0, "inserter": 2.0, "wooden-chest": 2.0}
+
+
+def test_a_real_builder_game_is_labelled_scripted_not_learned():
+    """A job skill whose hash starts `solver:` is a scripted solver (the real builder, `solver:e3`): the piece table keeps `cells` scripted and logi_eval
+    prints no learned piece for it; a checkpoint hash still makes `cells` learned."""
+    from test_logi_eval import _game, le
+    from factorio_rl.spec import MacroSpec
+    from factorio_rl.skills import job_record
+    from factorio_rl.trace import is_scripted_skill, scripted_pieces
+
+    sp = MacroSpec(logistics="inserters")
+    raw = {"job": 1, "kind": KIND, "t_start": 10.0, "t_end": 40.0, "ticks": 1800, "anchor": [4.0, 5.0], "anchor_dist": 6.0, "store_dist": 6.0, "machines_at_start": 2,
+           "walk_ticks": 40, "walk_tiles": 6.0, "trips": 1, "placements": 5, "removed": 0, "invalid": 0, "status": "connected", "executor": "e3"}
+    jobs = [job_record(sp, raw, skill_hash="solver:e3")]
+    assert is_scripted_skill("oracle") and is_scripted_skill("solver:e3") and not is_scripted_skill("ab12cd34") and not is_scripted_skill("unknown")
+    pieces = scripted_pieces(jobs)
+    assert set(pieces.values()) == {"scripted"}
+    assert scripted_pieces(jobs + [job_record(sp, raw, skill_hash="ab12cd34")])["cells"] == "learned:ab12cd34"
+    tr = _game(sp, 0.6)
+    res = le.evaluate_trace(tr, sp, with_eta=False, jobs=jobs, settings={"executor_step": "R1", "pieces": pieces})
+    text = le.format_results([{**res, "trace": "rb.jsonl"}])
+    assert "learned pieces" not in text and "every recorded piece scripted" in text
+    assert not any("table is wrong" in w for w in res.get("warnings", []) + res["header"].get("warnings", []))

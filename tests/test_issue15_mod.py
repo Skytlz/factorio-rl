@@ -20,7 +20,7 @@ SEED = 1234
 pytestmark = pytest.mark.factorio
 
 
-def _backend(monkeypatch=None, no_resource=False):
+def _backend(monkeypatch=None, no_resource=False, executor=None):
     if no_resource:
         import factorio_rl.skills as skills
 
@@ -31,7 +31,7 @@ def _backend(monkeypatch=None, no_resource=False):
 
         monkeypatch.setattr(skills, "task_request", request)
     spec = MacroSpec(logistics="inserters", defence=True)
-    return RealBackend(spec, 1, instance_ids=[96], seed=SEED, cfg=RealConfig(reseed=False, measure_logistics=True))
+    return RealBackend(spec, 1, instance_ids=[96], seed=SEED, cfg=RealConfig(reseed=False, measure_logistics=True, executor=executor or {}))
 
 
 @pytest.fixture()
@@ -52,28 +52,61 @@ def _furnaces(g):
         "o[#o + 1] = {e.position.x, e.position.y} end rcon.print(helpers.table_to_json(o))"))
 
 
-def test_the_flow_of_a_job_is_measured_over_its_own_window(game):
-    """The products counter is sampled where the window starts, so a connected cell cannot show more than its machine can make."""
+class ChargedAfterPlacing:
+    """The oracle's four placements, then charged actions (the output chest removed and placed again) until the job's steps are spent: the last charged
+    action calls to_measure while the job's clock lies ahead of the game's tick, with the furnace running."""
+    skill_hash = "test:charged"
+
+    def __init__(self, inner, spec):
+        self.inner, self.spec = inner, spec
+        self.issued = []
+
+    def reset(self):
+        self.inner.reset()
+        self.issued = []
+
+    def act(self, obs, mask):
+        n = len(self.issued)
+        if n < 4:
+            a = self.inner.act(obs, mask)
+        else:
+            chest = next(x for x in self.issued[:4] if self.spec.decode_action(x)[0] == "wooden-chest")
+            ent, x, y, d, _ = self.spec.decode_action(chest)
+            a = self.spec.encode_remove(x, y) if n % 2 == 0 else chest
+        self.issued.append(a)
+        return a
+
+
+def test_the_flow_of_a_job_is_measured_over_its_own_window():
+    """The products counter is sampled where the window starts (max(tick, clock)).  With a placement charge of 3000 ticks (600 left the clock too close behind the tick to show it) the clock is ahead of the game's tick
+    when the last charged action ends the job, the furnace runs in between, and a counter read at the tick would count those products in a window that
+    does not contain them: the flow would exceed what the machine can make plus one product (counters are whole numbers) over the window."""
+    be = _backend(executor={"place_ticks": 3000, "job_timeout": 10**6})
+    try:
+        be.reset()
+        g = JobGame(be)
+        g.use(ChargedAfterPlacing(g.oracle, be._jt.spec))
+        g.power()
+        be.cheat(0, items=CELL_ITEMS)
+        g.do("build", KIND)
+        rec = g.until_job_ends(limit=200)
+        assert rec["status"] in ("connected", "partial") and rec["flow"] is not None
+        assert rec["ticks"] >= 4 * 3000 + 3000, rec["ticks"]  # the charged actions really lie after the placements
+        assert rec["flow"] <= (rec["ideal"] + 1.0 / rec["window_s"]) * 1.02, (rec["flow"], rec["ideal"], rec["window_s"])
+    finally:
+        be.close()
+
+
+def test_the_trees_a_job_clears_are_its_clearing(game):
+    """The job's clearing is what the planner removed for the job's own site, counted from a starting point taken before each site is prepared.  This guards
+    that the count still equals the trees that disappeared.  NOT shown here: the branch of a site given up because enemy units stand on it.  The reviewer's
+    recipe (an enemy `character` on the first site) does not reach it in this game: the planner's slot check already refuses the slot (the second site is
+    taken up front, `held` stays 0), so the abandoned site is never prepared and the trees on it stay; the fix there is checked by reading only."""
     be = game.be
     game.power()
     be.cheat(0, items=CELL_ITEMS)
     game.do("build", KIND)
-    rec = game.until_job_ends()
-    assert rec["status"] == "connected" and rec["flow"] > 0
-    assert rec["flow"] <= rec["ideal"] * 1.02, (rec["flow"], rec["ideal"], rec["window_s"])  # a stone furnace: 0.3125 plates/s at most
-    assert rec["job_eta"] <= 1.02
-
-
-def test_the_trees_a_job_clears_are_counted_as_its_clearing(game):
-    """The count of the job's clearing survives taking its starting point before each site is prepared.  What this does not reach:
-    a site given up because enemies stand on it.  The planner already avoids every obstacle that can be seen, and units alone do not
-    make the game refuse a placement, so a game test cannot put the BUILD into that branch (the fix there is checked by reading)."""
-    be = game.be
-    game.power()
-    be.cheat(0, items=CELL_ITEMS)
-    game.do("build", KIND)
-    first = game.until_job_ends()
-    assert first["status"] == "connected"
+    assert game.until_job_ends()["status"] == "connected"
     (site,) = _furnaces(game)
     be.reset()
     game.use(game.oracle)
@@ -83,10 +116,10 @@ def test_the_trees_a_job_clears_are_counted_as_its_clearing(game):
     area = f"area = {{{{{sx} - 3, {sy} - 3}}, {{{sx} + 3, {sy} + 3}}}}"
     count = f"local n = 0 for _, t in pairs(game.surfaces.nauvis.find_entities_filtered{{type = 'tree', {area}}}) do n = n + 1 end rcon.print(n)"
     planted = int(game.lua(
-        "local n = 0 "
-        f"for dx = -1, 0 do for dy = 0, 1 do local p = {{x = {sx} + dx, y = {sy} + dy}} "
-        "if game.surfaces.nauvis.create_entity{name = 'tree-01', position = p} then n = n + 1 end end end rcon.print(n)"))
-    assert planted >= 2  # not vacuous: the cell stands on trees
+        "local s = game.surfaces.nauvis local n = 0 "
+        f"for _, d in ipairs{{{{-1.8, 0.9}}, {{-0.9, 0.9}}, {{-1.8, -0.1}}, {{-0.9, -0.1}}}} do "
+        f"if s.create_entity{{name = 'tree-01', position = {{x = {sx} + d[1], y = {sy} + d[2]}}}} then n = n + 1 end end rcon.print(n)"))
+    assert planted >= 3  # not vacuous: the cell stands on trees
     before = int(game.lua(count))
     game.do("build", KIND)
     rec = game.until_job_ends()

@@ -246,3 +246,64 @@ def test_a_site_that_cannot_be_walked_to_is_refused_by_the_plan_and_built_flat(g
     why = after["flat_why"]
     assert isinstance(why, dict) and sum(why.values()) == 1 and not any(k.startswith("planning error") for k in why), why
     assert not be.job_records[0] or be.job_records[0][-1].get("executor") != "e3"
+
+
+@pytest.mark.factorio
+def test_every_flat_build_of_a_job_kind_has_a_reason_that_sums_to_the_flat_count(backend):
+    """A BUILD that cannot run as a job (no power, a bill that is not in stock) is the flat build; the reason is counted like the reasons of a refused plan."""
+    be = backend
+    be.reset()
+    be.cheat(0, items={"stone-furnace": 1, "inserter": 2, "wooden-chest": 2, "iron-ore": 400, "small-electric-pole": 10, "coal": 50})
+    be.cheat(0, techs=POWER_TECHS)
+    be.do(0, "build", KIND)  # no steam engine stands: the flat build
+    st = be.instances[0].call("macro_jobs", since=0)
+    assert st["flat"] == 1 and sum(st["flat_why"].values()) == 1 and "power" in " ".join(st["flat_why"]), st
+    be.cheat(0, items={"offshore-pump": 1, "boiler": 1, "steam-engine": 1, "small-electric-pole": 30, "coal": 400})
+    for kind in ("offshore-pump", "boiler", "steam-engine"):
+        be.do(0, "build", kind)
+    be.cheat(0, items={"stone-furnace": 1})
+    be.do(0, "build", KIND)  # power stands and the bill is in stock: a job
+    first = until_job_ends(be)
+    assert first["status"] in ("connected", "partial")
+    st = be.instances[0].call("macro_jobs", since=0)
+    assert st["flat"] == sum(st["flat_why"].values()) == 1, st
+    be.cheat(0, items={"stone-furnace": 1})
+    be.instances[0].lua("for _, c in pairs(game.surfaces.nauvis.find_entities_filtered{name = 'character'}) do c.get_main_inventory().remove{name = 'inserter', count = 1000} end")
+    be.do(0, "build", KIND)  # no inserters in stock any more: flat again, another reason
+    st = be.instances[0].call("macro_jobs", since=0)
+    assert st["flat"] == 2 and sum(st["flat_why"].values()) == 2 and len(st["flat_why"]) == 2, st
+
+
+@pytest.mark.factorio
+def test_a_tree_planted_in_the_path_after_the_plan_stops_the_character_and_is_mined(game):
+    """Mutation guard of the movement test: a stand-in that moves the character by script (a teleport every few ticks) would pass the planned-job test.  A tree
+    planted on the middle of the walk after the plan was sent stops a real character: the walk stalls, the job mines the tree (`unstuck`), and the job still ends
+    connected with the stall and the mining charged as clearing, which the plan had none of."""
+    be = game
+    inst = be.instances[0]
+    prep = inst.call("macro_builder_prepare", kind=KIND, items=[])
+    teleport_char(inst, prep["hint"][0] + 26, prep["hint"][1])
+    real_prepare = be._builder.prepare
+    planted = {}
+
+    def prepare(i, kind):
+        out = real_prepare(i, kind)
+        walk = next(s for s in be._builder.last_plan["steps"] if s["k"] == "walk" and not s.get("home") and len(s["via"]) >= 2)
+        (ax, ay), (bx, by) = walk["via"][0], walk["via"][1]
+        px, py = (ax + bx) / 2, (ay + by) / 2
+        planted["at"] = (px, py)
+        planted["ok"] = inst.lua(f"rcon.print(tostring(game.surfaces.nauvis.create_entity{{name = 'tree-01', position = {{{px}, {py}}}}} ~= nil))").strip()
+        return out
+
+    be._builder.prepare = prepare
+    try:
+        be.do(0, "build", KIND)
+    finally:
+        be._builder.prepare = real_prepare
+    assert planted.get("ok") == "true", planted
+    rec = until_job_ends(be)
+    px, py = planted["at"]
+    left = int(inst.lua(f"rcon.print(game.surfaces.nauvis.count_entities_filtered{{type = 'tree', area = {{{{{px} - 0.6, {py} - 0.6}}, {{{px} + 0.6, {py} + 0.6}}}}}})"))
+    assert rec["executor"] == "e3" and rec["status"] == "connected", rec
+    assert (rec.get("unstuck", 0) + rec.get("reactive", 0)) >= 1 and left == 0, (rec.get("unstuck"), rec.get("reactive"), left, rec.get("unstuck_log"))
+    assert rec["actual"].get("clear", 0) >= 66, rec["actual"]
