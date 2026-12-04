@@ -107,6 +107,20 @@ class _Ground:
                 out.append(i)
         return out
 
+    def block(self, tiles) -> None:
+        g = self.grid
+        for x, y in tiles:
+            if 0 <= x < g.W and 0 <= y < g.H:
+                self.blocked[y, x] = True
+
+    def on_footprint(self, centre, size) -> list:
+        """The standing trees whose box (the data file's, not enlarged) overlaps the footprint of ``size`` tiles centred on ``centre``: nothing can be placed on them."""
+        w, h = size
+        fx0, fy0, fx1, fy1 = centre[0] - w / 2, centre[1] - h / 2, centre[0] + w / 2, centre[1] + h / 2
+        hw = self.hw
+        return [i for i, (X0, Y0, X1, Y1) in enumerate(self.t_box)
+                if self.standing[i] and X0 + hw < fx1 - 1e-7 and X1 - hw > fx0 + 1e-7 and Y0 + hw < fy1 - 1e-7 and Y1 - hw > fy0 + 1e-7]
+
     def inside(self, pt) -> list:
         """The standing trees whose enlarged box contains the point (the character standing there would overlap them)."""
         return [i for i, (X0, Y0, X1, Y1) in enumerate(self.t_box) if self.standing[i] and X0 + 1e-7 < pt[0] < X1 - 1e-7 and Y0 + 1e-7 < pt[1] < Y1 - 1e-7]
@@ -302,6 +316,23 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
                 errs.append(f"step {i} ({s.kind}): {s.item} at {s.to} is not (or no longer) a placement of the job")
             else:
                 left_pl.pop(m)
+            if s.kind == "place" and ground is not None:
+                size = gd.footprints.get(getattr(s, "entity", None) or s.item, (1, 1))
+                if ground.on_footprint(s.to, size):
+                    errs.append(f"step {i} (place): {s.item} at {s.to} stands on a tree that is still there")
+            if s.kind == "place" and ground is not None:       # what is placed closes its tiles to the walks that follow, but for the ones the builder stands on
+                ent = getattr(s, "entity", None) or s.item
+                if "belt" not in ent or "splitter" in ent:
+                    fw, fh = gd.footprints.get(ent, (1, 1))
+                    mw, mh = (0.15 if fw == 1 else 0.3), (0.15 if fh == 1 else 0.3)
+                    if abs(cur[0] - s.to[0]) < fw / 2 - mw + hw - 1e-7 and abs(cur[1] - s.to[1]) < fh / 2 - mh + hw - 1e-7:
+                        errs.append(f"step {i} (place): the builder stands at {cur}, inside the box of the {ent} it places")
+                    keep = set()
+                    if abs(cur[0] - s.to[0]) < fw / 2 - mw + hw - 1e-7 and abs(cur[1] - s.to[1]) < fh / 2 - mh + hw - 1e-7:       # the builder is on the entity: those tiles stay open
+                        keep = {(a, b) for a in range(int(math.floor(cur[0] - hw + 1e-7)), int(math.floor(cur[0] + hw - 1e-7)) + 1)
+                                for b in range(int(math.floor(cur[1] - hw + 1e-7)), int(math.floor(cur[1] + hw - 1e-7)) + 1)}
+                    ground.block([(a, b) for a in range(int(math.floor(s.to[0] - fw / 2 + 1e-7)), int(math.ceil(s.to[0] + fw / 2 - 1e-7)))
+                                  for b in range(int(math.floor(s.to[1] - fh / 2 + 1e-7)), int(math.ceil(s.to[1] + fh / 2 - 1e-7))) if (a, b) not in keep])
             need = build_r if s.kind == "place" else reach_r
             if _dist(cur, s.to) > need + tol:
                 errs.append(f"step {i} ({s.kind}): done from {_dist(cur, s.to):.3f} tiles from {s.to}, the reach is {need}")

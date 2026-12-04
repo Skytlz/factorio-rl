@@ -105,6 +105,58 @@ def stack_size(gd, item: str) -> int:
 
 
 # ---------------------------------------------------------------------------------------------------------------- the job description
+def placed_tiles(entity: str, x: float, y: float, gd, pos=None, hw: float = 0.0) -> list:
+    """The tiles an entity placed at (x, y) closes to the walks that follow (the character cannot walk through a chest, furnace, inserter or pole; belts are walked
+    over).  The entity's box is its footprint less 0.15 a side (a one-tile chest is 0.7 wide) or 0.3 (a furnace is 1.4): when the character's box at ``pos`` overlaps
+    it (the executor steps the character aside before it places), the tiles the character stands on stay open."""
+    if "belt" in entity and "splitter" not in entity:
+        return []
+    w, h = gd.footprints.get(entity, (1, 1))
+    xs = range(int(math.floor(x - w / 2 + 1e-7)), int(math.ceil(x + w / 2 - 1e-7)))
+    ys = range(int(math.floor(y - h / 2 + 1e-7)), int(math.ceil(y + h / 2 - 1e-7)))
+    keep = ()
+    if pos is not None:
+        mw, mh = (0.15 if w == 1 else 0.3), (0.15 if h == 1 else 0.3)
+        if abs(pos[0] - x) < w / 2 - mw + hw - 1e-7 and abs(pos[1] - y) < h / 2 - mh + hw - 1e-7:
+            keep = stood_on(pos, hw)
+    return [(a, b) for a in xs for b in ys if (a, b) not in keep]
+
+
+def entity_box_half(entity: str, gd) -> tuple:
+    """Half extents of the box of a placed entity: its footprint less 0.15 a side (a one-tile chest is 0.7 wide) or 0.3 (a furnace is 1.4)."""
+    w, h = gd.footprints.get(entity, (1, 1))
+    return w / 2 - (0.15 if w == 1 else 0.3), h / 2 - (0.15 if h == 1 else 0.3)
+
+
+def step_off(tl, entity: str, x: float, y: float, gd) -> None:
+    """The builder stands where the entity goes: the game refuses a placement on the character, and the executor would step it aside by itself (a ``side`` step it
+    cannot plan round trees).  Walk to the nearest point just outside the entity's box that the character can stand on; none: leave it to the executor."""
+    if "belt" in entity and "splitter" not in entity:
+        return
+    hw = float(gd.character["collision_half_width"])
+    ex, ey = entity_box_half(entity, gd)
+    px, py = tl.pos
+    if not (abs(px - x) < ex + hw - 1e-7 and abs(py - y) < ey + hw - 1e-7):
+        return
+    stand = getattr(tl.metric, "can_stand", None)
+    for extra in (0.08, 0.5, 1.0, 1.6):                      # nearest first: just outside the box, then a step further out
+        dx, dy = ex + hw + extra, ey + hw + extra
+        for c in sorted(((x + a * dx, y + b * dy) for a in (-1, 0, 1) for b in (-1, 0, 1) if a or b), key=lambda q: math.hypot(q[0] - px, q[1] - py)):
+            if stand is not None and not stand(c[0], c[1], hw):
+                continue
+            try:
+                tl.walk_to(c, 0.05, note="side")
+            except Unreachable:
+                continue
+            return
+
+
+def stood_on(pos, hw: float) -> set:
+    """The tiles the character's box (half width ``hw``) at ``pos`` overlaps (the open interior: touching a tile edge is not on it)."""
+    return {(a, b) for a in range(int(math.floor(pos[0] - hw + 1e-7)), int(math.floor(pos[0] + hw - 1e-7)) + 1)
+            for b in range(int(math.floor(pos[1] - hw + 1e-7)), int(math.floor(pos[1] + hw - 1e-7)) + 1)}
+
+
 @dataclass(frozen=True)
 class Placement:
     """One entity to place: the ``item`` that is consumed, the tile, and the ``entity`` prototype when it differs from the item."""
@@ -322,6 +374,19 @@ class _Work:
         self.give = {k: float(v) for k, v in stop.give.items() if v > 0}
         self.take = {k: float(v) for k, v in stop.take.items() if v > 0}
         self.clears = [as_clear(c, gd, params, grid) for c in stop.clearings]
+        table = getattr(grid, "trees", ()) or ()
+        if table and stop.placements:                       # a tile can hold two trees, the grid keeps one id per tile: the table is the source (issue 21, T7)
+            from .clearing import clearings_in
+            have = {int(getattr(c, "entity_id", -1)) for c in self.clears}
+            tiles = set()
+            for p in stop.placements:
+                w, h = gd.footprints.get(p.entity or p.item, (1, 1))
+                tiles |= {(x, y) for x in range(int(math.floor(p.x - w / 2 + 1e-7)), int(math.ceil(p.x + w / 2 - 1e-7)))
+                          for y in range(int(math.floor(p.y - h / 2 + 1e-7)), int(math.ceil(p.y + h / 2 - 1e-7)))}
+            for c in clearings_in(grid, sorted(tiles), gd, params):
+                if int(c.entity_id) not in have:
+                    self.clears.append(c)
+                    have.add(int(c.entity_id))
         self.caps = [tuple(t) for t in stop.capsule_tiles]
         self.cleared, self.thrown = not self.clears, not self.caps
 
@@ -357,6 +422,7 @@ class _Planner:
         self.grid = grid if grid is not None else getattr(metric, "grid", None)     # the extent of a multi-tile rock comes from it (T1)
         self.home_c = chest_centre(job.home, job.home_entity, gd)
         self.inv = Inventory.for_character(gd, params)
+        self.reserve = 1 if getattr(getattr(metric, "trees", None), "n", 0) else 0     # a walk may mine a tree in the way: its wood (a stack of 100) needs a slot the loads must leave free
         stores = job.stores or (Store(job.home, None, job.home_entity),)
         self.stores = [{"store": st, "left": None if st.contents is None else {k: float(v) for k, v in st.contents.items()}} for st in stores]
         self.remove = job.kind == "remove"
@@ -384,7 +450,7 @@ class _Planner:
         return max(inv.used(A), inv.used(B))
 
     def fits(self, T: _Trip) -> bool:
-        return self.bound(T) <= self.inv.slots
+        return self.bound(T) <= self.inv.slots - self.reserve
 
     def add_unit(self, T: _Trip, item: str, n: float = 1.0) -> bool:
         snap = T.snap()
@@ -639,7 +705,11 @@ class _Planner:
                     tl.add("pick", p.place_ticks, item=pl.item, count=1, entity=pl.entity or pl.item, to=(pl.x, pl.y), reach=p.chest_reach)
                 else:
                     use_crafted(pl.item, 1.0)
+                    step_off(tl, pl.entity or pl.item, pl.x, pl.y, gd)
                     tl.add("place", p.place_ticks, item=pl.item, count=1, entity=pl.entity or pl.item, to=(pl.x, pl.y), reach=p.build_reach)
+                    shut = getattr(tl.metric, "block", None)
+                    if shut is not None:            # what is placed stands in the way of the walks that follow (issue 21, T7: the return walk went through a placed chest)
+                        shut(placed_tiles(pl.entity or pl.item, pl.x, pl.y, gd, tl.pos, float(gd.character["collision_half_width"])))
             if a.give:
                 tl.walk_to((w.x, w.y), p.chest_reach, note="to a chest")
                 first = True

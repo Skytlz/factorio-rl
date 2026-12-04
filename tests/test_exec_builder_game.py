@@ -1,4 +1,4 @@
-"""Game tests of the real builder (slice E3; docs/EXECUTOR.md section 15).  Instance ids 94 and 95, which the game lock (``.factorio_game.lock`` beside the
+"""Game tests of the real builder (slice E3; docs/EXECUTOR.md section 15).  Instance ids 94, 95 and 96, which the game lock (``.factorio_game.lock`` beside the
 repository) must be held for: every test is marked ``factorio`` and is left out of ``-m "not factorio"``.
 
 The map is read and compared with the game's own answers (on a window with water and natural trees, found by a survey), a furnace cell is planned on it
@@ -41,6 +41,16 @@ def wild(spec):
     """A map with a lot of water and trees and a small starting area, for the grid test."""
     be = RealBackend(spec, 1, instance_ids=[95], seed=SEED + 2,
                      cfg=RealConfig(reseed=False, measure_logistics=True, builder=BuilderConfig(), map_gen={"water": 3.0, "trees": 3.0, "starting_area": 0.3}))
+    yield be
+    be.close()
+
+
+@pytest.fixture(scope="module")
+def forest(spec):
+    """Seed 100 with trees 3.0, water 1.0 and a small starting area: a window of natural trees 25 to 45 tiles east of the spawn (found by a survey: a dry 20 x 20 square
+    at x 25, y 15 with 39 natural trees; the starting area itself holds none within 35 tiles whatever the seed)."""
+    be = RealBackend(spec, 1, instance_ids=[96], seed=100,
+                     cfg=RealConfig(reseed=False, measure_logistics=True, builder=BuilderConfig(), map_gen={"water": 1.0, "trees": 3.0, "starting_area": 0.25}))
     yield be
     be.close()
 
@@ -102,10 +112,15 @@ for y = {y0}, {y0 + n - 1} do
   water[#water + 1] = table.concat(row)
 end
 local trees = {{}}
+local boxes = {{}}
 for _, e in pairs(s.find_entities_filtered{{area = {{{{{x0}, {y0}}}, {{{x0 + n}, {y0 + n}}}}}, type = "tree"}}) do
   trees[#trees + 1] = {{math.floor(e.position.x), math.floor(e.position.y)}}
+  local bb = e.bounding_box   -- the game's own box: every tile its open interior overlaps
+  for ty = math.floor(bb.left_top.y), math.ceil(bb.right_bottom.y) - 1 do
+    for tx = math.floor(bb.left_top.x), math.ceil(bb.right_bottom.x) - 1 do boxes[#boxes + 1] = {{tx, ty}} end
+  end
 end
-return {{water = water, trees = trees}}""")
+return {{water = water, trees = trees, boxes = boxes}}""")
 
 
 @pytest.mark.factorio
@@ -130,10 +145,11 @@ def test_the_grid_equals_the_game_on_a_window_with_water_and_natural_trees(wild)
     for j in range(48):
         for i in range(48):
             assert (got["water"][j][i] == "1") == (g.terrain[j, i] == int(Terrain.WATER)), (i + cx, j + cy)
-    tree_tiles = {tuple(t) for t in got["trees"]}
+    tree_tiles = {tuple(t) for t in got["boxes"]}        # every tile the box of a natural tree overlaps (trees as boxes, issue 21 T7), by the game's own bounding boxes
     grid_trees = {(i + cx, j + cy) for j in range(48) for i in range(48) if g.terrain[j, i] == int(Terrain.TREE)}
     assert grid_trees <= tree_tiles, (cx, cy)
-    assert all(g.terrain[t[1] - cy, t[0] - cx] != int(Terrain.FREE) for t in tree_tiles - grid_trees if 0 <= t[0] - cx < 48 and 0 <= t[1] - cy < 48), (cx, cy)  # a tree the grid lost is under another class
+    assert all(g.terrain[t[1] - cy, t[0] - cx] != int(Terrain.FREE) for t in tree_tiles - grid_trees if 0 <= t[0] - cx < 48 and 0 <= t[1] - cy < 48), (cx, cy)  # a tile the grid lost is under another class
+    assert len(g.trees) == len(got["trees"])                   # one table row per natural tree, at its true position (the survey counts the same area)
     assert len(grid_trees) >= 20 and w >= 40, (cx, cy, len(grid_trees), w)   # the window is not vacuous: its place is in the message above
 
 
@@ -307,3 +323,32 @@ def test_a_tree_planted_in_the_path_after_the_plan_stops_the_character_and_is_mi
     assert rec["executor"] == "e3" and rec["status"] == "connected", rec
     assert (rec.get("unstuck", 0) + rec.get("reactive", 0)) >= 1 and left == 0, (rec.get("unstuck"), rec.get("reactive"), left, rec.get("unstuck_log"))
     assert rec["actual"].get("clear", 0) >= 66, rec["actual"]
+
+
+@pytest.mark.factorio
+def test_jobs_started_in_a_natural_forest_walk_round_the_trees_and_never_stick(forest):
+    """Trees as obstacles (issue 21, T7) on natural trees: boxes at positions that are not tile-aligned.  Five jobs, each starting with the character put in a window of natural
+    trees (seed 100, map_gen water 1.0, trees 3.0, starting_area 0.25, the point (35, 25)); the cell is at the spawn, so every first walk crosses the forest.  Every job connects,
+    the grid has hundreds of tree tiles, the character walks about as far as planned, and nothing is mined in the way that the plan did not know (no unstick, no reactive)."""
+    be = forest
+    be.reset()
+    be._builder.log.clear()
+    be.cheat(0, techs=POWER_TECHS, items=POWER_ITEMS)
+    for kind in ("offshore-pump", "boiler", "steam-engine"):
+        be.do(0, "build", kind)
+    inst = be.instances[0]
+    for j in range(5):
+        be.cheat(0, items=CELL_ITEMS)
+        teleport_char(inst, 35, 25)
+        seen = len(be.job_records[0])
+        be.do(0, "build", KIND)
+        log = be._builder.log[-1]
+        assert log["ok"] and not log.get("error"), log
+        assert log["tiles"].get("TREE", 0) >= 200, log["tiles"]                      # natural trees are in the grid
+        rec = until_job_ends(be, seen)
+        assert rec["executor"] == "e3" and rec["status"] == "connected", rec
+        assert not rec.get("unstuck") and not rec.get("reactive") and not rec.get("adjust_steps"), (j, rec.get("unstuck_log"), rec.get("reactive"))
+        planned = rec["planned"]["walk_tiles"]
+        walked = sum(norm(s)[5] or 0 for s in rec["steplog"] if norm(s)[1] == "walk")
+        assert planned > 20 and 0.8 * planned <= walked <= 1.2 * planned + 2, (j, planned, walked)
+        assert log["tree_walk"] == "boxes"

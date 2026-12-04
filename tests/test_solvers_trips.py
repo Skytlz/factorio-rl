@@ -1610,3 +1610,118 @@ def test_trees_without_trees_nothing_changes(gd, P):
     assert m.trees.n == 0 and not m.cnt.any()
     plan = plan_job(JobSpec.build((40.5, 10.5), [Placement(FURN, 40.5, 10.5)], home=(5.0, 10.5)), gd, grid=g)
     assert not kinds(plan, "mine") and validate_plan(plan) == []
+
+def test_trees_two_trees_on_one_tile_are_both_cleared_though_the_job_lists_one(gd):
+    """The grid keeps one entity id per tile, so the cells planner lists one of two trees that overlap the furnace's tiles: the trip side takes the rest from the table."""
+    g = _forest(40, 21, [("tree-01", 20.9, 10.5), ("tree-02", 21.4, 10.6)])
+    first = clearings_in(g, [(20, 10)], gd, Params.load(gd))[:1]
+    job = JobSpec.build((20.5, 10.5), [Placement(FURN, 21.0, 11.0)], home=(5.0, 10.5), start=(5.5, 10.5), clearings=tuple(first))
+    plan = plan_job(job, gd, grid=g)
+    assert validate_plan(plan) == []
+    assert sorted(s.to for s in kinds(plan, "mine")) == [(20.9, 10.5), (21.4, 10.6)]
+    # a plan that leaves the second tree standing under the furnace is refused
+    forged = _replace(plan, steps=tuple(s for s in plan.steps if not (s.kind == "mine" and s.to == (21.4, 10.6))))
+    assert any("tree that is still there" in e or "inside the box" in e or "no longer" in e for e in validate_plan(forged))
+
+
+def test_trees_wood_from_a_crossing_mine_has_a_slot_even_when_the_loads_fill_the_inventory(gd, P):
+    """3 slots and a bill of exactly 3 stacks (50 furnaces, 50 chests, 50 inserters) in front of a wall of trees: the crossing mine's wood needs a 4th slot.  The loads
+    leave one free (a second trip), so the plan replays; without the reserve the same job raised InventoryError (the control, here as an assertion on the planner)."""
+    import dataclasses
+    from factorio_rl.solvers import trips
+    g = _forest(40, 21, [("tree-01", 20.5, y + 0.5) for y in range(21)])
+    p = dataclasses.replace(P, slots=3)
+    job = JobSpec.from_counts("build", (30, 10), {FURN: 50, "wooden-chest": 50, "inserter": 50}, home=(5, 10), start=(5.5, 10.5))
+    plan = plan_job(job, gd, params=p, grid=g)
+    assert validate_plan(plan) == [] and len(plan.trips) == 2 and len(kinds(plan, "mine")) == 1
+    assert max(t.peak_slots for t in plan.trips) <= 3
+    orig = trips._Planner.__init__
+
+    def no_reserve(self, *a, **k):
+        orig(self, *a, **k)
+        self.reserve = 0
+    trips._Planner.__init__ = no_reserve
+    try:
+        with pytest.raises(InventoryError):
+            plan_job(job, gd, params=p, grid=g)
+    finally:
+        trips._Planner.__init__ = orig
+
+def test_trees_the_planned_cost_is_that_of_the_cheapest_walk_and_mine_sequence(gd, P):
+    """Brute force on small grids with random trees at true positions: every subset of trees to mine, Dijkstra over the same tile-centre moves with them gone.
+    The search's cost (charging a tree once however often the way meets it) equals the best."""
+    import heapq
+    from factorio_rl.exec_world import grid_from_reply
+    from factorio_rl.solvers.steps import _MOVES
+    hw = float(gd.character["collision_half_width"])
+    rng = random.Random(8)
+    names = ["tree-01", "tree-02", "tree-03", "tree-04", "tree-05", "dry-tree"]
+    for _ in range(40):
+        w = h = rng.choice([4, 5, 6])
+        trees = [(rng.choice(names), rng.uniform(0.6, w - 0.6), rng.uniform(0.6, h - 0.6)) for _ in range(rng.randint(5, 9))]
+        rows = [["."] * w for _ in range(h)]
+        for _, x, y in trees:
+            rows[int(y)][int(x)] = "T"
+        g = grid_from_reply({"ok": True, "x0": 0, "y0": 0, "w": w, "h": h, "rows": ["".join(r) for r in rows], "trees": trees, "rocks": [], "own": []})
+        m = GridMetric(g, P)
+        free = [(x, y) for y in range(h) for x in range(w) if math.isfinite(m.cost_t[y, x])]
+        a, b = rng.sample(free, 2)
+        found = m._astar_trees((a[0] + 0.5, a[1] + 0.5), 0.0, (), a, b[0] + 0.5, b[1] + 0.5, 0.05, hw, 0, 0, w - 1, h - 1)
+        if found:
+            found = m._refine(found, [(a[0] + 0.5, a[1] + 0.5)], 0.0, (), a, b[0] + 0.5, b[1] + 0.5, 0.05, hw, 0, 0, w - 1, h - 1)
+        best = math.inf
+        for mask in range(1 << m.trees.n):
+            gone = {i for i in range(m.trees.n) if mask >> i & 1}
+            pay = sum(m._cross[i] for i in gone)
+            dist, heap = {a: 0.0}, [(0.0, a)]
+            while heap:
+                d, (x, y) = heapq.heappop(heap)
+                if d > dist.get((x, y), math.inf):
+                    continue
+                for k, (dx, dy, ln) in enumerate(_MOVES):
+                    nx, ny = x + dx, y + dy
+                    if not (0 <= nx < w and 0 <= ny < h) or not math.isfinite(m.cost_t[ny, nx]):
+                        continue
+                    if dx and dy and not (math.isfinite(m.cost_t[y, nx]) and math.isfinite(m.cost_t[ny, x])):
+                        continue
+                    if any(i not in gone for i in m._mblk(x, y, k)):
+                        continue
+                    if d + ln < dist.get((nx, ny), math.inf):
+                        dist[(nx, ny)] = d + ln
+                        heapq.heappush(heap, (d + ln, (nx, ny)))
+            if b in dist:
+                best = min(best, dist[b] + pay)
+        assert abs((found[0] if found else math.inf) - best) < 1e-6
+
+def test_placed_entities_close_their_tiles_to_the_walks_that_follow(gd, P):
+    """The stuck walk of the forest games: the return walk went through a chest the same job had just placed.  The tiles of a placed chest, furnace, inserter or pole are
+    closed for the rest of the plan, belts are not, the tile the builder stands on is not, and ``reset`` opens them again."""
+    from factorio_rl.solvers.trips import placed_tiles, stood_on
+    assert placed_tiles("wooden-chest", 10.5, 10.5, gd) == [(10, 10)]
+    assert sorted(placed_tiles("stone-furnace", 11.0, 11.0, gd)) == [(10, 10), (10, 11), (11, 10), (11, 11)]
+    assert placed_tiles("transport-belt", 10.5, 10.5, gd) == [] and placed_tiles("wooden-chest", 10.5, 10.5, gd, (10.5, 10.5), 0.2) == []
+    # the game's case: the builder's box top edge at y = 11.15 touches the chest's bottom edge at 11.15 (the chest box is 0.7 wide) but lies in the chest's tile: the tile is closed
+    assert placed_tiles("wooden-chest", 12.5, 11.5, gd, (12.25, 10.95), 0.2) == [(12, 11)]
+    assert stood_on((10.5, 10.5), 0.2) == {(10, 10)} and stood_on((10.0, 10.0), 0.2) == {(9, 9), (9, 10), (10, 9), (10, 10)}
+    g = _world(30, 21)
+    m = GridMetric(g, P)
+    open_walk = m.walk((5.5, 10.5), (15.5, 10.5))
+    m.block([(10, 10), (10, 11), (10, 9), (10, 8), (10, 12)])
+    assert m.walk((5.5, 10.5), (15.5, 10.5)) > open_walk + 1.0          # round the chests, not through them
+    m.reset()
+    assert abs(m.walk((5.5, 10.5), (15.5, 10.5)) - open_walk) < 1e-9
+
+def test_the_builder_steps_off_an_entity_it_is_about_to_place_and_the_validator_insists(gd):
+    """The game refuses a placement on the character: the plan has a short walk to a point outside the entity's box (the stuck return walk of the forest games began inside
+    a chest that the builder had just placed on itself).  A plan without it is refused."""
+    g = _forest(40, 21, [("tree-01", 12.5, 9.5)])
+    job = JobSpec.build((10.5, 10.5), [Placement("wooden-chest", 10.5, 10.5)], home=(10.5, 10.5), start=(10.6, 10.5))
+    plan = plan_job(job, gd, grid=g)
+    assert validate_plan(plan) == []
+    steps = list(plan.steps)
+    i = next(k for k, x in enumerate(steps) if x.kind == "place")
+    side = steps[i - 1]
+    assert side.kind == "walk" and side.note == "side" and abs(side.to[0] - 10.5) + abs(side.to[1] - 10.5) > 0.5 + 1e-9 - 0.3
+    forged = _replace(plan, steps=tuple(x for k, x in enumerate(steps) if k != i - 1))
+    assert any("inside the box of the wooden-chest" in e or "no longer" in e or "gap" in e or "but the step before ended" in e for e in validate_plan(forged))
+

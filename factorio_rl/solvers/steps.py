@@ -368,6 +368,28 @@ class GridMetric:
         if trees or at is not None:
             self.clear_trees(trees, at)
 
+    def can_stand(self, x: float, y: float, hw: float) -> bool:
+        """Can the character's box (half width ``hw``) stand at (x, y): inside the grid, on walkable tiles, clear of every standing tree?"""
+        g = self.grid
+        for cx in (x - hw + 1e-7, x + hw - 1e-7):
+            for cy in (y - hw + 1e-7, y + hw - 1e-7):
+                tx, ty = int(math.floor(cx)), int(math.floor(cy))
+                if not (0 <= tx < g.W and 0 <= ty < g.H) or not math.isfinite(self.cost_t[ty, tx]):
+                    return False
+        return self.trees.box_clear(x, y)
+
+    def block(self, tiles) -> None:
+        """Tiles an entity of the plan now stands on: closed to the walks that follow.  ``reset`` undoes it, as it does ``clear``."""
+        g = self.grid
+        if self._saved is None:
+            self._saved = (self._cache, self._acache)
+        self._cache, self._acache = {}, {}
+        for x, y in tiles:
+            x, y = int(x), int(y)
+            if 0 <= x < g.W and 0 <= y < g.H:
+                self.cost[y, x] = math.inf
+                self.cost_t[y, x] = math.inf
+
     def reset(self) -> None:
         """Forget every ``clear``: the grid as it was given."""
         if self._saved is not None:
@@ -525,9 +547,49 @@ class GridMetric:
             margin *= 2
         if res is None:
             raise Unreachable(f"no walkable tile within {r} of {(tx, ty)} is reachable from {ta}")
+        res = self._refine(res, S, pre_cost, pre_blk, ta, tx, ty, r, hw, x0, y0, x1, y1)
         _, nodes, e = res
         pts = list(S) + [(x + 0.5, y + 0.5) for x, y in nodes] + [e]
         return self._polyline(pts, tx, ty, r)
+
+    def _path_cost(self, res: tuple, S: list, pre_cost: float, pre_blk: tuple) -> tuple:
+        """The true cost of the way ``res`` = (cost, tile path, end point) of ``_astar_trees``: its length plus the mining of every tree it passes through,
+        each tree once however often the path meets it (the search charges a tree again when the move before did not pass it).  -> (cost, set of trees)."""
+        _, nodes, e = res
+        pts = [(x + 0.5, y + 0.5) for x, y in nodes]
+        length = pre_cost - sum(self._cross[i] for i in pre_blk)
+        crossed = set(pre_blk)
+        prev = S[-1]
+        for p in pts + [e]:
+            length += math.hypot(p[0] - prev[0], p[1] - prev[1])
+            crossed.update(self._blockers(prev, p))
+            prev = p
+        return length + sum(self._cross[i] for i in crossed), crossed
+
+    def _refine(self, res: tuple, S: list, pre_cost: float, pre_blk: tuple, ta: tuple, tx: float, ty: float, r: float, hw: float,
+                x0: int, y0: int, x1: int, y1: int) -> tuple:
+        """The search charges a tree once per run of moves, so a way that meets the same tree twice pays for it twice.  Search again with the trees the best
+        way mines free of charge, keep a cheaper true cost, repeat until none is cheaper (exact on every small grid the brute force in the tests tries)."""
+        best, trees = self._path_cost(res, S, pre_cost, pre_blk)
+        for _ in range(4):
+            if len(trees) < 1:
+                break
+            saved = {i: self._cross[i] for i in trees}
+            for i in trees:
+                self._cross[i] = 0.0
+            try:
+                alt = self._astar_trees(S[-1], pre_cost, pre_blk, ta, tx, ty, r, hw, x0, y0, x1, y1)
+            finally:
+                for i, v in saved.items():
+                    self._cross[i] = v
+            if alt is None:
+                break
+            c, more = self._path_cost(alt, S, pre_cost, pre_blk)
+            if c < best - 1e-9:
+                res, best, trees = (c, alt[1], alt[2]), c, trees | more
+                continue
+            break
+        return res
 
     def _polyline(self, pts: list, tx: float, ty: float, r: float) -> tuple:
         """Walk the polyline ``pts``: stop at the first point within ``r`` of the target, and before every segment that crosses a standing tree mine the
