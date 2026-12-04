@@ -81,7 +81,7 @@ class _Ground:
             for y, x in zip(*np.nonzero(t == int(Terrain.TREE))):
                 eid = int(grid.entity_id[y, x])
                 nm = grid.proto_name(int(x), int(y))
-                rows.append((eid if eid > 0 else -(int(y) * grid.W + int(x) + 1), nm if nm in boxes else "tree-01", int(x) + 0.5, int(y) + 0.5))
+                rows.append((eid if eid > 0 else -(int(y) * grid.W + int(x) + 1), nm if (nm in boxes and all(abs(v) <= 0.5 + 1e-9 for v in boxes[nm][0] + boxes[nm][1])) else "tree-01", int(x) + 0.5, int(y) + 0.5))
         self.t_eid = [r[0] for r in rows]
         self.t_name = [r[1] for r in rows]
         self.t_pos = [(r[2], r[3]) for r in rows]
@@ -203,6 +203,12 @@ def _tile_size(gd, entity) -> tuple:
     return gd.footprints.get(entity, (1, 1))
 
 
+def _text_tree(name, facts) -> str:
+    """The prototype of a tree of a grid with no table (one per tree tile, at its centre): its own when its box lies inside the tile, else ``tree-01`` (the planner's rule, written again here)."""
+    b = facts["collision_boxes"]["boxes"].get(name)
+    return name if b is not None and all(abs(v) <= 0.5 + 1e-9 for v in (*b[0], *b[1])) else "tree-01"
+
+
 def footprint_centre(tile, entity, gd) -> tuple:
     """The centre of the entity whose top-left tile is ``tile`` (a chest, furnace ...): the tile plus half its footprint (one tile when unknown)."""
     w, h = (gd.tile_sizes.get(entity) or (1, 1)) if entity else (1, 1)
@@ -213,7 +219,7 @@ def _dist(a, b) -> float:
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
-def _clear_info(c, grid, gd):
+def _clear_info(c, grid, gd, facts):
     """(proto, centre, tiles, complaint) of one clearing of the job, derived from the GRID and its tree and rock tables for both forms (a ``router.Clearing``: tile
     numbers and an entity id; a ``clearing.Clear``: the caller's point, tiles and id), never from the object's own position or tiles: the job names WHICH tree or
     rock (an entity id, else the tile its point or tile numbers lie on), the grid says where it stands and which tiles it covers.  ``complaint`` is None, or why the
@@ -239,7 +245,7 @@ def _clear_info(c, grid, gd):
             ys, xs = np.nonzero(grid.entity_id == int(row[0]))
             tiles = tuple(sorted((int(a), int(b)) for a, b in zip(xs, ys))) or ((int(math.floor(row[2])), int(math.floor(row[3]))),)
             return c.proto, (float(row[2]), float(row[3])), tiles, None
-        if not rows and on_grid and int(grid.terrain[ty, tx]) == int(Terrain.TREE) and grid.proto_name(tx, ty) == c.proto:
+        if not rows and on_grid and int(grid.terrain[ty, tx]) == int(Terrain.TREE) and c.proto == _text_tree(grid.proto_name(tx, ty), facts):
             return c.proto, (tx + 0.5, ty + 0.5), ((tx, ty),), None      # a grid with no table: one tree at the centre of its tile
         return c.proto, (px, py), (), f"the grid has no {c.proto} for the clearing at ({px:g}, {py:g})"
     for e in named:                                            # a rock: the tiles that share its id, the centre the grid's rock table gives, else of their box
@@ -397,7 +403,7 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
     clears = []
     for st in job.stops:
         for c in st.clearings:
-            proto, centre, tiles, why = _clear_info(c, grid, gd)
+            proto, centre, tiles, why = _clear_info(c, grid, gd, facts)
             if why:
                 errs.append(why)
             elif hasattr(c, "ticks") and hasattr(c, "reach") and grid is not None and _dist((float(c.x), float(c.y)), centre) > tol:

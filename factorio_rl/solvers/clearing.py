@@ -16,7 +16,7 @@ from .grid import Terrain, WorldGrid
 import numpy as np
 
 from .steps import Infeasible, Params, Timeline, mine_ticks
-from .trees import overlapped_tiles
+from .trees import overlapped_tiles, text_tree_name
 
 
 @dataclass(frozen=True)
@@ -143,6 +143,8 @@ def clearings_in(grid: WorldGrid, tiles: Iterable, gd, params: Params) -> tuple:
             continue
         seen.add(key)
         name = grid.proto_name(x, y)
+        if grid.terrain[y, x] == int(Terrain.TREE):
+            name = text_tree_name(name)                # a grid with no table: the tree the planner and the validator both put on the tile (P9)
         if name not in gd.clearables:
             raise Infeasible("clearing", f"{name!r} on tile {(x, y)} cannot be mined")
         cx, cy = centre_of(grid, eid, x, y)

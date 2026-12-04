@@ -245,3 +245,42 @@ def test_g4_a_tree_standing_on_the_corner_of_an_own_entity_keeps_all_its_tiles()
     want = [(x, y) for x, y in overlapped_tiles(9.8, 10.5, "tree-01") if 0 <= x < 20 and 0 <= y < 20]
     assert any(g.own[y, x] for x, y in want), "the tree's box reaches into the engine's tiles"
     assert all(g.terrain[y, x] == int(Terrain.TREE) for x, y in want), [(t, int(g.terrain[t[1], t[0]])) for t in want]
+
+
+# ------------------------------------------------------------------------------------------------------------------ P8
+def test_p8_more_than_25_crossing_mines_do_not_overflow_the_inventory_and_the_wood_goes_to_the_stockpile(gd, P):
+    """30 trees in a row to cross: 120 wood, a stack is 100.  The plan reserved one slot for wood (InventoryError); now it reserves what the walk needs
+    (or says Infeasible), and every piece of wood is given back at the stockpile."""
+    g = put_trees(open_grid(70, 10), [(x + 0.5, y + 0.5) for x in range(15, 45) for y in range(10)])
+    job = JobSpec.build((60.5, 5.5), [Placement("wooden-chest", 60.5, 5.5)], home=(2, 5))
+    plan = plan_job(job, gd, grid=g)
+    mined = sum(1 for s in plan.steps if s.kind == "mine")
+    assert mined >= 26, mined
+    gain = sum(n for s in plan.steps if s.kind == "mine" for i, n in s.gain if i == "wood")
+    given = sum(s.count for s in plan.steps if s.kind == "give" and s.item == "wood")
+    assert abs(given - gain) < 1e-9 and gain >= 100, (given, gain)
+    assert validate_plan(plan, job=job, grid=g, gd=gd, slots=P.slots, charges=None) == []
+
+
+# ------------------------------------------------------------------------------------------------------------------ P9
+def test_p9_a_grid_without_a_tree_table_has_one_model_on_both_sides(gd, P):
+    """Text grids hold dead trees (a 1.2 wide box) at tile centres: the planner and the validator both put a tree whose box would leave its tile at
+    ``tree-01`` there.  Before, validate_plan refused about one honest plan in four."""
+    rng = np.random.default_rng(9)
+    n = 0
+    for k in range(60):
+        g = WorldGrid(np.zeros((30, 40), np.uint8), names=("dead-grey-trunk", "big-rock", "huge-rock"))
+        for x, y in zip(*np.nonzero(rng.random((30, 40)) < 0.3)[::-1]):
+            g.terrain[y, x] = int(Terrain.TREE)
+        free = [(x, y) for y in range(2, 28) for x in range(2, 38) if g.terrain[y, x] == 0]
+        beside = [(x, y) for x, y in free if 3 <= y < 27 and x < 37 and not g.terrain[y - 2:y + 2, x:x + 2].any()
+                  and (g.terrain[y - 3:y + 3, x - 1:x + 3] == int(Terrain.TREE)).any()]     # the furnace's 2x2 tiles and the chest's are free, a tree beside them: its 1.2 wide box reaches in
+        (hx, hy), (tx, ty) = free[int(rng.integers(len(free)))], beside[int(rng.integers(len(beside)))]
+        job = JobSpec.build((tx + 1.0, ty + 1.0), [Placement("stone-furnace", tx + 1.0, ty + 1.0), Placement("wooden-chest", tx + 0.5, ty - 1.5)], home=(hx, hy))
+        try:
+            plan = plan_job(job, gd, grid=g)
+        except (Unreachable, Infeasible):
+            continue
+        assert validate_plan(plan, job=job, grid=g, gd=gd, slots=P.slots, charges=None) == []
+        n += 1
+    assert n >= 40

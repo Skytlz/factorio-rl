@@ -48,6 +48,13 @@ def box_of(name: str) -> tuple:
     return b
 
 
+def text_tree_name(name) -> str:
+    """The prototype a tree of a grid WITHOUT a table has (issue 42, P9): one tree stands at the centre of every ``Terrain.TREE`` tile, so its box must lie
+    inside that tile; a prototype whose box is wider (the 1.2 wide dead trees, the dry tree) is taken as ``tree-01``.  The validator has its own copy of this rule."""
+    b = tree_boxes().get(name)
+    return name if b is not None and all(abs(v) <= 0.5 + 1e-9 for v in b) else _DEFAULT_TREE
+
+
 def tree_list(grid) -> list:
     """The trees of ``grid`` as ``(entity id, prototype, x, y)`` in grid coordinates: its table, or one tree at the centre of every ``Terrain.TREE`` tile (the
     id of the tile's entity, or the negative tile key ``clearings_in`` uses when it has none)."""
@@ -58,7 +65,7 @@ def tree_list(grid) -> list:
     for x, y in zip(xs.tolist(), ys.tolist()):
         eid = int(grid.entity_id[y, x])
         name = grid.proto_name(x, y)
-        out.append((eid if eid > 0 else -(y * grid.W + x + 1), name if name in tree_boxes() else _DEFAULT_TREE, x + 0.5, y + 0.5))
+        out.append((eid if eid > 0 else -(y * grid.W + x + 1), text_tree_name(name), x + 0.5, y + 0.5))
     return out
 
 
