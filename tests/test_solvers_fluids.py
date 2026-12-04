@@ -872,7 +872,8 @@ def test_the_fluid_validator_shares_no_helper_with_the_planners(gd, data, monkey
 # ------------------------------------------------------------------------------------------------------------------------------ slice H4 (issue 10)
 def test_every_pipe_run_of_a_plan_draws_on_one_router_budget(gd, data, monkeypatch):
     """Issue 10: ``_connect`` gave each run its own 1 000 000 units, so a plan's worst case was candidates x several seconds.  Now the plan has ONE budget:
-    each candidate's search gets a share of it (a quarter of what is left in the first pass), never more than the plan's whole budget."""
+    each candidate's search gets a share of it (a quarter of what is left in the first pass; the last candidate takes what the others leave, R2 of the fourth review),
+    never more than the plan's whole budget."""
     import factorio_rl.solvers.fluids as F
     seen, real = [], F.find_route
 
@@ -882,10 +883,10 @@ def test_every_pipe_run_of_a_plan_draws_on_one_router_budget(gd, data, monkeypat
     monkeypatch.setattr(F, "find_route", spy)
     g = sea(70, 50, "W")
     plan_power(g, data, gd, engines=2, near=(35, 25))
-    assert len(seen) >= 6 and all(0 < x <= F.SEARCH_BUDGET // 4 for x in seen)
+    assert len(seen) >= 6 and all(0 < x <= F.SEARCH_BUDGET for x in seen) and seen[0] <= F.SEARCH_BUDGET // 4
     seen.clear()
     plan_power(g, data, gd, engines=2, near=(35, 25), params=FluidParams(search_budget=40_000))
-    assert len(seen) >= 6 and all(0 < x <= 10_000 for x in seen)
+    assert len(seen) >= 6 and all(0 < x <= 40_000 for x in seen) and seen[0] <= 10_000
     assert dataclasses.replace(FluidParams(), search_budget=5) == FluidParams(search_budget=5)
 
 
@@ -958,3 +959,71 @@ def test_an_easy_candidate_behind_any_number_of_hard_ones_is_found_and_the_resul
     got = go(budget)
     assert got[0] == [n] and go(budget) == got
     assert set(go(budget // 4)[0]) <= set(got[0]) <= set(go(budget * 4)[0])
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ fourth review (issue 22)
+def test_a_cut_site_makes_plan_oil_field_a_search_cap_whatever_the_other_sites_said(gd, data, monkeypatch):
+    """R5: ``plan_oil_field`` kept the FIRST error among the sites (``first = first or e``), so a site that ran out of budget after a site with ``no_path`` read as
+    ``no_path`` (the verdict of issue 11, point 2, left in one planner)."""
+    import factorio_rl.solvers.fluids as F
+    monkeypatch.setattr(F, "find_machine_sites", lambda *a, **k: [(1, 1, 0), (2, 2, 0)])
+
+    def at(grid, data_, gd_, wells, entity, recipe, site, *rest):
+        if site[0] == 1:
+            raise FluidError("no_path", "the first site has no way")
+        raise FluidError("search_cap", "the second site ran out of budget")
+    monkeypatch.setattr(F, "_oil_field_at", at)
+    g = WorldGrid.empty(30, 30)
+    with pytest.raises(FluidError) as e:
+        plan_oil_field(g, data, gd, [(10, 10)], "oil-refinery", "basic-oil-processing")
+    assert e.value.code == "search_cap"
+
+
+def test_every_fluid_planner_raises_fluid_error_when_the_budget_is_gone(gd, data):
+    """R9: ``_join`` re-raised the plain ``NoRoute("search_cap")`` of a candidate that was never searched, where the planners promise ``FluidError``."""
+    import factorio_rl.solvers.fluids as F
+    from factorio_rl.solvers import CostModel, Mover, NoRoute
+    g, wells = oil_world()
+    params = F._with_budget(FluidParams(search_budget=0))
+    with pytest.raises(FluidError) as e:
+        F._join(g, FluidEnd((20, 20), None), [(10, 30)], 6, Mover.pipe(gd), CostModel.from_gamedata(gd), None, set(), params, "pumpjack join")
+    assert e.value.code == "search_cap"
+    for budget in range(20, 400, 20):
+        try:
+            plan_pumpjacks(g, data, gd, wells, FluidEnd((11, 30), W_), count=3, fluid_ids={"crude-oil": 6}, params=FluidParams(search_budget=budget))
+        except FluidError as err:
+            assert err.code == "search_cap"
+        except NoRoute as err:           # pragma: no cover - the bug
+            pytest.fail(f"plain NoRoute at budget {budget}: {err}")
+
+
+def test_a_single_site_or_candidate_gets_the_whole_plan_budget_not_a_fraction_of_a_fraction(gd, data, monkeypatch):
+    """R2 in the fluid planners: ``_fair`` gave the last (or only) candidate a quarter of the budget left and a later round needed twice the last share, so a pipe run
+    that needs 60 % of the plan's budget was cut with half of it unspent.  The only candidate now gets everything."""
+    import factorio_rl.solvers.fluids as F
+    from factorio_rl.solvers import NoRoute
+    params = F._with_budget(FluidParams(search_budget=100_000))
+    got = []
+
+    def run(item, p2):
+        got.append(p2._budget[0])
+        if p2._budget[0] < 60_000:
+            p2._budget[0] -= p2._budget[0]
+            raise NoRoute("search_cap", "cut")
+        p2._budget[0] -= 60_000
+        return "route"
+    res, errs, cut = F._fair(params, ["only"], run)
+    assert got == [100_000] and res == {0: "route"} and not cut
+    # two candidates that both need 30 000: the first gets its quarter-rule share, is cut, and the rest goes to it and the other in later rounds
+    params = F._with_budget(FluidParams(search_budget=100_000))
+    got.clear()
+
+    def run2(item, p2):
+        got.append((item, p2._budget[0]))
+        if p2._budget[0] < 30_000:
+            p2._budget[0] = 0
+            raise NoRoute("search_cap", "cut")
+        p2._budget[0] -= 30_000
+        return item
+    res, errs, cut = F._fair(params, ["a", "b"], run2)
+    assert 0 in res and got[0] == ("a", 25_000) and ("a", 50_000) in got       # the cut candidate gets the rest in the next round (twice its share)

@@ -33,7 +33,7 @@ from .. import paths
 from .costs import CostModel, Mover, raw_values
 from ..gamedata.model import GameData
 from .grid import DIRV, Own, Terrain, WorldGrid
-from .router import SEARCH_BUDGET, Clearing, NoRoute, Piece, Route, _clearings, find_route, validate_route
+from .router import SEARCH_BUDGET, Clearing, NoRoute, Piece, Route, _clearings, fair_first_share, fair_later_count, find_route, validate_route
 
 Tile = tuple
 
@@ -392,8 +392,10 @@ def _lb_per_tile(costs, mover) -> float:
 def _fair(params, items, run, cost_of=None, lb_of=None, first: bool = False) -> tuple:
     """Search the candidates ``items`` (in the order given) with ``run(item, params2)`` so that no candidate can starve another of the plan's work budget (issue 11
     in the fluid planners).  The first pass gives each candidate about a quarter of the budget left, but at least ``budget / (2 x candidates)`` (the guarantee of every later candidate is set aside
-    first), so no number of hard candidates can starve an easy one; the candidates that ran out wait for later rounds, which give each an equal share of what is left (and only
-    run those that get at least twice their last share).  ``params2`` carries the candidate's own budget list.
+    first), so no number of hard candidates can starve an easy one, and the LAST candidate takes what the waiting ones could not use (``router.fair_first_share``: a lone
+    candidate gets the whole budget, not half of it); the candidates that ran out wait for later rounds, which share what is left among those that can use it
+    (``router.fair_later_count``: an equal share of at least twice the last one, or, when that is not possible, the first of them alone takes it all while it is more than it had), so
+    no budget stays unspent while a candidate waits that could use it.  A nested plan receives the share that is left of its candidate, not a further fixed fraction.  ``params2`` carries the candidate's own budget list.
     ``cost_of(item, result)`` and ``lb_of(item)`` (a lower bound of the cost) let a candidate that surely cannot beat the best result be skipped; ``first`` means that
     the first candidate in the order that works is the answer (later ones are not needed).  Returns ``(results, errors, cut)``: dicts by index; ``cut`` has a
     ``search_cap`` for every candidate that ran out of budget or was never searched.  When a result exists but a candidate that could still beat it (or, with
@@ -405,8 +407,17 @@ def _fair(params, items, run, cost_of=None, lb_of=None, first: bool = False) -> 
 
     def best():
         return min((cost_of(items[i], r) for i, r in res.items()), default=None) if cost_of is not None else None
+    def live(j):      # could this candidate still be searched and still matter?
+        if first and res and j > min(res):
+            return False
+        bc = best()
+        return not (bc is not None and lb_of is not None and lb_of(items[j]) > bc + 1e-9)
     while queue and total[0] > 0:
         wait, ran = [], False
+        run_set = None
+        if rnd > 0:      # later rounds: what is left goes to the waiting candidates that can use it, in their order (a lone one gets all of it)
+            lv = [j for j in queue if live(j)]
+            run_set = set(lv[:fair_later_count(total[0], [gave[j] for j in lv])])
         for pos, i in enumerate(queue):
             if total[0] <= 0:
                 wait.extend(queue[pos:])
@@ -416,11 +427,14 @@ def _fair(params, items, run, cost_of=None, lb_of=None, first: bool = False) -> 
             bc = best()
             if bc is not None and lb_of is not None and lb_of(items[i]) > bc + 1e-9:
                 continue
-            if rnd == 0:     # a quarter of what is left once the guarantee of every later candidate is set aside, never less than the guarantee
-                a = min(total[0], max(guar, (total[0] - guar * (len(queue) - pos - 1)) // 4))
-            else:            # an equal share of what is left; a search starts again, so it must get at least twice its last share to be worth running
-                a = total[0] // max(1, len(queue))
-                if a < 2 * gave[i] or a <= 0:
+            if rnd == 0:     # a quarter of what is left once the guarantee of every later candidate is set aside, never less than the guarantee; the last one takes what the waiting could not use
+                a = fair_first_share(total[0], guar, sum(1 for j in queue[pos + 1:] if live(j)), sum(2 * gave[j] for j in wait))
+            else:            # an equal share of what is left among the candidates that run this round; a search starts again, so it needs more than it had
+                if i not in run_set:
+                    wait.append(i)
+                    continue
+                a = total[0] // max(1, sum(1 for j in queue[pos:] if j in run_set))
+                if a <= gave[i] or a <= 0:
                     wait.append(i)
                     continue
             ran = True
@@ -441,7 +455,7 @@ def _fair(params, items, run, cost_of=None, lb_of=None, first: bool = False) -> 
             cut.pop(i, None)
             res[i] = r
         queue, rnd = wait, rnd + 1
-        if rnd >= 2 and not ran:
+        if not ran:
             break
     for i in queue:
         if i not in res and i not in errs and i not in cut:
@@ -1531,7 +1545,9 @@ def _join(g, start: FluidEnd, trunk: list, fid: int, mover, costs, stock, banned
             best = res[i]
     if best is None:
         err = cut[min(cut)] if cut else (errs[min(errs)] if errs else None)
-        raise err or FluidError("no_path", f"{label}: no free tile beside the trunk")
+        if err is None:
+            raise FluidError("no_path", f"{label}: no free tile beside the trunk")
+        raise err if isinstance(err, FluidError) else FluidError(err.code, f"{label}: {err.reason}", err.needs)
     return best
 
 
@@ -1656,14 +1672,18 @@ def plan_oil_field(grid: WorldGrid, data: FluidProtos, gd, wells, entity: str, r
             raise FluidError("no_site", f"no free site for {entity} with its port tiles")
     res, errs, cut = _fair(params, sites, lambda st, p2: _oil_field_at(grid, data, gd, wells, entity, recipe, st, feeds, sinks, count, costs, stock, banned, p2, fluid_ids, pumpjack),
                            first=True)
-    first = None
+    first, capped = None, None
     for i in range(len(sites)):
         if i in res:
             return res[i]
         e = errs.get(i) or cut.get(i)
         first = first or e
+        if i in cut and capped is None:
+            capped = cut[i]
         if i in errs and errs[i].code in ("missing_endpoint", "recipe", "stock"):
             break
+    if capped is not None:       # a site that ran out of budget leaves the verdict open, whatever the others said (a cut is no ``no_path``, issue 11)
+        raise FluidError("search_cap", f"no site worked and at least one was cut by the work budget (no verdict): {capped.reason}", capped.needs)
     raise FluidError(first.code, f"no site worked, first failure: {first.reason}", first.needs)
 
 
