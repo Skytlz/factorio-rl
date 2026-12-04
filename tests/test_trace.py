@@ -288,6 +288,7 @@ def _v1(tr):
     import copy
     out = copy.deepcopy(tr)
     out.meta.pop("snapshot_version", None)
+    out.meta.pop("audit_revision", None)
     for s in [out.start] + [x["after"] for x in out.steps]:
         s.pop("consumed", None)
     return out

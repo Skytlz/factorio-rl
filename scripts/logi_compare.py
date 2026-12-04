@@ -10,7 +10,7 @@ and their sidecars (``X.logi.json``, ``X.jobs.jsonl``, ``X.counters.jsonl``) are
 
 It prints WIN, NO WIN (with the reason of every failed condition) or NO VERDICT (the games do not satisfy the rule's floor, so no verdict is
 given); exit status 0, 1, 3, and 2 when a trace is refused.  Every figure says what it rests on: games, maps, seeds, jobs.  The rule's numbers
-(200 jobs, 8 maps, 2 games, margin 0.02, 20 %, the noise floor 0.1) are [designed] guesses, parameters of ``Rule`` and flags of this script.
+(800 jobs, 8 maps, 2 games, margin 0.05, 20 %, the noise floor 0.1) are [designed] guesses, parameters of ``Rule`` and flags of this script.
 The statistics are in docs/LOGI_EVAL.md section 9.
 """
 from __future__ import annotations
@@ -28,7 +28,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
-from factorio_rl.trace import HOUSEKEEPING_TYPES, Trace, UnknownFingerprint, load_jobs, sidecar_path, spec_for_trace  # noqa: E402
+from factorio_rl.trace import (AUDIT_REVISION, HOUSEKEEPING_TYPES, Trace, UnknownFingerprint, load_jobs, residual_virtual_share, sidecar_path,  # noqa: E402
+                               spec_for_trace)
 from logi_eval import ETA_OK, NOT_MEASURED, load_game  # noqa: E402
 
 TICKS_PER_S = 60.0
@@ -38,7 +39,7 @@ JOB_LEVEL_EXEMPT = ("site_choice", "long_connect")  # rule 5: no job-level relia
 @dataclass(frozen=True)
 class Rule:
     """The numbers of rule 3.7.1; every one is a [designed] guess, to be revised after the first measured replacement."""
-    min_jobs: int = 200          # rule 2: jobs per executor
+    min_jobs: int = 800          # rule 2: jobs per executor (the ledger decision of 2026-12-03: about 800, with the margin 0.05 below)
     min_maps: int = 8            # rule 2: maps
     min_games: int = 2           # rule 2: games per executor and map
     margin: float = 0.05         # rule 2 [ruling of the project manager, designed]: the lower bound of the bootstrapped reliability difference must be above minus this
@@ -78,10 +79,10 @@ def load_for_compare(path: str | Path) -> dict:
             "fingerprint": h["fingerprint"], "spec_flags": h.get("spec_flags") or {}, "executor_step": h.get("executor_step"), "caps_off": bool(h.get("caps_off")), "no_repairs": bool(h.get("no_repairs")),
             "entities_per_pack": ep["standing_value_per_pack"], "milestones": dict(r["milestones_h"]), "survival_h": sv["hours"],
             "builds_refused": None if isinstance(br, str) else {"builds": br["builds"], "refused": br["refused"]},
-            "jobs": load_jobs(jp, spec.items, spec.kind_index) if jp.exists() else [], "game_ticks": float(tr.steps[-1]["after"]["t"]) * TICKS_PER_S,
+            "jobs": load_jobs(jp, spec.items, spec.kind_index) if jp.exists() else [], "game_ticks": float(tr.steps[-1]["after"]["t"]) * TICKS_PER_S, "game_hours": float(tr.steps[-1]["after"]["t"]) / 3600.0,
             "factory_eta": None if isinstance(fe, str) else {k: fe[k]["research"].get("eta") for k in ("w600", "w3600")},
             "idle": None if isinstance(idle, str) else dict(idle), "virtual_share": None if isinstance(vs, str) else vs.get("virtual"),
-            "audit": h["audit"]["status"], "rules_version": h.get("rules_version", 1), "jobs_incomplete": bool(h.get("jobs_incomplete"))}
+            "audit": h["audit"]["status"], "rules_version": h.get("rules_version", 1), "audit_revision": h.get("audit_revision"), "jobs_incomplete": bool(h.get("jobs_incomplete"))}
 
 
 # ------------------------------------------------------------------------------------------------ statistics
@@ -260,6 +261,14 @@ def _refused(games: list[dict]):
     return sum(g["builds_refused"]["refused"] for g in games) / b if b else None
 
 
+def residual_of(games: list[dict]) -> float:
+    """The residual of the audit's virtual share for these games: the largest of the length classes of ``trace.residual_virtual_share`` over the games (the gap in virtual
+    share that a forger at the audit's minimum can open grows or shrinks with length: docs/LOGI_EVAL.md 5.1).  A game record without ``game_hours`` has no length class:
+    zero slack, the old rule."""
+    hs = [g.get("game_hours") for g in games]
+    return 0.0 if any(h is None for h in hs) or not hs else max(residual_virtual_share(h) for h in hs)
+
+
 def guards(script: list[dict], learned: list[dict], rule: Rule) -> list[dict]:
     """The guards of rules 3, 4 and 7.  Each row: the two figures, the limit the learned figure must stay inside, ``ok`` (True, False, or None when a figure
     is not measured: that counts as a failure, because non-inferiority cannot be claimed on what was not measured).  **Spread** = ``spread_k`` standard
@@ -273,7 +282,8 @@ def guards(script: list[dict], learned: list[dict], rule: Rule) -> list[dict]:
       at most ``failed_tol`` above the script's (both [designed]; a strict 'not higher' blocked a clearly better piece on Poisson noise);
     * mean ``job_eta`` of connected jobs: not lower than the script's by more than ``job_eta_floor`` (designed);
     * ``factory_eta`` (research, 10 minute and 1 hour windows): not below the script's by more than ``eta_floor``; the virtual share: not higher;
-      the audit: AUDITED for every game of both sets."""
+      the audit: AUDITED for every game of both sets.  The virtual share is compared with the audit's RESIDUAL (``residual_of``): a difference smaller than the residual of
+      games of that length is printed as "within the audit's residual: no evidence" and neither blocks nor supports a win; one larger fails the guard."""
     rows = []
 
     def add(name, sv, lv, mode, tol=0.0):
@@ -281,12 +291,19 @@ def guards(script: list[dict], learned: list[dict], rule: Rule) -> list[dict]:
             rows.append({"name": name, "script": None, "learned": None, "limit": None, "ok": None, "mode": mode})
             return
         s, l = (_mean(sv) if isinstance(sv, list) else sv), (_mean(lv) if isinstance(lv, list) else lv)
+        note = None
         if mode == "spread":
             lim = s + rule.spread_k * _std(sv)
             ok = l <= lim + 1e-12
         elif mode == "spread_low":
             lim = s - rule.spread_k * _std(sv)
             ok = l >= lim - 1e-12
+        elif mode == "residual":  # a figure the audit can only bound from one side: a gap smaller than its residual is no evidence either way (fourth review, A7)
+            lim = s + tol
+            ok = l <= lim + 1e-12
+            if abs(l - s) <= tol + 1e-12 and tol > 0:
+                note = (f"learned {l:.3f} against the script's {s:.3f} (difference {l - s:+.3f}) is within the audit's residual of {tol:.2f} for games of this length (docs/LOGI_EVAL.md 5.1): "
+                        "no evidence either way")
         elif mode == "floor":
             lim = s - tol
             ok = l >= lim - 1e-12
@@ -296,7 +313,7 @@ def guards(script: list[dict], learned: list[dict], rule: Rule) -> list[dict]:
         else:  # "upper": at most tol above
             lim = s + tol
             ok = l <= lim + 1e-12
-        rows.append({"name": name, "script": s, "learned": l, "limit": lim, "ok": bool(ok), "mode": mode})
+        rows.append({"name": name, "script": s, "learned": l, "limit": lim, "ok": bool(ok), "mode": mode, **({"note": note} if note else {})})
 
     add("builder busy share", _vals(script, _busy), _vals(learned, _busy), "spread")
     add("housekeeping ticks per game", _vals(script, _hk_ticks), _vals(learned, _hk_ticks), "spread")
@@ -331,7 +348,7 @@ def guards(script: list[dict], learned: list[dict], rule: Rule) -> list[dict]:
                 ok = ok and _mean(hs[1]) <= lim + 1e-12
             rows.append({"name": f"hours to {m}", "script": _mean(hs[0]) if hs[0] else None, "learned": _mean(hs[1]) if hs[1] else None, "limit": lim, "ok": bool(ok),
                          "mode": "milestone", "note": f"reached in {len(hs[1])} of {len(learned)} learned games against {len(hs[0])} of {len(script)} script games"})
-    add("virtual share", _vals(script, lambda g: g["virtual_share"]), _vals(learned, lambda g: g["virtual_share"]), "upper", 0.0)
+    add("virtual share", _vals(script, lambda g: g["virtual_share"]), _vals(learned, lambda g: g["virtual_share"]), "residual", residual_of(script + learned))
     bad = [g["name"] for g in script + learned if g["audit"] != "audited"]
     rows.append({"name": "audit", "script": None, "learned": None, "limit": "AUDITED", "ok": not bad, "mode": "audit",
                  "note": f"not AUDITED: {bad}" if bad else "every game AUDITED"})
@@ -361,6 +378,9 @@ def floor_problems(script: list[dict], learned: list[dict], piece: str, rule: Ru
     inc = [g["name"] for g in script + learned if g.get("jobs_incomplete")]
     if inc:
         out.append(f"the job statistics of {inc} are incomplete (the job abort at the end of the game failed: its final-report marker names it)")
+    revs = {label: sorted({str(g.get("audit_revision")) for g in gs}) for label, gs in (("script", script), ("learned", learned))}
+    if revs["script"] != revs["learned"] or any(len(v) != 1 for v in revs.values()):
+        out.append(f"the audit revisions differ or are mixed (script {revs['script']}, learned {revs['learned']}): the two sets were not audited by the same rules")
     vers = {label: sorted({g.get("rules_version", 1) for g in gs}) for label, gs in (("script", script), ("learned", learned))}
     if vers["script"] != vers["learned"] or any(v != [2] for v in vers.values()):
         out.append(f"the audit rule sets differ or are weak (snapshot versions: script {vers['script']}, learned {vers['learned']}): a version 1 game has no consumption statistic, so its virtual share can hide far more "
@@ -454,6 +474,8 @@ def compare_sets(script: list[dict], learned: list[dict], piece: str, rule: Rule
     else:
         verdict, reasons = "win", sup
     return {"verdict": verdict, "reasons": reasons, "piece": piece, "rule": asdict(rule), "reliability": rel, "cost": cost, "guards": gd, "rule5": exempt,
+            "audit_rules": {"snapshot_versions": {label: sorted({g.get("rules_version", 1) for g in gs}) for label, gs in (("script", script), ("learned", learned))},
+                            "audit_revision": AUDIT_REVISION, "virtual_share_residual": residual_of(script + learned) if script and learned else None},
             "floor_problems": floor, "rests_on": {label: {"games": len(gs), "maps": sorted(str(m) for m in {g["map"] for g in gs}),
                                                          "jobs": sum(len(_jobs(g)) for g in gs), "game_names": [g["name"] for g in gs]}
                                                   for label, gs in (("script", script), ("learned", learned))}}
@@ -484,6 +506,10 @@ def format_compare(res: dict) -> str:
                  f"({c['cells_left_out']} cells left out, {c['cells_missing_learned']} of the script's {c['script_cells']} cells missing in the learned set), "
                  f"script median {c['script_median_ticks']:.1f}; {rule['conf']:.0%} interval {c['diff_ci'][0]:+.1f} to {c['diff_ci'][1]:+.1f}; "
                  f"limit {rule['cost_margin']:.0%} of the script's median = {c['limit_ticks']:.1f}")
+    ar = res.get("audit_rules")
+    if ar:
+        L.append(f"  audit rules: snapshot versions script {ar['snapshot_versions']['script']}, learned {ar['snapshot_versions']['learned']}; audit revision {ar['audit_revision']}; "
+                 f"residual of the virtual share for games of this length: {ar['virtual_share_residual']:.2f} (a difference below it is no evidence; docs/LOGI_EVAL.md 5.1)")
     L.append("  guards:")
     for g in res["guards"]:
         if g["ok"] is None:
@@ -492,7 +518,7 @@ def format_compare(res: dict) -> str:
             figs = "" if g["mode"] == "audit" else f"script {_f(g['script'])}, learned {_f(g['learned'])}, limit {_f(g['limit'])}; "
             L.append(f"    {g['name']}: {figs}{g['note']}: {'ok' if g['ok'] else 'FAILS'}")
         else:
-            L.append(f"    {g['name']}: script {g['script']:.4g}, learned {g['learned']:.4g}, limit {g['limit']:.4g}: {'ok' if g['ok'] else 'FAILS'}")
+            L.append(f"    {g['name']}: script {g['script']:.4g}, learned {g['learned']:.4g}, limit {g['limit']:.4g}: {'ok' if g['ok'] else 'FAILS'}" + (f" ({g['note']})" if g.get("note") else ""))
     L += ["", f"  VERDICT: {res['verdict'].upper()}"] + [f"    {x}" for x in res["reasons"]]
     return "\n".join(L)
 

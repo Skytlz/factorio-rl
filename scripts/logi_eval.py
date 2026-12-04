@@ -46,7 +46,7 @@ sys.path.insert(0, str(ROOT))
 from factorio_rl.flow import free_supply, hand_flows, ideal_rates, lab_bonus_of, rocket_part_rate, research_rate  # noqa: E402
 from factorio_rl.spec import LOGISTICS_SELECTABLE, MINE_TARGETS, MacroSpec  # noqa: E402
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
-from factorio_rl.trace import (rules_version, ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
+from factorio_rl.trace import (AUDIT_REVISION, check_stamp, check_trace_numbers, rules_version, ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
                                UnknownFingerprint, audit_counters, check_pieces, check_step, counters_state, describe_variant, executor_info,
                                SIDECAR_SUFFIXES, load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, resolve_forced,
                                scope_groups, sidecar_path, spec_for_trace)
@@ -424,6 +424,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
     "not measured" (or None inside a structure that says why), never zero.  ``marker``: the game's final-report marker (``load_final_report_marker``;
     ``load_game`` reads it): the audit is then never ``audited`` and the job statistics are flagged incomplete when the marker says the job abort
     failed.  ``final_forced`` (None: read from ``settings`` over the trace's meta, ``final_report_forced``): the last report must be within 1 s of the end."""
+    check_trace_numbers(tr)  # NaN, Infinity, negative numbers in a snapshot: a ValueError, so the game is REFUSED (never a traceback below)
     spec = spec or spec_for_trace(tr)
     settings = dict(settings or {})
     steps = tr.steps
@@ -447,7 +448,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         enemies, enemies_src = "unknown", "not recorded: neither X.logi.json nor the trace says"
     ex = executor_info({**tr.meta, **settings})
     if final_forced is None:
-        final_forced = resolve_forced(tr.meta, settings)  # a non-boolean, or a settings file that contradicts the trace's own stamp, is a ValueError (REFUSED), as in audit_trace.py
+        final_forced = check_stamp(tr, resolve_forced(tr.meta, settings))  # a real-game trace stamped final_report_forced with no snapshot_version is REFUSED; a non-boolean, or a settings file that contradicts the trace's own stamp, is a ValueError (REFUSED), as in audit_trace.py
     caps_off = bool(getattr(spec, "caps_off", False))  # the setting is the SPEC's (slice N); no operator flag can say it
     step_note = (STEP_NOT_RECORDED if counters and spec.logistics and ex["executor_step"] is None else None)
     if counters:
@@ -467,6 +468,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
                                "the trace has no logistics block: its features were not measured (the executor fills them when RealConfig.measure_logistics is on)"),
         "point_result": "one game; not a rate",
         "rules_version": rules_version(tr),
+        "audit_revision": AUDIT_REVISION,
         "audit": audit_status(spec, tr, counters, counters_file, ex["executor_step"], jobs=jobs, final_forced=final_forced, marker=marker,
                               caps_off=ex["caps_off"], no_repairs=ex["no_repairs"], skill_checkpoint=ex["skill_checkpoint"]),
         "final_report_missing": marker_text(marker) if marker else None, "jobs_incomplete": marker_hides_jobs(marker),
@@ -688,6 +690,13 @@ def _caps_text(h: dict) -> str:
     return f"{hours} / {steps}"
 
 
+def audit_word(h: dict) -> str:
+    """The audit's verdict as the tables print it.  A game audited under the version-1 rules (no consumption statistic: fuel and fluids unbounded) is never called plainly
+    AUDITED (fourth review, A6): 'AUDITED UNDER VERSION 1 RULES (WEAKER)'."""
+    word = h["audit"]["status"].upper()
+    return "AUDITED UNDER VERSION 1 RULES (WEAKER)" if h["audit"]["status"] == "audited" and h.get("rules_version", 1) < 2 else word
+
+
 def format_results(results: list[dict], refused: list[str] | None = None) -> str:
     """The results table: one row per game, grouped by abstraction header, then the per-game detail."""
     lines = ["LOGI-EVAL results.  Every row is ONE game (a point result, not a rate).  'not measured' = the data does not exist yet; "
@@ -705,7 +714,7 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
                      f"policy {h0['policy']}, skill checkpoint {h0['skill_checkpoint']}, "
                      + (f"EXECUTOR {h0['executor_label']}; {piece_line(h0['pieces'])}, " if h0["executor_label"] else "")
                      + (f"{h0['step_note']}, " if h0["step_note"] else "")
-                     + f"AUDIT {h0['audit']['status'].upper()} (rules v{h0['rules_version']}{', the recipe floor: fuel and fluids unbounded' if h0['rules_version'] < 2 else ''})"
+                     + f"AUDIT {audit_word(h0)} (rules v{h0['rules_version']}, audit revision {h0.get('audit_revision')}{', the recipe floor: fuel and fluids unbounded' if h0['rules_version'] < 2 else ''})"
                      + (f" ({'; '.join(h0['audit']['problems'])})" if h0["audit"]["problems"] else ""))
         lines.append(f"{'seed':>5} {'launch':>6} {'h end':>6} {'ended by':<26} {'@14h tech/mach/parts':>21} {'end tech/mach':>14} {'surv h':>7} "
                      f"{'lost':>5} {'sci/h pk':>8} {'evol':>5} {'f_eta 10min':>12} {'f_eta 1h':>12} {'virt share':>12} {'builds refused':>14} {'return':>8}")
@@ -741,7 +750,7 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
         h = r["header"]
         lines.append(f"\n[{Path(r['trace']).name}] seed {h['seed']} {h['variant']} (spec {h['fingerprint']}) enemies={h['enemies']} ({h['enemies_source']}) "
                      f"backend={h['backend']} policy={h['policy']}  caps {_caps_text(h)}  decisions {h['decisions']}  game {h['game_hours']} h  ended by: {h['ended_by']}")
-        lines.append(f"  abstraction: virtual_scope {len(h['virtual_scope'])}/{len(VIRTUAL_SCOPE_ALL)} classes [{h['virtual_scope_source']}]; audit {h['audit']['status']} (rules v{h['rules_version']}); "
+        lines.append(f"  abstraction: virtual_scope {len(h['virtual_scope'])}/{len(VIRTUAL_SCOPE_ALL)} classes [{h['virtual_scope_source']}]; audit {audit_word(h).lower()} (rules v{h['rules_version']}, audit revision {h.get('audit_revision')}); "
                      + (f"a launch here is a result of the {h['executor_label']}, with the classes below still virtual"
                         if h["executor_label"] else "a launch here is NOT an unassisted win")
                      + ("" if h["logistics"] is None else f"; variant logistics={h['logistics']}, {h['logistics_features']}"))

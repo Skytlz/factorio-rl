@@ -52,12 +52,12 @@ def _sets(script_kw=None, learned_kw=None, maps=MAPS, games=2, seed=0, piece="tr
     return s, l
 
 
-RULE = lc.Rule(boots=400)  # the same rule with fewer replicates (the tests run in seconds); every other number is the rule's
+RULE = lc.Rule(boots=400, min_jobs=200)  # the same rule with fewer replicates (the tests run in seconds) and the floor of 200 jobs these small games meet; the rule's own floor is 800 (the ledger decision of 2026-12-03: ``test_a7_the_floor_is_800_jobs``)
 
 
 def test_the_rules_numbers_are_parameters_with_the_designed_defaults():
     r = lc.Rule()
-    assert (r.min_jobs, r.min_maps, r.min_games, r.margin, r.wilson_margin, r.cost_margin, r.eta_floor, r.conf) == (200, 8, 2, 0.05, 0.02, 0.20, 0.1, 0.95)
+    assert (r.min_jobs, r.min_maps, r.min_games, r.margin, r.wilson_margin, r.cost_margin, r.eta_floor, r.conf) == (800, 8, 2, 0.05, 0.02, 0.20, 0.1, 0.95)
     assert (r.spent_tol, r.failed_tol, r.job_eta_floor, r.spread_k) == (1.05, 0.02, 0.05, 1.0)
     s, l = _sets(maps=MAPS[:4])
     assert lc.compare_sets(s, l, "trips", RULE)["verdict"] == "no verdict"  # 4 maps
@@ -261,7 +261,7 @@ def test_the_script_refuses_an_unreadable_set_and_gives_exit_codes_by_verdict(tm
     monkeypatch.setattr(lc, "load_for_compare", lambda p: (s if Path(p).parent.name == "script" else l)[int(Path(p).stem)])
     out = tmp_path / "res.json"
     args = ["--piece", "trips", "--script", *[str(tmp_path / "script" / f"{i}.jsonl") for i in range(16)],
-            "--learned", *[str(tmp_path / "learned" / f"{i}.jsonl") for i in range(16)], "--boots", "300", "--json", str(out)]
+            "--learned", *[str(tmp_path / "learned" / f"{i}.jsonl") for i in range(16)], "--boots", "300", "--min-jobs", "200", "--json", str(out)]
     monkeypatch.setattr(sys, "argv", ["logi_compare.py", *args])
     assert lc.main() == 0 and "VERDICT: WIN" in capsys.readouterr().out and json.loads(out.read_text())["verdict"] == "win"
     monkeypatch.setattr(sys, "argv", ["logi_compare.py", *args, "--min-maps", "9"])
