@@ -267,7 +267,7 @@ def residual_of(games: list[dict]) -> float:
     share that a forger at the audit's minimum can open grows or shrinks with length: docs/LOGI_EVAL.md 5.1).  A game record without ``game_hours`` has no length class:
     zero slack, the old rule."""
     hs = [g.get("game_hours") for g in games]
-    return 0.0 if any(h is None for h in hs) or not hs else max(residual_virtual_share(h) for h in hs)
+    return 0.0 if any(h is None for h in hs) or not hs else max(residual_virtual_share(h, g.get("rules_version", 1)) for h, g in zip(hs, games))
 
 
 def guards(script: list[dict], learned: list[dict], rule: Rule) -> list[dict]:
@@ -386,7 +386,7 @@ def floor_problems(script: list[dict], learned: list[dict], piece: str, rule: Ru
     if older:
         out.append(f"games recorded under an older audit revision than the current {AUDIT_REVISION}: {older} (record them again with the current code)")
     vers = {label: sorted({g.get("rules_version", 1) for g in gs}) for label, gs in (("script", script), ("learned", learned))}
-    if vers["script"] != vers["learned"] or any(v != [2] for v in vers.values()):
+    if vers["script"] != vers["learned"] or any(v not in ([2], [3]) for v in vers.values()):
         out.append(f"the audit rule sets differ or are weak (snapshot versions: script {vers['script']}, learned {vers['learned']}): a version 1 game has no consumption statistic, so its virtual share can hide far more "
                    "(docs/LOGI_EVAL.md 5.1); record both sets with the current code")
     off = [g["name"] for g in script + learned if g["enemies"] != rule.enemies]

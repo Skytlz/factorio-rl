@@ -64,7 +64,7 @@ def _cells8():
 # ------------------------------------------------------------------------------------------------ the trace records consumption
 def test_the_snapshot_records_the_consumption_statistic_and_the_trace_says_so(dflt):
     spec, tr = dflt
-    assert SNAPSHOT_VERSION == 2 and tr.meta["snapshot_version"] == 2
+    assert SNAPSHOT_VERSION == 3 and tr.meta["snapshot_version"] == 2  # the simulator has no evidence from the mod: version 2
     last = tr.steps[-1]["after"]
     assert isinstance(last["consumed"], dict) and last["consumed"].get("iron-plate", 0.0) > 0
     assert all("consumed" in s for s in [tr.start] + [x["after"] for x in tr.steps])
@@ -87,11 +87,11 @@ def test_a_trace_of_version_1_loads_and_audits_under_its_old_rules(dflt, tmp_pat
     assert "consumed" not in json.dumps(tr2.start) and _audit_main(path) == 4  # passed under the version 1 rules (fourth review A6: exit 4, never 0)
     capsys.readouterr()
     assert Trace.load(path).meta.get("snapshot_version") is None
-    # a stamp of 2 whose snapshots lack consumed is a finding, not a downgrade; a stamp that is not 1 or 2 is refused
+    # a stamp of 2 whose snapshots lack consumed is a finding, not a downgrade; a stamp that is not 1, 2 or 3 is refused
     cut = copy.deepcopy(tr)
     cut.steps[3]["after"].pop("consumed")
     assert any("snapshot_version 2" in p and "no consumed" in p for p in audit_coverage(spec, cut, _honest(old, spec)))
-    for bad in (3, 0, "2", True, None, 2.0):
+    for bad in (4, 0, "2", True, None, 2.0):
         broken = copy.deepcopy(tr)
         broken.meta["snapshot_version"] = bad
         with pytest.raises(ValueError, match="snapshot_version"):

@@ -184,6 +184,19 @@ class RealBackend:
         self._run(self._reset_one, [(i,) for i in ids])
 
     def raw(self) -> RawObs:
+        """State of every env after its last step / reset (envs never reset before are reset now), with what the machines hold, measured (``evidence``: the mod's
+        ``macro_evidence``, snapshot version 3; ``trace.snapshot`` writes it into the snapshot).  Read-only in the game; ``None`` for an env whose mod has no such call."""
+        r = self._raw_obs()
+        r.evidence = [self._evidence(i) for i in range(len(self.instances))]
+        return r
+
+    def _evidence(self, i: int) -> dict | None:
+        try:
+            return self.instances[i].call("macro_evidence")
+        except BridgeError:  # a mod from before snapshot version 3
+            return None
+
+    def _raw_obs(self) -> RawObs:
         """State of every env after its last step / reset (envs never reset before are reset now)."""
         missing = [i for i, o in enumerate(self._obs) if o is None]
         if missing:

@@ -200,7 +200,7 @@ def main() -> int:
             if ex["no_repairs"]:
                 print("  note: no repairs (an operator label until the executor writes it: the game is labelled so, the audit relaxes `repairs` at R5 on it)")
             rv = rules_version(tr)
-            print(f"  audit rule set: snapshot version {rv}, revision {AUDIT_REVISION} (" + ("the game's own consumption statistic bounds consumption, fuel and fluids included" if rv >= 2 else "the recipe floor; fuel and fluids unbounded: a game recorded before `consumed`, weaker evidence") + ")")
+            print(f"  audit rule set: snapshot version {rv}, revision {AUDIT_REVISION} (" + ("the game's own consumption statistic bounds consumption, fuel and fluids included" + ("; the mod's measured output-slot and fluid-box contents bound the removals and the fluid balance" if rv >= 3 else "") if rv >= 2 else "the recipe floor; fuel and fluids unbounded: a game recorded before `consumed`, weaker evidence") + ")")
             if rv < 2:
                 print("  audited under version 1 rules (weaker): " + ("the findings below stand" if scope_problems else "no finding, but the version-1 rules bound neither fuel nor fluids and the consumption statistic is not there to hold the counters to") + (" (exit 0 under --allow-v1)" if allow_v1 else " (exit 4; --allow-v1 makes it 0)"))
                 v1_pass = not scope_problems

@@ -13,7 +13,7 @@ import copy
 
 from factorio_rl.flow import hand_flows
 from factorio_rl.spec import START_ITEMS
-from factorio_rl.trace import (CONSERVATION_UPPER, CONSUMED_LOWER, CONSUMED_STAT_LOWER, COUNT_ABS, PRODUCED_LOWER, PRODUCED_UPPER, REMOVED_MARGIN,
+from factorio_rl.trace import (CONSERVATION_UPPER, CONSUMED_LOWER, CONSUMED_STAT_LOWER, COUNT_ABS, PRODUCED_LOWER, PRODUCED_UPPER, REMOVED_MARGIN, REMOVED_MARGIN_V3,
                                REMOVED_LOWER, _direct_cap, _ingredient_needs, _RealCapacity, terminal_is_stale)
 
 FEED = ("ingredients", "fuel", "lab_packs", "depot_hauling")
@@ -44,6 +44,7 @@ def forge(spec, tr, honest, jobs=None, *, rules: str = "new", rocks_claim: float
     have_machines = bool(snaps) and all("machines" in s for s in snaps)
     fluid_vol_of = {k: sum(float(b.volume or 0.0) for b in spec.gd.fluid_boxes.get(spec.kinds[k].machine, ())) for k in range(len(kind_names))}
     use_stat = new and all(isinstance(s.get("consumed"), dict) for s in snaps)
+    use_ev = use_stat and (tr.meta or {}).get("snapshot_version") == 3 and all(isinstance(s.get("evidence"), dict) for s in snaps)  # version 3: the mod measured what the machines hold
     flows: dict[int, tuple] = {}
 
     def fl(n):
@@ -119,10 +120,15 @@ def forge(spec, tr, honest, jobs=None, *, rules: str = "new", rocks_claim: float
                 thru = (1 + PRODUCED_UPPER) * (pci + ppi) + COUNT_ABS
                 rmv = max(0.0, min(cap, thru) - 1e-3)
                 rmv = max(rmv, prev_rm.get(it, 0.0))
+            if use_ev:  # version 3: the real moves the mod measured (the snapshot at or after the report)
+                rmv = min(rmv, float(hi_s["evidence"]["real"].get(it, 0.0)))
+            rmv_in, rmv_out = rmv, rmv
+            if use_ev:  # ... and what it saw delivered into machines and taken out of them, each on its own
+                rmv_in, rmv_out = min(rmv, float(hi_s["evidence"]["real_in"].get(it, 0.0))), min(rmv, float(hi_s["evidence"]["real_out"].get(it, 0.0)))
             slack_in = COUNT_ABS * (int(n_in[ii]) if new else n)
             slack_out = COUNT_ABS * (int(n_out[ii]) if new else n)
-            cr_in = min(rmv, (1 + PRODUCED_UPPER) * float(cin[ii]) + slack_in)
-            cr_out = min(rmv, (1 + PRODUCED_UPPER) * float(cout[ii]) + slack_out)
+            cr_in = min(rmv_in, (1 + PRODUCED_UPPER) * float(cin[ii]) + slack_in)
+            cr_out = min(rmv_out, (1 + PRODUCED_UPPER) * float(cout[ii]) + slack_out)
             hc = hc_hi.get(it, 0.0)
             if fluid:  # version 2 bounds a fluid by the balance only (plus the direct-pass cap): everything both sides could pass directly is hidden, together
                 if use_stat and hide_fluids:
@@ -141,7 +147,9 @@ def forge(spec, tr, honest, jobs=None, *, rules: str = "new", rocks_claim: float
                 if it in made:
                     if have_machines:
                         held = sum(mach_max.get(kind_names[k], 0.0) for k in makers[ii]) * float(spec.gd.items[it].stack_size)
-                        dr = (REMOVED_MARGIN if new else 0.90) * (left - held) - COUNT_ABS  # master: 0.90
+                        if use_ev:  # the forger cannot hide more than the mod measured in the output slots: the trace is not his to forge
+                            held = min(held, max(float(s["evidence"]["held"].get(it, 0.0)) for s in (lo_s, hi_s)))
+                        dr = ((REMOVED_MARGIN_V3 if use_ev else REMOVED_MARGIN) if new else 0.90) * (left - held) - COUNT_ABS  # master: 0.90
                         if terms is not None:
                             terms[it] = {"produced": ppi, "hand": hm_hi.get(it, 0.0), "cells_out": cr_out, "rocks": rocks_ok * rock_max.get(it, 0.0), "held": held, "left": left}
                     else:
@@ -151,6 +159,8 @@ def forge(spec, tr, honest, jobs=None, *, rules: str = "new", rocks_claim: float
             dr = max(dr, prev.get(it, {}).get("daemon_removed", 0.0))
             if fluid and use_stat and hide_fluids and have_machines:  # the fluid balance rule: (made - removed) and (consumed - put in) agree within what the fluid boxes hold
                 vol = sum(mach_max.get(kind_names[k], 0.0) * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names))) + COUNT_ABS - EPS
+                if use_ev:
+                    vol = min(vol, max(float(s["evidence"]["held_fluid"].get(it, 0.0)) for s in (lo_s, hi_s)) + COUNT_ABS - EPS)
                 gap = (ppi - dr) - (pci - di)
                 if gap > vol:
                     dr += gap - vol + EPS

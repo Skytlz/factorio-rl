@@ -193,7 +193,12 @@ def _logistics_block(spec: MacroSpec, raw: RawObs, i: int) -> dict:
 # keeps the recipe floor and the unbounded fluids and fuel; a version-2 trace is held to ``CONSUMED_STAT_LOWER`` of the statistic.  A stamp
 # of 2 with a snapshot that lacks ``consumed`` is a finding (a downgrade cannot be done by deleting keys).  Adding the key changes no
 # observation, mask, reward or fingerprint: it is read from ``RawObs`` after the step, like ``produced``.
-SNAPSHOT_VERSION = 2
+# 3: the snapshot also records ``evidence``, what the machines HOLD, measured by the mod itself at the time of the snapshot (``macro_evidence`` of macro.lua, tagged with
+# its own ``lua_version``): ``held`` (items in the crafters' output slots and the miners' output chests) and ``held_fluid`` (fluid in the machines' fluid boxes).  The trace
+# is written by the recorder, not by whoever writes the counters file, so the audit holds the counters to what the game measured instead of to the stack size x machines
+# and fluid box volume bounds (docs/LOGI_EVAL.md 5.6).  A stamp of 3 with a snapshot that lacks ``evidence`` is a finding; a trace of an older mod stays version 2.
+SNAPSHOT_VERSION = 3
+EVIDENCE_LUA_VERSION = 1  # the format of the mod's report that this reader knows
 
 
 def snapshot(spec: MacroSpec, raw: RawObs, i: int = 0) -> dict:
@@ -228,7 +233,17 @@ def snapshot(spec: MacroSpec, raw: RawObs, i: int = 0) -> dict:
         out["tech_progress"] = nz(spec.techs, raw.tech_progress[i], 4)
     if spec.logistics:  # the measured features of the variant; the key is absent from the default MDP's traces
         out["logistics"] = _logistics_block(spec, raw, i)
+    ev = getattr(raw, "evidence", None)  # set by RealBackend.raw from the mod's macro_evidence; the simulator has none (the key is absent: version 2)
+    if ev is not None and ev[i] is not None:
+        out["evidence"] = _evidence_block(ev[i])
     return out
+
+
+def _evidence_block(ev: dict) -> dict:
+    """The mod's ``macro_evidence`` as the snapshot keeps it: its own ``lua_version``, the game time it was taken at, and the nonzero ``held`` / ``held_fluid`` tables
+    (numbers rounded to 0.1; an empty table is a measured zero)."""
+    tab = lambda d: {str(k): round(float(v), 1) for k, v in sorted((d or {}).items()) if float(v) != 0.0}
+    return {"lua_version": ev.get("lua_version"), "t": round(float(ev.get("t", 0.0)), 2), "held": tab(ev.get("held")), "held_fluid": tab(ev.get("held_fluid")), "real": tab(ev.get("real")), "real_in": tab(ev.get("real_in")), "real_out": tab(ev.get("real_out"))}
 
 
 @dataclass
@@ -338,7 +353,7 @@ def record_episode(
     spec = env.spec
     obs, mask = env.reset()
     tr = Trace(spec.fingerprint, backend_name, dict(meta or {}), snapshot(spec, env.raw, env_index))
-    tr.meta["snapshot_version"] = SNAPSHOT_VERSION
+    tr.meta["snapshot_version"] = SNAPSHOT_VERSION if "evidence" in tr.start else 2  # the mod measured what the machines hold: version 3; a mod without it (or the simulator): 2
     tr.meta["audit_revision"] = AUDIT_REVISION  # stamped with it: a header with one and not the other had its snapshot_version removed (``check_stamp``)
     if any(getattr(spec, n) for n in JOB_SETTING_FLAGS) or spec.craft_ticks != DUR_CRAFT:  # a job setting, or any craft_ticks (30 and 120 are in the table, 90 is not): the flags go in the header
         tr.meta["spec_flags"] = spec_flags(spec)
@@ -966,7 +981,9 @@ def rules_version(tr: "Trace") -> int:
     floor; fuel and fluids unbounded).  Printed by ``audit_trace.py`` and carried in ``logi_eval``'s header so that a result says which rules it passed."""
     good = [tr.start] + [x["after"] for x in tr.steps]
     snaps = [s for s in good if "produced" in s]
-    return 2 if snaps and all(isinstance(s.get("consumed"), dict) for s in snaps) else 1
+    if not (snaps and all(isinstance(s.get("consumed"), dict) for s in snaps)):
+        return 1
+    return 3 if (tr.meta or {}).get("snapshot_version") == 3 and all(isinstance(s.get("evidence"), dict) for s in good) else 2
 
 
 def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str | None = None, *, jobs: list[dict] | None = None,
@@ -994,6 +1011,7 @@ COVER_GAP_S = 600.0       # reports at most this far apart (and the last one thi
 PRODUCED_UPPER = 0.10     # path.produced may exceed the trace's production statistics by at most this share ...
 PRODUCED_LOWER = 0.98     # ... and at least this share of what the statistics leave to the machines (statistic minus hand crafts and MINE yields; items no machine makes are exempt)
 COUNT_ABS = 100.0         # absolute slack in items (statistics are sampled at step boundaries, the report at its own time)
+REMOVED_MARGIN_V3 = 0.99  # version 3: the same floor, with the output slots measured instead of bounded by stack sizes, so the share the daemon may leave out shrinks from 5 % to 1 % (measured: the genuine games pass at 1.0)
 REMOVED_MARGIN = 0.95     # path.daemon_removed of a machine-made item is at least this share of what the machines made that neither the character nor a real cell took out, minus what they can hold in their output slots
 REMOVED_LOWER = 0.75      # the same share when the slots cannot be sized (a trace without machine counts): then of everything made that neither of them took out
 CONSERVATION_UPPER = 0.03  # path.consumed of a solid item is at most (1 + this) x (what the daemon put in + what real cells could have delivered) + the hand's use + 100.  Machines
@@ -1031,9 +1049,14 @@ def _direct_cap(spec: MacroSpec, kind_names: list[str], mach_max: dict[str, floa
 RESIDUAL_VIRTUAL_SHARE = ((1.5, 0.45), (6.0, 0.30), (float("inf"), 0.30))  # (game hours up to, residual)
 
 
-def residual_virtual_share(hours: float) -> float:
-    """The residual (``RESIDUAL_VIRTUAL_SHARE``) for a game of ``hours`` game hours."""
-    return next(g for h, g in RESIDUAL_VIRTUAL_SHARE if hours <= h)
+# Version 3 (the mod measured the output slots, the fluid boxes and what the cells moved), measured on the genuine version 3 games of docs/LOGI_EVAL.md 5.6: gaps 0.16 to 0.18 at
+# 1 h (and 0.18 at 0.4 h), 0.19 to 0.20 at 8 h; each class is the worst measured gap plus 0.05 to 0.07 (the margin the version 2 table kept).
+RESIDUAL_VIRTUAL_SHARE_V3 = ((1.5, 0.25), (6.0, 0.25), (float("inf"), 0.25))
+
+
+def residual_virtual_share(hours: float, version: int = 2) -> float:
+    """The residual (``RESIDUAL_VIRTUAL_SHARE``, or ``RESIDUAL_VIRTUAL_SHARE_V3`` for a version 3 game) for a game of ``hours`` game hours."""
+    return next(g for h, g in (RESIDUAL_VIRTUAL_SHARE_V3 if version >= 3 else RESIDUAL_VIRTUAL_SHARE) if hours <= h)
 
 
 MEASURED_MAX_HOURS = 8.1  # the longest genuine version-2 game the residual was measured on (8.01 h); the co-owner's 10.8 h game under master's rules reached 0.32, above the 0.30 of the longer classes
@@ -1051,6 +1074,16 @@ def check_trace_numbers(tr: "Trace") -> None:
         t = s.get("t")
         if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or t < 0:
             raise ValueError(f"{where}: t must be a finite number of seconds, not {t!r}")
+        ev = s.get("evidence")
+        if ev is not None:
+            if not isinstance(ev, dict) or isinstance(ev.get("lua_version"), bool) or not isinstance(ev.get("lua_version"), int):
+                raise ValueError(f"{where}: evidence must be a table with the integer lua_version the mod tagged it with, not {ev!r}")
+            for key in ("held", "held_fluid", "real", "real_in", "real_out"):
+                if not isinstance(ev.get(key), dict):
+                    raise ValueError(f"{where}: evidence.{key} must be a table of item names to numbers, not {ev.get(key)!r}")
+                for it, v in ev[key].items():
+                    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                        raise ValueError(f"{where}: evidence.{key}[{it!r}] must be a finite non-negative number, not {v!r}")
         for key in ("stock", "produced", "consumed", "machines"):
             if key not in s:
                 continue
@@ -1195,6 +1228,13 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
         problems.append(f"the trace is stamped snapshot_version {version} but a snapshot has no consumed (the consumption statistic): the version-2 rules cannot be applied")
     elif use_stat and version >= 2 and snaps:
         problems += audit_statistics(spec, tr, snaps, counters)
+    use_ev = version >= 3 and use_stat
+    if version >= 3:
+        bad_ev = [n for n, s in enumerate(good) if not (isinstance(s.get("evidence"), dict) and s["evidence"].get("lua_version") == EVIDENCE_LUA_VERSION)]
+        if bad_ev:
+            problems.append(f"the trace is stamped snapshot_version 3 but {len(bad_ev)} of its {len(good)} snapshots (the first: {bad_ev[0]}) have no evidence from the mod (lua_version {EVIDENCE_LUA_VERSION}): "
+                            "the version-3 rules cannot be applied")
+            use_ev = False
     prev = 0.0
     for rec in counters:
         t = float(rec["t"])
@@ -1332,6 +1372,8 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
                     di, dr = float(d.get("daemon_inserted", 0.0)), float(d.get("daemon_removed", 0.0))
                     if have_machines:  # what machines made and the daemon did not take out is what machines consumed without the daemon (adjacent machines whose fluid connections join pass a fluid on directly), up to what the fluid boxes hold
                         vol = sum(mach_max.get(kind_names[k], 0.0) * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names)))
+                        if use_ev:  # version 3: the fluid the mod measured in the machines' boxes (the balance's residual IS what the boxes hold)
+                            vol = min(vol, max(float(s["evidence"]["held_fluid"].get(it, 0.0)) for s in (lo_s, hi_s)))
                         if abs((pp - dr) - (pc - di)) > vol + COUNT_ABS:
                             cons_bad.append(f"{it}: path.produced - daemon_removed = {pp - dr:g} but path.consumed - daemon_inserted = {pc - di:g}: the two should agree (the fluid that machines pass on directly) within the "
                                             f"{vol:g} that their fluid boxes hold")
@@ -1341,11 +1383,20 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
             else:
                 ii = spec.item_index[it]
                 rmv = float(rmd.get(it, 0.0))
+                if use_ev and not blind:  # version 3: the mod's own cumulative count of what the cells moved, in the snapshot at or after the report (the counters file cannot claim more)
+                    measured_real = float(hi_s["evidence"]["real"].get(it, 0.0))
+                    if rmv > measured_real + 1.0:
+                        cons_bad.append(f"{it}: real_moves {rmv:g} but the mod measured that the cells had moved {measured_real:g} by the snapshot at or after t={t:.0f}s (the counters claim real movement the game did not see)")
+                    rmv = min(rmv, measured_real)
+                    rmv_in = min(rmv, float(hi_s["evidence"]["real_in"].get(it, 0.0)))  # what the cells delivered into machines / took out of them, each measured on its own
+                    rmv_out = min(rmv, float(hi_s["evidence"]["real_out"].get(it, 0.0)))
+                else:
+                    rmv_in = rmv_out = rmv
                 # what real cells could have delivered into / taken out of machines by now: the item's real_moves, at most the cells' capacity (belts of
                 # connect jobs have no capacity figure here: their real_moves are credited as reported, which the through-flow bound still limits)
                 # the 100 items of slack per cell go with the cells that HANDLE the item (an item no cell handles has no capacity and no slack: review 3, bug 8)
-                cr_in = min(rmv, (1 + PRODUCED_UPPER) * float(cap_in[ii]) + COUNT_ABS * int(n_in[ii]))
-                cr_out = min(rmv, (1 + PRODUCED_UPPER) * float(cap_out[ii]) + COUNT_ABS * int(n_out[ii]))
+                cr_in = min(rmv_in, (1 + PRODUCED_UPPER) * float(cap_in[ii]) + COUNT_ABS * int(n_in[ii]))
+                cr_out = min(rmv_out, (1 + PRODUCED_UPPER) * float(cap_out[ii]) + COUNT_ABS * int(n_out[ii]))
                 di, dr = float(d.get("daemon_inserted", 0.0)), float(d.get("daemon_removed", 0.0))
                 allowed = (1 + CONSERVATION_UPPER) * (di + cr_in) + hc_use.get(it, 0.0) + COUNT_ABS
                 if pc > allowed:
@@ -1355,7 +1406,9 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
                 if it in made_by_machines:
                     if have_machines:  # what stays in the machines' output slots has not been taken out yet: stack size x the machines that make the item
                         held = sum(mach_max.get(kind_names[k], 0.0) for k in makers[ii]) * float(spec.gd.items[it].stack_size)
-                        floor, why = REMOVED_MARGIN * (left - held) - COUNT_ABS, f", their {held:g} output slots hold the rest"
+                        if use_ev:  # version 3: what the mod measured in the output slots at the snapshots around the report (never more than the stack bound)
+                            held = min(held, max(float(s["evidence"]["held"].get(it, 0.0)) for s in (lo_s, hi_s)))
+                        floor, why = (REMOVED_MARGIN_V3 if use_ev else REMOVED_MARGIN) * (left - held) - COUNT_ABS, f", their {held:g} output slots hold the rest"
                     else:
                         floor, why = REMOVED_LOWER * left - COUNT_ABS, " (the trace has no machine counts: a fraction of it is demanded)"
                     if dr < floor:

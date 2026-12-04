@@ -1548,6 +1548,60 @@ bridge.register("macro_counters", function(req)
            real = (S.real_cells or 0) > 0 and skill.real_moves(S) or nil }
 end)
 
+--- What the machines HOLD right now, measured (docs/LOGI_EVAL.md section 5.5, snapshot version 3): the contents of every crafter's output inventory and of every
+--- miner's output chest per item (the output slots: made but not yet taken out by anything), and the fluid in the fluid boxes of the machines that make or use a fluid
+--- per fluid.  The audit's removal floor and fluid balance used bounds (stack size x machines, the boxes' volume); this is the measurement.  `lua_version` is the
+--- tag of THIS report's format, written by the Lua itself (Python stamps snapshot_version and audit_revision; the mod did not tag anything).  Read-only: it changes no
+--- game state and no bookkeeping, so the default game's actions, masks, observations and rewards cannot differ.
+local EVIDENCE_VERSION = 1
+bridge.register("macro_evidence", function(req)
+  local S = state()
+  local held, held_fluid, n_m = {}, {}, 0
+  for _, K in ipairs(S.kinds) do
+    for _, m in ipairs(K.recs) do
+      local e = m.e
+      if e and e.valid then
+        n_m = n_m + 1
+        local inv = m.out or m.chest
+        if inv and inv.valid then
+          for _, st in ipairs(inv.get_contents()) do held[st.name] = (held[st.name] or 0) + st.count end
+        end
+        for fname, amount in pairs(e.get_fluid_contents()) do held_fluid[fname] = (held_fluid[fname] or 0) + amount end -- every fluid box of the machine: crafters, boilers, engines, pumps
+      end
+    end
+  end
+  -- what the cells' own movers (inserters, belts, pipes of the job cells) have moved, cumulative, per item: the count the counters report as `real_moves`
+  local real = (S.real_cells or 0) > 0 and skill.real_moves(S) or {}
+  -- the same count split in what the cells delivered INTO their machines and what they took OUT (same formulas as skill.real_of; the cells that are gone are
+  -- only kept merged, so their share is added to both sides: an upper bound on each)
+  local real_in, real_out = {}, {}
+  for name, n in pairs(S.real_banked or {}) do real_in[name], real_out[name] = n, n end
+  for _, K in ipairs(S.kinds) do
+    for _, m in ipairs(K.recs) do
+      local e = m.e
+      if m.cell and not m.cell.banked and not m.dead and e and e.valid then
+        local r = prototypes.recipe[K.recipe]
+        if r then
+          local fin = e.products_finished
+          local started = fin + (e.is_crafting() and 1 or 0)
+          local inp, outp = e.get_inventory(defines.inventory.crafter_input), e.get_inventory(defines.inventory.crafter_output)
+          for _, ing in ipairs(r.ingredients) do
+            if ing.type == "item" then
+              real_in[ing.name] = (real_in[ing.name] or 0) + started * ing.amount + (inp and inp.get_item_count(ing.name) or 0)
+            end
+          end
+          for _, p in ipairs(r.products) do
+            if p.type == "item" then
+              local amt = (p.amount or ((p.amount_min + p.amount_max) / 2)) * (p.probability or 1)
+              real_out[p.name] = (real_out[p.name] or 0) + math.max(0, fin * amt - (outp and outp.get_item_count(p.name) or 0))
+            end
+          end
+        end
+      end
+    end
+  end
+  return { lua_version = EVIDENCE_VERSION, t = (game.tick - S.tick0) / 60, held = held, held_fluid = held_fluid, real = real, real_in = real_in, real_out = real_out, machines = n_m }
+end)
 --- Measured features of the logistics variant that the planner and the entities know (RawObs.idle_cause, site_dist, ore_dist,
 --- water_dist, base_extent, entities_per_pack; docs/MACRO_SPEC.md section 10).  0 means "none" for a distance.
 local IDLE_OF = {}

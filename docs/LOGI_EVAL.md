@@ -597,8 +597,61 @@ each rule, done by hand by removing the rule and running its test, is in the pul
   `Rule.builder_vs_standin`; the flag with no difference is a mistake and also gives no verdict). The audit (`audit_jobs_vs_trace`) checks the records agree: if the meta says the builder ran, every completed
   build job record must carry `executor: "e3"`, and a job record that says `"e3"` in a trace whose meta does not is a finding. The job-record reader keeps unknown fields (only a non-string `executor` is refused). A `real_builder` that is neither a boolean nor a dict (0, "yes") is refused (exit 2, an error line in `logi_eval`), never read as the real builder.
 
-What the mod must report to close the rest: measured output-slot contents per machine (the `held` bound is stack size x machines, a bound and not a measure), per-cell `real_moves`,
-the fluid flow through each pipe pair, and the action record signed or recorded outside the trace.
+What the mod could not yet report is described in section 5.6, which closes most of it; the rest (the flow through each pipe pair, the action record outside the trace) is listed there as open.
+
+### 5.6 Snapshot version 3: what the mod measures (measured logistics evidence)
+
+The version 2 audit could only **bound** what machines hold and what cells move. The bridge mod now **measures** it, and the audit uses the measurement.
+
+**Where it comes from.** The mod's RCON op `macro_evidence` (`mod/factorio_rl_bridge/scripts/macro.lua`; it is a separate op, not a field of the compact `observe` string, and it changes nothing in the game) returns a table tagged
+`lua_version` (written by the Lua itself: the first thing the audit checks is that the mod that played the game says what it measured). `RealBackend.raw()` calls it for every env and attaches the table to the `RawObs` as `evidence`;
+`trace.snapshot()` writes it into every snapshot of the trace (`evidence`: `lua_version`, `t`, and four to six tables of nonzero item counts, rounded). The counters file is the executor's own, a forger controls it; the
+snapshots are written by the recorder from the game, so a forger who controls the counters cannot move them. A trace whose backend has no `macro_evidence` (an older mod, the simulator) is written as version 2 and audited as before.
+
+| field of `evidence` | what the mod measured | how the version 3 audit uses it |
+|---|---|---|
+| `held` | items in the output slots of every crafter and in the chests of the miners | the removal floor's `held` (what the machines made that the daemon need not have taken out yet) is the **measurement** (the larger of the two snapshots around the report), never more than the version 2 stack bound |
+| `held_fluid` | the fluid in every machine's fluid boxes (boilers, engines, pumps and crafters alike: `get_fluid_contents`) | the volume `V` of the fluid balance `|(P - R) - (C - I)| <= V + 100` is the measurement: the balance's residual physically IS what the boxes hold |
+| `real` | what the cells' own movers moved, cumulative per item (`skill.real_moves`, the number the counters report as `real_moves`) | counters whose `real_moves` exceed it are a finding, and the credit the cells can claim is capped by it |
+| `real_in`, `real_out` | the same count split into what the cells delivered INTO machines and what they took OUT (the cells that are gone are only kept merged: their share is added to both sides, an upper bound) | `cr_in` and `cr_out` are capped by their own side (version 2 credited the whole count to both sides) |
+
+**Rules.** `trace.SNAPSHOT_VERSION` is 3 and `meta["snapshot_version"]` is written 3 only when every snapshot carries evidence. `rules_version(tr)` is 3 when the stamp is 3 AND every snapshot has evidence; a stamp of 3 with a snapshot
+without evidence at the mod's `lua_version` is a **finding** (the version 3 rules cannot be applied, and the stamp may not downgrade the game); evidence without the stamp audits under version 2. `check_trace_numbers` refuses an
+evidence block that is not a table, whose `lua_version` is not an integer, or whose tables hold a NaN, an infinity, a negative or a non-number (exit 2). The removal floor's margin is `REMOVED_MARGIN_V3` = **0.99** (version 2: 0.95): with the
+slots measured, 1 % of what the machines made is all the daemon may leave out; the genuine version 3 games pass it with room (the audit accepts them even at 1.0). Version 2 traces audit exactly as before; `logi_compare` never mixes versions
+(its two sets must both be 2 or both be 3) and uses `RESIDUAL_VIRTUAL_SHARE_V3` for version 3 games.
+
+**Forged traces and mutations** (`tests/test_audit_m3.py`; each forged trace is accepted by version 2 and refused by version 3; each rule was mutation-checked by removing it and running the test file: killed by the named test).
+Removals at the version 2 minimum: `test_version_3_demands_99_percent...`, `test_the_measured_output_slots_replace...` (mutations: measured `held` ignored, margin back to 0.95). A fluid mismatch hidden inside the volume bound:
+`test_the_measured_fluid_boxes...`. `real_moves` beyond the measurement: `test_real_moves_beyond...`. Delivered and removed credited apart: `test_what_the_cells_delivered_and_what_they_took_out...`. A stamp without evidence:
+`test_a_version_3_stamp_needs...`. A bad number: `test_evidence_with_a_nan...`. The version 3 residual table: `test_the_version_3_residual...`.
+
+**Re-measured residual** (a forger at the rules' minimum, `tests/forger_p3.py`, which respects the measured evidence on version 3 traces; fresh version 3 real games, scripted strategist, seed 0 unless noted; the 1 h game on seed 3 and
+instance 31 is a second game; the real-builder game has `--real-builder`):
+
+| trace | hours | genuine virtual | inserts hidden | removals hidden | forged virtual | gap | version 2 gap of the comparable game |
+|---|---|---|---|---|---|---|---|
+| `mf4_def_1h` (default, no logistics) | 1.0 | 0.946 | 20 % | 22 % | 0.850 | 0.096 | 0.22 (`p3_def_1h`) |
+| `mf2_ins_1h_a` (inserters + job materials) | 1.01 | 0.944 | 26 % | 28 % | 0.781 | 0.163 | 0.33 (`p3_ins_1h`) |
+| `mf2_ins_1h_b` (seed 3) | 1.0 | 0.944 | 27 % | 29 % | 0.770 | 0.174 | 0.33 |
+| `mf2_rb_1h` (real builder) | 1.0 | 0.939 | 28 % | 30 % | 0.760 | 0.180 | 0.40 (`e3_r1`) |
+| `mf2_def_300` (300 decisions, default) | 0.42 | 0.808 | 45 % | 48 % | 0.633 | 0.175 | not measured |
+| `mf2_ins_8h_a` (inserters + job materials) | 8.0 | 0.977 | 25 % | 24 % | 0.783 | 0.194 | 0.23 (`p3rev_ins_8h`) |
+
+The residual falls by a half in a 1 h default game, by about 0.16 in the 1 h logistics games and by 0.04 at 8 h. What stays: the cells' own capacity (a real cell can really move the flow of a short game), and the fluid flow that stays inside the measured
+boxes. `RESIDUAL_VIRTUAL_SHARE_V3` is **0.25 in every length class** (the worst measured gap 0.20, 0.05 above it; version 2's 0.45 / 0.30 are unchanged for version 2 games). The unmeasured-length rule is unchanged: a game longer than
+`MEASURED_MAX_HOURS` (8.1 h, the longest version 3 game measured is 8.0 h) is printed UNMEASURED LENGTH CLASS by `logi_compare`.
+
+**Cost.** The op reads the contents of every machine once per decision. On the 8 h scripted game (inserters + job materials, 3 460 decisions) the 3 462 calls took 6.0 s in total as the Python side sees them (1.7 ms each, round trip
+included), 3.3 % of the 184 s game. End to end, the same seed (identical game, 3 460 decisions, 47 techs, return 97.9) took 167, 184 and 244 s with the report and 187 and 212 s without it: the difference is below the machine's own
+noise (the host is shared).
+
+**Identity.** A 300-decision default game with the new code and with the previous code (same seed, same instance settings) is identical in every field of every record except `meta.snapshot_version` (3, was 2) and the new `evidence` blocks.
+
+**Not measured, not done.** (3) The Factorio API (checked with `tools/apidoc.py`) has no flow statistic for a pipe or a pipe segment: only contents, capacity and neighbours (`get_fluid_contents`, `get_fluid_segment_*`,
+`get_fluid_box_neighbours`). The fluid evidence is therefore the contents of the boxes (which bounds the balance), not the flow between pairs; the pair cap `trace._direct_cap` stays a derived bound. (5) The action record logged outside the
+trace (an append-only file written by the mod with `helpers.write_file`, compared with the trace by the audit) is feasible but not implemented here: a forger who forges the decisions, the job log and the counters together is still
+not caught (section 5.5, A3).
 
 ## 6. The minimum `virtual_scope` per variant
 
