@@ -389,6 +389,36 @@ def test_burners_are_served_before_crafters_that_eat_fuel(spec):
     assert float(raw.power_sat) == 1.0  # the power plant was never starved by its own customers
 
 
+def test_the_fuel_set_aside_for_the_power_plant_covers_the_labs_too(spec):
+    """As the test above, with labs at work: what they draw is part of the power the boilers may have to make, so the coal set aside
+    before the plastic plants are served covers it (a reservation without the labs would hand the plants more coal)."""
+    kind, labs, tech = "chemical-plant:plastic-bar", 5, "automation"
+    k = spec.kind_index[kind]
+    sim = make(spec)
+    sim.set_state(stock={"coal": 3, "wood": 0, "petroleum-gas": 9000, "automation-science-pack": 50},
+                  machines={kind: 4, "lab": labs, "boiler": 1, "steam-engine": 2, "offshore-pump": 1}, techs=[t for t in all_techs(spec) if t != tech])
+    rate, elec, drain, _ = kw(spec, kind)
+    _, lab_elec, lab_drain, _ = kw(spec, "lab")
+    coal_j = float(spec.fuel_value[spec.item_index["coal"]])
+    per_coal = spec.kind_out[k, spec.item_index["plastic-bar"]] / spec.kind_in[k, spec.item_index["coal"]]
+    lab_w = labs * (lab_elec + lab_drain)
+    held = (4 * (elec + drain) + lab_w) * 5.0 / coal_j  # the fuel for 5 s of full power, labs included
+    without_labs = 4 * (elec + drain) * 5.0 / coal_j
+    wanted = 4 * rate * spec.kind_in[k, spec.item_index["coal"]] * 5.0
+    assert 0 < held < 3 < held + wanted and held > 1.2 * without_labs
+    activity = (3 - held) / wanted
+    burnt1 = (4 * (drain + activity * elec) + lab_w) * 5.0 / coal_j
+    assert held - burnt1 < held  # sub-step 2: less than the reserve is left, the plants get nothing
+    act(sim, "research", tech)
+    sim.set_state(stock={"coal": 3, "plastic-bar": 0})  # (the RESEARCH decision took game time too: start the measured step afresh)
+    before = stock(sim, "coal")
+    act(sim, "wait")
+    raw = sim.raw()
+    assert float(raw.working[0, spec.kind_index["lab"]]) == pytest.approx(labs)  # the labs ran for the whole step
+    assert stock(sim, "plastic-bar") == pytest.approx((before - held) * per_coal, rel=2e-3)
+    assert float(raw.power_sat) == 1.0
+
+
 def test_offshore_pump_and_pumpjack_yield(spec, codec):
     sim = make(spec)
     wells = float(sim.slots[0, RESOURCES.index("crude-oil")])
@@ -744,6 +774,16 @@ def test_mine_costs_equal_the_spec(spec):
     raw = sim.raw()
     assert not raw.mine_ok[:, MINE_TARGETS.index("coal")].any() and not raw.mine_ok[:, MINE_TARGETS.index("wood")].any()
     assert bool(raw.mine_ok[:, MINE_TARGETS.index("stone")].all())
+    # and goes on while exactly one action's worth is left: that action takes the last of it
+    sim.set_state(ore={"coal": 5.0, "wood": 36.0})
+    raw = sim.raw()
+    assert bool(raw.mine_ok[:, MINE_TARGETS.index("coal")].all()) and bool(raw.mine_ok[:, MINE_TARGETS.index("wood")].all())
+    for target in ("coal", "wood"):
+        had = stock(sim, target)
+        act(sim, "mine", target)
+        assert stock(sim, target) == had + float(spec.mine_yield[MINE_TARGETS.index(target)])
+    assert float(sim.ground[0, RESOURCES.index("coal")]) == 0.0 and float(sim.S[0, sim.POOL0]) == 0.0
+    assert not sim.raw().mine_ok[:, MINE_TARGETS.index("coal")].any() and not sim.raw().mine_ok[:, MINE_TARGETS.index("wood")].any()
 
 
 def test_build_costs_equal_the_spec_for_every_kind(spec, codec):

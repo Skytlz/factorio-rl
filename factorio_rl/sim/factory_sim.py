@@ -501,7 +501,7 @@ class FactorySim:
             self.borrowed_draws = z(dtype=torch.long)  # draws that used a borrowed bucket (too few jobs behind their own)
             self.job_time_scale, self.job_p_scale = torch.ones(B, device=dev), torch.ones(B, device=dev)
             self._job_started = z(dtype=torch.bool)
-            self._u = z(6)  # this step's uniform draws: duration, success, housekeeping arrival, kind, offset, duration
+            self._u = z(6)  # this step's uniform draws: column 0 the duration, 1 the success; 2 to 5 are unused (housekeeping draws its own)
 
     def _build_jobs(self) -> None:
         self.dur = None
@@ -676,6 +676,12 @@ class FactorySim:
         """[B, 5] drill slots (wells) without a machine: burner and electric drills share the slots."""
         return self.slots - self.machines @ self.kind_res_onehot
 
+    def _unclaimed_ore(self) -> torch.Tensor:
+        """[B, 5] ore in the ground that is within reach of no standing drill (the reach is pooled per miner kind).  Hand mining and
+        the drills take from the ground, the drills from their reach as well, so this only falls by hand mining and by a new drill."""
+        reach = self.S[:, self.KP0:self.PAD] @ self.kind_res_onehot[self.miner_kinds]
+        return (self.S[:, self.G0:self.G0 + len(RESOURCES)] - reach).clamp_(min=0.0)
+
     def _pole_need(self) -> torch.Tensor:
         """[B, K] poles the next placement of each kind consumes (MACRO_SPEC section 6)."""
         line = torch.where(self.electrified, torch.ones_like(self.pole_len), self.pole_len)  # [B, NRES]
@@ -744,7 +750,10 @@ class FactorySim:
     # ================================================================== step
     def step(self, actions: torch.Tensor) -> None:
         a = torch.as_tensor(actions, device=self.device).long()
-        if self._jobs:  # every env draws every step, so a draw depends on the step and the env only, not on who builds
+        # every env draws every step, whoever builds.  The housekeeping draw takes from the same generator, and torch.poisson uses a number of
+        # values that depends on the rates of the whole batch: with housekeeping rates above zero, a draw of one env therefore depends on
+        # what the other envs have built (reproducible for a seed and a batch, not env by env)
+        if self._jobs:
             self._u = torch.rand(self.num_envs, 6, generator=self._jgen).to(self.device)
         self._apply_actions(a)
         self._prepare(a)
@@ -1139,6 +1148,8 @@ class FactorySim:
         # pooled per kind, so 1 / the drills of the kind: threat.py's destroyed drill does the same), whatever the others have mined
         brings = self.slot_ore.gather(1, self.act_res[ab].unsqueeze(1))[:, 0] * torch.where(self.act_full[ab], one, self.burner_share) \
             * (self.act_miner[ab] & b_ok)
+        if self.spec.remove:  # a slot that a removed drill had emptied is not fresh ore: no more than the ore no standing drill reaches
+            brings = torch.minimum(brings, self._unclaimed_ore().gather(1, self.act_res[ab].unsqueeze(1))[:, 0])
         n_before = self.machines.gather(1, self.pend_k.unsqueeze(1))[:, 0].clamp(min=1.0)
         takes = (one / n_before) * (self.act_miner[ab] & r_ok)
         per = brings + takes  # (a build and a remove exclude each other): ore of a slot for the one, the share of the reach for the other
