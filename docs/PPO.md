@@ -937,7 +937,7 @@ about 2 000 in a game that launches).  The earlier account (iron drills that run
 the machine count, `DESIGN.md` section 7.6) is not what these traces show.  Two causes:
 
 * **Too few wells are known (5 of the 7).**  The executor widens its oil search ring by ring and
-  stops at the first ring with `min_wells` = 3 wells.  Maps 100, 7016, 7020, 7022 and 7024 then
+  stopped at the first ring with `min_wells` = 3 wells (the executor's default then; it is 8 now).  Maps 100, 7016, 7020, 7022 and 7024 then
   have 3 or 4 wells, the policy builds a pumpjack on each and has none left, and the yield of a
   well decays in the game (map 100: 147 000 crude oil per hour early, 53 000 at the end; the
   simulator keeps the yield constant).  Told to look until it knows 8 wells, the executor finds 13
@@ -972,7 +972,7 @@ per ore placed before the pumpjacks, as a factory has them by then; `runs/pole_s
   and 96.9 % of 256 simulated games; the old policy scores 92.6 % in that simulator (97.3 % with
   one field), so the simulator reproduces the failure less often than the game shows it.
 * *A wider oil search* (`--min-wells 8` on `play.py` and `eval_real.py`; the executor's
-  `min_wells`).
+  `min_wells`, 8 by default since the commit that made it the default, 3 before).
 * *A stock cap of 200 for electric poles* (an experiment: `cap_base` of the pole items raised for
   the run; it is a change to the default game and is not part of this code).
 
@@ -991,7 +991,8 @@ maps 500 and 7000 with two pumpjacks and about 50 poles: it learned to save for 
 some games only.  With the pole cap at 200 both policies have 9 - 11 pumpjacks within two hours
 on every map that failed, and launch on all 24.  The old checkpoint needs no retraining.
 
-So the failures were two rules of the abstraction, not the policy.  Raising the pole cap and
-making the wider search the default are changes to the default game (the cap is `spec.py`, and
-the simulator's reference games change with it); they are proposed separately.  24 of 24 is one
+So the failures were two rules of the abstraction, not the policy.  Raising the pole cap is a change
+to the default game (the cap is `spec.py`, and the simulator's reference games change with it) and is
+proposed separately.  Making the wider search the default is a change to the executor only (the mod's
+`min_wells`, now 8; the simulator samples its own well count) and is made.  24 of 24 is one
 checkpoint per policy on 24 maps: it says these two causes are gone, not that every map launches.

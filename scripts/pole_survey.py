@@ -179,7 +179,7 @@ def main() -> int:
     ap.add_argument("--drills", type=int, default=30, help="electric drills per ore placed before the pumpjacks in the 'drills' game")
     ap.add_argument("--limit", type=int, default=64, help="at most this many pumpjacks per map")
     ap.add_argument("--min-wells", type=int, default=None,
-                    help="the executor's min_wells: it widens its oil search until it knows this many wells (default: the executor's own, 3)")
+                    help="the executor's min_wells: it widens its oil search until it knows this many wells (default: the executor's own, 8)")
     ap.add_argument("--long", type=int, default=20, help="a need of at least this many poles counts as a new pole line")
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--report", type=Path, default=None, help="print the tables of a stored survey and stop")

@@ -393,36 +393,66 @@ def test_power_research_and_brownout(game, spec, codec):
 
 
 def test_pumpjacks_on_every_well_with_a_pole_line(game, spec):
-    """The oil field is 354 tiles away on this map: the first pumpjack pays for the pole line,
-    the others for a pole or two; one well needs a pole off the lattice (its node is under it)."""
+    """The first oil field is 354 tiles away on this map: the first pumpjack pays for the pole line,
+    the others in that field for a pole or two.  With the executor's default search (`min_wells` 8) the
+    survey reaches the second ring and knows 22 wells in several fields (5 in the first ring, where the
+    earlier default of 3 stopped), so a later field costs a new pole line (129 poles here).  A pole line
+    may run over a well and take it: 21 of the 22 can be built on.  One well needs a pole off the lattice
+    (its node is under it)."""
     be = game.be
     wells = int(game.raw.spots_free[0, RESOURCES.index("crude-oil")])
-    assert wells == be.reset_info[0]["wells"] == 5
+    assert wells == be.reset_info[0]["wells"] == 22
     be.cheat(0, techs=[t for t in spec.techs if t != "oil-processing"],
-             items={"pumpjack": wells + 1, "small-electric-pole": 120, "offshore-pump": 1, "boiler": 1, "steam-engine": 2,
+             items={"pumpjack": wells + 1, "small-electric-pole": 600, "offshore-pump": 1, "boiler": 1, "steam-engine": 2,
                     "coal": 200, "lab": 1})
     for kind in ("offshore-pump", "boiler", "steam-engine", "steam-engine", "lab"):
         game.build(kind)
     assert not game.tech("oil-processing")
     kp = "pumpjack:crude-oil"
     needs = []
-    for _ in range(wells):
+    while game.valid("build", kp):
         needs.append(game.pole_need(kp))
         game.build(kp)  # checks that exactly pole_need poles are consumed
-    assert 45 <= needs[0] <= 80 and max(needs[1:]) <= 5, needs
-    assert not game.valid("build", kp) and not game.raw.site_ok[0, spec.kind_index[kp]]  # every well is taken
+    built = len(needs)
+    later = needs[1:]
+    assert wells - 2 <= built <= wells, (built, wells)  # a pole line over a well takes it (21 of 22 on this seed)
+    assert 45 <= needs[0] <= 80 and sorted(later)[len(later) // 2] <= 3 and sum(n >= 20 for n in later) <= 3, needs
+    assert not game.raw.site_ok[0, spec.kind_index[kp]]  # every well left is taken
     assert game.raw.spots_free[0, RESOURCES.index("crude-oil")] == 0
     yield0 = game.raw.ore[0, RESOURCES.index("crude-oil")].item()
     raw = game.do("wait_long")
     info = be.info(0, entities=True)
     jacks = [e for e in info["entities"] if e["kind"] == kp]
-    assert len(jacks) == wells and all(e["connected"] and e["status"] == "working" and e["moved"] > 0 for e in jacks)
-    assert info["extra_poles"] == 1 and info["pending"] == 0
+    assert len(jacks) == built, (len(jacks), built)
+    # the status is a snapshot of a pumpjack whose output the executor drains every 30 ticks: it reads "working" or, when the
+    # tank was full a moment ago, "waiting_for_space_in_destination" (with 5 jacks it happened to read "working" on all of them,
+    # with 21 on most of them); what counts is that every one is connected, has pumped, and the rate below
+    ok = ("working", "waiting_for_space_in_destination")
+    bad = [(e["x"], e["y"], e["connected"], e["status"], e["moved"]) for e in jacks if not (e["connected"] and e["status"] in ok and e["moved"] > 0)]
+    assert not bad, bad
+    # poles off the lattice: one for each well whose lattice node lies under it (1 of the 5 wells of the first ring; 5 of the 21 now)
+    assert 1 <= info["extra_poles"] <= 8 and info["pending"] == 0, info["extra_poles"]
     # 10 crude oil per second and per 100 % of yield; pumping lowers the yield
     oil = game.produced("crude-oil")
     assert oil == pytest.approx(10 * yield0 * 60, rel=0.1)
     assert raw.ore[0, RESOURCES.index("crude-oil")].item() < yield0
     assert game.tech("oil-processing")  # the "mine crude oil" trigger technology
+
+
+def test_the_oil_search_widens_until_min_wells_are_known(game, spec, codec):
+    """The executor's `min_wells` is 8 by default (docs/PPO.md section 13): on this map the first ring (12 chunks) holds 5
+    wells, so the default survey also generates the second ring and knows 22.  `min_wells` 3 (the old default) stops at the
+    first ring.  What the survey sees of the map before the oil is unchanged: the same nearest well, the same water and trees."""
+    wide = game.be.reset_info[0]
+    assert wide["wells"] == wide["wells_found"] == 22 and wide["generated_chunk_radius"] == 20
+    assert game.raw.spots_free[0, RESOURCES.index("crude-oil")].item() == 22
+    with RealBackend(spec, 1, instance_ids=[21], seed=SEED, cfg=RealConfig(reseed=False, executor={"min_wells": 3})) as be:
+        be.reset()
+        narrow = be.reset_info[0]
+        assert narrow["wells"] == narrow["wells_found"] == 5 and narrow["generated_chunk_radius"] == 12
+        assert Game(be, codec).raw.spots_free[0, RESOURCES.index("crude-oil")].item() == 5
+    for key in ("nearest_well", "trees", "water_tiles", "shore_tiles", "offshore_sites", "nearest_shore", "ore_radius"):
+        assert wide[key] == narrow[key], key
 
 
 # ----------------------------------------------------------------------------- stock caps

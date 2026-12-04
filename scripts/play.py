@@ -83,7 +83,7 @@ def main() -> int:
     ap.add_argument("--sample", action="store_true", help=argparse.SUPPRESS)  # kept for compatibility: sampling is the default
     ap.add_argument("--name", default=None)
     ap.add_argument("--min-wells", type=int, default=0,
-                    help="real backend: the executor widens its oil search until it knows this many wells (0: its default, 3; "
+                    help="real backend: the executor widens its oil search until it knows this many wells (0: its default, 8; "
                          "docs/PPO.md section 13)")
     ap.add_argument("--ore-radius", type=int, default=0, help="real backend: override the executor's ore survey radius (0: its default, which widens by itself)")
     ap.add_argument("--defence", action="store_true", help="use the defence MDP, MacroSpec(defence=True) (needed for policies trained with --defence)")

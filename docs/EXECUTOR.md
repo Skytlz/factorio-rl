@@ -133,13 +133,14 @@ generate the same map.  `RealConfig(reseed=False)` replays one map per environme
 The survey (`macro_survey.lua`), all relative to the spawn:
 
 * **Oil** is far away (docs/MAP_SURVEY.md), so chunks are generated in rings of 12, 20 and
-  32 chunks (384 / 640 / 1024 tiles) until at least 3 wells are known; the nearest 24 wells
-  are kept.
-  Three is too few on about one map in five: 10 of 48 surveyed maps then have 4 wells or
-  fewer, and the recipe policy fails on every such map it was played on, for want of oil
-  (`docs/PPO.md` section 13).  `min_wells` is a setting of the executor (`RealConfig(executor=
-  {"min_wells": 8})`, `play.py --min-wells 8`, `eval_real.py --min-wells 8`): with 8 the same
-  maps have 13 - 24 wells, the next field 38 - 93 poles away.
+  32 chunks (384 / 640 / 1024 tiles) until at least `min_wells` (8 by default) wells are known; the
+  nearest 24 wells are kept.
+  The default was 3, which is too few on about one map in five: 10 of 48 surveyed maps then
+  had 4 wells or fewer, and the recipe policy failed on every such map it was played on, for
+  want of oil (`docs/PPO.md` section 13).  With 8 the same maps have 13 - 24 wells, the next
+  field 38 - 93 poles away.  `min_wells` is a setting of the executor (`RealConfig(executor=
+  {"min_wells": 3})` restores the old search; `play.py --min-wells N`, `eval_real.py --min-wells N`).
+  A map whose first ring holds 8 or more wells is surveyed exactly as before.
 * **Solid ore** within 384 tiles (the first ring): totals per resource, drill slots on the
   block grid (section 5), and the 400 nearest tiles per resource for manual mining.
 * **Trees**: the nearest ones (up to 4000, searched in growing radii up to the whole
@@ -366,7 +367,11 @@ Ryzen 7800X3D with 16 hardware threads; other jobs kept the machine at a load av
 
 **Reset** (new map): 2.1 - 2.2 s = `--create` 0.9 s + server start 0.35 s + survey 0.9 s
 when the first ring (12 chunks) contains oil, as on the four seeds measured; a map that
-needs the second ring took 4.2 s (seeds 1246 and 1248 of the well survey).  Eight games
+needs the second ring took 4.2 s (seeds 1246 and 1248 of the well survey).  With `min_wells` 8 (the default)
+a map whose first ring holds fewer than 8 wells also needs the second ring: seed 1234 (5 wells in the first ring)
+resets in 3.0 - 3.5 s with `min_wells` 3 and 5.5 s with 8 (`macro_reset` 1.0 s and 3.0 s, two resets each); seeds 100,
+7016, 7020, 1246 and 1248 generate the second ring in either case (the ore survey needs it) and reset in the same
+time with both settings (4.9 - 5.7 s).  Eight games
 reset in parallel in 2.4 s.
 
 **Game speed and per-decision cost by factory size.**  The benchmark factory is built with
