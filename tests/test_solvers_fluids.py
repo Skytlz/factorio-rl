@@ -1027,3 +1027,100 @@ def test_a_single_site_or_candidate_gets_the_whole_plan_budget_not_a_fraction_of
         return item
     res, errs, cut = F._fair(params, ["a", "b"], run2)
     assert 0 in res and got[0] == ("a", 25_000) and ("a", 50_000) in got       # the cut candidate gets the rest in the next round (twice its share)
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ fifth review (issue 39)
+@pytest.mark.parametrize("first_code", ["stock", "recipe", "missing_endpoint", "no_path"])
+def test_a_later_site_that_was_cut_makes_plan_oil_field_a_search_cap_after_any_first_refusal(gd, data, monkeypatch, first_code):
+    """R4 (fifth review): a first site refused with ``stock`` (or ``recipe``, ``missing_endpoint``) ended the scan before the cut site was looked at, so the
+    plan read ``stock``; a cut is no verdict."""
+    import factorio_rl.solvers.fluids as F
+    monkeypatch.setattr(F, "find_machine_sites", lambda *a, **k: [(1, 1, 0), (2, 2, 0)])
+
+    def at(grid, data_, gd_, wells, entity, recipe, site, *rest):
+        if site[0] == 1:
+            raise FluidError(first_code, "the first site is refused")
+        raise FluidError("search_cap", "the second site ran out of budget")
+    monkeypatch.setattr(F, "_oil_field_at", at)
+    with pytest.raises(FluidError) as e:
+        plan_oil_field(WorldGrid.empty(30, 30), data, gd, [(10, 10)], "oil-refinery", "basic-oil-processing")
+    assert e.value.code == "search_cap"
+
+
+@pytest.mark.parametrize("budget", [16_000, 20_000, 40_000, 50_000])
+def test_plan_pumpjacks_behind_a_water_wall_is_no_path_at_every_budget_from_16000_on(gd, data, budget):
+    """R1 (fifth review): on 256 x 256 the planner said ``search_cap`` at a budget of 20 000 where the code before the fourth review said ``no_path`` (the
+    connectivity proof fired late); the fluid planners have no component check of their own."""
+    n = 256
+    g = WorldGrid.empty(n, n)
+    g.terrain[:, 122:134] = int(Terrain.WATER)
+    wells = [(230, 128)]
+    g.terrain[128, 230] = int(Terrain.ORE)
+    net(g, 10, 128, 6)
+    with pytest.raises(FluidError) as e:
+        plan_pumpjacks(g, data, gd, wells, FluidEnd((11, 128), W_), count=1, fluid_ids={"crude-oil": 6}, params=FluidParams(search_budget=budget))
+    assert e.value.code == "no_path"
+
+
+def _kind_sequence(call, budgets):
+    out = []
+    for b in budgets:
+        try:
+            call(FluidParams(search_budget=b))
+            out.append("ok")
+        except FluidError as e:
+            out.append(e.code)
+    return out
+
+
+def test_the_verdict_of_every_fluid_planner_is_monotone_in_the_budget(gd, data):
+    """R6 (fifth review): the sweep covered one planner.  Once a planner has an answer (a plan or a refusal other than ``search_cap``) a larger budget gives the same
+    kind of answer, for ``plan_power``, ``plan_fluid_machine``, ``plan_pumpjacks`` and ``plan_oil_field``, on a world it can solve and on one behind a water wall."""
+    budgets = [50, 200, 600, 2_000, 5_000, 10_000, 16_000, 20_000, 40_000, 100_000, 400_000]
+    calls = {}
+    for wall in (4, 12):
+        g, feeds, sinks, ids = river_world(wall)
+        calls[f"machine wall {wall}"] = lambda p, g=g, feeds=feeds, sinks=sinks, ids=ids: plan_fluid_machine(
+            g, data, gd, "oil-refinery", "basic-oil-processing", (30, 15, 0), feeds=feeds, sinks=sinks, fluid_ids=ids, params=p)
+        g2 = WorldGrid.empty(80, 40)
+        g2.terrain[:, 36:36 + wall] = int(Terrain.WATER)
+        g2.terrain[20, 70] = int(Terrain.ORE)
+        net(g2, 5, 20, 6)
+        calls[f"pumpjacks wall {wall}"] = lambda p, g2=g2: plan_pumpjacks(g2, data, gd, [(70, 20)], FluidEnd((6, 20), W_), count=1, fluid_ids={"crude-oil": 6}, params=p)
+        g3 = WorldGrid.empty(80, 40)
+        g3.terrain[:, 36:36 + wall] = int(Terrain.WATER)
+        g3.terrain[20, 70] = int(Terrain.ORE)
+        net(g3, 5, 20, 9)
+        calls[f"oil field wall {wall}"] = lambda p, g3=g3: plan_oil_field(g3, data, gd, [(70, 20)], "oil-refinery", "basic-oil-processing", None, sinks={"petroleum-gas": FluidEnd((6, 20), W_)},
+                                                                         near=(62, 20), count=1, fluid_ids={"crude-oil": 6, "petroleum-gas": 9}, params=p)
+    g4 = sea(70, 50, "W")
+    calls["power"] = lambda p: plan_power(g4, data, gd, engines=2, near=(35, 25), params=p)
+    for name, call in calls.items():
+        seq = _kind_sequence(call, budgets)
+        first = next((i for i, k in enumerate(seq) if k != "search_cap"), None)
+        assert first is not None, (name, seq)
+        assert all(k == seq[first] for k in seq[first:]), (name, list(zip(budgets, seq)))
+
+
+def test_a_candidate_that_never_finds_a_run_does_not_starve_a_later_one_that_the_old_rounds_solved(gd, data):
+    """R3 (fifth review): the later rounds gave everything to the first waiting candidate when no equal share was twice the last one, so a candidate with no run at all
+    (needs ``None``) in front of one that needs 305 045 units starved it, where the equal shares of the code before the fourth review solved it (19 of 20 000
+    simulated calls of the reviewer, 28 of ours).  Every candidate whose last share is at most half an equal share runs."""
+    import factorio_rl.solvers.fluids as F
+    from factorio_rl.solvers.router import NoRoute
+    needs = [17_339, None, 305_045, 23_742, 100]
+
+    class Route:
+        cost = 1.0
+
+    def run(item, p2):
+        b = p2._budget
+        n = needs[item]
+        if n is not None and b[0] >= n:
+            b[0] -= n
+            return Route()
+        b[0] = 0
+        raise NoRoute("search_cap", "cut")
+    params = F._with_budget(FluidParams(search_budget=1_000_000))
+    res, errs, cut = F._fair(params, [0, 1, 2, 3, 4], run, cost_of=lambda it, r: r.cost, lb_of=lambda it: 0.0)
+    assert sorted(res) == [0, 2, 3, 4], (sorted(res), sorted(cut))

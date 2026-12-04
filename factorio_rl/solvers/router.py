@@ -201,9 +201,7 @@ class _Gate:
 
     def fire(self, budget):
         self.armed = False
-        budget[0] -= self.cost
-        if budget[0] < 0:
-            raise _SearchCap("work")
+        budget[0] -= self.cost         # may go below 0: a connected goal then ends in ``search_cap`` at the next unit, a disconnected one is ``no_path`` all the same
         if not self.check():
             raise _Disconnected()
 
@@ -222,8 +220,7 @@ class _SearchCap(Exception):
 # (determinism).
 
 
-_TRIP_MAX = 40_000   # ... but never later than this many units (so that the 50 000 units of a mask search still get it)
-_STAGE1 = 2000    # a ``_solve_run`` that has not ended after this many units (or W x H, if more, up to ``_TRIP_MAX``) gets the connectivity pre-check (see there)
+_STAGE1 = 2000    # a ``_solve_run`` that has not ended after max(this, an eighth of its budget) units gets the connectivity pre-check (see there)
 SEARCH_BUDGET = 1_000_000   # work units of a ``find_route`` call by default (execution-time planning); CONNECT's mask-time planning passes far less
 
 
@@ -250,16 +247,27 @@ def fair_first_share(left: int, guar: int, later: int, reserve: int) -> int:
     return max(0, min(left, a))
 
 
-def fair_later_count(left: int, gaves: list) -> int:
-    """How many of the waiting candidates (``gaves``: the share each had last time, in the order of their turn) run in the next round with ``left`` units: the
-    most, from the front, that can each get an equal share of at least twice their last one (a search that starts again needs more than it had); if not even
-    two can, the first alone takes everything that is left as long as that is more than it had.  0 when nobody can usefully run (then nothing is left that
-    a waiting candidate could use)."""
-    for k in range(len(gaves), 0, -1):
-        share = left // k
-        if all(share >= 2 * g for g in gaves[:k]) or (k == 1 and share > gaves[0]):
-            return k
-    return 0
+def fair_later_set(left: int, gaves: list) -> list:
+    """Which of the waiting candidates run in the next round with ``left`` units (``gaves``: the share each had last time, in the order of their turn): the
+    positions, in order.  A search starts again from nothing, so it needs more than it had.  (1) Every candidate whose last share is at most half of an equal share
+    of what is left among ALL the waiting (``left // len(gaves)``) runs: the rule of the code before the fifth review, which no candidate can lose by.  (2) If there
+    is none, the most candidates, from the front of those that qualify, that can each get an equal share of at least twice their last one.  (3) If still none, the
+    first candidate that can get more than it had runs alone and takes everything that is left.  Empty when nobody can usefully run, i.e. every waiting candidate
+    had at least as much as is left (then no budget is left that a waiting candidate could use)."""
+    n = len(gaves)
+    if n == 0 or left <= 0:
+        return []
+    S = [i for i in range(n) if 2 * gaves[i] <= left // n]
+    if S:
+        return S
+    for k in range(n - 1, 1, -1):
+        el = [i for i in range(n) if 2 * gaves[i] <= left // k]
+        if len(el) >= k:
+            return el[:k]
+    for i in range(n):
+        if gaves[i] < left:
+            return [i]
+    return []
 
 
 def _same_part(surch, W: int, H: int, P: tuple, T: tuple, reach: int) -> bool:
@@ -545,10 +553,12 @@ def _closed_off(surch, W: int, H: int, A: tuple, B: tuple, reach: int, nogap, pc
 
 
 def _solve_run(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, budget):
-    """``_solve_stages`` with a cheap exit for the goal that no run reaches: once the search has used ``min(max(_STAGE1, W x H), _TRIP_MAX)`` units of ``budget`` without a
-    verdict, the connectivity pre-check (``_same_part``, charged W x H / 20 units) says whether the goal can be reached at all, and the search goes on only
-    if it can.  The same single search carries on (no restart) and the trip point does not depend on the size of the budget, so the verdict is
-    monotone in the budget: a call that gives a verdict with ``max_nodes = n`` gives the same one with every larger number."""
+    """``_solve_stages`` with a cheap exit for the goal that no run reaches: once the search has used ``trip = max(_STAGE1, budget // 8)`` units without a
+    verdict (the first stage of the code before the fourth review, so a goal no run reaches reads ``no_path`` from a budget of 16 000 units on, on every grid, and
+    an ordinary search of the default budget, whose trip is 125 000 units, never pays for the check), the connectivity pre-check (``_same_part``, charged W x H / 20
+    units; the charge may take the budget below 0) says whether the goal can be reached at all, and the search goes on only if it can.  The same single search carries
+    on (no restart) and the trip point never falls when the budget grows, so the verdict is monotone in the budget: a call that gives a verdict with ``max_nodes = n``
+    gives the same one with every larger number."""
     total = budget[0]
     if total <= 0:
         raise _SearchCap("work")
@@ -556,7 +566,7 @@ def _solve_run(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, ca
     if _closed_off(surch, W, H, T, P, jump, nogap, pc, dst_hop is not None) or _closed_off(surch, W, H, P, T, jump, nogap, pc, src_hop != -1):
         return None
     args = (W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, budget)
-    trip = min(max(_STAGE1, W * H), _TRIP_MAX)
+    trip = max(_STAGE1, total // 8)
     gate = _Gate(total - trip, lambda: _same_part(surch, W, H, P, T, reach if pug is not None else 0), W * H // 20) if total > trip else None
     try:
         return _solve_stages(*args, 0, gate)

@@ -840,37 +840,62 @@ def test_a_lone_candidate_gets_the_whole_mask_budget_not_half_of_it(kit):
 
 
 def test_the_fair_share_rules_keep_the_guarantee_and_spend_what_a_waiting_candidate_can_use():
-    from factorio_rl.solvers.router import fair_first_share, fair_later_count
+    from factorio_rl.solvers.router import fair_first_share, fair_later_set
     # first pass: a quarter once the guarantees of the later candidates are set aside, never less than the guarantee
     assert fair_first_share(50_000, 961, 25, 0) == max(961, (50_000 - 961 * 25) // 4)
     assert fair_first_share(50_000, 25_000, 0, 0) == 50_000                       # a lone candidate: everything
     assert fair_first_share(50_000, 12_500, 0, 25_000) == 25_000                  # the last one: what the waiting ones cannot use (twice their share)
     assert fair_first_share(40_000, 800, 0, 100_000) == 10_000                    # never below the quarter rule
-    # later rounds: equal shares of at least twice the last one; else the first one alone takes it all while that is more than it had
-    assert fair_later_count(100_000, [10_000, 10_000, 10_000]) == 3
-    assert fair_later_count(25_000, [12_500, 12_500]) == 1
-    assert fair_later_count(25_000, [25_000]) == 0 and fair_later_count(30_000, [25_000]) == 1
-    assert fair_later_count(0, [1]) == 0
+    # later rounds: every candidate whose last share is at most half of an equal share runs; else the most that get twice their last; else the first that can get more than it had
+    assert fair_later_set(100_000, [10_000, 10_000, 10_000]) == [0, 1, 2]
+    assert fair_later_set(25_000, [12_500, 12_500]) == [0]
+    assert fair_later_set(25_000, [25_000]) == [] and fair_later_set(30_000, [25_000]) == [0]
+    assert fair_later_set(0, [1]) == []
+    # fifth review R3: a front candidate that took a lot (maybe one no run exists for) does not keep a later one from its share, and a stuck front does not strand the budget
+    assert fair_later_set(635_155, [170_665, 152_999]) == [1]
+    assert fair_later_set(6_353, [7_000, 4_166]) == [1]
 
 
-def test_an_unproven_mask_plan_is_planned_again_at_execution_and_the_cheaper_plan_is_used(kit, monkeypatch):
-    """R4: ``proven=False`` was set and nothing read it: with ``masks=`` there was no re-planning, so the execution returned the dearer mask plan.  A proven mask plan
-    is reused as it is; an unproven one is planned again with the execution budget and the cheaper of the two wins (the mask plan on a tie or a failure)."""
+def test_an_unproven_mask_plan_is_planned_again_at_execution_and_the_cheaper_plan_is_used_if_it_needs_no_more(kit, monkeypatch):
+    """R4 (fourth review): ``proven=False`` was set and nothing read it.  A proven mask plan is reused as it is; an unproven one is planned again with the execution
+    budget and the new plan replaces it when it is cheaper AND needs no more of every item and no more mover pieces (fifth review R2: the codec checks and bills
+    ``connect_need``, the mask's number); the mask plan stays on a tie, a failure, or a plan that needs more."""
     from factorio_rl.spec import MacroSpec
     spec = MacroSpec(kit.gd, logistics="belts")
-    _, w, _ = scenery_world(kit, 7, n=30, w=120, h=90)
+    monkeypatch.setattr(C, "MASK_BUDGET", 300)
+    _, w, _ = scenery_world(kit, 5, n=30, w=120, h=90)
+    m = connect_masks(w, spec.connect_items)
+    t = "iron-plate"
+    mp = m.plans[t]
+    assert not mp.proven
+    exe = plan_connect(w, t)
+    assert exe.cost < mp.cost - 1e-6 and exe.mover_count <= mp.mover_count                 # 10.59 against 32.83, 6 belts against 7
+    got = plan_connect(w, t, masks=m)
+    assert got.cost == pytest.approx(exe.cost) and validate_connect(w, got) == [] and got.mover_count <= m.need[m.items.index(t)]
+    # when the new search finds nothing the mask plan stays the answer (mask ok implies execution ok)
+    monkeypatch.setattr(C, "find_route", lambda *a, **k: (_ for _ in ()).throw(C.NoRoute("search_cap", "cut")))
+    assert plan_connect(w, t, masks=m) is mp
+
+
+def test_what_is_built_with_masks_never_needs_more_than_the_mask_reported(kit, monkeypatch):
+    """R2 (fifth review): at small mask budgets the re-planned execution needed more belts than the mask's ``connect_need`` (need 7 with 2 undergrounds, built 16 belts) on
+    8 of 184 ok targets, and the codec bills ``connect_need``.  The cheaper plan is taken only if it needs no more of every item; the dearer-to-build one is left."""
+    from factorio_rl.spec import MacroSpec
+    spec = MacroSpec(kit.gd, logistics="belts")
     monkeypatch.setattr(C, "MASK_BUDGET", 600)
+    _, w, _ = scenery_world(kit, 7, n=30, w=120, h=90)
     m = connect_masks(w, spec.connect_items)
     t = "iron-gear-wheel"
     mp = m.plans[t]
     assert not mp.proven
     exe = plan_connect(w, t)
-    assert exe.cost < mp.cost - 1e-6                                   # the larger budget finds the cheaper run (28.24 against 32.83)
-    got = plan_connect(w, t, masks=m)
-    assert got.cost == pytest.approx(exe.cost) and validate_connect(w, got) == []
-    # when the new search finds nothing the mask plan stays the answer (mask ok implies execution ok)
-    monkeypatch.setattr(C, "find_route", lambda *a, **k: (_ for _ in ()).throw(C.NoRoute("search_cap", "cut")))
+    assert exe.cost < mp.cost - 1e-6 and exe.mover_count > mp.mover_count                  # cheaper to run, but 16 belts against 7 (and 2 undergrounds)
     assert plan_connect(w, t, masks=m) is mp
+    for i, target in enumerate(m.items):
+        if m.ok[i]:
+            got = plan_connect(w, target, masks=m)
+            assert got.mover_count <= m.need[i]
+            assert all(n <= m.plans[target].bill.get(k, 0) for k, n in got.bill.items())
 
 
 def test_candidates_past_the_route_limit_make_the_refusal_a_search_cap_not_a_verdict(kit, monkeypatch):
