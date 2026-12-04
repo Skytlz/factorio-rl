@@ -76,7 +76,27 @@ def grid_from_reply(res: dict) -> WorldGrid:
                     if g.terrain[y, x] in (int(Terrain.TREE), int(Terrain.ROCK)):  # the game's own placement removed it; the read can still see its box
                         g.terrain[y, x], g.entity_id[y, x] = int(Terrain.FREE), 0
     g.names = tuple(names)
+    # the wells of crude oil (their centre tiles, grid coordinates): a pumpjack covers a well's tile and the eight around it, and the cell must not
+    # put a pole, a chest or an inserter there (issue 30: the well rule of macro_plan.on_well; issue 44 E2)
+    g.wells = tuple((int(wx) - x0, int(wy) - y0) for wx, wy in (_list(res.get("wells")) or ()))
     g.trees = tuple(t for t in table if not (ok(int(np.floor(t[2])), int(np.floor(t[3]))) and g.own[int(np.floor(t[3])), int(np.floor(t[2]))]))   # none under an own entity
+    return g
+
+
+def with_wells_blocked(grid: WorldGrid) -> WorldGrid:
+    """A copy of ``grid`` in which the 3 x 3 footprint of every well of crude oil is foreign ground: the free-tile map of the cell planner.  (The walk
+    planner keeps the original: the character walks over a well.)  The copy is the grid itself when there is no well."""
+    wells = getattr(grid, "wells", ())
+    if not wells:
+        return grid
+    import copy
+    g = copy.deepcopy(grid)
+    for wx, wy in wells:
+        for y in range(wy - 1, wy + 2):
+            for x in range(wx - 1, wx + 2):
+                if g.in_bounds(x, y) and int(g.terrain[y, x]) in (int(Terrain.FREE), int(Terrain.ORE), int(Terrain.TREE)):
+                    g.terrain[y, x] = int(Terrain.FOREIGN)
+                    g.entity_id[y, x] = 0
     return g
 
 
@@ -89,11 +109,11 @@ def _list(v):
     return v
 
 
-def read_world(inst, x0: int, y0: int, w: int, h: int) -> WorldGrid:
+def read_world(inst, x0: int, y0: int, w: int, h: int, timeout: float | None = None) -> WorldGrid:
     """Read the ``w`` x ``h`` tiles from world tile ``(x0, y0)`` (at most 128 on a side) from the running game."""
     if not (1 <= w <= MAX_SIDE and 1 <= h <= MAX_SIDE):
         raise ValueError(f"read_world: the rectangle is at most {MAX_SIDE} x {MAX_SIDE} tiles, got {w} x {h}")
-    return grid_from_reply(inst.call("macro_world", x0=int(x0), y0=int(y0), w=int(w), h=int(h)))
+    return grid_from_reply(inst.call("macro_world", timeout=timeout, x0=int(x0), y0=int(y0), w=int(w), h=int(h)))
 
 
 def ascii_of(grid: WorldGrid) -> list[str]:

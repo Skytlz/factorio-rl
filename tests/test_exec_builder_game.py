@@ -175,6 +175,7 @@ def test_a_planned_job_is_really_walked_mined_and_placed_and_nothing_is_lost(gam
     assert rec["walk_ticks"] > 0 and rec["actual"].get("walk", 0) > 0
     assert math.dist(p0, p1) > 3.0, (p0, p1)                         # and it is somewhere else afterwards
     assert rec["placements"] >= 5 and rec["actual"].get("place", 0) == 30 * rec["counts"]["place"]
+    assert sum(rec["actual"].values()) == rec["builder_ticks"], (rec["actual"], rec["builder_ticks"])   # issue 44 E3: every tick of the job lies in one phase
     s1, e1 = parts(be)
     for n in PARTS:                                                  # every part that left the stock stands on the map
         assert s0[n] - s1[n] == e1[n] - e0[n], (n, s0, s1, e0, e1)
@@ -224,8 +225,8 @@ def test_a_placement_the_game_refuses_ends_the_job_with_its_reason(game):
     be = game
     orig = be._builder.prepare
 
-    def prepare_then_block(i, kind):
-        rec = orig(i, kind)
+    def prepare_then_block(i, kind, env=0):
+        rec = orig(i, kind, env)
         plan = be._builder.last_plan
         place = [s for s in plan["steps"] if s["k"] == "place" and s["role"] == "chest-out"][0]
         i.lua(f'game.surfaces.nauvis.create_entity{{name = "wooden-chest", position = {{{place["x"]}, {place["y"]}}}, force = "player"}}')
@@ -302,8 +303,8 @@ def test_a_tree_planted_in_the_path_after_the_plan_stops_the_character_and_is_mi
     real_prepare = be._builder.prepare
     planted = {}
 
-    def prepare(i, kind):
-        out = real_prepare(i, kind)
+    def prepare(i, kind, env=0):
+        out = real_prepare(i, kind, env)
         walk = next(s for s in be._builder.last_plan["steps"] if s["k"] == "walk" and not s.get("home") and len(s["via"]) >= 2)
         (ax, ay), (bx, by) = walk["via"][0], walk["via"][1]
         px, py = (ax + bx) / 2, (ay + by) / 2
@@ -323,6 +324,7 @@ def test_a_tree_planted_in_the_path_after_the_plan_stops_the_character_and_is_mi
     assert rec["executor"] == "e3" and rec["status"] == "connected", rec
     assert (rec.get("unstuck", 0) + rec.get("reactive", 0)) >= 1 and left == 0, (rec.get("unstuck"), rec.get("reactive"), left, rec.get("unstuck_log"))
     assert rec["actual"].get("clear", 0) >= 66, rec["actual"]
+    assert sum(rec["actual"].values()) == rec["builder_ticks"], (rec["actual"], rec["builder_ticks"])   # issue 44 E3: every tick of the job lies in one phase, the stalled walk too
 
 
 @pytest.mark.factorio
@@ -352,3 +354,150 @@ def test_jobs_started_in_a_natural_forest_walk_round_the_trees_and_never_stick(f
         walked = sum(norm(s)[5] or 0 for s in rec["steplog"] if norm(s)[1] == "walk")
         assert planned > 20 and 0.8 * planned <= walked <= 1.2 * planned + 2, (j, planned, walked)
         assert log["tree_walk"] == "boxes"
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ issue 44
+def advance(be, n):
+    """Run the game ``n`` ticks (a ``wait`` of its own length) and read the world as a step does (the skill drives the jobs)."""
+    inst = be.instances[0]
+    req = {"v": "wait", "arg": None, "ticks": int(n)}
+    if inst.idle_speed:
+        req["speed"] = inst.game_speed
+    inst.call("macro_step", **req)
+    be._obs[0] = be._read_obs(0, int(n))
+
+
+def current_step(be):
+    job = be.info(0)["job"]
+    return {"job": bool(job), "phase": job and job["phase"], "k": bool(job and job["step"]) and job["step"]["k"], "age": job["step"]["age"] if job and job["step"] else -1}
+
+
+def run_until_step(be, kind, min_age=0, max_age=1000, limit=400):
+    """Advance two ticks at a time until the builder's current step is a ``kind`` step of at least ``min_age`` ticks (and less than ``max_age``)."""
+    for _ in range(limit):
+        st = current_step(be)
+        if st["k"] == kind and min_age <= st["age"] < max_age:
+            return st
+        if not st["job"] or st["phase"] != "exec":
+            break
+        advance(be, 2)
+    raise AssertionError(f"no {kind} step was running in the job: {current_step(be)}")
+
+
+def teleport_by(inst, dx, dy):
+    inst.lua("local s = game.surfaces.nauvis; local c = s.find_entities_filtered{name = 'character'}[1]; "
+             f"c.teleport(s.find_non_colliding_position('character', {{c.position.x + {dx}, c.position.y + {dy}}}, 20, 0.5))")
+
+
+def tuned(be, lua):
+    """The shared backend with the mod tolerances ``lua`` in force from the next reset on (macro_reset takes the executor cfg again), set up as ``game`` is."""
+    saved = be._executor_cfg
+    be._executor_cfg = {**saved, "builder": {**saved["builder"], **lua}}
+    be.reset()
+    be.rejected_actions[0] = be.blocked_actions[0] = be.busy_refusals[0] = 0
+    be.cheat(0, techs=POWER_TECHS, items=POWER_ITEMS)
+    for kind in ("offshore-pump", "boiler", "steam-engine"):
+        be.do(0, "build", kind)
+    be.cheat(0, items=CELL_ITEMS)
+    return saved
+
+
+@pytest.fixture()
+def no_displacement_check(backend):
+    saved = tuned(backend, {"displaced": 1e9})
+    yield backend
+    backend._executor_cfg = saved
+
+
+@pytest.fixture()
+def faulty(backend):
+    saved = tuned(backend, {"fault_tick": 40, "stall_ticks": "x"})   # a tolerance that is not a number is a real Lua error at the first walking tick; the hook raises one at tick 40 otherwise
+    yield backend
+    backend._executor_cfg = saved
+
+
+@pytest.mark.factorio
+def test_a_flat_build_of_another_kind_is_refused_while_a_job_walks_the_character(game):
+    """Issue 44 E1: every flat BUILD prepares its site and teleports the character off it; during a builder job nothing else may move the character.  A lab asked for
+    while the job runs is refused with a counted reason (busy), nothing is built, the job connects, and the same BUILD is made once the builder is free."""
+    be = game
+    inst = be.instances[0]
+    be.cheat(0, techs=["automation"], items={"lab": 2})
+    be.do(0, "build", KIND)
+    assert current_step(be)["phase"] == "exec"
+    busy0 = be.busy_refusals[0]
+    be.do(0, "build", "lab")
+    assert (be.last_refused[0] or "").startswith("blocked: builder_busy"), be.last_refused[0]
+    assert be.busy_refusals[0] == busy0 + 1
+    assert int(inst.lua("rcon.print(game.surfaces.nauvis.count_entities_filtered{name = 'lab', force = 'player'})")) == 0
+    rec = until_job_ends(be)
+    assert rec["status"] == "connected" and not rec.get("unstuck"), rec
+    be.do(0, "build", "lab")
+    assert be.last_refused[0] is None
+    assert int(inst.lua("rcon.print(game.surfaces.nauvis.count_entities_filtered{name = 'lab', force = 'player'})")) == 1
+
+
+@pytest.mark.factorio
+def test_a_displacement_of_the_character_in_the_placing_phase_ends_the_job(game):
+    """Issue 44 E1: the displacement check ran only while walking; a character moved by other code during a placing went on placing from wherever it stood.
+    Moved 12 tiles in the middle of a placing, the job ends failed with the displacement as its reason."""
+    be = game
+    inst = be.instances[0]
+    seen = len(be.job_records[0])
+    be.do(0, "build", KIND)
+    run_until_step(be, "place", min_age=3, max_age=25)
+    teleport_by(inst, 12, 0)
+    rec = until_job_ends(be, seen)
+    assert rec["status"] == "failed" and "displaced" in str(rec.get("fail_reason")), (rec["status"], rec.get("fail_reason"))
+
+
+@pytest.mark.factorio
+def test_a_placement_asks_for_the_reach_again_at_the_moment_it_places(no_displacement_check):
+    """Issue 44 E1: create_entity ignores the reach, and a place step checked it only when it began.  With the displacement check switched off (a test setting), a
+    character that is 14 tiles away when the placing time is up does not place: the job fails with the reach as its reason."""
+    be = no_displacement_check
+    inst = be.instances[0]
+    seen = len(be.job_records[0])
+    be.do(0, "build", KIND)
+    run_until_step(be, "place", min_age=3, max_age=25)
+    teleport_by(inst, 14, 0)
+    rec = until_job_ends(be, seen)
+    assert rec["status"] == "failed" and "reach at the moment of placing" in str(rec.get("fail_reason")), (rec["status"], rec.get("fail_reason"))
+
+
+@pytest.mark.factorio
+def test_a_lua_error_in_the_builder_ends_the_job_with_its_text_and_the_server_goes_on(faulty):
+    """Issue 44 E4: on_tick runs outside the bridge's xpcall, so a Lua error there stopped the server.  An error injected 40 ticks into a job ends the job failed with
+    the error text; the server answers and the game goes on."""
+    be = faulty
+    inst = be.instances[0]
+    seen = len(be.job_records[0])
+    be.do(0, "build", KIND)
+    rec = until_job_ends(be, seen)
+    assert rec["status"] == "failed" and "lua error in the builder" in str(rec.get("fail_reason")), rec.get("fail_reason")
+    assert be.info(0)["tick"] > 0
+    assert be.info(0)["job"] is False        # the job is over, the daemon still answers
+
+
+@pytest.mark.factorio
+def test_the_wells_of_oil_are_read_with_the_map(backend):
+    backend.reset()
+    inst = backend.instances[0]
+    inst.lua("local s = game.surfaces.nauvis; s.create_entity{name = 'crude-oil', position = {40.5, 31.5}, amount = 300000}")
+    grid = read_world(inst, 20, 10, 40, 40)
+    assert (40 - 20, 31 - 10) in grid.wells, grid.wells
+
+
+@pytest.mark.factorio
+def test_the_log_of_the_builder_starts_empty_in_a_new_episode(game):
+    be = game
+    be.do(0, "build", KIND)
+    assert be._builder.logs[0]
+    be.reset()
+    assert be._builder.logs[0] == [] and be._builder.summary(0)["prepared"] == 0
+
+
+@pytest.mark.factorio
+def test_the_executors_effective_min_wells_is_reported(backend):
+    """Issue 44 E6: play.py puts this value in the trace meta (``min_wells``); the mod's default is 8 whether or not a script has the option."""
+    assert backend.info(0)["min_wells"] == 8

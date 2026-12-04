@@ -346,7 +346,7 @@ class RealBackend:
         if inst.idle_speed:
             req["speed"] = inst.game_speed  # full speed while the ticks run; macro_obs drops it again
         if verb == "build" and self._builder is not None:
-            rec = self._builder.prepare(inst, arg)  # plans the BUILD on the map around the site and sends the plan (or why there is none) to the mod
+            rec = self._builder.prepare(inst, arg, i)  # plans the BUILD on the map around the site and sends the plan (or why there is none) to the mod
             if not rec.get("skipped"):
                 self._builder_log[i].append(rec)
         t0 = time.perf_counter()
@@ -445,6 +445,8 @@ class RealBackend:
             self.final_report_archive[i].append(marker)
         self._counters[i], self.job_records[i] = [], []
         self._jobs_seen[i], self._builder_busy[i], self._job_running[i] = 0, 0.0, False
+        if getattr(self, "_builder", None) is not None:   # (a stub backend of a test has none)
+            self._builder.reset(i)
         if self._drivers[i] is not None:
             self._drivers[i].job_id = None
         self._flow_hist[i].clear()

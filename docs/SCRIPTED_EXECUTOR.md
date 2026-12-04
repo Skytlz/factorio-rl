@@ -147,7 +147,7 @@ The solvers are new code in `factorio_rl/solvers/`.  They generalise the algorit
 ### 4.2 Reading the world
 
 The arena's planes (`planes.lua`, a window of at most 32 x 32) are right for a skill and too small for a router.  The executor gets a
-second read op, `macro_world` (new, in `macro_world.lua`, slice E3): for a rectangle of up to 128 x 128 tiles it returns one class per
+second read op, `macro_world` (new, in `macro_world.lua`, slice E3; it also returns the wells of crude oil, issue 44 E2: EXECUTOR.md 15.7; while a builder job walks the character, no flat BUILD, pole healing or drill relocation runs): for a rectangle of up to 128 x 128 tiles it returns one class per
 tile: `free`, `water`, `cliff`, `tree`, `rock`, `ore`, `own` (with the entity type), `foreign`, `enemy`, `unexplored`.  The classes come from
 the game: water from the tile collision (`macro_plan.lua` already counts `collision_mask = "water_tile"`), the rest from
 `find_entities_filtered` by `type`.  The grid is a plan, not a verdict.  Legality of every placement is asked from the game when the step
