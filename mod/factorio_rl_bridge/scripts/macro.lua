@@ -628,7 +628,7 @@ local function do_build(S, name)
   if S.builder and S.job_kinds[name] and not job and not counted then
     builder.count_flat(S, S.cell_ok[k] ~= 1 and "no cell site" or (#S.engines == 0 and "no power: no steam engine" or "the bill is not in stock"))
   end
-  local cleared0 -- taken before each prepare_site: the trees of a site given up because enemies stand on it are not the job's clearing
+  local cleared0 = { trees = P.cleared.trees, rocks = P.cleared.rocks } -- before the site is prepared (the job's clearing)
   if K.role == "silo" and S.silo then return fail(S, "build " .. name .. ": only one silo") end
   local site, poles, pole_item, chest_item
   local tries = 0 -- sites of this BUILD that enemies stood on
@@ -652,7 +652,6 @@ local function do_build(S, name)
       if not chest_item then return fail(S, "build " .. name .. ": needs a chest") end
     end
     site = c.site
-    cleared0 = { trees = P.cleared.trees, rocks = P.cleared.rocks }
     if plan.prepare_site(P, site, S.char) then break end
     if not enemy_units_on(S, site.fp) then
       plan.reject_site(P, site)

@@ -1,9 +1,8 @@
-"""Issue 15, three mod items of the job skill and BUILD (game tests, instance 96, the R1 backend with job materials).
+"""Issue 15, two mod items of the job skill (the third, cleared0, is not done: docs/EXECUTOR.md 15.3) (game tests, instance 96, the R1 backend with job materials).
 
 * ``finished0`` (the products counter at the start of the measure window) is read when the window starts, which is ``max(tick, clock)``,
   not when the job reaches the measure phase;
 * ``macro_job_obs`` lists ore only when the task has a resource (a nil ``name`` drops the filter of ``find_entities_filtered``);
-* a site given up because enemies stand on it does not count its trees as the job's clearing.
 
 Instance ids 96 (this file).  Game tests need the game lock.
 """
@@ -95,36 +94,6 @@ def test_the_flow_of_a_job_is_measured_over_its_own_window():
         assert rec["flow"] <= (rec["ideal"] + 1.0 / rec["window_s"]) * 1.02, (rec["flow"], rec["ideal"], rec["window_s"])
     finally:
         be.close()
-
-
-def test_the_trees_a_job_clears_are_its_clearing(game):
-    """The job's clearing is what the planner removed for the job's own site, counted from a starting point taken before each site is prepared.  This guards
-    that the count still equals the trees that disappeared.  NOT shown here: the branch of a site given up because enemy units stand on it.  The reviewer's
-    recipe (an enemy `character` on the first site) does not reach it in this game: the planner's slot check already refuses the slot (the second site is
-    taken up front, `held` stays 0), so the abandoned site is never prepared and the trees on it stay; the fix there is checked by reading only."""
-    be = game.be
-    game.power()
-    be.cheat(0, items=CELL_ITEMS)
-    game.do("build", KIND)
-    assert game.until_job_ends()["status"] == "connected"
-    (site,) = _furnaces(game)
-    be.reset()
-    game.use(game.oracle)
-    game.power()
-    be.cheat(0, items=CELL_ITEMS)
-    sx, sy = site
-    area = f"area = {{{{{sx} - 3, {sy} - 3}}, {{{sx} + 3, {sy} + 3}}}}"
-    count = f"local n = 0 for _, t in pairs(game.surfaces.nauvis.find_entities_filtered{{type = 'tree', {area}}}) do n = n + 1 end rcon.print(n)"
-    planted = int(game.lua(
-        "local s = game.surfaces.nauvis local n = 0 "
-        f"for _, d in ipairs{{{{-1.8, 0.9}}, {{-0.9, 0.9}}, {{-1.8, -0.1}}, {{-0.9, -0.1}}}} do "
-        f"if s.create_entity{{name = 'tree-01', position = {{x = {sx} + d[1], y = {sy} + d[2]}}}} then n = n + 1 end end rcon.print(n)"))
-    assert planted >= 3  # not vacuous: the cell stands on trees
-    before = int(game.lua(count))
-    game.do("build", KIND)
-    rec = game.until_job_ends()
-    assert rec["status"] in ("connected", "partial")
-    assert rec["clearing"]["trees"] == before - int(game.lua(count)) > 0, (rec["clearing"], before)
 
 
 def test_the_job_observation_of_a_task_without_a_resource_lists_no_ore(monkeypatch):
