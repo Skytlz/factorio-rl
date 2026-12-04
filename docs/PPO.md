@@ -286,6 +286,33 @@ the staggered resets spread the envs over the phases of a game; that takes about
 decisions as the episode limit (`--max-steps`).  Neither the step counter nor the schedules move
 during the warm-up (the reward-scaling statistics do, and the value head follows them).
 
+**Job settings.**  `train_macro` selects the opt-in job settings of `MacroSpec` (docs/MACRO_SPEC.md
+section 10.1) with `--builder-jobs`, `--remove`, `--bill`, `--cliffs` and `--caps-off` (each also as
+`--no-...`) and the duration table of the builder with `--duration-table PATH` (default: the shipped prior
+`factorio_rl/sim/data/duration_prior.json`; an error without `--builder-jobs`).  They change the MDP, so
+they are never mask-only: each has its own fingerprint (builder jobs `ef49674aaae2`, with remove
+`c44ad37ce7cb`, with bill `1c4b6e11abcc`; the default stays `55897a13be6c`), they are stored in `run.json`
+and inherited on resume, and a checkpoint of another setting is refused like any other spec mismatch.  The
+duration table is simulator data and not part of the fingerprint, so a table mismatch is a WARNING and not
+a refusal (the repo's `sim/durations.mismatch_warnings`): `run.json` records `FactorySim.job_meta()` under
+`job_meta` (the table's hash, label and `pool_successes_from_prior` when it has it, and the `--sim-cfg` job
+ranges; only for a run with a table, so the `run.json` of a default run has no new key), and a resume or an
+`--eval-only` compares it with the job model in use and prints and warns about every difference.  That is what
+lets a policy trained on the prior be evaluated on a measured table (`--eval-only --duration-table PATH`).
+`eval.json` of an `--eval-only` carries the same `job_meta`, so every evaluation names the abstraction it was
+measured under.  `--duration-table` is stored as an absolute path, and the table is loaded once per run for
+the training, periodic-evaluation and final-evaluation envs.  A `run.json` without `job_meta` (a run from before
+this key, or one of the outside exploratory driver `runs/gpu_tools/train_jobs.py`, which sets the flag by
+monkeypatching) is not compared: one line says that the table cannot be compared, and resuming a driver run
+needs `--builder-jobs` once (the driver's `run.json` has no such setting).  When a resume swaps the table, `run.json` also gets `job_meta_history`, a list of `{"from_step", "job_meta"}` (the saved model from step 0, then the new one from the resume step) that later resumes carry on, so a run trained under two tables says so; a run without a swap has no such key.  `--remove` and `--bill`
+need `--builder-jobs`; `MacroSpec` refuses the other combinations it cannot build and `train_macro` reports
+that as a command-line error.  A run with `--builder-jobs` is a result of the simulator with virtual
+logistics, and, unless `--duration-table` names a measured table, of the prior duration table, which is a
+designed guess (docs/SIM.md section 14); say so with every number taken from it.  Evaluation results (builder jobs
+or not, stochastic evaluation in general) are reproducible per seed AND batch size only: 8 against 16 evaluation
+envs give different stochastic results, also in the default MDP, so hold `--eval-envs` fixed when comparing
+evaluations.
+
 `Policy.load(path, device, spec=...)` rebuilds the default MLP from the checkpoint alone and
 refuses a checkpoint trained for a different spec fingerprint (`strict_spec=False` overrides).
 A checkpoint of a custom network needs the network: `Policy.load(path, model=MyNet(...))` or

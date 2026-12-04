@@ -1294,7 +1294,8 @@ class ScriptedStrategist:
         return None, "", first_short
 
     def _minable(self, v: _View, short: np.ndarray) -> bool:
-        """Can everything in ``short`` that is a raw material still be mined by hand?"""
+        """Can everything in ``short`` that is a raw material still be mined by hand?  It is True vacuously for a shortfall item with no mine action at all,
+        and ``obtain`` relies on that today: making it False changed every one of 16 scripted games checked (seeds 1 and 2, 8 envs each), so such a change needs its own measurement."""
         tb = self.tb
         for i in np.nonzero(short > 0)[0]:
             a = tb.mine_action.get(int(i))

@@ -151,6 +151,14 @@ launched in 94 % of simulated games and on 5 of 8 real maps, under the logistics
 refuse `--policy scripted --research-switch`, and `sim_scripted.py` and `warm_start.py` have no
 such option, so a policy of the variant can only be trained from scratch.
 
+The job settings of docs/MACRO_SPEC.md section 10.1 are options of `train_macro.py` as well:
+`--builder-jobs` (BUILD is a job of the builder with a duration from a table), `--remove`, `--bill`
+(both need `--builder-jobs`), `--cliffs`, `--caps-off`, and `--duration-table PATH` (default: the shipped
+prior; only with `--builder-jobs`).  Each has its own fingerprint, is stored in `run.json` and inherited on
+resume, and a checkpoint of another setting is refused, another duration table is warned about (docs/PPO.md section 5).
+A run with `--builder-jobs` is a simulator result with virtual logistics and, without a measured
+`--duration-table`, with the prior table, which is a designed guess.
+
 ### Evaluating a checkpoint
 
 The two evaluations a checkpoint of the defence MDP gets: 256 sampled games in the simulator,
