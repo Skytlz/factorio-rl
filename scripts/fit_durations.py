@@ -76,7 +76,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--pieces", default=None, help="the executor's piece table (the header of docs/LOGI_EVAL.md), as given")
     a = p.parse_args(argv)
     if a.check:
-        t = DurationTable.load(a.check)  # raises on a wrong hash
+        try:
+            t = DurationTable.load(a.check)  # a wrong hash, an unknown format, a malformed table: refused with the reason, exit 2
+        except (DurationError, OSError, ValueError) as e:
+            print(f"REFUSED, not a table: {e}", file=sys.stderr)
+            return 2
         print(json.dumps({"hash": t.hash, "label": t.label, "buckets": t.n_buckets, "rows": sorted(t.rows), "header": t.header}, indent=1))
         return 0
     if a.prior:
@@ -87,18 +91,26 @@ def main(argv: list[str] | None = None) -> int:
         if not a.jobs or not a.out:
             p.error("fitting needs job files and --out (or use --prior / --check)")
         recs, h = [], hashlib.sha256()
-        for path in a.jobs:
-            recs += load_jobs(path)
-            h.update(Path(path).read_bytes())
+        try:
+            for path in a.jobs:
+                recs += load_jobs(path)
+                h.update(Path(path).read_bytes())
+        except (DurationError, OSError, ValueError) as e:
+            print(f"REFUSED, no table written: {e}", file=sys.stderr)
+            return 2
         try:
             recs, executor = select_executor(recs, a.executor)
         except DurationError as e:
             print(f"REFUSED, no table written: {e}", file=sys.stderr)
             return 2
         print(f"fitting {len(recs)} jobs of executor {executor!r}")
-        t = fit_table(recs, n_buckets=a.buckets, min_jobs=a.min_jobs, machine_hours=a.machine_hours, prior_successes=a.prior_successes,
-                      header={"kind": "measured", "jobs_hash": h.hexdigest()[:12], "n_jobs": len(recs), "files": [Path(x).name for x in a.jobs],
-                              "executor": executor, "executor_commit": a.executor_commit, "executor_params": _params(a.param), "pieces": a.pieces})
+        try:  # a log that cannot be fitted (no jobs, a malformed record, no usable pool) is refused with its reason, not a traceback
+            t = fit_table(recs, n_buckets=a.buckets, min_jobs=a.min_jobs, machine_hours=a.machine_hours, prior_successes=a.prior_successes,
+                          header={"kind": "measured", "jobs_hash": h.hexdigest()[:12], "n_jobs": len(recs), "files": [Path(x).name for x in a.jobs],
+                                  "executor": executor, "executor_commit": a.executor_commit, "executor_params": _params(a.param), "pieces": a.pieces})
+        except DurationError as e:
+            print(f"REFUSED, no table written: {e}", file=sys.stderr)
+            return 2
         out = a.out
         try:  # what training would refuse is refused here, with its reason, and no file is written
             lines = bind_report(t, a.specs)

@@ -1545,7 +1545,9 @@ def test_the_fit_leaves_timeouts_out_keeps_failed_jobs_apart_and_the_simulator_d
     t = fit_table(recs, n_buckets=3)
     row = t.rows["*"]
     assert int(row.n_timeout.sum()) == 300 and int(row.n_jobs.sum()) == 6000  # counted, and in no other number
-    assert float(row.ticks_q.max()) < 1e5 and float(row.ticks_q_fail.max()) < 1e5
+    # a timeout has no success duration; it is a failure that lasts the ticks its record says (format 2, issue 41), here the cap 10 ** 6
+    assert float(row.ticks_q.max()) < 1e5 and float(row.ticks_q_fail.max()) == 10 ** 6 and t.version == 2
+    assert float(row.ticks_q_fail[:2].max()) < 1e5  # the buckets without timeouts keep the failed jobs' own ticks
     assert bool((row.ticks_q_fail[:, 16] > 1.8 * row.ticks_q[:, 16]).all())  # the failed ones are slower than the connected ones
     assert 0.005 < float(row.p_partial[0]) < 0.03 and float(row.p_success.max()) < 0.95
     assert all(not r.p_partial is None for r in t.rows.values())
@@ -1894,8 +1896,7 @@ def test_the_fit_script_writes_a_table_the_loader_and_the_checker_accept(tmp_pat
     step(sim, "build", FURNACE)
     assert bool((sim.pend_due >= 1).all())
     out.write_text(out.read_text().replace('"label": "measured"', '"label": "prior"'))
-    with pytest.raises(DurationError, match="hash"):
-        mod.main(["--check", str(out)])
+    assert mod.main(["--check", str(out)]) == 2  # a refusal (the hash), with its reason on stderr, not a traceback
 
 
 # ============================================================================= what checkpoints and headers record
