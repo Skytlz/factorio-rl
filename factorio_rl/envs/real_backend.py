@@ -83,6 +83,9 @@ class RealConfig:
     # docs/LOGI_EVAL.md 5.6) and the mod keeps its own chained log of the actions it ran and of those reports (``X.modlog.jsonl`` beside the
     # trace).  Off by default: training and other untraced use pay for neither (the report is one more bridge call per decision).
     record_log: bool = False
+    # Test-only ops of the mod (``macro_test_kill_cell``) work only in a game reset with this on; scripts/play.py never sets it.  A game that used one is
+    # refused by the audit whatever this says (the mod logs the op: docs/LOGI_EVAL.md 5.6).
+    test_ops: bool = False
     # The job skill of the logistics variant (docs/EXECUTOR.md 14.3): the arena level whose TaskSpec the jobs follow, and a factory
     # ``jt -> skill`` (default: the stub oracle, declared oracle_skill_stub; ``CheckpointSkill.load`` wraps an arena checkpoint).
     job_level: str = "level-4"
@@ -348,7 +351,7 @@ class RealBackend:
         inst.stop()
         save = inst.create_map("macro", seed=seed, map_gen_settings=self._map_gen)
         inst.start(save)
-        info = inst.call("macro_reset", timeout=self.cfg.reset_timeout, spec=self._spec_json, cfg=self._executor_cfg, record=self.cfg.record_log)
+        info = inst.call("macro_reset", timeout=self.cfg.reset_timeout, spec=self._spec_json, cfg=self._executor_cfg, record=self.cfg.record_log, test_ops=self.cfg.test_ops)
         info["map_seed"] = seed
         self.reset_info[i] = info
         self._obs[i] = self._read_obs(i, 0)
@@ -657,7 +660,7 @@ class RealBackend:
             p.write_text("".join(json.dumps(r) + "\n" for r in jobs), encoding="utf-8")
             out["jobs"] = p
         text = self.episode_modlog(env, episode)
-        if text:  # measured by the mod, logged outside the trace, not signed: the audit compares the trace's decisions and evidence with it
+        if text:  # the mod's unsigned log (docs/LOGI_EVAL.md 5.6): the audit compares the trace's decisions and evidence with it
             p = sidecar_path(trace_path, ".modlog.jsonl")
             p.write_text(text, encoding="utf-8")
             out["modlog"] = p

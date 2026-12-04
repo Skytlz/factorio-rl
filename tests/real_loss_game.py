@@ -25,6 +25,14 @@ def rec(env, policy, **kw):
         return policy(raw, mask, obs)
     return orig(env, pol, **kw)
 T.record_episode = rec
+# the kill op is test-only: the mod refuses it unless macro_reset is given test_ops (play.py never gives it)
+from factorio_rl.instance import FactorioInstance as _FI
+_call = _FI.call
+def _call_test_ops(self, op, *a, **kw):
+    if op == "macro_reset":
+        kw["test_ops"] = True
+    return _call(self, op, *a, **kw)
+_FI.call = _call_test_ops
 sys.argv = ["play.py"] + sys.argv[1:]
 runpy.run_path(os.path.join("scripts", "play.py"), run_name="__main__")
 

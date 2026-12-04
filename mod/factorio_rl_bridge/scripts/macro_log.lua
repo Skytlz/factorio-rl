@@ -1,5 +1,5 @@
--- The mod's own record of a game, written to script-output with helpers.write_file (append mode) and chained by SHA-256: "measured by the mod, logged outside
--- the trace, not signed" (docs/LOGI_EVAL.md 5.6).  Every line is `<hash> <json>`; hash = sha256_hex(previous hash .. json), the first previous hash is 64 zeros.
+-- The mod's own record of a game, written to script-output with helpers.write_file (append mode) and chained by SHA-256: "consistent with the mod's unsigned
+-- log" (docs/LOGI_EVAL.md 5.6).  Every line is `<hash> <json>`; hash = sha256_hex(previous hash .. json), the first previous hash is 64 zeros.
 -- There is no secret in it: whoever can edit the file and recompute the hashes can write another game.  What it separates is code paths: the Python side that
 -- writes the trace and the counters cannot change what the mod measured or which actions the mod was asked to run.
 --

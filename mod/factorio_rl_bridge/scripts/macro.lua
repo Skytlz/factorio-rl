@@ -216,6 +216,7 @@ local function reset(req)
     stock_is_character = true,
   }
   S.mlog = req.record and mlog.start(S) or nil -- the mod's own chained log of the game (play.py asks for it when it records a trace)
+  S.test_ops = req.test_ops and true or false -- tests that destroy cells ask for it; play.py never does (macro_test_kill_cell refuses without it)
   for i, it in ipairs(spec.items) do
     S.items[i] = it.name
     S.is_fluid[it.name] = it.fluid
@@ -1396,8 +1397,30 @@ skill.hooks.register = register_machine
 skill.hooks.unregister = unregister
 builder.hooks.refresh_plans = refresh_plans
 
+-- ------------------------------------------------------------------ the log's lines about what is not the executor's protocol
+--- A state-changing op that is not an action of the MDP (macro_cheat, macro_test_kill_cell, macro_profile) writes a line of kind "op" to the mod's log
+--- BEFORE it acts; `audit_modlog` refuses the evidence of a game whose log has one.  Executor protocol (macro_step, macro_reset, macro_jobs,
+--- macro_job_step, macro_builder_prepare, macro_builder_plan) is not a cheat and is not logged here: macro_step has its own "action" line, the others are
+--- audited by their own files (X.jobs.jsonl).  The read-only ops (ping, info, macro_obs, macro_info, macro_counters, macro_evidence, macro_log_flush,
+--- macro_logi, macro_threat, macro_world, macro_job_obs) write nothing.
+local function note_op(S, name, extra)
+  if not S.mlog then return end
+  local rec = { k = "op", op = name }
+  for key, v in pairs(extra or {}) do rec[key] = v end
+  mlog.write(S, S.mlog, rec)
+end
+
 -- ------------------------------------------------------------------ events
 macro.events = {
+  --- A console command typed or sent that is not the bridge's own /rl is a line of kind "console" (the command and its first 200 characters): something
+  --- outside the protocol ran in this game (a /c or /sc can change anything).  Only while a log is kept.
+  [defines.events.on_console_command] = function(ev)
+    local S = storage.macro
+    if not (S and S.mlog) or ev.command == "rl" then return end
+    local par = ev.parameters or ""
+    if #par > 200 then par = par:sub(1, 200) .. "..." end
+    mlog.write(S, S.mlog, { k = "console", command = ev.command, parameters = par, player = ev.player_index })
+  end,
   [defines.events.on_entity_died] = on_removed,
   [defines.events.script_raised_destroy] = on_removed,
   [defines.events.on_unit_group_finished_gathering] = on_group_set_off,
@@ -1605,6 +1628,8 @@ end)
 --- finds out later (a cell that is dead but not yet banked).
 bridge.register("macro_test_kill_cell", function(req)
   local S = state()
+  if not S.test_ops then error("macro_test_kill_cell is a test-only op: macro_reset must be given test_ops (scripts/play.py never does)") end
+  note_op(S, "macro_test_kill_cell", { raise = req.raise and true or false })
   for _, K in ipairs(S.kinds) do
     for _, m in ipairs(K.recs) do
       if m.cell and not m.dead and m.e and m.e.valid then
@@ -1744,6 +1769,7 @@ end)
 --- mark technologies as researched.
 bridge.register("macro_cheat", function(req)
   local S = state()
+  note_op(S, "macro_cheat", { items = req.items, techs = req.techs and #req.techs or 0, all_techs = req.all_techs and true or false })
   for name, count in pairs(req.items or {}) do
     if S.is_fluid[name] then
       S.fluid[name] = S.fluid[name] + count
@@ -1765,10 +1791,40 @@ bridge.register("macro_cheat", function(req)
   return true
 end)
 
+--- Ore really lying in the ground (the game's own resource entities), counted over the chunks that existed at the first call (`mark`): an
+--- executor-independent number for scripts/audit_trace.py (it was a /sc in play.py; a console command in the game is a line in the log).  Reads only.
+bridge.register("macro_ground_ore", function(req)
+  local s = game.surfaces.nauvis
+  if req.mark then
+    local chunks = {}
+    for c in s.get_chunks() do
+      if s.is_chunk_generated(c) then chunks[#chunks + 1] = { c.x, c.y } end
+    end
+    storage.audit_chunks = chunks
+  end
+  local out = { ["iron-ore"] = 0, ["copper-ore"] = 0, coal = 0, stone = 0 }
+  local chunks = storage.audit_chunks or {}
+  for _, c in ipairs(chunks) do
+    local x, y = c[1] * 32, c[2] * 32
+    for _, e in ipairs(s.find_entities_filtered{ area = { { x, y }, { x + 32, y + 32 } }, type = "resource" }) do
+      local p = e.position
+      if out[e.name] and p.x >= x and p.x < x + 32 and p.y >= y and p.y < y + 32 then out[e.name] = out[e.name] + e.amount end
+    end
+  end
+  out.chunks = #chunks
+  local n = 0
+  for c in s.get_chunks() do
+    if s.is_chunk_generated(c) then n = n + 1 end
+  end
+  out.chunks_now = n
+  return out
+end)
+
 --- Time one run of the logistics daemon (for the benchmark script): prints the game's
 --- profiler string, e.g. "Duration: 0.123ms".
 bridge.register("macro_profile", function(req)
   local S = state()
+  note_op(S, "macro_profile", { n = req.n })
   local n = req.n or 20
   local p = helpers.create_profiler()
   for _ = 1, n do logistics.run(S) end

@@ -170,20 +170,8 @@ def main() -> int:
         Counted over the chunks that existed at the first call (``mark``): with pollution on, the
         cloud and the biters make the game generate new chunks during the episode, and ore patches in
         those would otherwise show up as ore that "appeared"."""
-        import json as _json
-
-        code = 'local s = game.surfaces.nauvis '
-        if mark:
-            code += ('__rl_audit_chunks = {} for c in s.get_chunks() do if s.is_chunk_generated(c) then '
-                     '__rl_audit_chunks[#__rl_audit_chunks + 1] = {c.x, c.y} end end ')
-        code += ('local out = {["iron-ore"] = 0, ["copper-ore"] = 0, coal = 0, stone = 0} '
-                 'for _, c in ipairs(__rl_audit_chunks) do local x, y = c[1] * 32, c[2] * 32 '
-                 'for _, e in ipairs(s.find_entities_filtered{area = {{x, y}, {x + 32, y + 32}}, type = "resource"}) do '
-                 'local p = e.position if out[e.name] and p.x >= x and p.x < x + 32 and p.y >= y and p.y < y + 32 then '
-                 'out[e.name] = out[e.name] + e.amount end end end '
-                 'out.chunks = #__rl_audit_chunks local n = 0 for c in s.get_chunks() do if s.is_chunk_generated(c) then n = n + 1 end end '
-                 'out.chunks_now = n rcon.print(helpers.table_to_json(out))')
-        return _json.loads(backend.instances[0].lua(code, timeout=300))
+        # the mod's read-only op (a /sc here would be a console command in the game, which the mod's log records and the audit refuses)
+        return backend.instances[0].call("macro_ground_ore", timeout=300, mark=mark)
 
     def on_step(i: int, step: dict) -> None:
         if step["action"].startswith("build("):
