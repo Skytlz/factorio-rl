@@ -956,7 +956,7 @@ START_TOLERANCE_S = 1.0  # the process table's start times are whole seconds: a 
 
 
 def server_pids(instance_id: int, play_pid: int, since: float, table: str | None = None, write_dir: Path | str | None = None,
-                binary: Path | str | None = None) -> list[int]:
+                binary: Path | str | None = None, orphans: bool = False) -> list[int]:
     """The pids of the Factorio server that THIS run's ``play.py`` (pid ``play_pid``, started at or after ``since``, epoch seconds) left behind for instance
     ``instance_id``.  A process is one only if ALL of these hold, and a process whose field cannot be read is NOT touched:
     (1) its parent process id is ``play_pid`` (Windows keeps it after the parent has died; on POSIX an orphan is re-parented, so there a server whose parent is no
@@ -964,6 +964,8 @@ def server_pids(instance_id: int, play_pid: int, since: float, table: str | None
     ``FACTORIO_HOME``; resolved paths compared, never a name alone); (3) its command line has ``--start-server`` and this checkout's absolute
     ``<INSTANCES_DIR>/instNN`` write-data path (with a separator after it: inst09 is not inst094); (4) it was created at or after ``since``; and, against the reuse of
     ``play_pid``, (5) when the table still has a process of that pid, it started at or after ``since`` and not after the candidate.  The ports never match.
+    ``orphans=True`` leaves (1) and (5) out, for a caller that has another proof that nobody owns the server: ``kill_leftover_servers`` holds the lock of
+    the instance directory while it asks (issue 26: on POSIX the parent link is gone as soon as ``play.py`` is, which is when this search runs).
     ``table``: the lines of ``_process_table`` (the tests)."""
     from factorio_rl import paths as _paths
 
@@ -992,32 +994,70 @@ def server_pids(instance_id: int, play_pid: int, since: float, table: str | None
     for pid, (ppid, start, exe, cmd) in rows.items():
         if ppid is None or start is None or not exe or not cmd:
             continue  # a field that cannot be read: not touched
-        if ppid != int(play_pid) or start < since - START_TOLERANCE_S:
+        if start < since - START_TOLERANCE_S or (not orphans and ppid != int(play_pid)):
             continue
         if os.path.normcase(os.path.realpath(exe)) != exe_ref:
             continue
         if "--start-server" not in cmd or mine not in norm(cmd):
             continue
-        if play is not None and (play[1] is None or play[1] < since - START_TOLERANCE_S or play[1] > start + START_TOLERANCE_S):
+        if not orphans and play is not None and (play[1] is None or play[1] < since - START_TOLERANCE_S or play[1] > start + START_TOLERANCE_S):
             continue  # the pid of play.py was reused by another process: its children are not ours
         out.append(pid)
     return out
 
 
+def _instance_lock(instance_id: int):
+    """The lock of this checkout's instance directory (``FactorioInstance.prepare`` holds it for as long as a Python process owns the directory), taken
+    without waiting: the open file to release it with, or None when a process holds it or the directory does not exist.  The server never holds it (the
+    launcher does not pass the file on), so with the lock in hand a server that runs on this directory has no owner left."""
+    from factorio_rl import instance as _instance, paths as _paths
+
+    lock = Path(_paths.INSTANCES_DIR) / f"inst{int(instance_id):02d}" / ".pylock"
+    if not lock.exists():
+        return None
+    f = open(lock, "a")  # (append: never truncate a file that another process may hold)
+    try:
+        _instance._lock_file(f)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
 def kill_leftover_servers(instance_id: int, play_pid: int, since: float, table: str | None = None) -> list[int]:
     """Stop the server of ``instance_id`` that this run's ``play.py`` (``play_pid``) started and left running (``server_pids``: only what can be proven ours).
-    Returns the pids it signalled."""
+    Returns the pids it signalled.
+
+    POSIX: an orphaned server has lost its parent link by the time this runs (it is re-parented when ``play.py`` dies), so the parent rule of ``server_pids``
+    finds nothing there.  The proof used instead: this process takes the lock of the instance directory.  If it gets it, no Python process owns the directory,
+    and a server of this checkout's binary that runs on it and started inside this game's window is a leftover of this game; the lock is held until it is
+    stopped, so no other run can start one in between.  If the lock is taken (a concurrent run owns the directory), nothing is touched."""
     import signal
 
+    def stop(pids):
+        for pid in pids:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=60)
+            else:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
     pids = server_pids(instance_id, play_pid, since, table)
-    for pid in pids:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=60)
-        else:
+    stop(pids)
+    if os.name != "nt":
+        from factorio_rl import instance as _instance
+
+        held = _instance_lock(instance_id)
+        if held is not None:
             try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+                more = [p for p in server_pids(instance_id, play_pid, since, table, orphans=True) if p not in pids]
+                stop(more)
+                pids = pids + more
+            finally:
+                _instance._unlock_file(held)
+                held.close()
     return pids
 
 def kill_tree(proc: subprocess.Popen, grace_s: float = KILL_GRACE_S, instance_id: int | None = None, since: float | None = None) -> str:
@@ -1049,7 +1089,11 @@ def kill_tree(proc: subprocess.Popen, grace_s: float = KILL_GRACE_S, instance_id
         except subprocess.TimeoutExpired:
             proc.kill()
     if instance_id is not None and since is not None and not clean:  # play.py did not exit cleanly (wall limit, error, nonzero exit) and may have left its server behind (its parent is gone: nothing to walk)
-        left = kill_leftover_servers(instance_id, proc.pid, since)
+        try:
+            left = kill_leftover_servers(instance_id, proc.pid, since)
+        except (subprocess.SubprocessError, OSError) as e:  # the process table could not be read (a timeout, no ps or PowerShell): say so, do not hide the game's own result
+            left = []
+            method += f"; the search for a leftover server of instance {instance_id} failed ({type(e).__name__}: {e}): check by hand"
         if left:
             method += f"; stopped {len(left)} leftover server(s) of instance {instance_id} (pid {', '.join(map(str, left))}) that play.py left running"
     return method
