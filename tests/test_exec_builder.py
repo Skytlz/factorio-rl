@@ -158,3 +158,19 @@ def test_a_real_builder_game_is_labelled_scripted_not_learned():
     text = le.format_results([{**res, "trace": "rb.jsonl"}])
     assert "learned pieces" not in text and "every recorded piece scripted" in text
     assert not any("table is wrong" in w for w in res.get("warnings", []) + res["header"].get("warnings", []))
+
+
+def test_the_return_walk_ends_within_reach_of_the_home_chests_true_centre(spec):
+    """Issue 21 (T4): the mod's home is a game position; the planner's ``home`` is a tile number whose centre is the chest.  Passing the position as the tile
+    put the planned stand up to 0.7 tiles too far from the real chest."""
+    rows = open_map()
+    home = [120.5, 215.5]                      # the centre of the tile (120, 215)
+    pole = ("small-electric-pole", "electric-pole", 138, 215, 138, 215, 0)
+    game = FakeGame(rows, hint=[150, 220, 155, 226], home=home, char=[120.5, 215.5], own=[pole],
+                    stock={"stone-furnace": 5, "inserter": 5, "wooden-chest": 5, "small-electric-pole": 5})
+    rec = RealBuilder(spec, BuilderConfig()).prepare(game, KIND)
+    assert rec["ok"], rec["why"]
+    walks = [s for s in game.sent[0]["plan"]["steps"] if s["k"] == "walk" and s.get("home")]
+    assert walks
+    ex, ey = walks[-1]["via"][-1]
+    assert ((ex - home[0]) ** 2 + (ey - home[1]) ** 2) ** 0.5 <= 10.0 + 1e-9
