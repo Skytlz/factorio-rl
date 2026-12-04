@@ -11,6 +11,7 @@ from __future__ import annotations
 import bisect
 import copy
 
+import factorio_rl.trace as _T
 from factorio_rl.flow import hand_flows
 from factorio_rl.spec import START_ITEMS
 from factorio_rl.trace import (CONSERVATION_UPPER, CONSUMED_LOWER, CONSUMED_STAT_LOWER, COUNT_ABS, FLUID_FLOOR, FLUID_FLOOR_UNMEASURED, PRODUCED_LOWER, PRODUCED_UPPER, REMOVED_MARGIN, REMOVED_MARGIN_V3,
@@ -45,7 +46,7 @@ def forge(spec, tr, honest, jobs=None, *, rules: str = "new", rocks_claim: float
     fluid_vol_of = {k: sum(float(b.volume or 0.0) for b in spec.gd.fluid_boxes.get(spec.kinds[k].machine, ())) for k in range(len(kind_names))}
     use_stat = new and all(isinstance(s.get("consumed"), dict) for s in snaps)
     use_ev = use_stat and (tr.meta or {}).get("snapshot_version") == 3 and all(isinstance(s.get("evidence"), dict) for s in snaps)  # version 3: the mod measured what the machines hold
-    link_cum = fluid_link_cum(spec, snaps) if use_ev else None  # version 3 evidence with links: what the mod measured the machines could pass directly
+    link_cum = fluid_link_cum(spec, snaps) if (use_ev and _T.FLUID_LINKS_TRUSTED) else None  # version 3 evidence with links: what the mod measured the machines could pass directly
     pj_only = pumpjack_only_fluids(spec)
     flows: dict[int, tuple] = {}
 

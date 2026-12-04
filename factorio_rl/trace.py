@@ -1110,7 +1110,8 @@ def audit_modlog(spec: MacroSpec, tr: "Trace", text: str, jobs: list[dict] | Non
     (count, order, verb and argument, and the game time each began at), every snapshot's evidence is the block the mod logged AT THAT SNAPSHOT'S TIME (within
     ``MODLOG_TICK_TOL``; the blocks are taken in the order they were logged, so evidence swapped between snapshots, or one block repeated, is refused), and the
     log has no line of kind ``op`` (a state-changing op outside the protocol: macro_cheat, macro_test_kill_cell, macro_profile) or ``console`` (a console command
-    other than the bridge's own /rl).  "Consistent with the mod's unsigned log": this defeats an executor on the Python side that misreports; it does not
+    other than the bridge's own /rl).  With ``jobs`` (the records of X.jobs.jsonl) and a log of format 2 every job record must be a job the mod logged (``job_start`` / ``job`` lines: kind, status, times);
+    the file may hold fewer jobs than the log, never more or different ones (fifth review, A3).  "Consistent with the mod's unsigned log": this defeats an executor on the Python side that misreports; it does not
     defeat someone who edits both files and recomputes the chain, runs a modified mod, or whose process edits the log before it is collected (section 5.6)."""
     recs, problems = parse_modlog(text)
     if problems:
@@ -1209,7 +1210,8 @@ def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str
     cells of the game (``audit_real_moves``), and the coverage of the game with the agreement against the trace's statistics, which includes the
     conservation of what machines consumed and produced against what the daemon moved (``audit_coverage``).  ``step`` is the executor step the
     game ran at (``min_virtual_scope``; None: the old rule keyed on the spec); ``caps_off`` and ``no_repairs`` go to it.  ``jobs`` are the validated
-    records of ``X.jobs.jsonl`` (None: there is no such file, so no cell is known to have stood).  ``final_forced``: the game is of a version whose
+    records of ``X.jobs.jsonl`` (None: there is no such file, so no cell is known to have stood).  A **simulator** trace's job log is no witness of a cell (the process that wrote the trace wrote it): the cell credit of the coverage and ``real_moves`` rules is then
+    as if there were no job log (fifth review, A3); ``modlog`` (format 2) compares the records with the mod's job lines.  ``final_forced``: the game is of a version whose
     backend always forces a counters report at the end (``final_report_is_forced``): the last report must then lie within ``FINAL_REPORT_GAP_S`` of
     the end of the game.  ``final_marked``: the game's final-report marker exists (``load_final_report_marker``): the marker explains why the counters end
     early, so no rule is made of how far before the end the last report lies (the verdict of such a game is UNAUDITED, never a pass: the callers say so)."""
@@ -1233,6 +1235,9 @@ REMOVED_MARGIN_V3 = 0.98  # version 3: the same floor, with the output slots mea
 FLUID_FLOOR = 0.98  # fluids: the same share as the solids' consumption floor (fifth review, A1).  With no pipe built by the executor, every unit of a fluid that a machine consumed
 #                     (the statistic) arrived in its box by a counted move, so ``daemon_inserted`` is at least this share of the consumption statistic, and every unit that machines made left
 #                     them by a counted move or still sits in a box, so ``daemon_removed`` is at least this share of the production statistic less what the boxes hold
+FLUID_LINKS_TRUSTED = False  # the audit does NOT use the mod's measured ``links`` (lua_version 3) yet: a live probe (fifth review, A1) found that ``get_fluid_segment_id`` / ``has_fluid_segment`` give no
+#                     segment for the fluid boxes of crafting machines, with pipes around them or not, so a machine-to-machine join is not seen and an empty ``links`` would refuse a game whose machines
+#                     passed a fluid on directly.  The links are recorded and the code that uses them is tested (the tests switch this on); it goes on when a live game shows a join
 FLUID_FLOOR_UNMEASURED = 0.25  # fluids whose direct passing between machines is NOT measured (evidence version 2 or none, a fluid that machines other than pumpjacks make): the least share of the
 #                     consumption statistic the daemon put in, and of the production statistic (less the boxes) it took out.  The genuine game that passed a fluid on directly the most (real_polecap_1203_oilf_s3_s7026,
 #                     sulfuric acid) had 0.40 and 0.50; every genuine game of the corpus is above (docs/LOGI_EVAL.md 5.6, the table of shares).  A forger can still hide the rest: 75 % of a fluid's moves
@@ -1589,7 +1594,7 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
     # of both ends of each interval).  Without it (lua_version 2, version 2 traces) only the machine-pair cap bounds it, and a fluid that only pumpjacks make (crude oil: the wells
     # stand where the oil is, no consumer is placed there) is credited none.
     link_cum = fluid_link_cum(spec, snaps) if use_ev else None
-    use_links = link_cum is not None
+    use_links = link_cum is not None and FLUID_LINKS_TRUSTED
     pumpjack_only = pumpjack_only_fluids(spec)
     prev = 0.0
     for rec in counters:

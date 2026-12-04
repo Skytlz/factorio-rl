@@ -181,7 +181,8 @@ def test_a1_genuine_games_that_pass_a_fluid_on_directly_are_not_refused(dflt):
     assert any("water" in p and "hidden" in p for p in audit_counters(spec, tr, _acid_like(honest, 0.05)))
 
 
-def test_a1_version_3_with_measured_links_holds_the_full_floor_and_credits_the_segments(dflt):
+def test_a1_version_3_with_measured_links_holds_the_full_floor_and_credits_the_segments(dflt, monkeypatch):
+    monkeypatch.setattr(T, "FLUID_LINKS_TRUSTED", True)  # off in the audit until a live game shows a join of machine fluid boxes (see the constant)
     from test_audit_a4 import _acid_like
     spec, tr = dflt
     ii = spec.item_index["water"]
