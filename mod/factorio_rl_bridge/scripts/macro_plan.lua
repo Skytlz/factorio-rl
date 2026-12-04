@@ -101,7 +101,8 @@ function plan.new(surface, force, origin)
     ore = {}, -- [resource] = list of drill slots, nearest first
     ore_ptr = {},
     spots = {}, -- [resource] = free drill slots
-    wells = {}, -- list of {e, x, y, used, bad}
+    wells = {}, -- list of {e, x, y, used, bad} (set with plan.set_wells)
+    well_tiles = nil, -- [tile key] = true for the 3x3 footprint of every well: no pole there (built on first use)
     offshore = {}, -- list of {x, y, dir, used, bad}
     pending = {}, -- machines that still need a supplied tile: {fp = {x0, y0, x1, y1}}
     bad_spot = {}, -- [x * 65536 + y] = true: the game refused a turret there
@@ -140,12 +141,45 @@ local function ghost_ok(P, name, pos, dir)
     build_check_type = GHOST, forced = true }
 end
 
+local function wkey(x, y) return (x + 1048576) * 2097152 + (y + 1048576) end
+
+--- Is tile (x, y) inside the 3x3 footprint of a known crude-oil well?  A pumpjack covers its well's tile and the eight around
+--- it, and a pole does not collide with a resource: the game accepts a pole there, and the well can never be built on after it.
+local function on_well(P, x, y)
+  local t = P.well_tiles
+  if not t then -- (also a planner state from before this table existed)
+    t = {}
+    for _, w in ipairs(P.wells) do
+      for dx = -1, 1 do
+        for dy = -1, 1 do t[wkey(w.x + dx, w.y + dy)] = true end
+      end
+    end
+    P.well_tiles = t
+  end
+  return t[wkey(x, y)] == true
+end
+plan.on_well = on_well
+
+--- The survey's list of wells ({e, x, y}): poles keep out of their footprints from here on.
+function plan.set_wells(P, wells)
+  P.wells = wells
+  P.well_tiles = nil
+  P.node_ok = {}
+  P.version = P.version + 1
+end
+
+--- Could a small pole stand on tile (x, y)?
+local function pole_tile_ok(P, x, y)
+  return not on_well(P, x, y) and ghost_ok(P, "small-electric-pole", { x + 0.5, y + 0.5 })
+    and not P.surface.get_tile(x, y).collides_with("water_tile")
+end
+
 local function node_usable(P, i, j)
   local key = nkey(i, j)
   local ok = P.node_ok[key]
   if ok == nil then
     local x, y = node_tile(P, i, j)
-    ok = ghost_ok(P, "small-electric-pole", { x + 0.5, y + 0.5 }) and not P.surface.get_tile(x, y).collides_with("water_tile")
+    ok = pole_tile_ok(P, x, y)
     P.node_ok[key] = ok
   end
   return ok
@@ -305,8 +339,7 @@ local function ensure_cover(P, fp, overlay, out, budget)
     for y = fp[2] - 1, fp[4] + 1 do
       local ring = x < fp[1] or x > fp[3] or y < fp[2] or y > fp[4]
       local on_lattice = (x - P.ox) % PITCH == 0 and (y - P.oy - NODE_DY) % PITCH == 0
-      if ring and not on_lattice and ghost_ok(P, "small-electric-pole", { x + 0.5, y + 0.5 })
-        and not P.surface.get_tile(x, y).collides_with("water_tile") then
+      if ring and not on_lattice and pole_tile_ok(P, x, y) then
         local near, in_net = {}, false
         local ci, cj = floor((x - P.ox) / PITCH), floor((y - P.oy - NODE_DY) / PITCH)
         for i = ci, ci + 1 do

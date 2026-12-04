@@ -202,7 +202,8 @@ def test_the_stock_caps_are_the_codecs_and_caps_off_is_honoured():
 # ``test_job_play_off_leaves_the_default_decisions_alone_in_the_same_run`` plays it with and without the job settings spelled out.
 @pytest.mark.parametrize("name", ["default", "research_switch", "inserters"])
 def test_the_default_decisions_are_those_of_origin(name):
-    """Stored action sequences from origin e6eb835 (the strategist before slice O), simulator, SimConfig() randomised maps, two seeded envs."""
+    """Stored action sequences from origin e6eb835 (the strategist before slice O), simulator, randomised maps with the origin's default ranges
+    (``seq_baseline.ORIGIN_MAPS``), two seeded envs."""
     stored = json.loads(gzip.open(seq_baseline.DATA, "rt").read())[name]
     now = seq_baseline.record(name)
     assert [len(x) for x in now] == [len(x) for x in stored]

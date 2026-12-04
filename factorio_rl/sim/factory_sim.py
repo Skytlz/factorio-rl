@@ -73,9 +73,10 @@ class SimConfig:
     (scripts/slot_survey.py, 12 seeds, ore radius 256 tiles; p10 / median / p90 over maps):
     drill slots iron 55/74/110, copper 32/58/135, coal 26/39/77, stone 16/22/28; ore per slot
     (total ore / slots) iron 5.9k/9.6k/19.0k, copper 6.9k/9.9k/18.6k, coal 8.7k/10.6k/22.4k,
-    stone 5.9k/7.4k/10.1k; under a burner drill's own 2x2 tiles 0.32-0.34 of that; 5/12/18 oil
-    wells with a mean yield of 134/148/166 %, the first pumpjack 26-75 poles away, a patch 24-89
-    tiles (poles stand on a 7-tile lattice); 916/1908/2301 trees of 4 wood within reach.
+    stone 5.9k/7.4k/10.1k; under a burner drill's own 2x2 tiles 0.32-0.34 of that; 9/16.5/24 oil
+    wells (scripts/pole_survey.py, 48 seeds, the executor's min_wells 8) with a mean yield of
+    133/151/181 %, the first pumpjack 26-75 poles away, a patch 24-89 tiles (poles stand on a
+    7-tile lattice); 916/1908/2301 trees of 4 wood within reach.
     Dict tables are keyed by resource name; a missing key falls back to the ``"default"`` entry.
     """
 
@@ -84,7 +85,7 @@ class SimConfig:
     slots: dict = field(default_factory=_default_slots)  # drill slots per solid resource (burner and electric drills share them)
     slot_ore: dict = field(default_factory=_default_slot_ore)  # ore one slot gives an electric drill; total ore = slots x slot_ore
     burner_share: tuple = (0.30, 0.36)  # share of its slot's ore that a burner drill (2x2 tiles) reaches
-    oil_wells: tuple = (5, 18)  # number of crude-oil wells (= pumpjack positions)
+    oil_wells: tuple = (8, 24)  # number of crude-oil wells (= pumpjack positions); (5, 18) until issue 31, measured with min_wells 3
     oil_yield: tuple = (1.3, 1.7)  # mean yield per well, 1.0 = 100 % = 10 crude oil per pumpjack cycle
     pole_line: dict = field(default_factory=_default_pole_line)  # poles to electrify each resource patch
     # Oil fields.  On real maps the wells lie in one to four fields, and the first pumpjack of every field needs a pole line of its own

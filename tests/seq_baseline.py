@@ -3,7 +3,7 @@
 ``record(name)`` plays the first episode of each env of a seeded simulator batch and returns the actions per env; ``python tests/seq_baseline.py``
 writes them to ``tests/data/scripted_sequences.json.gz``.  The stored file was generated from origin e6eb835 (before slice O), so
 ``tests/test_scripted_jobs.py`` compares today's strategist with it action for action.  The simulator is the surrogate (virtual logistics,
-no duration table), SimConfig() randomised maps, B=2 envs, seeds below; a long game is ~1500 to 3500 decisions.
+no duration table), randomised maps with the origin's default ranges (``ORIGIN_MAPS``), B=2 envs, seeds below; a long game is ~1500 to 3500 decisions.
 """
 import gzip
 import json
@@ -25,6 +25,9 @@ CASES = {  # name -> (MacroSpec kwargs, seed, max decisions per env)
     "inserters": (dict(logistics="inserters"), 9, 6000),
 }
 B = 2
+# The stored sequences were played on the default maps of the origin.  A default range of SimConfig that has changed since is written out
+# here, so that the strategist is still compared with the origin's decisions on the origin's maps (issue 31: ``oil_wells`` was (5, 18)).
+ORIGIN_MAPS = dict(oil_wells=(5, 18))
 
 
 def record(name: str, cfg=None, cap: int | None = None) -> list[list[int]]:
@@ -34,7 +37,7 @@ def record(name: str, cfg=None, cap: int | None = None) -> list[list[int]]:
     cap = case_cap if cap is None else cap
     spec = MacroSpec(**kw)
     codec = MacroCodec(spec)
-    sim = FactorySim(spec, B, "cpu", SimConfig(), seed=seed)
+    sim = FactorySim(spec, B, "cpu", SimConfig(**ORIGIN_MAPS), seed=seed)
     env = MacroVecEnv(sim, codec, EnvConfig(max_steps=cap))
     agent = ScriptedStrategist(spec) if cfg is None else ScriptedStrategist(spec, cfg)
     _, mask = env.reset()
