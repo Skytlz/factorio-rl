@@ -30,10 +30,10 @@ def _solvers():
         from .solvers.cells import CellKit, NoCell, plan_cell, validate_cell
         from .solvers.clearing import as_clear
         from .solvers.steps import GridMetric, Infeasible, Params, Unreachable
-        from .solvers.trips import JobSpec, Placement, Stop, plan_job, validate_plan
+        from .solvers.trips import JobSpec, Placement, Stop, charges_of, plan_job, validate_plan
         _S = dict(read_world=read_world, with_wells_blocked=with_wells_blocked, Terrain=Terrain, CellKit=CellKit, NoCell=NoCell, plan_cell=plan_cell,
                   validate_cell=validate_cell, as_clear=as_clear, GridMetric=GridMetric, Infeasible=Infeasible, Params=Params, Unreachable=Unreachable,
-                  JobSpec=JobSpec, Placement=Placement, Stop=Stop, plan_job=plan_job, validate_plan=validate_plan)
+                  JobSpec=JobSpec, Placement=Placement, Stop=Stop, plan_job=plan_job, validate_plan=validate_plan, charges_of=charges_of)
     return _S
 
 
@@ -189,7 +189,7 @@ class RealBuilder:
     def _plan(self, inst, kind: str, prep: dict) -> dict:
         sv = _solvers()
         read_world, plan_cell, validate_cell, as_clear = sv["read_world"], sv["plan_cell"], sv["validate_cell"], sv["as_clear"]
-        JobSpec, Placement, Stop, plan_job, validate_plan, GridMetric = (sv[n] for n in ("JobSpec", "Placement", "Stop", "plan_job", "validate_plan", "GridMetric"))
+        JobSpec, Placement, Stop, plan_job, validate_plan, GridMetric, charges_of = (sv[n] for n in ("JobSpec", "Placement", "Stop", "plan_job", "validate_plan", "GridMetric", "charges_of"))
         cfg, p, gd, kit = self.cfg, self.params, self.gd, self.kit
         hint = [int(v) for v in prep["hint"]]
         home, char = prep["home"], prep["char"]
@@ -227,7 +227,7 @@ class RealBuilder:
         jp = plan_job(job, gd, params=self.params, metric=GridMetric(grid, self.params), grid=grid)   # trees are boxes; the ones in the way are mined (Unreachable only where no way exists)
         rec["tree_walk"] = cfg.tree_walk
         rec["mined_on_the_way"] = sum(1 for s in jp.steps if s.kind == "mine" and s.note == "a tree in the way")
-        errs = validate_plan(jp)
+        errs = validate_plan(jp, job=job, grid=grid, gd=gd, slots=self.params.slots, charges=charges_of(self.params))   # against the charges this builder gave the planner (BuilderConfig place_ticks and the rest)
         if errs:
             return {"ok": False, "why": "validate_plan: " + "; ".join(errs[:3])}
         steps, ip = [], 0

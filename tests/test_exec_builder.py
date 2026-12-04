@@ -304,3 +304,17 @@ def test_a_bridge_error_of_a_builder_op_is_a_counted_planning_error_not_a_crash(
     rec = rb.prepare(g, KIND)
     assert rec["ok"] is False and rec["error"] is True and "BridgeError" in rec["why"]
     assert rb.summary()["errors"]
+
+
+def test_the_wells_blocked_copy_keeps_the_trees_and_rocks_tables_consistent():
+    """Integration of issue 44 E2 with the trips validator (issue 42): the cell grid is a copy whose tables follow its terrain; the walk grid is untouched."""
+    from factorio_rl.exec_world import with_wells_blocked
+    rows = ["." * 12 for _ in range(12)]
+    rows[4] = "...T........"
+    rows[8] = "........R..."
+    g = grid_from_reply({**reply(rows, 0, 0, trees=[("tree-01", 3.5, 4.5), ("tree-01", 9.5, 1.5)], rocks=[("rock-big", 8.5, 8.5, 8, 8, 8, 8)]), "wells": [[4, 4], [8, 8]]})
+    assert len(g.trees) == 2 and len(g.rocks) == 1
+    c = with_wells_blocked(g)
+    assert len(c.trees) == 1 and c.trees[0][2] > 9 and len(c.rocks) == 0           # the tree at (3, 4) and the rock at (8, 8) lie on a footprint
+    assert int(c.terrain[4, 3]) == int(Terrain.FOREIGN) and int(c.terrain[8, 8]) == int(Terrain.FOREIGN)
+    assert len(g.trees) == 2 and len(g.rocks) == 1 and int(g.terrain[4, 3]) == int(Terrain.TREE)    # the original is untouched

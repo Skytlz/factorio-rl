@@ -55,8 +55,10 @@ def grid_from_reply(res: dict) -> WorldGrid:
                 g.terrain[y, x] = int(Terrain.TREE)
                 if g.entity_id[y, x] == 0:
                     g.entity_id[y, x], g.proto[y, x] = eid, pid(name)
-    for name, _, _, lx, ly, rx, ry in (_list(res.get("rocks")) or ()):
+    rock_table = []
+    for name, rpx, rpy, lx, ly, rx, ry in (_list(res.get("rocks")) or ()):
         eid += 1
+        rock_table.append((eid, name, float(rpx) - x0, float(rpy) - y0))      # a rock is at the position the game reports (issue 42 T6), not at the centre of its tiles
         for y in range(int(ly) - y0, int(ry) - y0 + 1):
             for x in range(int(lx) - x0, int(rx) - x0 + 1):
                 if ok(x, y) and g.terrain[y, x] in (int(Terrain.ROCK), int(Terrain.TREE)):
@@ -79,6 +81,7 @@ def grid_from_reply(res: dict) -> WorldGrid:
     # the wells of crude oil (their centre tiles, grid coordinates): a pumpjack covers a well's tile and the eight around it, and the cell must not
     # put a pole, a chest or an inserter there (issue 30: the well rule of macro_plan.on_well; issue 44 E2)
     g.wells = tuple((int(wx) - x0, int(wy) - y0) for wx, wy in (_list(res.get("wells")) or ()))
+    g.rocks = tuple(r for r in rock_table if (g.entity_id == r[0]).any())      # none whose tiles an own entity took
     g.trees = tuple(t for t in table if not (ok(int(np.floor(t[2])), int(np.floor(t[3]))) and g.own[int(np.floor(t[3])), int(np.floor(t[2]))]))   # none under an own entity
     return g
 
@@ -90,13 +93,19 @@ def with_wells_blocked(grid: WorldGrid) -> WorldGrid:
     if not wells:
         return grid
     import copy
-    g = copy.deepcopy(grid)
+    import numpy as np
+    g = copy.deepcopy(grid)       # the trees and rocks tables are copied with it
+    blocked = set()
     for wx, wy in wells:
         for y in range(wy - 1, wy + 2):
             for x in range(wx - 1, wx + 2):
-                if g.in_bounds(x, y) and int(g.terrain[y, x]) in (int(Terrain.FREE), int(Terrain.ORE), int(Terrain.TREE)):
+                if g.in_bounds(x, y) and int(g.terrain[y, x]) in (int(Terrain.FREE), int(Terrain.ORE), int(Terrain.TREE), int(Terrain.ROCK)):
                     g.terrain[y, x] = int(Terrain.FOREIGN)
                     g.entity_id[y, x] = 0
+                    blocked.add((x, y))
+    # the tables stay what the grid says: a tree whose tile became foreign ground and a rock none of whose tiles is left are no longer there for the cell planner
+    g.trees = tuple(t for t in g.trees if (int(np.floor(t[2])), int(np.floor(t[3]))) not in blocked)
+    g.rocks = tuple(r for r in g.rocks if (g.entity_id == r[0]).any())
     return g
 
 
