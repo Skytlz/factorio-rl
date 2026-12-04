@@ -1481,11 +1481,12 @@ def audit_snapshot_counts(spec: MacroSpec, tr: "Trace") -> list[str]:
     take the largest count over the snapshots and only the last one was checked, by ``scripts/audit_trace.py``).  Two rules, applied to each snapshot:
 
     * a machine kind stands at most as often as the trace has valid BUILD decisions of it up to that snapshot (a machine needs a decision; one lost and rebuilt stands once);
-    * what stands and what is in the stockpile was produced: ``stock + machines placed`` of an item (+ what the game's statistic says was consumed, from snapshot version 2) is at most its start stock + ``produced`` (+ one unit in flight, ``SNAPSHOT_PLACED_SLACK``).
+    * what stands and what is in the stockpile was produced: ``stock + machines placed`` of an item (+ what the game's statistic says was consumed, from snapshot version 2) is at most its start stock + ``produced`` (+ the craft in flight: the yield of the last decision's hand craft of that item, at least one unit, ``SNAPSHOT_PLACED_SLACK``).
 
     With the mod's log (version 3) the decisions themselves are the mod's own record (``audit_modlog``), so the first rule is then tied to what the mod ran.  Returns the
     first finding of each rule."""
     from .spec import START_ITEMS
+    from .flow import _craft_totals
     out: list[str] = []
     builds: dict[str, int] = {}
     over_b = over_p = False
@@ -1495,6 +1496,9 @@ def audit_snapshot_counts(spec: MacroSpec, tr: "Trace") -> list[str]:
             act = st["action"]
             if act.startswith("build(") and act.endswith(")"):
                 builds[act[6:-1]] = builds.get(act[6:-1], 0) + 1
+        fly: dict[str, float] = {}  # the craft in flight: what the last decision's hand craft yields (small-electric-pole: 2), per item, intermediates included
+        if st is not None and st.get("valid", True) and st["action"].startswith("craft(") and st["action"][6:-1] in spec.gd.recipes:
+            fly = dict(_craft_totals(spec, st["action"][6:-1])[0])
         mach = snap.get("machines")
         if not isinstance(mach, dict):
             continue
@@ -1514,7 +1518,7 @@ def audit_snapshot_counts(spec: MacroSpec, tr: "Trace") -> list[str]:
                     continue
                 got = float(START_ITEMS.get(it, 0)) + float(snap["produced"].get(it, 0.0))
                 used = float(snap["stock"].get(it, 0.0)) + placed.get(it, 0.0) + (float(snap["consumed"].get(it, 0.0)) if isinstance(snap.get("consumed"), dict) else 0.0)
-                if used > got + SNAPSHOT_PLACED_SLACK:
+                if used > got + max(SNAPSHOT_PLACED_SLACK, float(fly.get(it, 0.0)) + 0.001):
                     over_p = True
                     out.append(f"{where} (t={float(snap['t']):g}s) has {used:g} {it} in stock, standing as machines and consumed (the statistic) but the game's production statistic and the start stock give {got:g}")
                     break

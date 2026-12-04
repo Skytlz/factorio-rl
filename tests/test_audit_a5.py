@@ -244,3 +244,26 @@ def test_a1_games_of_lua_version_2_already_played_still_audit_under_their_own_ru
     hidden = forge(spec, v2, honest, None, rules="new", new_floors=False)
     assert any("water" in p and "hidden" in p for p in audit_counters(spec, v2, hidden, modlog=log))
     check_trace_numbers(v2)  # a lua 2 trace is not refused by the number checks
+
+
+def _stock_over(spec, tr, item, extra, action):
+    """The last snapshot with ``extra`` more ``item`` in stock than start + production allow, and ``action`` as the last decision."""
+    from factorio_rl.spec import START_ITEMS
+    out = copy.deepcopy(tr)
+    last, snap = out.steps[-1], _snaps(out)[-1]
+    last["action"], last["valid"] = action, True
+    placed = sum(float(v) for k, v in snap["machines"].items() if k.split(":")[0] == item)
+    got = float(START_ITEMS.get(item, 0)) + float(snap["produced"].get(item, 0.0))
+    snap["stock"][item] = got - placed - float(snap["consumed"].get(item, 0.0)) + extra
+    return out
+
+
+def test_a2_the_slack_is_the_yield_of_the_craft_in_flight_not_one_unit(dflt):
+    """Review of issue 40, finding 1: a craft that yields 2 (copper-cable, small-electric-pole) leaves 2 units in stock before the statistic counts them."""
+    spec, tr = dflt
+    item = "copper-cable"
+    assert spec.gd.recipes[item].products[item] == 2
+    assert audit_snapshot_counts(spec, _stock_over(spec, tr, item, 1.9, "craft(copper-cable)")) == [], "a 2-yield craft in flight is genuine"
+    assert audit_snapshot_counts(spec, _stock_over(spec, tr, item, 1.9, "wait(60)")), "...but only when the last decision is that craft"
+    assert audit_snapshot_counts(spec, _stock_over(spec, tr, item, 2.6, "craft(copper-cable)")), "two units and a half are more than the craft in flight"
+    assert audit_snapshot_counts(spec, _stock_over(spec, tr, item, 5.0, "craft(copper-cable)")), "+5 stays refused"
