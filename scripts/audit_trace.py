@@ -48,8 +48,8 @@ section 10 carries the spec's flags in its header (``meta["spec_flags"]``): the 
 
 * a trace audited under the version-1 rules (no ``consumed`` statistic: recorded before slice P3, or a version-2 trace whose stamp and tables were deleted) prints
   "audited under version 1 rules (weaker)" and exits 4, not 0: the version-1 rules leave fuel and fluids unbounded and hide far more (docs/LOGI_EVAL.md 5.1).  ``--allow-v1`` turns
-  that 4 into 0 for a caller that knows what it is looking at (the line is still printed).  A real-game trace whose header says it was written by a version of play.py that
-  stamps ``snapshot_version`` (``final_report_forced``) but has no stamp is REFUSED (2): the downgrade by deleting the stamp is not read as a version-1 trace;
+  that 4 into 0 for a caller that knows what it is looking at (the line is still printed).  A trace whose header carries
+  ``audit_revision`` (written together with ``snapshot_version`` by the recorder) but has no ``snapshot_version`` is REFUSED (2): the downgrade by deleting the stamp is not read as a version-1 trace;
 * a NaN, an Infinity or a negative number in a snapshot's tables is REFUSED (2); the trace's own statistics must be finite, non-decreasing and consistent with each other
   through the recipes (``audit_statistics``), and the job log must agree with the trace (``audit_jobs_vs_trace``): findings (1).
 
@@ -70,7 +70,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.spec import START_ITEMS  # noqa: E402
-from factorio_rl.trace import (Trace, UnknownFingerprint, audit_counters, check_trace_numbers, rules_version, counters_state, describe_variant, final_report_is_forced,  # noqa: E402
+from factorio_rl.trace import (Trace, UnknownFingerprint, audit_counters, check_trace_numbers, jobs_evidence_missing, rules_version, counters_state, describe_variant, final_report_is_forced,  # noqa: E402
                                load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, run_settings, sidecar_path,
                                spec_for_trace, spec_variants, terminal_is_stale, AUDIT_REVISION)
 
@@ -204,6 +204,10 @@ def main() -> int:
             if rv < 2:
                 print("  audited under version 1 rules (weaker): " + ("the findings below stand" if scope_problems else "no finding, but the version-1 rules bound neither fuel nor fluids and the consumption statistic is not there to hold the counters to") + (" (exit 0 under --allow-v1)" if allow_v1 else " (exit 4; --allow-v1 makes it 0)"))
                 v1_pass = not scope_problems
+            lacking = jobs_evidence_missing(tr, jobs)
+            if lacking:
+                print("  daemon scopes: UNAUDITED (" + "; ".join(lacking) + ")")
+                worst = bump(worst, 3)
             ok_text = ("no item moved in a real scope, every class the variant must declare virtual is declared, "
                        + ("but the game's final-report marker says its counters do not cover the game" if marker else "and the counters cover the game"))
             print(f"  daemon scopes: {len(counters)} reports, virtual_scope {len(counters[-1]['virtual_scope'])} classes"

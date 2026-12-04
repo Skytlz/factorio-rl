@@ -10,6 +10,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
@@ -1035,11 +1036,16 @@ def residual_virtual_share(hours: float) -> float:
     return next(g for h, g in RESIDUAL_VIRTUAL_SHARE if hours <= h)
 
 
+MEASURED_MAX_HOURS = 8.1  # the longest genuine version-2 game the residual was measured on (8.01 h); the co-owner's 10.8 h game under master's rules reached 0.32, above the 0.30 of the longer classes
+
+
 def check_trace_numbers(tr: "Trace") -> None:
     """The numbers of the snapshots must be numbers: ``t``, and every entry of ``stock``, ``produced``, ``consumed`` and ``machines``, a finite non-negative number
     (``json`` reads NaN and Infinity; they compare false with everything, so a NaN in a statistic passed every bound and then ended an audit in a traceback).  A
     snapshot whose ``produced`` or ``consumed`` is not a table is NOT raised here: ``audit_coverage`` reports it (a version-2 stamp without the table is a finding).
-    A ValueError is a REFUSED trace (exit 2) in every reader."""
+    A ValueError is a REFUSED trace (exit 2) in every reader.  The header's ``real_builder`` and ``audit_revision`` are read here too, so a value of the wrong kind is refused."""
+    real_builder_setting(tr.meta)
+    trace_audit_revision(tr)
     for n, s in enumerate([tr.start] + [x["after"] for x in tr.steps]):
         where = "the start snapshot" if n == 0 else f"the snapshot after decision {n - 1}"
         t = s.get("t")
@@ -1475,9 +1481,20 @@ def real_builder_setting(meta: dict | None):
     v = (meta or {}).get("real_builder")
     if v is None or v is False:
         return None
+    if v is True:
+        return True
     if isinstance(v, dict):
         return json.loads(json.dumps(v, sort_keys=True)) if v else True
-    return True
+    raise ValueError(f"the trace's meta says real_builder = {v!r}: it must be true, false or the builder's settings (a dict); a value that is neither is not read as the real builder")
+
+
+def trace_audit_revision(tr: "Trace") -> int:
+    """The audit revision the trace was RECORDED under: the ``audit_revision`` stamp of its meta, 1 when absent (a trace recorded before the fourth review).  Not the code's
+    ``AUDIT_REVISION``: ``logi_compare`` refuses a game recorded under an older revision, which a constant of the reader could never show."""
+    v = (tr.meta or {}).get("audit_revision", 1)
+    if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+        raise ValueError(f"the header's audit_revision must be a positive integer, not {v!r}")
+    return v
 
 
 def builder_label(setting) -> str:
@@ -1487,6 +1504,18 @@ def builder_label(setting) -> str:
     if setting is True:
         return "REAL BUILDER (settings not recorded)"
     return "REAL BUILDER (" + ", ".join(f"{k}={json.dumps(v, sort_keys=True)}" for k, v in sorted(setting.items())) + ")"
+
+
+def jobs_evidence_missing(tr: "Trace", jobs: list[dict] | None) -> list[str]:
+    """Evidence the job-log rules need and the trace does not carry (empty: nothing missing).  The real backend writes the researched technologies (``techs``) in every
+    snapshot; a real game with a job log whose snapshots have no ``techs`` key at all cannot have its jobs checked against what was researched: the manager's ruling
+    is UNAUDITED (``audit_trace.py`` exit 3, ``logi_eval`` status unaudited), missing evidence and not a finding.  A game with the key and an empty list before the first research is fine.
+    A simulator trace researches nothing and records none: not asked."""
+    if not jobs or tr.backend != "real" or not any(j["status"] != "failed" for j in jobs):
+        return []
+    if any("techs" in s for s in [tr.start] + [x["after"] for x in tr.steps]):
+        return []
+    return ["the trace of a real game has no `techs` in any snapshot, so what its job log needed cannot be checked against what was researched (missing evidence)"]
 
 
 def audit_jobs_vs_trace(spec: MacroSpec, tr: "Trace", jobs: list[dict] | None) -> list[str]:
@@ -1572,9 +1601,7 @@ def audit_jobs_vs_trace(spec: MacroSpec, tr: "Trace", jobs: list[dict] | None) -
 
     spent: dict[str, float] = {}
     tech_done = parts_done = False
-    have_techs = any(s.get("techs") for s in good)
-    if not have_techs and tr.backend == "real" and any(j["status"] != "failed" for j in jobs):  # the real backend records the researched technologies in every snapshot: a trace without them hides what the job log needed
-        out.append("the trace of a real game records no technologies in any snapshot, so what its job log needed cannot be checked against what was researched")
+    have_techs = any("techs" in s for s in good)  # PRESENT, not non-empty: before the first research the list is empty.  A real game without the key is UNAUDITED (``jobs_evidence_missing``), not a finding
     for j in sorted((j for j in jobs if j["status"] != "failed"), key=lambda j: float(j["t_start"])):
         if not snaps:
             break
@@ -1656,8 +1683,22 @@ def move_aside(trace_path: str | Path, stamp: str | None = None) -> list[Path]:
     while dest.exists():
         dest, n = base.with_name(f"{base.name}-{n}"), n + 1
     dest.mkdir(parents=True)
+    done: list[Path] = []
     for q in found:
-        shutil.move(str(q), str(dest / q.name))
+        try:
+            os.replace(q, dest / q.name)  # a rename, never a copy: a file another process holds open fails here and is still in ONE place (shutil.move would copy it and then fail to delete the original)
+        except OSError as e:  # PermissionError: a sidecar open in another process; the earlier files go back so that nothing is half moved
+            for r in reversed(done):
+                try:
+                    os.replace(dest / r.name, r)
+                except OSError:
+                    pass
+            try:
+                dest.rmdir()
+            except OSError:
+                pass
+            raise OSError(f"cannot move the earlier game's file {q} aside ({type(e).__name__}: {e}): is it open in another process?  Nothing was moved; close it and start again") from e
+        done.append(q)
     return found
 
 

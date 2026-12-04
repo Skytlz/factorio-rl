@@ -47,7 +47,7 @@ from factorio_rl.flow import free_supply, hand_flows, ideal_rates, lab_bonus_of,
 from factorio_rl.spec import LOGISTICS_SELECTABLE, MINE_TARGETS, MacroSpec  # noqa: E402
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
 from factorio_rl.trace import (AUDIT_REVISION, check_stamp, check_trace_numbers, rules_version, ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
-                               UnknownFingerprint, audit_counters, builder_label, check_pieces, real_builder_setting, check_step, counters_state, describe_variant, executor_info,
+                               UnknownFingerprint, audit_counters, builder_label, jobs_evidence_missing, move_aside, trace_audit_revision, check_pieces, real_builder_setting, check_step, counters_state, describe_variant, executor_info,
                                SIDECAR_SUFFIXES, load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, resolve_forced,
                                scope_groups, sidecar_path, spec_for_trace)
 
@@ -379,7 +379,10 @@ def audit_status(spec: MacroSpec, tr: Trace, counters: list[dict] | None, counte
         problems = audit_counters(spec, tr, counters, step, jobs=jobs, final_forced=final_forced, final_marked=bool(marker), **kw)
         if problems:
             return {"status": "failed", "problems": problems + note}
-        return {"status": "unaudited", "problems": note} if marker else {"status": "audited", "problems": []}
+        lacking = jobs_evidence_missing(tr, jobs)
+        if marker or lacking:  # the evidence is incomplete (a missing final report, or the job log has nothing to be checked against): nothing is claimed wrong
+            return {"status": "unaudited", "problems": note + lacking}
+        return {"status": "audited", "problems": []}
     if spec.logistics or counters_file == "empty" or marker or final_forced:  # a backend that forces a final report always writes counters: a game of it without any is unaudited too
         return {"status": "unaudited", "problems": [f"the counters file is {'empty' if counters_file == 'empty' else 'missing'}"
                                                     + (" (this game's backend always writes counters)" if final_forced and not spec.logistics else "")] + note}
@@ -469,7 +472,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
                                "the trace has no logistics block: its features were not measured (the executor fills them when RealConfig.measure_logistics is on)"),
         "point_result": "one game; not a rate",
         "rules_version": rules_version(tr),
-        "audit_revision": AUDIT_REVISION,
+        "audit_revision": trace_audit_revision(tr),  # the revision the trace was RECORDED under (absent: 1), not the reader's constant
         "audit": audit_status(spec, tr, counters, counters_file, ex["executor_step"], jobs=jobs, final_forced=final_forced, marker=marker,
                               caps_off=ex["caps_off"], no_repairs=ex["no_repairs"], skill_checkpoint=ex["skill_checkpoint"]),
         "final_report_missing": marker_text(marker) if marker else None, "jobs_incomplete": marker_hides_jobs(marker),
@@ -1120,8 +1123,11 @@ def run_set(a: argparse.Namespace, missing: list[str] | None = None) -> list[Pat
         name = f"logi_{a.tag}_{'on' if enemies else 'off'}_s{seed}"
         cmd = play_cmd(a, seed, enemies, name, a.instance)
         path = ROOT / "runs" / "play" / f"{name}.jsonl"
-        for stale in [path, *(sidecar_path(path, s) for s in SIDECARS)]:  # nothing of an earlier game may be mistaken for this one
-            stale.unlink(missing_ok=True)
+        try:
+            move_aside(path)  # nothing of an earlier game may be mistaken for this one: the trace and its sidecars move together to runs/play/replaced/ (fourth review A9)
+        except OSError as e:
+            print(f"[{time.strftime('%H:%M:%S')}] {name}: NOT RUN: {e}", flush=True)
+            continue
         keeper = LockKeeper(lock, f"slice G logi_eval {name}") if lock else None
         if keeper:
             keeper.__enter__()

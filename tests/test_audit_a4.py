@@ -19,7 +19,7 @@ from factorio_rl.trace import (AUDIT_REVISION, Trace, audit_counters, audit_cove
                                rules_version, sidecar_path, terminal_is_stale)
 
 from forger_p3 import forge, hidden_share
-from test_audit_p2 import MARKER, _cell, _game, _logi
+from test_audit_p2 import MARKER, _cell, _flow, _game, _logi
 from test_audit_p3 import _with_water_use
 from test_trace import _audit_main, _honest, _job, _short_trace, _v1, _write
 
@@ -371,7 +371,7 @@ def test_a6_logi_eval_never_labels_a_version_1_game_plainly_audited(dflt):
     good = _honest(old, spec)
     r1 = {**le.evaluate_trace(old, spec, counters=good, counters_file="present"), "trace": "v1.jsonl"}
     h = r1["header"]
-    assert h["audit"]["status"] == "audited" and h["rules_version"] == 1 and h["audit_revision"] == AUDIT_REVISION
+    assert h["audit"]["status"] == "audited" and h["rules_version"] == 1 and h["audit_revision"] == 1  # the revision its own header carries: _v1 has no stamp
     text = le.format_results([r1])
     assert "AUDITED UNDER VERSION 1 RULES (WEAKER)" in text and "AUDIT AUDITED (" not in text
     h2 = {**le.evaluate_trace(tr, spec, counters=_honest(tr, spec), counters_file="present"), "trace": "v2.jsonl"}
@@ -567,3 +567,131 @@ def test_logi_compare_gives_no_verdict_when_the_sets_differ_in_the_builder_unles
     assert lc.compare_sets(s, l, "trips", lc.Rule(boots=400, builder_vs_standin=True))["verdict"] == "no verdict"  # the flag with no difference is a mistake
     mixed = l2[:1] + l[1:]  # one set mixing the builder and the stand-in is never a set
     assert lc.compare_sets(s, mixed, "trips", lc.Rule(boots=400, builder_vs_standin=True))["verdict"] == "no verdict"
+
+
+# ------------------------------------------------------------------------------------------------ the Opus review's fixes
+def _real_with_jobs(tr, techs_key):
+    out = copy.deepcopy(tr)
+    out.backend = "real"
+    for s in _snaps(out):
+        if techs_key:
+            s["techs"] = list(s.get("techs") or [])
+        else:
+            s.pop("techs", None)
+    return out
+
+
+def test_a_real_game_whose_snapshots_have_no_techs_key_is_unaudited_not_a_finding(logi):
+    spec, tr = logi
+    job = _cell(100.0, format="logi-job/3", job_type="build", items_spent={})
+    lacking = _real_with_jobs(tr, techs_key=False)
+    assert T.jobs_evidence_missing(lacking, [job]) and not any("technolog" in p for p in audit_jobs_vs_trace(spec, lacking, [job]))  # missing evidence, not a finding
+    st = le.audit_status(spec, lacking, _honest(tr, spec), "present", jobs=[job])
+    assert st["status"] == "unaudited" and any("techs" in p for p in st["problems"])
+    present = _real_with_jobs(tr, techs_key=True)  # the key with an empty list before the first research is fine
+    for s in _snaps(present):
+        s["techs"] = []
+    assert T.jobs_evidence_missing(present, [job]) == []
+    assert T.jobs_evidence_missing(tr, [job]) == []  # a simulator trace: not asked
+    assert T.jobs_evidence_missing(lacking, []) == [] and T.jobs_evidence_missing(lacking, None) == []  # no job log: nothing to check
+
+
+def test_the_machine_pair_cap_is_enforced_at_its_edge(dflt, monkeypatch):
+    spec, tr = dflt
+    tr = _with_pair(tr, spec)
+    honest = _honest(tr, spec)
+    part = _acid_like(honest)
+    passed = max(r["path"]["water"]["produced"] - r["path"]["water"]["daemon_removed"] for r in part)
+    monkeypatch.setattr(spec.gd, "fluid_boxes", {})  # no fluid boxes: their volume (665 400 for 50 machines of each kind) would hide the cap; the bound is then cap x (1 + PRODUCED_UPPER) + COUNT_ABS
+    vol = 0.0
+    c_under = (passed - vol - T.COUNT_ABS) / (1 + T.PRODUCED_UPPER) + 1.0  # the bound is cap x (1 + PRODUCED_UPPER) + volume + COUNT_ABS: one item above the flow
+    monkeypatch.setattr(T, "_direct_cap", lambda *a, **k: c_under)
+    assert not any("passed on directly between machines" in p for p in audit_counters(spec, tr, part))  # just under: passes
+    monkeypatch.setattr(T, "_direct_cap", lambda *a, **k: c_under - 3.0)
+    assert any("passed on directly between machines" in p for p in audit_counters(spec, tr, part))  # just over: refused (a cap 100 times looser passes this)
+
+
+def test_the_cells_removal_credit_is_capped_by_what_the_cells_could_take_out(logi):
+    spec, tr = logi
+    forged = _flow(_honest(tr, spec), hide=True)  # the daemon's removals hidden behind real_moves that no cell could have made
+    probs = audit_coverage(spec, tr, forged, jobs=[_cell(100.0)])
+    assert any("daemon removed only" in p and "real cells could have taken out" in p for p in probs), probs
+
+
+def test_the_audit_revision_of_a_game_is_the_one_its_trace_was_recorded_under(dflt):
+    spec, tr = dflt
+    assert T.trace_audit_revision(tr) == AUDIT_REVISION
+    old = copy.deepcopy(tr)
+    old.meta.pop("audit_revision")
+    assert T.trace_audit_revision(old) == 1  # absent: revision 1
+    assert le.evaluate_trace(tr, spec, counters=_honest(tr, spec), counters_file="present")["header"]["audit_revision"] == AUDIT_REVISION
+    assert le.evaluate_trace(old, spec, counters=_honest(old, spec), counters_file="present")["header"]["audit_revision"] == 1  # (it was the reader's constant: a check that could not fail)
+    bad = copy.deepcopy(tr)
+    bad.meta["audit_revision"] = "2"
+    with pytest.raises(ValueError):
+        check_trace_numbers(bad)
+    from test_logi_compare import lc
+    s, l = _lc_sets(0.60, 0.60)
+    for g in l:
+        g["audit_revision"] = 1  # a game recorded before the fourth review
+    res = lc.compare_sets(s, l, "trips", lc.Rule(boots=400))
+    assert res["verdict"] == "no verdict" and any("older audit revision" in x for x in res["floor_problems"])
+    s, l = _lc_sets(0.60, 0.60)
+    for g in s + l:
+        g["audit_revision"] = None  # no stamp at all: revision 1 too
+    assert any("older audit revision" in x for x in lc.compare_sets(s, l, "trips", lc.Rule(boots=400))["floor_problems"])
+
+
+@pytest.mark.parametrize("value", [0, 1, "yes", "false", [], 2.5])
+def test_a_real_builder_value_that_is_neither_boolean_nor_dict_is_refused(dflt, tmp_path, capsys, value):
+    spec, tr = dflt
+    with pytest.raises(ValueError, match="real_builder"):
+        T.real_builder_setting({"real_builder": value})
+    bad = copy.deepcopy(tr)
+    bad.meta["real_builder"] = value
+    with pytest.raises(ValueError, match="real_builder"):
+        check_trace_numbers(bad)
+    _, path = _game(tmp_path, bad, _honest(tr, spec))
+    assert _audit_main(path) == 2 and "real_builder" in capsys.readouterr().err
+    assert T.real_builder_setting({"real_builder": True}) is True and T.real_builder_setting({"real_builder": {}}) is True
+
+
+def test_logi_compare_marks_a_length_class_the_residual_was_never_measured_on():
+    from test_logi_compare import lc
+    rule = lc.Rule(boots=400)
+    s, l = _lc_sets(0.60, 0.61, hours=8.0)
+    res = lc.compare_sets(s, l, "trips", rule)
+    assert not res["audit_rules"]["unmeasured_length"] and "UNMEASURED LENGTH CLASS" not in lc.format_compare(res)
+    s, l = _lc_sets(0.60, 0.61, hours=10.8)
+    res = lc.compare_sets(s, l, "trips", rule)
+    assert res["audit_rules"]["unmeasured_length"] and "UNMEASURED LENGTH CLASS" in lc.format_compare(res)
+
+
+def test_move_aside_collision_missing_sidecars_and_a_file_held_open(tmp_path, monkeypatch):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    trace = runs / "g.jsonl"
+    def make(*sufs):
+        trace.write_text("t\n")
+        for s in sufs:
+            T.sidecar_path(trace, s).write_text("s\n")
+    make(".counters.jsonl")  # only some sidecars exist: the missing ones are no error
+    moved = move_aside(trace, stamp="X")
+    assert {p.name for p in moved} == {"g.jsonl", "g.counters.jsonl"} and not trace.exists()
+    assert sorted(p.name for p in (runs / "replaced" / "g.X").iterdir()) == ["g.counters.jsonl", "g.jsonl"]
+    make(".jobs.jsonl")  # the same stamp again: a new directory, nothing overwritten
+    move_aside(trace, stamp="X")
+    assert (runs / "replaced" / "g.X-1" / "g.jobs.jsonl").exists() and (runs / "replaced" / "g.X" / "g.jsonl").exists()
+    assert move_aside(trace, stamp="X") == []  # nothing there: nothing moved
+    make(".counters.jsonl", ".jobs.jsonl")  # a sidecar another process holds open: nothing may be half moved
+    real_replace = T.os.replace
+    def locked(src, dst):
+        if str(src).endswith(".jobs.jsonl"):
+            raise PermissionError(13, "in use")
+        return real_replace(src, dst)
+    monkeypatch.setattr(T.os, "replace", locked)
+    with pytest.raises(OSError, match=r"g\.jobs\.jsonl"):
+        move_aside(trace, stamp="Y")
+    monkeypatch.undo()
+    assert trace.exists() and T.sidecar_path(trace, ".counters.jsonl").exists() and T.sidecar_path(trace, ".jobs.jsonl").exists()  # everything is still where it was
+    assert not (runs / "replaced" / "g.Y").exists()

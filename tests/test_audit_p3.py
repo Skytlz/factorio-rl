@@ -551,7 +551,7 @@ def test_the_audit_says_which_rule_set_it_applied_and_the_eval_header_carries_it
     assert rules_version(tr1) == 1 and _audit_main(path1) == 4 and "audit rule set: snapshot version 1" in capsys.readouterr().out
     h1 = le.load_game(path1)["header"]
     assert h1["rules_version"] == 1
-    assert "rules v1, audit revision 2, the recipe floor" in le.format_results([le.load_game(path1)]) and "rules v2" in le.format_results([le.load_game(path)])
+    assert "rules v1, audit revision 1, the recipe floor" in le.format_results([le.load_game(path1)]) and "rules v2" in le.format_results([le.load_game(path)])
 
 
 def test_the_fluid_balance_rule_refuses_made_but_not_removed_and_consumed_but_not_inserted_that_do_not_match(dflt, monkeypatch):

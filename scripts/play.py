@@ -134,7 +134,10 @@ def main() -> int:
     out = Path("runs/play") / f"{name}.jsonl"
     # a game of this name that ran before left its trace and these files: nothing of it may be read with the new trace (a leftover X.jobs.jsonl: issue 13), and its
     # TRACE must not stay either (it would audit as a game without counters: fourth review A9).  All of them move, together, to runs/play/replaced/<name>.<UTC time>/.
-    stale = move_aside(out)
+    try:
+        stale = move_aside(out)
+    except OSError as e:  # a file of the earlier game is held open by another process: nothing was moved, and no game starts over it
+        raise SystemExit(f"play.py: {e}")
     if stale:
         print(f"removed the files of an earlier game of this name (moved together to {out.parent / 'replaced'}): {', '.join(p.name for p in stale)}", flush=True)
 

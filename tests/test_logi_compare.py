@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from factorio_rl.spec import MacroSpec
-from factorio_rl.trace import JOBS_FORMAT_3
+from factorio_rl.trace import AUDIT_REVISION, JOBS_FORMAT_3
 
 _spec = importlib.util.spec_from_file_location("logi_compare", Path(__file__).resolve().parent.parent / "scripts" / "logi_compare.py")
 lc = importlib.util.module_from_spec(_spec)
@@ -39,7 +39,7 @@ def _game(name, map_, rng, *, p_ok=0.85, ticks=2400.0, spent=4, walk=300, hk=3, 
         jobs += [{**jobs[0], "job": 100 + i, "job_type": ("haul", "refuel", "rebuild")[i % 3], "ticks": 500.0, "walk_ticks": 200, "status": "connected", "job_eta": 0.9}
                  for i in range(hk)]
     return {"name": name, "map": map_, "enemies": enemies, "policy": policy, "pieces": dict(pieces or SCRIPTED), "jobs": jobs, "game_ticks": 3.6e5,
-            "factory_eta": {"w600": eta[0], "w3600": eta[1]}, "idle": {"no_ingredients": idle, "output_full": 0.02}, "virtual_share": vshare, "audit": audit, "rules_version": 2,
+            "factory_eta": {"w600": eta[0], "w3600": eta[1]}, "idle": {"no_ingredients": idle, "output_full": 0.02}, "virtual_share": vshare, "audit": audit, "rules_version": 2, "audit_revision": AUDIT_REVISION,
             "fingerprint": fingerprint, "executor_step": step, "caps_off": False, "no_repairs": False, "entities_per_pack": entities, "survival_h": survival,
             "milestones": dict(milestones or MILESTONES), "builds_refused": {"builds": 100, "refused": refused}}
 

@@ -552,7 +552,7 @@ each rule, done by hand by removing the rule and running its test, is in the pul
   slack), consumption at most the start stock plus production, items the counters mention present. The recipe floor (what machines of the standing kinds must have consumed
   to make what was produced) stays as the second bound. A table missing or malformed in a version 2 trace is a finding (exit 1) or a refusal (exit 2), never a pass.
 * **A3 job log and trace.** `audit_jobs_vs_trace`: the n-th cell of a kind needs n valid `build` decisions of that kind in the trace (decision time at most the job's `t_start` plus 1 s;
-  the cell-capacity rule stays on `t_start`, not `t_end`, because a genuine job moves items before it ends); the machines that cover it; the technology it needs unlocked (a simulator trace records none and skips this; the trace of a real game with a job log and no technology in any snapshot is a finding); the
+  the cell-capacity rule stays on `t_start`, not `t_end`, because a genuine job moves items before it ends); the machines that cover it; the technology it needs unlocked (a simulator trace records none and skips this; a real game with a job log whose snapshots carry no `techs` key at all is **UNAUDITED** (`audit_trace.py` exit 3, `logi_eval` status unaudited: missing evidence, not a finding; `trace.jobs_evidence_missing`). The key is tested for being PRESENT, not non-empty: before the first research the list is empty and that is fine); the
   parts it spent within the cumulative `items_spent` bound; a `rebuild` needs a build decision of its kind. **What a forger who forges the action record too can still do:** the
   decisions, the job log and the counters can be forged together, since the action record is the trace's own and nothing outside it signs it. The audit then agrees with itself.
 * **A4 allowances are cumulative.** The removal and hand allowances are taken over the whole game, per item, not per report. Re-measured on genuine version 2 games and the simulator's
@@ -568,6 +568,7 @@ each rule, done by hand by removing the rule and running its test, is in the pul
   | simulator, 1 h | 1.0 | 1.000 | 18 % | 38 % | 0.763 | 0.24 |
   | simulator, 5 h and 10 h (the games are 4.6 h long) | 4.6 | 1.000 | 16 % | 31 % | 0.794 | 0.21 |
 
+  **Unmeasured beyond 8 h.** The longest genuine version 2 game measured is 8.01 h. The co-owner's 10.8 h game under master's rules reached a gap of 0.32, above the 0.30 that the longer classes use, so the 0.30 beyond 6 h is a guess for games longer than 8 h: `logi_compare` prints `UNMEASURED LENGTH CLASS` next to the threshold when a game is longer than `trace.MEASURED_MAX_HOURS` (8.1 h), and no verdict on such games is to be called guarded until a game of 10 h or more is measured. The 1 h threshold 0.45 sits only 0.05 above the measured maximum 0.40.
   The residual **grows with the game's shortness**: it is largest in 1 h games (0.22 to 0.40) because the cells' physical capacity is about the whole flow of a short game, and
   smallest at 8 h (0.15 to 0.23). `trace.RESIDUAL_VIRTUAL_SHARE` states it per length class (to 1.5 h: 0.45, to 6 h: 0.30, longer: 0.30; the table does not shrink after 6 h until
   games of 10 h and more are measured). Constants kept after a sweep over all 37 genuine traces: `CONSERVATION_UPPER` 0.03 (consumption may exceed deliveries by 3 %, it was the
@@ -579,8 +580,8 @@ each rule, done by hand by removing the rule and running its test, is in the pul
   rules, which hide nearly all inserts) unless `--allow-v1` is given (then 0); `logi_eval` prints `AUDITED UNDER VERSION 1 RULES (WEAKER)`, never plain `AUDITED`. A trace that carries
   `audit_revision` but no `snapshot_version` had its stamp deleted: refused (exit 2). The order of exit codes is now 2, 1, 3, 4, 0.
 * **A7 the compare guard.** `logi_compare` uses `residual_virtual_share(game hours)` as the virtual-share guard per game-length class, prints the threshold, the audit revision
-  and the snapshot version it applied, and refuses games recorded under an older audit revision. The ledger's decision is applied: `--min-jobs 800`, `--margin 0.05`.
-* **A9** `scripts/play.py` moves the old trace and its sidecars aside together (`trace.move_aside`, into `replaced/X.<UTC time>/`) instead of deleting the sidecars and leaving the trace.
+  and the snapshot version it applied, and refuses games recorded under an older audit revision: the header's `audit_revision` is the one the trace's own meta carries (`trace.trace_audit_revision`; absent: 1), not the reader's constant, so a game recorded before this review cannot pass as current. The ledger's decision is applied: `--min-jobs 800`, `--margin 0.05`.
+* **A9** `scripts/play.py` moves the old trace and its sidecars aside together (`trace.move_aside`, into `replaced/X.<UTC time>/`) instead of deleting the sidecars and leaving the trace. The files are renamed, never copied: a sidecar another process holds open fails the move with an error that names the file, everything already moved goes back, and the game does not start (`play.py` exits, `logi_eval` skips that cell and says NOT RUN). `logi_eval`'s run mode uses the same function in place of unlinking.
 * **A10** the message for a game with a final-report marker says the marker marks the counters as not covering the game (it used to say they cover it); a `NaN` or infinity in `produced`, `consumed` or a counter is exit 2 (REFUSED), not a traceback.
 
 * **The real builder is part of a game's identity.** A trace whose meta has `real_builder` (true, or from the builder's next commit a dict of its settings: place_ticks, tree_walk, margin, radius,
@@ -588,7 +589,7 @@ each rule, done by hand by removing the rule and running its test, is in the pul
   header (`builder stand-in (no real builder)` or `builder REAL BUILDER (place_ticks=4, ...)`) and it is part of the grouping key: games with and without the builder, or with other settings, are never one group.
   `logi_compare` gives NO VERDICT when its two sets differ in the setting (or one set mixes them), with a message, unless the comparison is explicitly the builder against the stand-in (`--builder-vs-standin`,
   `Rule.builder_vs_standin`; the flag with no difference is a mistake and also gives no verdict). The audit (`audit_jobs_vs_trace`) checks the records agree: if the meta says the builder ran, every completed
-  build job record must carry `executor: "e3"`, and a job record that says `"e3"` in a trace whose meta does not is a finding. The job-record reader keeps unknown fields (only a non-string `executor` is refused).
+  build job record must carry `executor: "e3"`, and a job record that says `"e3"` in a trace whose meta does not is a finding. The job-record reader keeps unknown fields (only a non-string `executor` is refused). A `real_builder` that is neither a boolean nor a dict (0, "yes") is refused (exit 2, an error line in `logi_eval`), never read as the real builder.
 
 What the mod must report to close the rest: measured output-slot contents per machine (the `held` bound is stack size x machines, a bound and not a measure), per-cell `real_moves`,
 the fluid flow through each pipe pair, and the action record signed or recorded outside the trace.

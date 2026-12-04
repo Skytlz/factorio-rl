@@ -28,7 +28,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
-from factorio_rl.trace import (AUDIT_REVISION, HOUSEKEEPING_TYPES, Trace, UnknownFingerprint, load_jobs, residual_virtual_share, sidecar_path,  # noqa: E402
+from factorio_rl.trace import (AUDIT_REVISION, HOUSEKEEPING_TYPES, MEASURED_MAX_HOURS, Trace, UnknownFingerprint, load_jobs, residual_virtual_share, sidecar_path,  # noqa: E402
                                spec_for_trace)
 from logi_eval import ETA_OK, NOT_MEASURED, load_game  # noqa: E402
 
@@ -382,6 +382,9 @@ def floor_problems(script: list[dict], learned: list[dict], piece: str, rule: Ru
     revs = {label: sorted({str(g.get("audit_revision")) for g in gs}) for label, gs in (("script", script), ("learned", learned))}
     if revs["script"] != revs["learned"] or any(len(v) != 1 for v in revs.values()):
         out.append(f"the audit revisions differ or are mixed (script {revs['script']}, learned {revs['learned']}): the two sets were not audited by the same rules")
+    older = sorted(g["name"] for g in script + learned if (g.get("audit_revision") or 1) < AUDIT_REVISION)  # the revision the trace was RECORDED under (its own stamp; absent: 1)
+    if older:
+        out.append(f"games recorded under an older audit revision than the current {AUDIT_REVISION}: {older} (record them again with the current code)")
     vers = {label: sorted({g.get("rules_version", 1) for g in gs}) for label, gs in (("script", script), ("learned", learned))}
     if vers["script"] != vers["learned"] or any(v != [2] for v in vers.values()):
         out.append(f"the audit rule sets differ or are weak (snapshot versions: script {vers['script']}, learned {vers['learned']}): a version 1 game has no consumption statistic, so its virtual share can hide far more "
@@ -484,7 +487,8 @@ def compare_sets(script: list[dict], learned: list[dict], piece: str, rule: Rule
         verdict, reasons = "win", sup
     return {"verdict": verdict, "reasons": reasons, "piece": piece, "rule": asdict(rule), "reliability": rel, "cost": cost, "guards": gd, "rule5": exempt,
             "audit_rules": {"snapshot_versions": {label: sorted({g.get("rules_version", 1) for g in gs}) for label, gs in (("script", script), ("learned", learned))},
-                            "audit_revision": AUDIT_REVISION, "virtual_share_residual": residual_of(script + learned) if script and learned else None},
+                            "audit_revision": AUDIT_REVISION, "virtual_share_residual": residual_of(script + learned) if script and learned else None,
+                            "unmeasured_length": any((g.get("game_hours") or 0.0) > MEASURED_MAX_HOURS for g in script + learned), "measured_max_hours": MEASURED_MAX_HOURS},
             "floor_problems": floor, "rests_on": {label: {"games": len(gs), "maps": sorted(str(m) for m in {g["map"] for g in gs}),
                                                          "jobs": sum(len(_jobs(g)) for g in gs), "game_names": [g["name"] for g in gs]}
                                                   for label, gs in (("script", script), ("learned", learned))}}
@@ -518,7 +522,8 @@ def format_compare(res: dict) -> str:
     ar = res.get("audit_rules")
     if ar:
         L.append(f"  audit rules: snapshot versions script {ar['snapshot_versions']['script']}, learned {ar['snapshot_versions']['learned']}; audit revision {ar['audit_revision']}; "
-                 f"residual of the virtual share for games of this length: {ar['virtual_share_residual']:.2f} (a difference below it is no evidence; docs/LOGI_EVAL.md 5.1)")
+                 f"residual of the virtual share for games of this length: {ar['virtual_share_residual']:.2f} (a difference below it is no evidence; docs/LOGI_EVAL.md 5.1)"
+                 + (f"  UNMEASURED LENGTH CLASS: a game is longer than {ar['measured_max_hours']:g} h, the longest the residual was measured on; the threshold is a guess there, not a guard" if ar.get("unmeasured_length") else ""))
     L.append("  guards:")
     for g in res["guards"]:
         if g["ok"] is None:
