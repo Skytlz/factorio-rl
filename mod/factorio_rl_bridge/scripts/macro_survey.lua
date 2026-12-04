@@ -45,7 +45,7 @@ local function find_oil(S, P, cfg, out)
     if k > cfg.max_wells then break end
     keep[#keep + 1] = { e = w, x = floor(w.position.x), y = floor(w.position.y) }
   end
-  P.wells = keep
+  plan.set_wells(P, keep)
   P.spots["crude-oil"] = #keep
   out.generated_chunk_radius = radius_used
   out.wells = #keep

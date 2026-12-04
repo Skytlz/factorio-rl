@@ -425,6 +425,48 @@ def test_pumpjacks_on_every_well_with_a_pole_line(game, spec):
     assert game.tech("oil-processing")  # the "mine crude oil" trigger technology
 
 
+POLES_IN_WELLS = r"""
+local S = storage.macro
+local out = { wells = 0, used = 0, poles = {} }
+for _, w in ipairs(S.P.wells) do
+  out.wells = out.wells + 1
+  if w.used then out.used = out.used + 1 end
+  local x, y = math.floor(w.e.position.x), math.floor(w.e.position.y)
+  for _, e in ipairs(S.surface.find_entities_filtered{ area = { { x - 0.9, y - 0.9 }, { x + 1.9, y + 1.9 } }, type = "electric-pole" }) do
+    out.poles[#out.poles + 1] = { e.position.x, e.position.y, w.e.position.x, w.e.position.y }
+  end
+end
+rcon.print(helpers.table_to_json(out))
+"""
+
+
+def test_no_pole_is_planned_inside_the_footprint_of_a_well(spec, codec):
+    """A pole does not collide with a resource, so the game accepts one on a tile of a well's 3x3 footprint, and no pumpjack fits
+    there afterwards (issue 30).  On seed 3002 the executor knows 24 wells in fields whose wells stand a few tiles apart; before the
+    planner kept poles out of the footprints, three poles of the lines to other pumpjacks took a well each (21 of 24 built)."""
+    be = RealBackend(spec, 1, instance_ids=[22], seed=3002, cfg=RealConfig(reseed=False))
+    try:
+        be.reset()
+        game = Game(be, codec)
+        wells = int(game.raw.spots_free[0, RESOURCES.index("crude-oil")])
+        assert wells == be.reset_info[0]["wells"] == 24
+        be.cheat(0, all_techs=True, items={"pumpjack": wells + 1, "small-electric-pole": 2000, "offshore-pump": 1, "boiler": 1,
+                                           "steam-engine": 2, "coal": 200, "lab": 1})
+        for kind in ("offshore-pump", "boiler", "steam-engine", "steam-engine", "lab"):
+            game.build(kind)
+        kp = "pumpjack:crude-oil"
+        built = 0
+        while game.valid("build", kp):
+            game.build(kp)
+            built += 1
+        got = json.loads(be.instances[0].command("/sc __factorio_rl_bridge__ " + POLES_IN_WELLS, timeout=60))
+        assert got["poles"] == {} or got["poles"] == [], f"poles inside a well's footprint (pole x, y, well x, y): {got['poles']}"
+        assert built == got["used"] == got["wells"] == wells  # every known well got its pumpjack
+        assert game.raw.spots_free[0, RESOURCES.index("crude-oil")] == 0 and be.rejected_actions[0] == 0
+    finally:
+        be.close()
+
+
 # ----------------------------------------------------------------------------- stock caps
 def test_stock_caps_stall_machines(game, spec, codec):
     be = game.be
