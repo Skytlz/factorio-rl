@@ -103,7 +103,8 @@ def test_p1_a_window_that_grows_onto_a_band_of_trees_is_searched_with_the_trees_
 # ------------------------------------------------------------------------------------------------------------------- P3
 def test_p3_a_walk_never_ends_on_the_first_step_in_from_a_tile_edge(gd, P):
     """Starts on tile edges and corners, a target just beyond the build reach in eight directions, one tree 13 tiles away, inside the search window (so the tree-aware search runs): no walk
-    ends on the first step in from the edge (the validator called such an end 'overlaps blocked ground')."""
+    ends on the first step in from the edge (the validator called such an end 'overlaps blocked ground').
+    NOTE: this broad sweep passes without the fix too (a mutant of the fix survives it); the test that kills the P3 mutant is the corner test below."""
     g = put_trees(open_grid(60, 60), [(24.5, 18.5)])
     reach = P.build_reach
     n = 0
@@ -382,3 +383,57 @@ def test_p8_the_wood_of_the_walk_home_is_given_at_the_stockpile_too(gd, P):
         given = sum(s.count for s in plan.steps if s.kind == "give" and s.item == "wood")
         held += int(abs(gain - given) > 1e-9)
     assert n >= 20 and held == 0, (n, held)
+
+
+# ------------------------------------------------------------------------------------------------------------------ review of 1f550b4
+@pytest.mark.parametrize("pos, names", [((30.5, 10.5), ("tree-01", "tree-02")), ((30.5, 10.5001), ("tree-01", "tree-02")), ((30.0, 10.0), ("tree-01", "tree-01"))])
+def test_two_trees_at_one_position_are_two_trees_to_mine(gd, P, pos, names):
+    """The mined set was keyed on the rounded position: of two stacked trees only one was mined and the chest was placed on the other (336f64a mined both).
+    It is keyed on the entity id now; the validator takes the second tree as a second tree too."""
+    g = put_trees(open_grid(60, 20), [(pos[0], pos[1], names[0]), (pos[0], pos[1], names[1])])
+    job = JobSpec.build((30.5, 10.5), [Placement("wooden-chest", 30.5, 10.5, entity="wooden-chest")], home=(5, 10))
+    plan = plan_job(job, gd, grid=g)
+    assert sum(1 for s in plan.steps if s.kind == "mine") == 2
+    assert validate_plan(plan, job=job, grid=g, gd=gd, slots=P.slots, charges=None) == []
+
+
+def test_p8_the_reserve_grows_and_the_dump_is_the_mined_wood(gd, P):
+    """60 columns of trees (240 wood) and 78 stacks of coal in 80 slots: one reserved slot overflows, the plan needs a second trip and gives every piece of wood
+    (kills the mutants 'reserve loop cut to (1,)' and 'dump from the planned yields instead of the mine gains')."""
+    from factorio_rl.solvers.trips import housekeeping_job
+    W = 100
+    g = put_trees(open_grid(W, 3), [(15 + k + 0.5, y + 0.5) for k in range(60) for y in range(3)])
+    job = housekeeping_job("refuel", [((W - 5, 1), {"coal": 50 * 78})], home=(2, 1))
+    plan = plan_job(job, gd, grid=g)
+    wood = sum(c for s in plan.steps if s.kind == "mine" for i, c in s.gain if i == "wood")
+    given = sum(s.count for s in plan.steps if s.kind == "give" and s.item == "wood")
+    assert wood == 240 and given == 240 and len(plan.trips) == 2, (wood, given, len(plan.trips))
+
+
+def test_p5_a_tree_that_touches_the_tile_but_not_the_box_of_a_machine_is_not_mined(gd, P):
+    """The review's lab at (32.5, 29.5) and tree-02 at (30.795, 29.812): the tree overlaps a tile of the 3x3 footprint, not the lab's collision box, so the game
+    places over it; the plan mined it (+247 ticks).  A tree whose box does reach the lab's box is still mined and a plan that leaves it is refused."""
+    g = put_trees(open_grid(60, 40), [(30.795, 29.812, "tree-02")])
+    job = JobSpec.build((32.5, 29.5), [Placement("lab", 32.5, 29.5)], home=(5, 29))
+    plan = plan_job(job, gd, grid=g)
+    assert not any(s.kind == "mine" for s in plan.steps)
+    assert validate_plan(plan, job=job, grid=g, gd=gd, slots=P.slots, charges=None) == []
+    g2 = put_trees(open_grid(60, 40), [(31.2, 29.5, "tree-02")])
+    plan2 = plan_job(job, gd, grid=g2)
+    assert any(s.kind == "mine" for s in plan2.steps)
+    cut = dataclasses.replace(plan2, steps=tuple(s for s in plan2.steps if s.kind != "mine"))
+    assert any("stands on a tree" in e for e in validate_plan(cut, job=job, grid=g2, gd=gd, slots=P.slots, charges=None))
+
+
+def test_g4_the_remarked_tile_keeps_the_own_entitys_prototype_and_gets_the_trees_id():
+    """The layer ``proto`` holds one name per tile: on a tile inside an own entity it stays the entity's (``cells`` reads poles and belts by it; the trees of a
+    grid with a table are found by the table, never by this layer), the entity id of the tile is the tree's."""
+    from factorio_rl.exec_world import grid_from_reply
+    from factorio_rl.solvers.trees import overlapped_tiles
+    rows = ["." * 20 for _ in range(20)]
+    res = {"x0": 0, "y0": 0, "w": 20, "h": 20, "rows": rows, "trees": [("tree-01", 9.8, 10.5)], "rocks": [],
+           "own": [("steam-engine", "generator", 10, 10, 12, 14, 0)]}
+    g = grid_from_reply(res)
+    inside = [(x, y) for x, y in overlapped_tiles(9.8, 10.5, "tree-01") if g.own[y, x]]
+    assert inside and all(g.proto_name(x, y) == "steam-engine" and int(g.entity_id[y, x]) == g.trees[0][0] for x, y in inside)
+
