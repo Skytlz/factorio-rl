@@ -24,6 +24,7 @@ local survey = require("scripts.macro_survey")
 local logistics = require("scripts.macro_logistics")
 local defence = require("scripts.macro_defence")
 local skill = require("scripts.macro_skill")
+local builder = require("scripts.macro_builder")
 
 local macro = {}
 
@@ -70,6 +71,7 @@ local DEFAULT_CFG = {
   measure_ticks = 1200, -- the last window of a job: the cell's flow is measured while the factory runs
   job_task = false, -- the arena level's task (factorio_rl/skills/task.py) the job skill works on; false: no kind has a job skill
   job_timeout = 14400, -- ticks after which a job that is still running ends with status timeout
+  builder = false, -- the real builder (macro_builder.lua, docs/EXECUTOR.md section 15): a table arms it; false: the R1 job of macro_skill.lua
 }
 
 local function state()
@@ -100,6 +102,7 @@ end
 
 function macro.on_load()
   if storage.macro and storage.macro.active then schedule(storage.macro.period) end
+  builder.on_load()
 end
 
 -- ------------------------------------------------------------------ reset
@@ -319,6 +322,7 @@ local function reset(req)
     S.site_ok[k], S.pole_need[k] = 0, 0
   end
   skill.setup(S, spec) -- which kinds have a job skill (the logistics variant only)
+  builder.setup(S) -- the real builder (opt-in: cfg.builder)
 
   for rank, a in ipairs(S.ammo_priority) do S.ammo_rank[a] = rank end
   if S.repair_item then
@@ -597,6 +601,9 @@ end
 --- Does a BUILD of kind `K` run as a job right now?  Only when the cell can be built: a cell site exists, the bill of materials is in
 --- stock and the factory has power (a steam engine stands).  Otherwise it is the flat build (flat_build_time).
 local function use_cell(S, K, k)
+  if S.builder and S.job_kinds[K.name] then -- the real builder reads the spec's bill (furnace, inserters, chests: all from stock)
+    return S.cell_ok[k] == 1 and #S.engines > 0 and builder.bill_in_stock(S, K)
+  end
   return S.job_kinds[K.name] and S.cell_ok[k] == 1 and #S.engines > 0 and skill.bill_in_stock(S)
 end
 
@@ -612,7 +619,15 @@ local function do_build(S, name)
     S.job_stats.blocked = S.job_stats.blocked + 1
     return blocked(S, "builder_busy: the builder is busy with job " .. S.job.id)
   end
+  local counted = false -- the real builder counts the reason of every flat build of a job kind (job_stats.flat_why sums to job_stats.flat)
+  if job and S.builder then -- the real builder: the plan Python made for this BUILD, or the flat build with the reason counted
+    if builder.begin(S, K, k) then return true end
+    job, counted = false, true
+  end
   if S.job_kinds[name] and not job then S.job_stats.flat = S.job_stats.flat + 1 end -- the cell cannot be built yet: the flat build
+  if S.builder and S.job_kinds[name] and not job and not counted then
+    builder.count_flat(S, S.cell_ok[k] ~= 1 and "no cell site" or (#S.engines == 0 and "no power: no steam engine" or "the bill is not in stock"))
+  end
   local cleared0 = { trees = P.cleared.trees, rocks = P.cleared.rocks } -- before the site is prepared (the job's clearing)
   if K.role == "silo" and S.silo then return fail(S, "build " .. name .. ": only one silo") end
   local site, poles, pole_item, chest_item
@@ -1377,6 +1392,7 @@ end
 
 skill.hooks.register = register_machine
 skill.hooks.unregister = unregister
+builder.hooks.refresh_plans = refresh_plans
 
 -- ------------------------------------------------------------------ events
 macro.events = {

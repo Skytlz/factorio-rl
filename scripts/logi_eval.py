@@ -46,7 +46,7 @@ sys.path.insert(0, str(ROOT))
 from factorio_rl.flow import free_supply, hand_flows, ideal_rates, lab_bonus_of, rocket_part_rate, research_rate  # noqa: E402
 from factorio_rl.spec import LOGISTICS_SELECTABLE, MINE_TARGETS, MacroSpec  # noqa: E402
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
-from factorio_rl.trace import (AUDIT_REVISION, check_stamp, check_trace_numbers, rules_version, ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
+from factorio_rl.trace import (is_scripted_skill, AUDIT_REVISION, check_stamp, check_trace_numbers, rules_version, ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
                                UnknownFingerprint, audit_counters, builder_label, jobs_evidence_missing, move_aside, trace_audit_revision, check_pieces, real_builder_setting, check_step, counters_state, describe_variant, executor_info,
                                SIDECAR_SUFFIXES, load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, resolve_forced,
                                scope_groups, sidecar_path, spec_for_trace)
@@ -561,7 +561,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         warnings.append("FINAL REPORT MISSING: " + marker_text(marker) + ("; the job statistics are INCOMPLETE" if marker_hides_jobs(marker) else ""))
     # the skill identity the jobs themselves record (``skill_hash``) against what the run's piece table and the declared scope say
     if jobs:
-        learned = sorted({j["skill_hash"] for j in jobs} - {"oracle"})
+        learned = sorted({j["skill_hash"] for j in jobs if not is_scripted_skill(j["skill_hash"])})
         cells_piece = (ex["pieces"] or {}).get("cells")
         if learned and cells_piece == "scripted":
             warnings.append(f"the piece table says `cells` is scripted but the jobs ran skill hash(es) {learned}: the table is wrong, read the jobs' hashes")

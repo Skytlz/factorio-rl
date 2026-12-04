@@ -167,3 +167,7 @@ grid (the planner passes its own) the centre of the box of the rock's tiles is u
 (ammo, armour) of the character; ghosts and blueprints; the time of a failed placement and the re-plan.
 **Open questions** for slices E3 and M: whether the executor's `ticks` in `logi-job/2` should include the return walk (here it does; one flag, `return_home`); whether the first game runs should record `walk_tiles` per
 trip so that the path ratio and the tree weight can be fitted instead of designed; whether `place_ticks` should differ by entity (a pole against a refinery).
+
+## Measured in the real game by E3
+
+Point results of the builder core (docs/EXECUTOR.md section 15, Factorio 2.1.25): a character cannot walk through a tree's tile centre, so the cell builder plans with tree tiles blocked first and uses `tree_tile_cost` only when that finds no way (`BuilderConfig.tree_walk`); a walk ends within 0.2 tiles of its end point while `reach_margin` is 0.05 (the mod now asks the game's own reach rule, the nearest point of the collision box, so the natural map needs no adjust walks); a scripted placement takes no game time (the 30 ticks are the design charge, now `BuilderConfig.place_ticks`).

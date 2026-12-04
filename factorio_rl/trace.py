@@ -1796,12 +1796,19 @@ def resolve_forced(meta: dict, settings: dict | None = None) -> bool:
     return bool(m if m is not None else s)
 
 
+def is_scripted_skill(skill_hash) -> bool:
+    """A job skill that is not a learned checkpoint: the oracle stub (``oracle``) or a scripted solver (a hash that starts ``solver:``, the real builder's ``solver:e3``).
+    A solver is recorded by the trace meta (``real_builder``) and the job field ``executor``, never as a learned piece."""
+    h = str(skill_hash)
+    return h == "oracle" or h.startswith("solver:")
+
+
 def scripted_pieces(jobs: list[dict] | None = None) -> dict[str, str]:
     """The piece table of a scripted-executor game (``scripts/play.py``): every piece ``scripted``, except ``cells``, whose identity is what the game's own
-    job records say (``skill_hash``): the oracle stub is ``scripted``; any other hash (a checkpoint, or ``unknown``) makes it ``learned:<hash>`` (several
+    job records say (``skill_hash``): the oracle stub and a scripted solver (``solver:...``) are ``scripted``; any other hash (a checkpoint, or ``unknown``) makes it ``learned:<hash>`` (several
     hashes joined with ``+``).  No jobs (none ran, or the simulator): the stub, as before."""
     out = {p: "scripted" for p in EXECUTOR_PIECES}
-    ran = sorted({str(j["skill_hash"]) for j in jobs or []} - {"oracle"})
+    ran = sorted({str(j["skill_hash"]) for j in jobs or [] if not is_scripted_skill(j["skill_hash"])})
     if ran:
         out["cells"] = "learned:" + "+".join(ran)
     return check_pieces(out)
