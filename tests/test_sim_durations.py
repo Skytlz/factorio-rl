@@ -2,9 +2,10 @@
 
 No game needed.  What this file pins:
 
-* the default simulator is bit for bit what it was before slice M: seeded games recorded from the origin code (6026e5f, and 12e48ca for
-  the settings of slice N) in tests/data/sim_durations_reference.json, compared exactly for the integer state and to 1e-5 for the
-  floats, so that they hold on any platform (docs/SIM.md 14.6); the games of every job setting are pinned the same way;
+* the default simulator plays what it played before slice M: seeded games recorded from the origin code (6026e5f, and 12e48ca for
+  the settings of slice N) in tests/data/sim_durations_reference.json, compared exactly for the integer state and, for the floats, by
+  sums at every step to 6e-7 (there is no byte-for-byte layer: see the comment above ``ORIGIN_RAW_SKIPPED``, and docs/SIM.md 14.6); the
+  games of every job setting are pinned the same way;
 * a duration table is data (file, hash, prior vs measured) and ``fit_durations`` recovers the distribution that generated a log;
 * under ``MacroSpec(builder_jobs=True)`` with a table a BUILD is a job: drawn duration, builder busy, the machine at the due boundary of
   a sub-step (inside the step, so it works for the rest of it), the bill back on a failed draw, housekeeping occupying the builder;
