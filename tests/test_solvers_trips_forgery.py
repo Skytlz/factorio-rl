@@ -20,7 +20,7 @@ from factorio_rl.solvers import clearing as clr
 from factorio_rl.solvers.router import Clearing
 from factorio_rl.solvers.steps import Infeasible, Params
 from factorio_rl.solvers.trips import JobSpec, Placement, Stop, Store, housekeeping_job, job_from_route, plan_job
-from factorio_rl.solvers.validate import charges_of, validate_plan
+from factorio_rl.solvers.validate import charges_of, validate_plan, validate_recorded
 
 NOUG = {"underground-belt": 0}
 
@@ -111,14 +111,14 @@ def test_old_rock_bug_put_back_is_refused_in_both_forms(gd, P, monkeypatch, form
         g = _rock_world(rng, gd, 31.5 + rng.uniform(-1.2, 1.2), 10.5 + rng.uniform(-0.9, 0.9))
         home = [(4, 10), (56, 10), (31, 1), (31, 19)][i % 4]
         good = plan_job(_rock_job(g, gd, P, form, home, (31.5, 10.5)), gd, grid=g)
-        assert validate_plan(good) == []
+        assert validate_recorded(good) == []
         assert all(d <= reach + 1e-6 for d in _mine_distances(good, g))
         monkeypatch.setattr(clr, "centre_of", _box_centre)
         bad = plan_job(_rock_job(g, gd, P, form, home, (31.5, 10.5)), gd, grid=g)
         monkeypatch.setattr(clr, "centre_of", real)
         if any(d > reach + 1e-6 for d in _mine_distances(bad, g)):
             wrong += 1
-            refused += bool(validate_plan(bad))
+            refused += bool(validate_recorded(bad))
     assert wrong >= 31, f"only {wrong} of 80 worlds made the old bug reach out of range: the test is too weak"
     assert refused == wrong, f"{wrong - refused} of {wrong} out-of-reach rock plans were accepted ({form} form)"
 
@@ -128,10 +128,10 @@ def test_the_validator_takes_the_rocks_position_from_the_rocks_table(gd, P):
     g = _rock_world(None, gd, 31.5, 10.5)
     job = _rock_job(g, gd, P, "clear", (4, 10), (31.5, 10.5))
     plan = plan_job(job, gd, grid=g)
-    assert validate_plan(plan) == []
+    assert validate_recorded(plan) == []
     g2 = g.copy()
     g2.rocks = ((7, "huge-rock", 38.0, 10.5),)
-    assert any("the entity stands at (38.0, 10.5)" in e for e in validate_plan(plan, grid=g2))
+    assert any("the entity stands at (38.0, 10.5)" in e for e in validate_recorded(plan, grid=g2))
 
 
 # ------------------------------------------------------------------------------------------------------------------- T4: a wall of any thickness
@@ -148,13 +148,13 @@ def test_a_cliff_wall_of_any_thickness_is_opened_and_walked_through(gd, P, fg, t
     route = find_route(g, belt, (2, 5), (39, 5), costs=cm, stock={**NOUG, ex: 30})
     assert route.capsules
     plan = plan_job(job_from_route(route, gd=gd, home=(2.0, 5.0), stores=(Store((2.0, 5.0), {"transport-belt": 1000, ex: 30}),)), gd, grid=g)
-    assert validate_plan(plan) == []
+    assert validate_recorded(plan) == []
     throws = [s for s in plan.steps if s.kind == "throw"]
     assert throws, "a wall that is crossed is opened with capsules"
     # the plan without its last throw leaves a cliff tile under a placement or in the walk: refused
     last = max(i for i, s in enumerate(plan.steps) if s.kind == "throw")
     forged = fg.retime(plan, list(plan.steps[:last]) + list(plan.steps[last + 1:]))
-    assert validate_plan(forged), f"wall of {t}: the plan without its last capsule was accepted"
+    assert validate_recorded(forged), f"wall of {t}: the plan without its last capsule was accepted"
     # and the capsules of the plan really are the ones the blast radius needs: the radius is the dump's
     assert gd.cliff["radius"] == pytest.approx(1.5)
 
@@ -166,7 +166,7 @@ def test_a_walk_over_a_standing_cliff_tile_is_refused(gd, P, fg):
     route = find_route(g, belt, (2, 5), (39, 5), costs=cm, stock={**NOUG, ex: 30})
     plan = plan_job(job_from_route(route, gd=gd, home=(2.0, 5.0), stores=(Store((2.0, 5.0), {"transport-belt": 1000, ex: 30}),)), gd, grid=g)
     steps = [s for s in plan.steps if s.kind != "throw"]
-    errs = validate_plan(fg.retime(plan, steps))
+    errs = validate_recorded(fg.retime(plan, steps))
     assert errs and any("cliff" in e.lower() or "blocked" in e.lower() or "ground" in e.lower() for e in errs), errs[:3]
 
 
@@ -179,7 +179,7 @@ def test_a_job_that_starts_on_the_east_border(gd, P, start, target):
     g = WorldGrid(np.zeros((12, 30), np.uint8))
     job = JobSpec.build(target, [Placement("wooden-chest", target[0], target[1])], home=(29, 5), start=start)
     plan = plan_job(job, gd, grid=g)
-    assert validate_plan(plan) == []
+    assert validate_recorded(plan) == []
 
 
 def test_store_order_on_a_tie_does_not_change_the_plan(gd, P):
@@ -199,7 +199,7 @@ def test_a_rock_listed_twice_is_mined_once(gd, P):
     lines = tuple(Clearing(entity_id=7, x=x, y=y, proto="huge-rock", seconds=3.0, yields=cl[0].yields) for x, y in [(30, 9), (31, 10), (32, 11)])
     both = JobSpec.build((31.5, 10.5), [Placement("wooden-chest", 31.5, 10.5)], home=(4, 10), clearings=lines + tuple(cl))
     plan = plan_job(both, gd, grid=g)
-    assert validate_plan(plan) == []
+    assert validate_recorded(plan) == []
     assert len([s for s in plan.steps if s.kind == "mine"]) == 1
 
 
@@ -297,7 +297,7 @@ def test_a_job_clearing_relabelled_a_tree_in_the_way_still_has_to_deliver_its_wo
             way = [i for i, st in enumerate(S) if st.kind == "mine" and st.note == "a tree in the way"]
             if way:                                         # no label is read: the same plan with its way-mines unlabelled is as good
                 relabelled += 1
-                assert validate_plan(fg.retime(plan, [replace(st, note="") if i in way else st for i, st in enumerate(S)])) == []
+                assert validate_recorded(fg.retime(plan, [replace(st, note="") if i in way else st for i, st in enumerate(S)])) == []
             yields = {}
             for i in jm:
                 for it, n in S[i].gain:
@@ -306,7 +306,7 @@ def test_a_job_clearing_relabelled_a_tree_in_the_way_still_has_to_deliver_its_wo
             if not jm or not gives:
                 continue
             S2 = [replace(st, note="a tree in the way") if i in jm else st for i, st in enumerate(S) if i not in gives]
-            assert validate_plan(fg.retime(plan, S2)), f"{name} {k}: relabelled job clearings with their gives dropped were accepted"
+            assert validate_recorded(fg.retime(plan, S2)), f"{name} {k}: relabelled job clearings with their gives dropped were accepted"
             forged += 1
         if forged >= 30 and relabelled >= 5:
             break
@@ -323,17 +323,17 @@ def test_the_charges_are_the_ones_the_caller_gave_the_planner_never_the_plans(gd
     p60, p30 = dataclasses.replace(P, place_ticks=60), P
     plan60 = plan_job(job, gd, params=p60, grid=g)
     plan30 = plan_job(job, gd, params=p30, grid=g)
-    assert validate_plan(plan60, charges=charges_of(p60)) == []
-    assert validate_plan(plan30, charges=charges_of(p60))                                   # charged 30 where the caller said 60
+    assert validate_recorded(plan60, charges=charges_of(p60)) == []
+    assert validate_recorded(plan30, charges=charges_of(p60))                                   # charged 30 where the caller said 60
     monkeypatch.setenv("FACTORIO_RL_VALIDATE_PLANS", "")
     p0 = dataclasses.replace(P, place_ticks=0)
     plan0 = plan_job(job, gd, params=p0, grid=g)
     assert plan0.params.place_ticks == 0
-    assert any("charges 30 for a placement" in e for e in validate_plan(plan0))              # the plan's own header (0) does not excuse it
-    assert any("charges 30 for a placement" in e for e in validate_plan(plan0, charges=charges_of(P)))
-    assert validate_plan(plan0, charges=charges_of(p0)) == []                               # only the caller can say 0, and then it is 0 for the check
+    assert any("charges 30 for a placement" in e for e in validate_recorded(plan0))              # the plan's own header (0) does not excuse it
+    assert any("charges 30 for a placement" in e for e in validate_recorded(plan0, charges=charges_of(P)))
+    assert validate_recorded(plan0, charges=charges_of(p0)) == []                               # only the caller can say 0, and then it is 0 for the check
     with pytest.raises(ValueError):
-        validate_plan(plan60, charges={"place_tics": 60})
+        validate_recorded(plan60, charges={"place_tics": 60})
 
 
 def test_the_physical_floor_of_a_walk_is_always_on(gd, P, fg, monkeypatch):
@@ -346,12 +346,12 @@ def test_the_physical_floor_of_a_walk_is_always_on(gd, P, fg, monkeypatch):
     job = JobSpec.build((60.5, 5.5), [Placement("wooden-chest", 60.5, 5.5)], home=(3, 5))
     fast = dataclasses.replace(P, follow_factor=0.5)
     plan = plan_job(job, gd, params=fast, grid=g)
-    errs = validate_plan(plan, charges=charges_of(fast))
+    errs = validate_recorded(plan, charges=charges_of(fast))
     assert errs and all("faster than the character can walk" in e for e in errs), errs[:2]
-    assert validate_plan(plan_job(job, gd, grid=g)) == []
+    assert validate_recorded(plan_job(job, gd, grid=g)) == []
     slow = plan_job(job, gd, params=dataclasses.replace(P, follow_factor=1.3), grid=g)      # slower than the model: not refused
-    assert validate_plan(slow) == []
-    assert any("step model of this planner" in e for e in validate_plan(plan))              # and the accounting check names itself
+    assert validate_recorded(slow) == []
+    assert any("step model of this planner" in e for e in validate_recorded(plan))              # and the accounting check names itself
 
 
 def test_every_genuine_walk_is_charged_exactly_the_step_model_not_one_tick_more(gd, P, fg):
@@ -379,32 +379,32 @@ def test_only_the_yield_check_refuses_a_doubled_yield_when_the_job_does_not_retu
     g = _rock_world(None, gd, 31.5, 10.5)
     job = dataclasses.replace(_rock_job(g, gd, P, "clear", (4, 10), (31.5, 10.5)), return_home=False)
     plan = plan_job(job, gd, grid=g)
-    assert validate_plan(plan) == []
+    assert validate_recorded(plan) == []
     steps = [dataclasses.replace(s, gain=tuple((i, n * 2) for i, n in s.gain)) if s.kind == "mine" else s for s in plan.steps]
-    _only(validate_plan(dataclasses.replace(plan, steps=tuple(steps))), "yields")
+    _only(validate_recorded(dataclasses.replace(plan, steps=tuple(steps))), "yields")
 
 
 def test_only_the_free_ground_check_refuses_a_placement_on_a_pond(gd, P):
     g = WorldGrid(np.zeros((12, 40), np.uint8))
     job = JobSpec.build((20.5, 5.5), [Placement("wooden-chest", 20.5, 5.5)], home=(3, 5))
     plan = plan_job(job, gd, grid=g)
-    assert validate_plan(plan) == []
+    assert validate_recorded(plan) == []
     pond = g.copy()
     pond.terrain[5, 20] = int(Terrain.WATER)                # the world the plan did not know: water where it places
-    _only(validate_plan(plan, grid=pond), "stands on tile")
+    _only(validate_recorded(plan, grid=pond), "stands on tile")
 
 
 def test_only_the_delivery_check_refuses_a_refuel_that_gives_one_stop_nothing(gd, P, fg):
     g = WorldGrid(np.zeros((20, 60), np.uint8))
     job = housekeeping_job("refuel", [((20, 5), {"coal": 50}), ((40, 12), {"coal": 30})], home=(3, 3))
     plan = plan_job(job, gd, grid=g)
-    assert validate_plan(plan) == []
+    assert validate_recorded(plan) == []
     S = list(plan.steps)
     last = max(i for i, s in enumerate(S) if s.kind == "give")
     take = next(i for i, s in enumerate(S) if s.kind == "take")
     S[take] = dataclasses.replace(S[take], count=S[take].count - S[last].count)          # take less, give one stop nothing: nothing is left in the hands
     del S[last]
-    _only(validate_plan(fg.retime(plan, S)), "is never given")
+    _only(validate_recorded(fg.retime(plan, S)), "is never given")
 
 
 def test_only_the_transfer_check_refuses_a_free_first_take(gd, P, fg):
@@ -414,25 +414,90 @@ def test_only_the_transfer_check_refuses_a_free_first_take(gd, P, fg):
     S = list(plan.steps)
     t = next(i for i, s in enumerate(S) if s.kind == "take")
     S[t] = dataclasses.replace(S[t], ticks=0)
-    errs = validate_plan(fg.retime(plan, S))
+    errs = validate_recorded(fg.retime(plan, S))
     _only(errs, "first transfer of a chest visit")
 
 
-def test_a_three_tile_wall_needs_one_more_capsule_than_the_router_asks_for(gd, P):
-    """The router's stock test and the planner's count agree on walls of 1, 2 and 4 tiles and differ on 3 (router 1, planner 2): a store with exactly
-    ``route.needs`` is refused cleanly with the missing capsule named; with one more the plan is made.  Not fixed in ``router.py`` (another slice's file)."""
+def _wall_route(gd, t, target):
     ex = gd.cliff["explosive"]
     cm, belt = CostModel.from_gamedata(gd), Mover.belt(gd)
-    seen = {}
-    for t in (1, 2, 3, 4):
-        g = _wall_world(t)
-        route = find_route(g, belt, (2, 5), (39, 5), costs=cm, stock={**NOUG, ex: 30})
+    g = _wall_world(t)
+    return g, find_route(g, belt, (2, 5), target, costs=cm, stock={**NOUG, ex: 30}), ex
+
+
+def _wall_job(gd, route, ex, n):
+    return job_from_route(route, gd=gd, home=(2.0, 5.0), stores=(Store((2.0, 5.0), {"transport-belt": 1000, ex: n}),))
+
+
+@pytest.mark.parametrize("target", [(39, 5), (39, 10), (39, 0)])
+def test_the_planner_never_throws_more_capsules_than_the_router_asks_for_walls_of_1_to_6(gd, P, target):
+    """The job's capsule tiles are cliff tiles to clear and the aim points are chosen by blast cover (review of ba18994): with exactly the router's count in
+    the store the job plans, and the throws are never more than ``route.needs``, for walls of 1 to 6 tiles, straight and diagonal.  A case where the router's
+    count were below the true minimum cover would be the router slice's bug (reported, not fixed here)."""
+    worse = []
+    for t in range(1, 7):
+        g, route, ex = _wall_route(gd, t, target)
         k = len(route.capsules)
-        mk = lambda n: plan_job(job_from_route(route, gd=gd, home=(2.0, 5.0), stores=(Store((2.0, 5.0), {"transport-belt": 1000, ex: n}),)), gd, grid=g)
+        assert k >= 1 and route.needs[ex] == k
         try:
-            seen[t] = (k, len([s for s in mk(k).steps if s.kind == "throw"]))
+            plan = plan_job(_wall_job(gd, route, ex, k), gd, grid=g)
         except Infeasible as e:
-            assert e.code == "stock" and e.needs == {ex: 1.0}
-            seen[t] = (k, len([s for s in mk(k + 1).steps if s.kind == "throw"]))
-    assert seen[1] == (1, 1) and seen[2] == (1, 1) and seen[4] == (2, 2), seen
-    assert seen[3] == (1, 2), seen
+            worse.append((t, k, str(e)[:60]))
+            continue
+        throws = [s for s in plan.steps if s.kind == "throw"]
+        assert 1 <= len(throws) <= k, (t, k, len(throws))
+        assert validate_recorded(plan) == []
+    assert not worse, worse
+
+
+def test_one_capsule_aimed_at_the_middle_tile_clears_a_wall_of_three(gd, P, fg):
+    """The reviewer's case: the router aims at the first tile of a 3-tile wall; the planner aims at the middle one and needs no second capsule.  The validator's
+    rule is 'every listed tile is cleared by some throw's blast before it is walked or built on', worked by its own geometry: the same plan with the aim moved
+    back to the first tile is refused (the third tile stands under a piece), a spare throw that opens nothing new is refused, and dropping the throw leaves the
+    listed tile standing."""
+    g, route, ex = _wall_route(gd, 3, (39, 5))
+    plan = plan_job(_wall_job(gd, route, ex, 1), gd, grid=g)
+    throws = [i for i, s in enumerate(plan.steps) if s.kind == "throw"]
+    assert len(throws) == 1 and len(route.capsules) == 1 and validate_recorded(plan) == []
+    aim = plan.steps[throws[0]].to
+    assert int(math.floor(aim[0])) == 21, aim                         # the middle tile of the wall on columns 20..22, not the router's 20
+    S = list(plan.steps)
+    first = tuple(route.capsules[0])
+    S[throws[0]] = dataclasses.replace(S[throws[0]], to=(first[0] + 0.5, first[1] + 0.5))
+    assert validate_recorded(fg.retime(plan, S)), "the aim at the first tile leaves the third tile standing under a piece"
+    S2 = list(plan.steps)
+    S2.insert(throws[0] + 1, dataclasses.replace(S2[throws[0]], t0=0))
+    errs = validate_recorded(fg.retime(plan, S2))
+    assert any("opens no cliff tile" in e for e in errs), errs[:3]
+    S3 = [s for i, s in enumerate(plan.steps) if i != throws[0]]
+    assert any("is never cleared by the blast" in e or "blocked ground" in e for e in validate_recorded(fg.retime(plan, S3)))
+
+
+def test_the_validator_takes_the_job_and_the_grid_from_its_caller_not_from_the_plan(gd, P, fg):
+    """validate_plan requires job, grid and gd.  A plan whose recorded job or grid was altered after planning is refused against the caller's, though it
+    agrees with its own record (a planner bug that changed what the plan records would otherwise go unseen)."""
+    g = WorldGrid(np.zeros((12, 40), np.uint8))
+    job = JobSpec.build((20.5, 5.5), [Placement("wooden-chest", 20.5 + i, 5.5) for i in range(3)], home=(3, 5))
+    plan = plan_job(job, gd, grid=g)
+    assert validate_plan(plan, job=job, grid=g, gd=gd) == []
+    with pytest.raises(TypeError):
+        validate_plan(plan)
+    # (1) the recorded job altered: one placement removed from the plan and from the record
+    S = [s for i, s in enumerate(plan.steps) if not (s.kind == "place" and s.to[0] > 22)]
+    small = JobSpec.build((20.5, 5.5), [Placement("wooden-chest", 20.5 + i, 5.5) for i in range(2)], home=(3, 5))
+    t = next(i for i, s in enumerate(S) if s.kind == "take")
+    S[t] = dataclasses.replace(S[t], count=S[t].count - 1)                                      # and one chest less taken, so nothing is left in the hands
+    forged = dataclasses.replace(fg.retime(plan, S), job=small)
+    assert validate_recorded(forged) == []                                                    # agrees with its own record
+    assert any("is never placed" in e for e in validate_plan(forged, job=job, grid=g, gd=gd))
+    # (2) the recorded grid altered: a pond under the walk is cleaned out of the record
+    pond = g.copy()
+    pond.terrain[0:12, 10:12] = int(Terrain.WATER)
+    pond.terrain[5, 10:12] = 0
+    pond.terrain[5, 10:12] = 0
+    plan2 = plan_job(job, gd, grid=pond)
+    clean = dataclasses.replace(plan2, grid=g)
+    pond2 = pond.copy()
+    pond2.terrain[5, 10:12] = int(Terrain.WATER)                                              # the real world: the gap is closed
+    assert validate_recorded(clean) == []
+    assert validate_plan(clean, job=job, grid=pond2, gd=gd)

@@ -289,7 +289,7 @@ def run(n, seed):
             except (Infeasible, Unreachable, InventoryError) as e:
                 genuine["not planned: " + type(e).__name__] += 1
                 continue
-            errs = validate_plan(plan)
+            errs = validate_plan(plan, job=job, grid=g, gd=gd)
             genuine["plans"] += 1
             if errs:
                 genuine["genuine refused"] += 1
@@ -297,7 +297,7 @@ def run(n, seed):
                 continue
             for cname, fn in CLASSES:
                 for fp in fn(plan, job, py):
-                    errs = validate_plan(fp)
+                    errs = validate_plan(fp, job=job, grid=g, gd=gd)
                     stat[cname][1] += 1
                     if not errs:
                         stat[cname][0] += 1

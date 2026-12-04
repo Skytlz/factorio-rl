@@ -7,6 +7,7 @@ capsule tile, each costing the capsule's cooldown plus a settling time (**[desig
 """
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass, replace
 from typing import Iterable, Optional
@@ -194,20 +195,40 @@ def blast_tiles(x: int, y: int, radius: float) -> list:
 
 
 def capsule_tiles_for(grid, listed, footprint_tiles, radius: float) -> tuple:
-    """The capsule tiles of a stop: the ``listed`` ones (the router's: where a capsule was paid for) and as many more as the cliff tiles under the stop's
-    placements still need after their blasts, thrown at the tile that clears most of what is left (a wall of any thickness: issue 42 T4)."""
-    listed = [tuple(t) for t in listed]
+    """The aim points of a stop's capsules.  The ``listed`` capsule tiles (the router's: where it paid for a capsule) and the cliff tiles under the stop's
+    placements are the cliff tiles TO CLEAR; the aim points are chosen by blast cover (the dump's radius: a throw clears the cliff tiles within it of the
+    aim tile's centre), the fewest throws that clear every one of them (issue 42, review of ba18994: one capsule aimed at the middle tile of a wall of three
+    clears all three, where the router's aim at the first tile left the third standing).  Exact for up to four throws, greedy beyond; deterministic."""
+    listed = [tuple(int(v) for v in t) for t in listed]
     if grid is None or radius <= 0:
         return tuple(listed)
     cliff = int(Terrain.CLIFF)
-    need = {t for t in footprint_tiles if grid.in_bounds(*t) and int(grid.terrain[t[1], t[0]]) == cliff}
-    for t in listed:
-        need -= set(blast_tiles(int(t[0]), int(t[1]), radius))
-    out = list(listed)
-    while need:
-        best = max(sorted(need), key=lambda t: (len(need & set(blast_tiles(t[0], t[1], radius))), -t[1], -t[0]))
+    is_cliff = lambda t: grid.in_bounds(*t) and int(grid.terrain[t[1], t[0]]) == cliff
+    need = {t for t in listed if is_cliff(t)} | {tuple(t) for t in footprint_tiles if is_cliff(tuple(t))}
+    if not need:
+        return tuple(listed)
+    blasts: dict = {}
+
+    def cover(a):
+        if a not in blasts:
+            blasts[a] = frozenset(t for t in blast_tiles(a[0], a[1], radius) if t in need)
+        return blasts[a]
+
+    cands = sorted({a for t in need for a in blast_tiles(t[0], t[1], radius) if grid.in_bounds(*a)}, key=lambda a: (a[1], a[0]))
+    cands = [a for a in cands if cover(a)]
+    order = lambda a: (-len(cover(a)), 0 if a in need else 1, a[1], a[0])
+    cands.sort(key=order)
+    for k in range(1, 5):                                            # the fewest throws, exactly while the search is small
+        if len(cands) > 60 and k > 2:
+            break
+        for combo in itertools.combinations(cands, k):
+            if frozenset().union(*(cover(a) for a in combo)) == need:
+                return tuple(combo)
+    left, out = set(need), []
+    while left:                                                      # greedy cover for the rest
+        best = max(cands, key=lambda a: (len(cover(a) & left), -order(a)[1], -a[1], -a[0]))
         out.append(best)
-        need -= set(blast_tiles(best[0], best[1], radius))
+        left -= cover(best)
     return tuple(out)
 
 
@@ -232,5 +253,5 @@ def capsule_steps(tl: Timeline, tiles: Iterable, gd, params: Params) -> int:
             tx, ty = int(math.floor(q.x)), int(math.floor(q.y))
             gr = getattr(tl.metric, "grid", None)
             tiles = [(a, b) for a, b in blast_tiles(tx, ty, radius) if gr is None or (gr.in_bounds(a, b) and int(gr.terrain[b, a]) == int(Terrain.CLIFF))] if radius > 0 else []
-            free(tiles + ([(tx, ty)] if (tx, ty) not in tiles else []))     # (issue 21, T6; issue 42, T4)
+            free(tiles or [(tx, ty)])     # (issue 21, T6; issue 42, T4)
     return tl.t - t0

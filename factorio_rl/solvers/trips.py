@@ -788,7 +788,7 @@ def replay(steps, gd, params: Params, *, slots: Optional[int] = None):
         peaks[trip] = max(peaks.get(trip, 0), inv.used())
     return peaks, dict(inv.contents)
 
-from .validate import charges_of, validate_plan  # noqa: E402  (the independent check lives in validate.py; kept importable from here)
+from .validate import charges_of, validate_plan, validate_recorded  # noqa: E402  (the independent check lives in validate.py; kept importable from here)
 
 # ---------------------------------------------------------------------------------------------------------------- entry points
 def plan_job(job: JobSpec, gd, *, params: Optional[Params] = None, metric=None, codec=None, grid=None) -> JobPlan:
@@ -809,14 +809,14 @@ def plan_job(job: JobSpec, gd, *, params: Optional[Params] = None, metric=None, 
             raise
         plan = _Planner(job, gd, params, metric, codec, grid, reserve=1).run()
     if os.environ.get(VALIDATE_ENV):
-        _self_check(plan, params)
+        _self_check(plan, params, job, grid, gd)
     return plan
 
 
-def _self_check(plan: JobPlan, params: Params) -> None:
+def _self_check(plan: JobPlan, params: Params, job: JobSpec, grid, gd) -> None:
     """The environment hook: validate the plan ``plan_job`` just made, count what was validated, and keep every failure where a broad ``except`` cannot
     hide it (the conftest fails the session if ``VALIDATION['failures']`` is not empty)."""
-    errs = validate_plan(plan, slots=params.slots, charges=charges_of(params))   # what the caller gave the planner, not what the plan says
+    errs = validate_plan(plan, job=job, grid=grid, gd=gd, slots=params.slots, charges=charges_of(params))   # what the caller gave the planner, not what the plan says
     v = VALIDATION
     v["plans"] += 1
     if plan.grid is not None:

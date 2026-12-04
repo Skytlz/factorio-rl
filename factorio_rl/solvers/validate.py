@@ -23,7 +23,8 @@ Against that it checks every builder step of the plan:
 * the ground: every point of every walk, with the character's box around it, overlaps no blocked tile, no standing tree's box, no entity the plan
   placed, and stays inside the grid; a placement is on ground that is free when it is placed (the clearing mined, the cliff blown, nothing standing);
 * the work: every placement, pick-up, chest visit, mining and throw is done from within the reach the data allows of the position it really has, each
-  placement and clearing once, each capsule tile thrown at;
+  placement and clearing once, each listed capsule tile cleared by the blast of some throw (the dump's radius, this module's own geometry) before it is walked or
+  built on, and no throw that opens nothing the job needs;
 * the job (issue 42, T2): every bill item taken from a store that holds it, within its reach; every delivery of a refuel job made; every pick-up of a
   haul job made; the return to the stockpile when the job requires it, with nothing held but the wood of the mines that are no clearing of the job (decided from the job and the grid, never from a step's note);
 * the order and the inventory: the validator's own replay (a small inventory of its own, not ``trips.replay``) in time order: nothing is placed, given
@@ -32,7 +33,7 @@ Against that it checks every builder step of the plan:
   boxes (``reach_probe``, ``collision_boxes``).
 
 ``Step.reach``, ``Step.target``, ``Step.to`` of the plan are only read where they are the plan's claim about what it did (``to`` of a step is the position
-it claims for the work; it is compared with the derived one).  The only choice passed in is ``reach_rule`` (the data file's ``designed.reach_rule`` by
+it claims for the work; it is compared with the derived one).  The job, the grid and the game data are required arguments, never read from the plan.  The only choice passed in is ``reach_rule`` (the data file's ``designed.reach_rule`` by
 default) and ``slots`` (which may only tighten the data's).  A plan with no grid has no ground to check, only its timeline, positions, charges and reaches.
 """
 from __future__ import annotations
@@ -327,19 +328,18 @@ def _mine_reach(proto: str, kind: str, facts: dict, rule: str) -> Optional[float
     return min(base, base - _half_sides(boxes[probed])[1] + _half_sides(boxes[proto])[0])
 
 
-def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[str] = None, slots: Optional[int] = None, charges: Optional[dict] = None,
+def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slots: Optional[int] = None, charges: Optional[dict] = None,
                   tol: float = 1e-6) -> list:
     """Check ``plan`` against the world, the game data and the job on their own (see the module doc); returns the complaints (empty: fine).
-    ``grid`` defaults to the grid the plan was made on, ``gd`` to the game data it was made with, ``job`` to ``plan.job``; ``reach_rule`` to the data file's
+    ``job``, ``grid`` and ``gd`` are REQUIRED: the caller gives the job it asked for, the grid it planned on (None: a plan with no ground) and the game data, and
+    nothing about them is taken from the plan, so a planner bug that changed what the plan records cannot go unseen (``validate_recorded`` is the
+    explicit way to check a plan against its own record, for tests that hold the plan only); ``reach_rule`` to the data file's
     (``designed.reach_rule``); ``slots`` can only tighten the inventory the data gives (a plan made for a smaller one); ``charges`` (``charges_of(params)``: what the caller gave the planner) replaces the data file's size of a charge, for a run made on purpose with others; the checks themselves are never off.
     Nothing is read from ``plan.params``.  A
     plan made with no grid has no ground to check, only its timeline, positions, charges and reaches."""
     errs: list = []
-    grid = grid if grid is not None else getattr(plan, "grid", None)
-    gd = gd if gd is not None else getattr(plan, "gd", None)
-    job = job if job is not None else plan.job
-    if gd is None:
-        return ["validate_plan needs the game data (pass gd=, or plan with plan_job, which records it)"]
+    if gd is None or job is None:
+        return ["validate_plan needs the game data and the job (pass gd= and job=)"]
     facts = load_facts()
     D = _data(gd, facts)
     for k, v in (charges or {}).items():
@@ -368,13 +368,13 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
             if any(q == proto and _dist(cc, centre) <= tol for q, cc, _ in clears):
                 continue                                    # the same entity listed twice (a rock once per tile): one mining (issue 42, T8)
             clears.append((proto, centre, tiles))
-    capsules = [(float(x) + 0.5, float(y) + 0.5) for st in job.stops for (x, y) in st.capsule_tiles]
     job_capsule_tiles = [(int(x), int(y)) for st in job.stops for (x, y) in st.capsule_tiles]
     chests = [footprint_centre(s.tile, getattr(s, "entity", None), gd) for s in (job.stores or ())]
     home_c = footprint_centre(job.home, getattr(job, "home_entity", None), gd)
     chests.append(home_c)
     chests += [footprint_centre(st.tile, getattr(st, "entity", None), gd) for st in job.stops if st.give or st.take]
-    left_pl, left_cl, left_cap = list(placements), list(clears), list(capsules)
+    left_pl, left_cl = list(placements), list(clears)
+    cleared: set = set()                                     # the cliff tiles some throw's blast has opened so far (by this module's own geometry)
     way_wood: dict = {}
     needed_cliff = set()                                     # cliff tiles under the job's placements: capsules beyond the listed ones may blow them
     if grid is not None:
@@ -384,6 +384,7 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
                 needed_cliff |= {(a, b) for a in range(int(math.floor(pl.x - fw / 2 + 1e-7)), int(math.ceil(pl.x + fw / 2 - 1e-7)))
                                  for b in range(int(math.floor(pl.y - fh / 2 + 1e-7)), int(math.ceil(pl.y + fh / 2 - 1e-7)))
                                  if 0 <= a < grid.W and 0 <= b < grid.H and int(grid.terrain[b, a]) == int(Terrain.CLIFF)}
+    want_clear = set(job_capsule_tiles) | needed_cliff
     holders = [{"c": footprint_centre(s.tile, getattr(s, "entity", None), gd), "left": None if s.contents is None else dict(s.contents), "must": False} for s in (job.stores or ())]
     if not job.stores:                                       # no store listed: the stockpile at home holds what is asked for
         holders.append({"c": home_c, "left": None, "must": False})
@@ -540,10 +541,8 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
                     proto, centre, tiles = left_cl.pop(m)
                 else:                                              # a tree the walk had to take out of its way: any standing tree of the grid that is no clearing of the job
                     proto, centre, tiles = s.entity, ground.t_pos[extra], ()
-                    for item, n in s.gain:
+                    for item, n in _yields(gd, proto).items():
                         way_wood[item] = way_wood.get(item, 0.0) + n
-                    if s.note == 'a tree in the way':
-                        pass
                 kind = gd.clearables[proto]["kind"]
                 need = _mine_reach(proto, kind, facts, rule)
                 if need is None:
@@ -567,14 +566,13 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
             least = D["cooldown"] + D["settle"]
             if s.ticks < least:
                 errs.append(f"step {i} (throw): charged {s.ticks} ticks, the cooldown and settling of the data are {least}")
-            m = next((k for k, c in enumerate(left_cap) if _dist(c, s.to) <= tol), None)
             tile = (int(math.floor(s.to[0])), int(math.floor(s.to[1])))
             blast = _blast(tile, float(cliff.get("radius", 0.0)))
-            if m is not None:
-                left_cap.pop(m)
-            elif ground is None or not (0 <= tile[0] < ground.grid.W and 0 <= tile[1] < ground.grid.H and int(ground.grid.terrain[tile[1], tile[0]]) == int(Terrain.CLIFF)
-                                         and any(t in needed_cliff for t in blast)):
-                errs.append(f"step {i} (throw): at {s.to}, which is no capsule tile of the job and frees no cliff tile that a placement of the job stands on")
+            if ground is not None and not (0 <= tile[0] < ground.grid.W and 0 <= tile[1] < ground.grid.H):
+                errs.append(f"step {i} (throw): at {s.to}, outside the grid")
+            elif not any(t in want_clear and t not in cleared for t in blast):
+                errs.append(f"step {i} (throw): at {s.to}, whose blast opens no cliff tile that the job lists or that a placement of the job stands on")
+            cleared |= set(blast)
             if ground is not None:
                 ground.free_cliff(blast)
             rng = float(cliff.get("range", 0.0))
@@ -591,8 +589,9 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
         errs.append(f"the job's {item} at {pt} is never {'picked up' if kind_pl == 'pick' else 'placed'}")
     for proto, c, _ in left_cl:
         errs.append(f"the clearing of {proto} at {c} is never mined")
-    for c in left_cap:
-        errs.append(f"the capsule tile at {c} is never thrown at")
+    for t in job_capsule_tiles:
+        if t not in cleared and (ground is None or (0 <= t[0] < ground.grid.W and 0 <= t[1] < ground.grid.H and int(ground.grid.terrain[t[1], t[0]]) == int(Terrain.CLIFF))):
+            errs.append(f"the capsule tile ({t[0]}, {t[1]}) is never cleared by the blast of a throw")
     for dv in deliveries:
         for item, n in dv["left"].items():
             if n > 1e-6:
@@ -614,3 +613,13 @@ def validate_plan(plan, *, grid=None, gd=None, job=None, reach_rule: Optional[st
         if s.track != "builder" and s.ticks <= 0:
             errs.append(f"step {i} ({s.kind}): charged {s.ticks} ticks")
     return errs
+
+
+_RECORDED = object()
+
+
+def validate_recorded(plan, *, grid=_RECORDED, gd=None, job=None, **kw) -> list:
+    """``validate_plan`` against what the plan records of itself (its job, its grid, its game data): for a test that holds only the plan.  A planner's own
+    hook and a builder use ``validate_plan`` with the job and grid they hold."""
+    return validate_plan(plan, job=job if job is not None else plan.job, grid=getattr(plan, "grid", None) if grid is _RECORDED else grid,
+                         gd=gd if gd is not None else getattr(plan, "gd", None), **kw)

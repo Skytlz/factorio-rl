@@ -165,7 +165,7 @@ class RealBuilder:
         jp = plan_job(job, gd, params=self.params, metric=GridMetric(grid, self.params), grid=grid)   # trees are boxes; the ones in the way are mined (Unreachable only where no way exists)
         rec["tree_walk"] = cfg.tree_walk
         rec["mined_on_the_way"] = sum(1 for s in jp.steps if s.kind == "mine" and s.note == "a tree in the way")
-        errs = validate_plan(jp, slots=self.params.slots, charges=charges_of(self.params))   # against the charges this builder gave the planner (BuilderConfig place_ticks and the rest)
+        errs = validate_plan(jp, job=job, grid=grid, gd=gd, slots=self.params.slots, charges=charges_of(self.params))   # against the charges this builder gave the planner (BuilderConfig place_ticks and the rest)
         if errs:
             return {"ok": False, "why": "validate_plan: " + "; ".join(errs[:3])}
         steps, ip = [], 0

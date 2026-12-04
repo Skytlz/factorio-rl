@@ -18,7 +18,8 @@ from factorio_rl.solvers.clearing import Clear, clearings_in, yields_of
 from factorio_rl.solvers.steps import (GridMetric, Infeasible, Params, StraightMetric, Unreachable, load_facts, mine_ticks, ore_ticks, step_ticks,
                                        walk_ticks)
 from factorio_rl.solvers.trips import (Inventory, InventoryError, JobSpec, Placement, Stop, Store, duration, estimate_duration, housekeeping_job,
-                                       job_from_route, plan_job, replay, validate_plan)
+                                       job_from_route, plan_job, replay)
+from factorio_rl.solvers.validate import validate_recorded
 
 V = 38 / 256            # measured walking speed, tiles per tick (E0)
 FURN, BELT, IRON = "stone-furnace", "transport-belt", "iron-plate"
@@ -700,22 +701,22 @@ def test_issue_12_two_thousand_seeded_walks_end_within_reach_and_never_on_water(
 
 def test_validate_plan_flags_a_walk_out_of_reach_and_a_builder_parked_in_water(gd, P):
     from dataclasses import replace
-    from factorio_rl.solvers.trips import validate_plan
+    from factorio_rl.solvers.validate import validate_recorded
     g = _river()
     plan = plan_job(JobSpec.build((30.0, 20.0), [Placement(FURN, 30.0, 20.0)], home=(2.0, 20.0)), gd, grid=g)
-    assert validate_plan(plan) == []
+    assert validate_recorded(plan) == []
     i = next(k for k, s in enumerate(plan.steps) if s.kind == "walk")
     bad = list(plan.steps)
     bad[i] = replace(bad[i], to=(bad[i].to[0] - 5.0, bad[i].to[1]))
-    assert validate_plan(replace(plan, steps=tuple(bad)))
+    assert validate_recorded(replace(plan, steps=tuple(bad)))
     wet = list(plan.steps)
     wet[i] = replace(wet[i], to=(13.5, 10.5), via=tuple(wet[i].via[:-1]) + ((13.5, 10.5),))
-    assert any("blocked ground" in e for e in validate_plan(replace(plan, steps=tuple(wet))))
+    assert any("blocked ground" in e for e in validate_recorded(replace(plan, steps=tuple(wet))))
     place = next(k for k, s in enumerate(plan.steps) if s.kind == "place")
     far = list(plan.steps)
     far[place] = replace(far[place], at=(0.0, 0.0))
-    assert any("place" in e for e in validate_plan(replace(plan, steps=tuple(far))))
-    assert validate_plan(replace(plan, steps=tuple(bad))) and validate_plan(replace(plan, steps=tuple(wet)))
+    assert any("place" in e for e in validate_recorded(replace(plan, steps=tuple(far))))
+    assert validate_recorded(replace(plan, steps=tuple(bad))) and validate_recorded(replace(plan, steps=tuple(wet)))
 
 
 def test_a_rock_is_walked_to_by_its_centre_not_its_top_left_tile(gd, P):
@@ -823,11 +824,11 @@ def test_validate_plan_ignores_the_reach_and_target_a_step_claims(gd, P):
     """Since issue 21 the validator derives every reach and target itself: what a step records about its own reach or target changes nothing."""
     from dataclasses import replace
     plan = plan_job(JobSpec.build((30.0, 0.0), [Placement(FURN, 30.0, 0.0)], home=(0.0, 0.0)), gd)
-    assert validate_plan(plan) == []
+    assert validate_recorded(plan) == []
     have = {s.kind for s in plan.steps}
     assert {"walk", "place"} <= have
     forged = tuple(replace(s, reach=0.0 if k % 2 else 99.0, target=None if s.kind == "walk" else s.target) for k, s in enumerate(plan.steps))
-    assert validate_plan(replace(plan, steps=forged)) == []
+    assert validate_recorded(replace(plan, steps=forged)) == []
 
 
 def test_picking_up_uses_the_reach_distance_and_building_the_build_distance(gd, P):
@@ -844,11 +845,11 @@ def test_a_start_on_a_tile_edge_next_to_water_starts_on_the_land_side(gd, P):
     from factorio_rl.solvers.steps import Timeline
     g = _river()                                           # water at columns 12 to 14, rows 0 to 29
     plan = plan_job(JobSpec.build((5.0, 20.0), [Placement(FURN, 5.0, 20.0)], home=(12.0, 10.0)), gd, grid=g)   # the home is the east edge of land column 11
-    assert validate_plan(plan) == []
+    assert validate_recorded(plan) == []
     w = next(s for s in plan.steps if s.kind == "walk")
     assert w.at == (12.0, 10.0) and w.via[0] == w.at and all(p[0] < 12.0 for p in w.via[1:])      # it steps west onto the land, never east into the water
     bad = replace(w, via=(w.at, (12.2, 10.0), w.to))                                          # the old step in: (12.2, 10) is water
-    assert any("blocked ground" in e for e in validate_plan(replace(plan, steps=(bad,) + tuple(s for s in plan.steps if s is not w))))
+    assert any("blocked ground" in e for e in validate_recorded(replace(plan, steps=(bad,) + tuple(s for s in plan.steps if s is not w))))
     t = np.zeros((20, 20), np.uint8)
     t[9:11, 11:13] = int(Terrain.WATER)                    # all four tiles that meet at (12, 10) are water
     with pytest.raises(Unreachable):
@@ -908,7 +909,7 @@ def test_t1_a_cleared_huge_rock_on_a_route_is_mined_from_within_reach_of_its_tru
     assert s.to == centre                                               # the planner's target is the footprint centre, not the tile (40, 14)
     d = math.hypot(s.at[0] - centre[0], s.at[1] - centre[1])
     assert d <= 4.0 and d <= 4.0 - 0.4 + 1e-6                           # the measured "yes" 4.0; the box reading takes 1.5 - 1.1 off (data file)
-    assert validate_plan(plan) == []
+    assert validate_recorded(plan) == []
 
 
 def test_t1_2x2_and_1x1_rocks_and_trees_are_walked_to_by_their_own_centres(gd, P):
@@ -921,14 +922,14 @@ def test_t1_2x2_and_1x1_rocks_and_trees_are_walked_to_by_their_own_centres(gd, P
             centre = _centre(g, c.entity_id)
             assert s.to == centre
             assert math.hypot(s.at[0] - centre[0], s.at[1] - centre[1]) <= _measured_yes(cls) + 1e-9
-        assert validate_plan(plan) == []
+        assert validate_recorded(plan) == []
 
 
 def test_t1_without_the_grid_a_multi_tile_rock_is_at_its_tile_centre_and_the_validator_says_the_same(gd, P):
     c = Clearing(entity_id=5, x=45, y=0, proto="big-rock", seconds=4.0, yields=())
     plan = plan_job(JobSpec.build((45.0, 0.0), [Placement(FURN, 45.0, 0.0)], home=(0.0, 0.0), clearings=(c,)), gd)
     (s,) = kinds(plan, "mine")
-    assert s.to == (45.5, 0.5) and validate_plan(plan) == []
+    assert s.to == (45.5, 0.5) and validate_recorded(plan) == []
 
 
 # ---------------------------------------------------------------------------------------------------------------- T2
@@ -937,7 +938,7 @@ def forged(gd):
     g = _river()
     plan = plan_job(JobSpec.build((30.0, 20.0), [Placement(FURN, 30.0, 20.0)], home=(2.0, 20.0)), gd, grid=g)
     walks = [i for i, s in enumerate(plan.steps) if s.kind == "walk"]
-    assert validate_plan(plan) == [] and walks
+    assert validate_recorded(plan) == [] and walks
     return g, plan, walks[0]
 
 
@@ -949,23 +950,23 @@ def _with(plan, i, **kw):
 
 def test_forgery_1_a_walk_charged_zero_ticks_is_refused(forged):
     g, plan, i = forged
-    errs = validate_plan(_with(plan, i, ticks=0))
+    errs = validate_recorded(_with(plan, i, ticks=0))
     assert any("charged 0 ticks" in e or "cannot be walked in 0 ticks" in e for e in errs)
 
 
 def test_forgery_2_a_walk_charged_minus_300_ticks_is_refused(forged):
     g, plan, i = forged
-    errs = validate_plan(_with(plan, i, ticks=-300))
+    errs = validate_recorded(_with(plan, i, ticks=-300))
     assert any("charged -300 ticks" in e for e in errs) and any("step model of this planner charges" in e for e in errs)
 
 
 def test_forgery_3_a_via_elsewhere_on_the_map_is_refused(forged):
     g, plan, i = forged
     w = plan.steps[i]
-    errs = validate_plan(_with(plan, i, via=((30.5, 3.5), (31.5, 3.5), (32.5, 3.5))))
+    errs = validate_recorded(_with(plan, i, via=((30.5, 3.5), (31.5, 3.5), (32.5, 3.5))))
     assert any("polyline runs" in e for e in errs)
     # a via that starts and ends in the right places but goes through the river
-    errs = validate_plan(_with(plan, i, via=(w.at, (13.5, 5.5), w.to)))
+    errs = validate_recorded(_with(plan, i, via=(w.at, (13.5, 5.5), w.to)))
     assert any("overlaps blocked ground" in e for e in errs)
 
 
@@ -973,7 +974,7 @@ def test_forgery_4_a_builder_parked_on_the_bank_line_is_refused(forged):
     g, plan, i = forged
     w = plan.steps[i]
     bank = (12.0, 20.0)                                    # the east edge of land column 11: the water begins there
-    errs = validate_plan(_with(plan, i, to=bank, via=(w.at, bank)))
+    errs = validate_recorded(_with(plan, i, to=bank, via=(w.at, bank)))
     assert any("overlaps blocked ground" in e for e in errs)
 
 
@@ -981,10 +982,10 @@ def test_forgery_5_a_builder_parked_a_millimetre_from_the_water_is_refused(forge
     g, plan, i = forged
     w = plan.steps[i]
     near = (11.801, 20.5)                                  # the box's east side 0.001 inside the water
-    errs = validate_plan(_with(plan, i, to=near, via=(w.at, near)))
+    errs = validate_recorded(_with(plan, i, to=near, via=(w.at, near)))
     assert any("overlaps blocked ground" in e for e in errs)
     ok = (11.799, 20.5)                                    # 0.001 on the right side of the character's half width: the box's side is 0.001 clear of the water
-    assert not any("overlaps" in e for e in validate_plan(_with(plan, i, to=ok, via=(w.at, ok))))
+    assert not any("overlaps" in e for e in validate_recorded(_with(plan, i, to=ok, via=(w.at, ok))))
 
 
 def test_forgery_6_a_walk_through_the_shared_corner_of_two_ponds_is_refused(gd):
@@ -992,12 +993,12 @@ def test_forgery_6_a_walk_through_the_shared_corner_of_two_ponds_is_refused(gd):
     g.terrain[10:12, 10:12] = int(Terrain.WATER)           # ponds (10..11, 10..11) and (12..13, 12..13) share the corner (12, 12)
     g.terrain[12:14, 12:14] = int(Terrain.WATER)
     plan = plan_job(JobSpec.build((30.5, 12.5), [Placement(FURN, 30.5, 12.5)], home=(11.0, 12.0)), gd, grid=g)
-    assert validate_plan(plan) == []
+    assert validate_recorded(plan) == []
     i = next(k for k, s in enumerate(plan.steps) if s.kind == "walk")
     w = plan.steps[i]
     corner = ((11.5, 12.5), (12.5, 11.5))                  # the two free tiles on the diagonal: the way between the ponds
     bad = _with(plan, i, via=(w.at,) + corner + (w.to,))
-    assert any("overlaps blocked ground" in e for e in validate_plan(bad))
+    assert any("overlaps blocked ground" in e for e in validate_recorded(bad))
 
 
 def _tree_job(gd):
@@ -1005,7 +1006,7 @@ def _tree_job(gd):
     _put(g, 25, 10, 1, 1, "tree")
     c = Clearing(entity_id=1, x=25, y=10, proto="tree-01", seconds=1.1, yields=())
     plan = plan_job(JobSpec.build((25.5, 10.5), [Placement(FURN, 25.5, 10.5)], home=(2.0, 10.0), clearings=(c,)), gd, grid=g)
-    assert validate_plan(plan) == [] and kinds(plan, "mine")
+    assert validate_recorded(plan) == [] and kinds(plan, "mine")
     return g, plan
 
 
@@ -1017,7 +1018,7 @@ def test_forgery_7_a_tree_mined_with_reach_10_is_refused(gd):
     far = (mine.to[0] - 8.0, mine.to[1])                   # the builder stops 8 tiles from the tree and records "reach 10" everywhere
     forged = _with(plan, i, to=far, via=(w.at, far), reach=10.0, tiles=far[0] - w.at[0])
     forged = _with(forged, m, at=far, reach=10.0)
-    errs = validate_plan(forged)
+    errs = validate_recorded(forged)
     assert any("mined from" in e and "the reach is 3.0" in e for e in errs)
 
 
@@ -1025,7 +1026,7 @@ def test_forgery_8_a_mine_target_moved_three_tiles_is_refused(gd):
     g, plan = _tree_job(gd)
     m = next(k for k, s in enumerate(plan.steps) if s.kind == "mine")
     s = plan.steps[m]
-    errs = validate_plan(_with(plan, m, to=(s.to[0] + 3.0, s.to[1])))
+    errs = validate_recorded(_with(plan, m, to=(s.to[0] + 3.0, s.to[1])))
     assert any("is not (or no longer) a clearing of the job" in e for e in errs)
     assert any("is never mined" in e for e in errs)
 
@@ -1036,23 +1037,23 @@ def test_the_validator_derives_its_own_blocked_mask_not_the_plans(gd):
     plan.metric.cost[:] = 1.0                              # a metric that thinks every tile is free
     g2 = g.copy()
     g2.terrain[8:13, 10:12] = int(Terrain.WATER)           # water the plan walks across (rows 8..12 at x 10..11 on its way east)
-    assert validate_plan(plan, grid=g2)
+    assert validate_recorded(plan, grid=g2)
 
 
 def test_the_validator_checks_continuity_placements_and_reach_of_a_placement(gd, forged):
     g, plan, i = forged
     p = next(k for k, s in enumerate(plan.steps) if s.kind == "place")
     s = plan.steps[p]
-    assert any("stood at" in e for e in validate_plan(_with(plan, p, at=(s.at[0] - 5.0, s.at[1]))))          # starts where the builder did not stand
-    assert any("not (or no longer) a placement" in e for e in validate_plan(_with(plan, p, to=(s.to[0] + 3.0, s.to[1]))))
-    assert any("never placed" in e for e in validate_plan(_with(plan, p, to=(s.to[0] + 3.0, s.to[1]))))
+    assert any("stood at" in e for e in validate_recorded(_with(plan, p, at=(s.at[0] - 5.0, s.at[1]))))          # starts where the builder did not stand
+    assert any("not (or no longer) a placement" in e for e in validate_recorded(_with(plan, p, to=(s.to[0] + 3.0, s.to[1]))))
+    assert any("never placed" in e for e in validate_recorded(_with(plan, p, to=(s.to[0] + 3.0, s.to[1]))))
     gap = [_replace(x, t0=x.t0 + 7) if k > p else x for k, x in enumerate(plan.steps)]
-    assert any("but the step before ended" in e for e in validate_plan(_replace(plan, steps=tuple(gap))))
+    assert any("but the step before ended" in e for e in validate_recorded(_replace(plan, steps=tuple(gap))))
 
 
 def test_a_plan_the_validator_cannot_check_independently_says_so(gd):
     plan = plan_job(JobSpec.build((30.0, 0.0), [Placement(FURN, 30.0, 0.0)]), gd)
-    assert validate_plan(_replace(plan, gd=None)) and validate_plan(plan, gd=gd) == []
+    assert validate_recorded(_replace(plan, gd=None)) and validate_recorded(plan, gd=gd) == []
 
 
 # ---------------------------------------------------------------------------------------------------------------- T3
@@ -1147,7 +1148,7 @@ def test_t3_three_hundred_seeded_jobs_on_grids_validate_independently(gd):
     n = {"plans": 0, "mine": 0, "mine_multi": 0, "throw": 0, "give": 0, "walk": 0, "beyond": 0}
     yes = load_facts()["measured"]["reach_to_entity_centre_yes_no"]
     for g, plan in _fuzz_jobs(gd, 300):
-        errs = validate_plan(plan, grid=g, gd=gd)
+        errs = validate_recorded(plan, grid=g, gd=gd)
         assert errs == [], errs[:3]
         n["plans"] += 1
         for s in plan.steps:
@@ -1192,7 +1193,7 @@ def test_t4_a_two_by_two_furnace_is_reached_to_its_footprint_centre_and_a_store_
     assert g.to == (41.0, 11.0)
     t = next(s for s in plan.steps if s.kind == "take")
     assert t.to == (2.5, 3.5)
-    assert any("centre of no store" in e for e in validate_plan(_with_step(plan, plan.steps.index(g), to=(40.0, 10.0))))
+    assert any("centre of no store" in e for e in validate_recorded(_with_step(plan, plan.steps.index(g), to=(40.0, 10.0))))
 
 
 def _with_step(plan, i, **kw):
@@ -1211,7 +1212,7 @@ def test_t5_a_start_outside_the_grid_or_on_blocked_ground_is_refused(gd):
     ok = JobSpec.build((30.5, 10.5), [Placement(FURN, 30.5, 10.5)], home=(2.0, 2.0), start=(2.5, 2.5))
     assert plan_job(ok, gd, grid=g).ticks > 0
     edge = JobSpec.build((30.5, 10.5), [Placement(FURN, 30.5, 10.5)], home=(0.0, 0.0))      # the grid's own border: the walk steps in by the half width first
-    assert validate_plan(plan_job(edge, gd, grid=g)) == []
+    assert validate_recorded(plan_job(edge, gd, grid=g)) == []
 
 
 def test_t5_the_validator_also_refuses_a_forged_start(gd):
@@ -1219,7 +1220,7 @@ def test_t5_the_validator_also_refuses_a_forged_start(gd):
     plan = plan_job(JobSpec.build((30.5, 10.5), [Placement(FURN, 30.5, 10.5)], home=(2.0, 2.0)), gd, grid=g)
     g2 = g.copy()
     g2.terrain[1:4, 1:4] = int(Terrain.WATER)
-    assert any("starts at" in e and "blocked ground" in e for e in validate_plan(plan, grid=g2))
+    assert any("starts at" in e and "blocked ground" in e for e in validate_recorded(plan, grid=g2))
 
 
 # ---------------------------------------------------------------------------------------------------------------- T6
@@ -1238,7 +1239,7 @@ def test_t6_after_a_rock_is_mined_the_walks_that_follow_go_through_the_gap(gd):
     plan = plan_job(job, gd, grid=g)                      # raised Unreachable before: the sealed wall stayed sealed after the rock was gone
     walks = kinds(plan, "walk")
     assert any(any(19.9 < p[0] < 21.1 and 10.0 < p[1] < 11.0 for p in w.via) for w in walks[1:])     # a walk after the mining passes through (20, 10)
-    assert plan.ticks == plan.steps[-1].end and validate_plan(plan) == []
+    assert plan.ticks == plan.steps[-1].end and validate_recorded(plan) == []
     # and the same job without the rock in the way is not planned across the wall
     with pytest.raises(Unreachable):
         plan_job(JobSpec.build((30.5, 10.5), [Placement(FURN, 30.5, 10.5)], home=(5.0, 10.0)), gd, grid=g)
@@ -1404,13 +1405,13 @@ def test_a_sand_rock_mined_from_3_4_tiles_is_refused_by_the_validator(gd):
     eid = _put(g, 25, 10, 2, 2, "big")                      # a 2 x 2 rock of the prototype index 1: big-sand-rock
     c = Clearing(entity_id=eid, x=25, y=10, proto="big-sand-rock", seconds=4.0, yields=())
     plan = plan_job(JobSpec.build((25.5, 10.5), [Placement(FURN, 25.5, 10.5)], home=(2.0, 10.0), clearings=(c,)), gd, grid=g)
-    assert validate_plan(plan) == []
+    assert validate_recorded(plan) == []
     m = next(k for k, s in enumerate(plan.steps) if s.kind == "mine")
     i = max(k for k in range(m) if plan.steps[k].kind == "walk")
     mine, w = plan.steps[m], plan.steps[i]
     cx, cy = mine.to
     far = (cx - 3.4, cy)                                     # 3.4 from the centre: inside the E0 'yes' 3.5, outside the safe 3.25
-    errs = validate_plan(_with(_with(plan, i, to=far, via=(w.at, far), tiles=far[0] - w.at[0]), m, at=far))
+    errs = validate_recorded(_with(_with(plan, i, to=far, via=(w.at, far), tiles=far[0] - w.at[0]), m, at=far))
     assert any("mined from" in e and "the reach is 3.25" in e for e in errs)
 
 
@@ -1418,7 +1419,7 @@ def test_forgery_9_a_placement_moved_before_the_take_of_its_items_is_refused(for
     g, plan, _ = forged
     t = next(k for k, s in enumerate(plan.steps) if s.kind == "take")
     p = next(k for k, s in enumerate(plan.steps) if s.kind == "place")
-    errs = validate_plan(_with(plan, t, t0=plan.steps[p].t0 + 5))
+    errs = validate_recorded(_with(plan, t, t0=plan.steps[p].t0 + 5))
     assert any("replaying the plan in time order" in e for e in errs)
 
 
@@ -1426,28 +1427,28 @@ def test_forgery_10_a_take_from_a_store_that_holds_nothing_is_refused(gd):
     g = _river()
     job = JobSpec.build((30.0, 20.0), [Placement(FURN, 30.0, 20.0)], home=(2.0, 20.0), stores=(Store((2, 20), {FURN: 1}),))
     plan = plan_job(job, gd, grid=g)
-    assert validate_plan(plan) == [] and kinds(plan, "take")
+    assert validate_recorded(plan) == [] and kinds(plan, "take")
     empty = _replace(job, stores=(Store((2, 20), {}),))
-    assert any("holds no (or no more)" in e for e in validate_plan(plan, job=empty))
+    assert any("holds no (or no more)" in e for e in validate_recorded(plan, job=empty))
     two = _replace(job, stores=(Store((2, 20), {FURN: 1}), Store((2, 20), {FURN: 0})))
-    assert validate_plan(plan, job=two) == []                # a second chest at the same place does not matter while the first has it
+    assert validate_recorded(plan, job=two) == []                # a second chest at the same place does not matter while the first has it
 
 
 def test_forgery_11_a_clearing_that_is_not_on_the_grid_and_a_capsule_tile_that_is_not_a_cliff_are_refused(gd):
     g, plan = _tree_job(gd)
     g2 = g.copy()
     g2.terrain[10, 25] = int(Terrain.GRASS) if hasattr(Terrain, "GRASS") else 0           # the tree is not there in the world the validator is given
-    errs = validate_plan(plan, grid=g2)
+    errs = validate_recorded(plan, grid=g2)
     assert any("has no tree-01" in e for e in errs)
     ex = gd.cliff["explosive"]
     w = _world(50, 20)
     w.terrain[10, 25] = int(Terrain.CLIFF)
     job = JobSpec(kind="connect", stops=(Stop(tile=(25, 10), capsule_tiles=((25, 10),)),), home=(2, 10), stores=(Store((2, 10), {ex: 1}),))
     cp = plan_job(job, gd, grid=w)
-    assert validate_plan(cp) == [] and kinds(cp, "throw")
+    assert validate_recorded(cp) == [] and kinds(cp, "throw")
     w2 = w.copy()
     w2.terrain[10, 25] = 0
-    assert any("is not a cliff on the grid" in e for e in validate_plan(cp, grid=w2))
+    assert any("is not a cliff on the grid" in e for e in validate_recorded(cp, grid=w2))
 
 
 def test_the_first_walk_exemption_applies_only_where_the_start_box_overlaps_blocked_ground(gd):
@@ -1458,11 +1459,11 @@ def test_the_first_walk_exemption_applies_only_where_the_start_box_overlaps_bloc
     i = next(k for k, s in enumerate(plan.steps) if s.kind == "walk")
     w = plan.steps[i]
     into = (5.1, 10.5)                                       # 0.6 from the start, 0.1 into the water; the start's own box (4.3..4.7) is clear
-    errs = validate_plan(_with(plan, i, to=into, via=(w.at, into)))
+    errs = validate_recorded(_with(plan, i, to=into, via=(w.at, into)))
     assert any("overlaps blocked ground" in e for e in errs)
     near = _replace(job, start=(4.9, 10.5))                  # a start whose own box (4.7..5.1) overlaps the pond: the first step in is not blamed
     p2 = plan_job(near, gd, grid=g)
-    assert validate_plan(p2) == []
+    assert validate_recorded(p2) == []
 
 
 # ---------------------------------------------------------------------------------------------------------------- trees as obstacles (T7, the tree slice)
@@ -1513,7 +1514,7 @@ def test_trees_a_walk_never_passes_through_a_standing_tree(gd):
     g = _forest(50, 21, [("tree-01", 25.37, 10.62)])
     job = JobSpec.build((40.5, 10.5), [Placement(FURN, 40.5, 10.5)], home=(5.0, 10.5), start=(5.5, 10.5))
     plan = plan_job(job, gd, grid=g)
-    assert validate_plan(plan) == [] and _hits_standing_tree(plan, g, gd) == []
+    assert validate_recorded(plan) == [] and _hits_standing_tree(plan, g, gd) == []
     assert not kinds(plan, "mine")                       # the detour round one tree is cheaper than mining it (66 ticks)
     assert any(abs(y - 10.62) > 0.5 for s in kinds(plan, "walk") for (x, y) in s.via if 24 < x < 27)
 
@@ -1522,14 +1523,14 @@ def test_trees_a_tree_that_is_crossed_has_an_earlier_mine_step(gd):
     g = _forest(40, 21, [("tree-01", 20.5, y + 0.5) for y in range(21)])        # a wall of trees from edge to edge
     job = JobSpec.build((30.5, 10.5), [Placement(FURN, 30.5, 10.5)], home=(5.0, 10.5), start=(5.5, 10.5))
     plan = plan_job(job, gd, grid=g)
-    assert validate_plan(plan) == []
+    assert validate_recorded(plan) == []
     mines = kinds(plan, "mine")
     assert len(mines) == 1 and mines[0].note == "a tree in the way" and mines[0].ticks == 66 and mines[0].entity == "tree-01"      # once: the way home goes through the gap
     assert _hits_standing_tree(plan, g, gd) == []
     # a forged plan that keeps the walk and drops the mine step is refused
     i = next(k for k, s in enumerate(plan.steps) if s.kind == "mine")
     forged = _replace(plan, steps=tuple(_replace(s, kind="wait", note="forged") if k == i else s for k, s in enumerate(plan.steps)))
-    assert any("passes through the standing tree" in e for e in validate_plan(forged))
+    assert any("passes through the standing tree" in e for e in validate_recorded(forged))
 
 
 def test_trees_a_site_sealed_in_by_trees_is_planned_by_mining_a_way_in(gd):
@@ -1538,13 +1539,13 @@ def test_trees_a_site_sealed_in_by_trees_is_planned_by_mining_a_way_in(gd):
     g = _forest(50, 21, trees)
     job = JobSpec.build((30.5, 10.5), [Placement(FURN, 30.5, 10.5)], home=(5.0, 10.5), start=(5.5, 10.5))
     plan = plan_job(job, gd, grid=g)
-    assert validate_plan(plan) == [] and _hits_standing_tree(plan, g, gd) == []
+    assert validate_recorded(plan) == [] and _hits_standing_tree(plan, g, gd) == []
     # the furnace is placed from within the build reach (10), so only the walk to within 10 of the site is needed: seal the START instead
     sealed = [("tree-01", x + 0.5, y + 0.5) for x in range(2, 10) for y in range(7, 15) if x in (2, 9) or y in (7, 14)]
     g2 = _forest(50, 21, sealed)
     job2 = JobSpec.build((40.5, 10.5), [Placement(FURN, 40.5, 10.5)], home=(5.0, 10.5), start=(5.5, 10.5))
     plan2 = plan_job(job2, gd, grid=g2)
-    assert validate_plan(plan2) == [] and _hits_standing_tree(plan2, g2, gd) == []
+    assert validate_recorded(plan2) == [] and _hits_standing_tree(plan2, g2, gd) == []
     assert 1 <= len(kinds(plan2, "mine")) <= 3
 
 
@@ -1576,12 +1577,12 @@ def test_trees_reach_to_a_tree_is_to_its_true_centre_and_its_box(gd, P):
     plan = plan_job(job, gd, grid=g)
     (m,) = kinds(plan, "mine")
     assert m.to == (20.3, 10.8) and math.hypot(m.at[0] - 20.3, m.at[1] - 10.8) <= P.reach_of("dry-tree", "tree") + 1e-9
-    assert validate_plan(plan) == []
+    assert validate_recorded(plan) == []
     i = max(k for k in range(plan.steps.index(m)) if plan.steps[k].kind == "walk")
     w = plan.steps[i]
     far = (20.3 - 3.4, 10.8)
     forged = _with(_with(plan, i, to=far, via=(w.at, far), tiles=far[0] - w.at[0]), plan.steps.index(m), at=far)
-    assert any("mined from" in e for e in validate_plan(forged))
+    assert any("mined from" in e for e in validate_recorded(forged))
 
 
 def test_trees_clearings_in_gives_every_tree_that_overlaps_a_tile_at_its_true_position(gd, P):
@@ -1609,7 +1610,7 @@ def test_trees_without_trees_nothing_changes(gd, P):
     m = GridMetric(g, P)
     assert m.trees.n == 0 and not m.cnt.any()
     plan = plan_job(JobSpec.build((40.5, 10.5), [Placement(FURN, 40.5, 10.5)], home=(5.0, 10.5)), gd, grid=g)
-    assert not kinds(plan, "mine") and validate_plan(plan) == []
+    assert not kinds(plan, "mine") and validate_recorded(plan) == []
 
 def test_trees_two_trees_on_one_tile_are_both_cleared_though_the_job_lists_one(gd):
     """The grid keeps one entity id per tile, so the cells planner lists one of two trees that overlap the furnace's tiles: the trip side takes the rest from the table."""
@@ -1617,11 +1618,11 @@ def test_trees_two_trees_on_one_tile_are_both_cleared_though_the_job_lists_one(g
     first = clearings_in(g, [(20, 10)], gd, Params.load(gd))[:1]
     job = JobSpec.build((20.5, 10.5), [Placement(FURN, 21.0, 11.0)], home=(5.0, 10.5), start=(5.5, 10.5), clearings=tuple(first))
     plan = plan_job(job, gd, grid=g)
-    assert validate_plan(plan) == []
+    assert validate_recorded(plan) == []
     assert sorted(s.to for s in kinds(plan, "mine")) == [(20.9, 10.5), (21.4, 10.6)]
     # a plan that leaves the second tree standing under the furnace is refused
     forged = _replace(plan, steps=tuple(s for s in plan.steps if not (s.kind == "mine" and s.to == (21.4, 10.6))))
-    assert any("tree that is still there" in e or "inside the box" in e or "no longer" in e for e in validate_plan(forged))
+    assert any("tree that is still there" in e or "inside the box" in e or "no longer" in e for e in validate_recorded(forged))
 
 
 def test_trees_the_slot_reserve_is_paid_only_by_a_plan_that_mines_in_the_way(gd, P):
@@ -1634,13 +1635,13 @@ def test_trees_the_slot_reserve_is_paid_only_by_a_plan_that_mines_in_the_way(gd,
     job = JobSpec.from_counts("build", (30, 10), {FURN: 50, "wooden-chest": 50, "inserter": 50}, home=(5, 10), start=(5.5, 10.5))
     wall = _forest(40, 21, [("tree-01", 20.5, y + 0.5) for y in range(21)])
     plan = plan_job(job, gd, params=p, grid=wall)
-    assert validate_plan(plan) == [] and len(plan.trips) == 2 and len(kinds(plan, "mine")) == 1
+    assert validate_recorded(plan) == [] and len(plan.trips) == 2 and len(kinds(plan, "mine")) == 1
     assert max(t.peak_slots for t in plan.trips) <= 3
     with pytest.raises(InventoryError):                       # the control: the plan with no slot kept free
         trips._Planner(job, gd, p, GridMetric(wall, p), None, wall).run()
     far = _forest(40, 21, [("tree-01", 20.5, 0.5)])
     one = plan_job(job, gd, params=p, grid=far)
-    assert validate_plan(one) == [] and len(one.trips) == 1 and not kinds(one, "mine")
+    assert validate_recorded(one) == [] and len(one.trips) == 1 and not kinds(one, "mine")
     assert len(plan_job(job, gd, params=p, grid=_world(40, 21)).trips) == 1
     assert abs(one.ticks - plan_job(job, gd, params=p, grid=_world(40, 21)).ticks) <= 2         # a tree in the search window moves a route by a tick or two, not by a trip
 
@@ -1736,7 +1737,7 @@ def test_a_builder_standing_beside_the_entity_it_places_is_not_cut_off_from_the_
         assert all(not (58.1 + 1e-6 < p[0] < 59.9 - 1e-6 and 31.1 + 1e-6 < p[1] < 32.9 - 1e-6) for p in first)
         m.reset()
     job = JobSpec.build((59.0, 32.0), [Placement(FURN, 59.0, 32.0)], home=(52.5, 28.5), start=(58.04, 31.04))
-    assert validate_plan(plan_job(job, gd, grid=g)) == []
+    assert validate_recorded(plan_job(job, gd, grid=g)) == []
 
 
 def test_the_validator_closes_the_ground_of_what_the_plan_places(gd):
@@ -1746,14 +1747,14 @@ def test_the_validator_closes_the_ground_of_what_the_plan_places(gd):
     g = _world(40, 21)
     job = JobSpec.build((30.5, 10.5), [Placement("wooden-chest", 30.5, 10.5)], home=(5.5, 10.5), start=(5.5, 10.5))
     plan = plan_job(job, gd, grid=g)
-    assert validate_plan(plan) == []
+    assert validate_recorded(plan) == []
     j = max(k for k, s in enumerate(plan.steps) if s.kind == "walk" and s.note == "to the stockpile")
     w = plan.steps[j]
     forged = _replace(plan, steps=tuple(_replace(s, via=(tuple(w.at), (30.5, 10.5), tuple(w.to))) if k == j else s for k, s in enumerate(plan.steps)))
-    assert any("passes through the standing tree wooden-chest" in e for e in validate_plan(forged))
+    assert any("passes through the standing tree wooden-chest" in e for e in validate_recorded(forged))
     with pytest.MonkeyPatch.context() as mp:                    # the mutant: placed entities close nothing
         mp.setattr(V._Ground, "solid", lambda self, *a, **k: -1)
-        assert not any("passes through the standing tree wooden-chest" in e for e in validate_plan(forged))
+        assert not any("passes through the standing tree wooden-chest" in e for e in validate_recorded(forged))
 
 
 def test_the_validator_refuses_a_builder_standing_inside_the_box_of_a_standing_tree(gd):
@@ -1762,11 +1763,11 @@ def test_the_validator_refuses_a_builder_standing_inside_the_box_of_a_standing_t
     g = _forest(40, 21, [("tree-01", 10.55, 10.5)])
     job = JobSpec.build((30.5, 10.5), [Placement("wooden-chest", 30.5, 10.5)], home=(11.5, 10.5), start=(11.1, 10.5))
     plan = plan_job(job, gd, grid=g)
-    assert validate_plan(plan) == [] and len(kinds(plan, "mine")) == 1
+    assert validate_recorded(plan) == [] and len(kinds(plan, "mine")) == 1
     j = next(k for k, s in enumerate(plan.steps) if s.kind == "walk")
     m = next(k for k, s in enumerate(plan.steps) if s.kind == "mine")
     w = plan.steps[j]
     stay = (w.at[0] + 0.02, w.at[1])
     forged = _replace(plan, steps=tuple(_replace(s, kind="wait", note="forged") if k == m else (_replace(s, via=(tuple(w.at), stay), to=stay) if k == j else s)
                                         for k, s in enumerate(plan.steps)))
-    assert any("inside the box of a standing tree" in e for e in validate_plan(forged))
+    assert any("inside the box of a standing tree" in e for e in validate_recorded(forged))
