@@ -229,3 +229,19 @@ def test_v1_a_mine_of_a_tree_that_is_neither_cleared_by_the_job_nor_crossed_is_r
     forged = dataclasses.replace(plan, steps=(mine, *shifted))
     errs = validate_plan(forged, job=job, grid=g, gd=gd, slots=P.slots, charges=None)
     assert any("neither a clearing of the job nor crossed by a later walk" in e for e in errs), errs
+
+
+# ------------------------------------------------------------------------------------------------------------------ G4
+def test_g4_a_tree_standing_on_the_corner_of_an_own_entity_keeps_all_its_tiles():
+    """The steam engine's tiles freed every tree tile inside them although the tree (its centre outside the engine) still stands on a corner of one: the
+    clearing listed four tiles and the grid knew three."""
+    from factorio_rl.exec_world import grid_from_reply
+    from factorio_rl.solvers.trees import overlapped_tiles
+    rows = ["." * 20 for _ in range(20)]
+    res = {"x0": 0, "y0": 0, "w": 20, "h": 20, "rows": rows, "trees": [("tree-01", 9.8, 10.5)], "rocks": [],
+           "own": [("steam-engine", "generator", 10, 10, 12, 14, 0)]}
+    g = grid_from_reply(res)
+    assert len(g.trees) == 1
+    want = [(x, y) for x, y in overlapped_tiles(9.8, 10.5, "tree-01") if 0 <= x < 20 and 0 <= y < 20]
+    assert any(g.own[y, x] for x, y in want), "the tree's box reaches into the engine's tiles"
+    assert all(g.terrain[y, x] == int(Terrain.TREE) for x, y in want), [(t, int(g.terrain[t[1], t[0]])) for t in want]

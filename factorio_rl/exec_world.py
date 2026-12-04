@@ -80,6 +80,12 @@ def grid_from_reply(res: dict) -> WorldGrid:
     g.names = tuple(names)
     g.rocks = tuple(r for r in rock_table if (g.entity_id == r[0]).any())      # none whose tiles an own entity took
     g.trees = tuple(t for t in table if not (ok(int(np.floor(t[2])), int(np.floor(t[3]))) and g.own[int(np.floor(t[3])), int(np.floor(t[2]))]))   # none under an own entity
+    for _, name, px, py in g.trees:                 # a tree that still stands keeps every tile its box overlaps, also the ones inside an own entity's tiles (issue 42, G4)
+        for x, y in overlapped_tiles(px, py, name):
+            if ok(x, y) and g.terrain[y, x] == int(Terrain.FREE):
+                g.terrain[y, x] = int(Terrain.TREE)
+                if g.entity_id[y, x] == 0:
+                    g.entity_id[y, x] = next(e for e, n, qx, qy in table if (n, qx, qy) == (name, px, py))
     return g
 
 
