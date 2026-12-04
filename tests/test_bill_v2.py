@@ -508,19 +508,47 @@ def test_the_invariant_also_holds_where_the_parts_are_crafted_and_for_the_bootst
     assert boot_waived > 20 and other_waived > 20
 
 
-def test_the_strategists_bill_claim_fills_the_chest_role_with_any_container_not_only_with_wood(bspec):
+@pytest.mark.parametrize("wood_left", [False, True])
+def test_the_strategists_bill_claim_takes_a_dearer_container_only_when_the_wood_cannot_be_mined(bspec, wood_left):
     """The stall of the scripted strategist (seed 1 env 7 of the 16 games, 20 h): no wood, no container, 840 iron plates, and its claim for the
     wooden chests of a cell's bill waited for wood that nothing mined, while ``craft(iron-chest)`` was legal.  Under v3 the chest role is filled by any
-    container (``MacroSpec.bill_containers``), and the claim crafts the cheapest one the mask allows now: with 200 iron plates, no wood and a furnace
-    in stock, every env crafts an iron chest in 60 decisions (the claim of the first v3 crafted none)."""
-    codec, sim, env, mask = make_game(bspec, 4, 3, None, {"wood": 0.0})
+    container (``MacroSpec.bill_containers``), and the claim crafts the cheapest one the mask allows now, but a dearer one only when what the cheaper
+    lacks cannot be mined (the first version bought an iron chest, 8 plates, whenever the wooden chest was not craftable that moment: 349 to 503 per
+    game, +7.5 % launch time).  4 envs, 200 iron plates, no wood, a furnace in stock, 60 decisions: with wood in the ground no iron chest is crafted
+    and the wood is mined; with the map's wood gone every env crafts an iron chest."""
+    cfg = SimConfig.deterministic() if wood_left else SimConfig.deterministic(wood=(1.0, 1.0))
+    codec, sim, env, mask = make_game(bspec, 4, 3, cfg, None)
     sim.set_state(stock={"iron-plate": 200.0, "wood": 0.0, "stone-furnace": 2.0})
     env._raw = sim.raw()
     env._state = codec.init_state(env._raw)
     _, mask = env._observe()
+    wood = list(MINE_TARGETS).index("wood")
+    assert bool(env.raw.mine_ok[:, wood].all()) == wood_left  # the premise
     agent = ScriptedStrategist(bspec)
     agent.reset()
+    ix = bspec.item_index
+    crafts = {n: bspec.craft_slice.start + int(bspec.item_hand[ix[n]]) for n in ("iron-chest", "wooden-chest")}
+    n_crafts = {n: torch.zeros(4) for n in crafts}
     for _ in range(60):
-        _, mask, _, _, _ = env.step(agent.act(env.raw, mask))
-    made = sim.produced[:, bspec.item_index["iron-chest"]]
-    assert (made >= 1).all(), made.tolist()
+        a = agent.act(env.raw, mask)
+        for n, c in crafts.items():
+            n_crafts[n] += (a == c).float()
+        _, mask, _, _, _ = env.step(a)
+    if wood_left:
+        assert (n_crafts["iron-chest"] == 0).all() and (n_crafts["wooden-chest"] > 0).all(), {n: v.tolist() for n, v in n_crafts.items()}
+    else:
+        assert (n_crafts["iron-chest"] >= 1).all(), n_crafts["iron-chest"].tolist()
+
+def test_the_strategists_patience_counts_every_container_for_the_chest_role(bspec):
+    """``ScriptedStrategist._bill_held``, which ``claim_bill`` asks before it starts the patience clock of a bill: the chest role of the bill is held by
+    the wooden and the iron chests together (an iron chest in stock completes a bill that asks for wooden chests), every other part by its own count.
+    A claim that counted the wooden chest alone would wait for ``bill_patience`` and then leave the cell alone with its chests in the stock."""
+    agent = ScriptedStrategist(bspec)
+    ix = bspec.item_index
+    avail = torch.zeros(bspec.n_items).numpy()
+    avail[ix["iron-chest"]], avail[ix["wooden-chest"]], avail[ix["inserter"]] = 2.0, 1.0, 5.0
+    assert agent._bill_held(avail, ix["wooden-chest"]) == 3.0
+    assert agent._bill_held(avail, ix["inserter"]) == 5.0
+    assert agent._bill_held(avail, ix["iron-chest"]) == 2.0  # (only the design's chest item is the role)
+    avail[ix["wooden-chest"]] = 0.6  # a part of a chest is no chest
+    assert agent._bill_held(avail, ix["wooden-chest"]) == 2.0
