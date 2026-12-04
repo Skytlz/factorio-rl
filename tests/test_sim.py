@@ -1188,10 +1188,15 @@ def dcodec(dspec):
 
 
 DISTRICT = {"stone-furnace:iron-plate": 20, "assembling-machine-1:iron-gear-wheel": 10, "lab": 5, **POWER}
-# a fixed game (run_fixed, seed 21) played by the simulator as it was before the attack model (27 Nov, sha1 995935a5)
-PEACEFUL_FINGERPRINT = {"actions": 243301.0, "t": 10390.5, "stock": 913846.6515110452, "produced": 1076175.440577649,
-                        "consumed": 219244.68581993273, "machines": 5072.0, "working": 713.8646855028508,
-                        "ore": 66759934.54196024, "techs": 1013.0}
+# a fixed game (run_fixed, seed 21).  Until issue 18 these were the values of the simulator as it was before the attack model (27 Nov,
+# sha1 995935a5); the pole stock cap of 200 (CAP_POLE, agreed by both owners on 2026-12-04) changes the default game, so they were
+# recorded again with it.  With CAP_POLE back at 50 the game is the old one (PEACEFUL_FINGERPRINT_CAP_50, same test).
+PEACEFUL_FINGERPRINT = {"actions": 245338.0, "t": 10383.0, "stock": 926449.5873960238, "produced": 1094027.5444869795,
+                        "consumed": 224291.02103551524, "machines": 5086.0, "working": 683.0471593123202,
+                        "ore": 66760143.81539774, "techs": 1013.0}
+PEACEFUL_FINGERPRINT_CAP_50 = {"actions": 243301.0, "t": 10390.5, "stock": 913846.6515110452, "produced": 1076175.440577649,
+                               "consumed": 219244.68581993273, "machines": 5072.0, "working": 713.8646855028508,
+                               "ore": 66759934.54196024, "techs": 1013.0}
 SURE = dict(turret_cover=1e-3, turret_duty=1.0, ammo_overkill=1.0)  # every attacker comes under the fire of every turret
 
 
@@ -1215,20 +1220,30 @@ def bullets(dspec, ammo, unit, mult=1.0):
     return math.ceil(th["units"][unit]["hp"] / dealt - 1e-4)
 
 
-def test_peaceful_dynamics_are_unchanged_by_the_attack_model(spec):
+def peaceful_game(sp):
+    sim, acts = run_fixed(sp, "cpu", seed=21, steps=150)
+    raw = sim.raw()
+    return sim, {"actions": float(torch.stack(acts).double().sum()), "t": float(raw.t.double().sum()), "stock": float(raw.stock.double().sum()),
+                 "produced": float(raw.produced.double().sum()), "consumed": float(raw.consumed.double().sum()),
+                 "machines": float(raw.machines.double().sum()), "working": float(raw.working.double().sum()),
+                 "ore": float(raw.ore.double().sum()), "techs": float(raw.tech_done.double().sum())}
+
+
+def test_peaceful_dynamics_are_unchanged_by_the_attack_model(spec, monkeypatch):
     """The peaceful spec has no enemy side whatever the config says, and its dynamics are those of the simulator
-    before the attack model existed (fingerprint of a fixed game recorded with that version)."""
-    sim, acts = run_fixed(spec, "cpu", seed=21, steps=150)
+    before the attack model existed, but for the pole stock cap (issue 18): with the cap of 200 the fixed game is the one recorded
+    with it, and with the cap put back to 50 it is the one recorded before the attack model."""
+    sim, got = peaceful_game(spec)
     assert sim.threat is None and FactorySim(spec, 1, "cpu", SimConfig(enemies=False)).threat is None
     raw = sim.raw()
     assert float(raw.evolution.abs().sum() + raw.kills.abs().sum() + raw.losses.abs().sum()) == 0.0
-    got = {"actions": float(torch.stack(acts).double().sum()), "t": float(raw.t.double().sum()), "stock": float(raw.stock.double().sum()),
-           "produced": float(raw.produced.double().sum()), "consumed": float(raw.consumed.double().sum()),
-           "machines": float(raw.machines.double().sum()), "working": float(raw.working.double().sum()),
-           "ore": float(raw.ore.double().sum()), "techs": float(raw.tech_done.double().sum())}
     assert got == pytest.approx(PEACEFUL_FINGERPRINT, rel=1e-6), got
     with pytest.raises(ValueError):
         sim.set_state(evolution=0.5)  # no enemies here
+    from factorio_rl import spec as S
+    monkeypatch.setattr(S, "CAP_POLE", S.CAP_PLACEABLE)
+    old = peaceful_game(MacroSpec(spec.gd))[1]
+    assert old == pytest.approx(PEACEFUL_FINGERPRINT_CAP_50, rel=1e-6), old
 
 
 def test_without_enemies_the_defence_spec_plays_the_same_game(dspec):

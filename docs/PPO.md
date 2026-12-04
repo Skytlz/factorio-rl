@@ -993,5 +993,6 @@ on every map that failed, and launch on all 24.  The old checkpoint needs no ret
 
 So the failures were two rules of the abstraction, not the policy.  Raising the pole cap and
 making the wider search the default are changes to the default game (the cap is `spec.py`, and
-the simulator's reference games change with it); they are proposed separately.  24 of 24 is one
+the simulator's reference games change with it); they were proposed separately (issue 18) and agreed by both owners on 2026-12-04: `CAP_POLE = 200` in
+`spec.py` (no part of a fingerprint, so checkpoints load as before), and `min_wells` 8 in the executor.  24 of 24 is one
 checkpoint per policy on 24 maps: it says these two causes are gone, not that every map launches.

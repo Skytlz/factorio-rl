@@ -2,8 +2,9 @@
 
 No game needed.  What this file pins:
 
-* the default simulator is what it was before slice M: seeded games recorded from the origin code (6026e5f, and 12e48ca for
-  the settings of slice N) in tests/data/sim_durations_reference.json, compared exactly for the integer state and to the float
+* the default simulator is what it was before slice M but for the pole stock cap of 200 (issue 18, the one agreed change of the
+  default game; ``record_all``): seeded games in tests/data/sim_durations_reference.json, recorded from the origin code (6026e5f, and
+  12e48ca for the settings of slice N) and again when the cap changed, compared exactly for the integer state and to the float
   tolerance of ``SUM_RTOL`` (6e-7) for the sums of every float field, plain and weighted by position, and for the stock of every env,
   so that they hold on any platform (docs/SIM.md 14.6); the games of every job setting are pinned the same way;
 * a duration table is data (file, hash, prior vs measured) and ``fit_durations`` recovers the distribution that generated a log;
@@ -78,7 +79,10 @@ def bspec(spec):
 # What these tests protect: the default simulator (and the variants that existed before the job settings) plays a seeded game exactly
 # as the code before slice M did, whatever the opt-in settings add.  The reference is a game recorded from the ORIGIN checkouts
 # (6026e5f for the default, the defence and the inserters variants, 12e48ca for the settings of slice N) and kept in
-# tests/data/sim_durations_reference.json.  Two layers:
+# tests/data/sim_durations_reference.json.  One change of the default game has been agreed since (the pole stock cap of 200, issue 18):
+# every game was recorded again from the checkout that made it (``record_all``; the file's meta lists such changes), and what ties the
+# new recording to the origin is that the cap is the only difference (tests/test_spec.py: with ``CAP_POLE`` back at 50 the spec's JSON
+# is the origin's byte for byte; tests/test_sim.py: the peaceful game is the old one).  Two layers:
 #
 # 1. Platform-independent (always runs).
 #    * the actions are chosen from the mask by numpy's PCG64 (``torch.multinomial`` is not the same stream on every platform or version);
@@ -1311,6 +1315,24 @@ def record_weighted(path=REF_FILE):
     Path(path).write_text(json.dumps(ref, sort_keys=True), encoding="utf-8", newline="\n")
 
 
+def record_all(path=REF_FILE, why=""):
+    """``python tests/test_sim_durations.py --record-all "why"``: record EVERY case of the reference again from this checkout, the
+    origin games too.  This is for a change of the default game that both owners agreed on (the first: the pole cap of 200, issue 18):
+    from then on the "origin" games pin the default simulator as it was at that change, not as it was at the origin checkouts, and the
+    file's meta says which change and why."""
+    assert why, "say which agreed change of the default game this recording belongs to"
+    spec_ = MacroSpec()
+    ref = json.loads(Path(path).read_text(encoding="utf-8"))
+    for name in sorted(ref["cases"]):
+        got = play_case(spec_, name)
+        ref["cases"][name] = {"exact": got["exact"], **({"events": got["events"]} if "events" in got else {}),
+                              "sums": {k: [float(f"{x:.10g}") for x in v] for k, v in got["sums"].items()}, **added_layers(got)}
+    ref["meta"].setdefault("default_game_changes", []).append(
+        {"why": why, "platform": sys.platform, "torch": torch.__version__, "cpu_threads": torch.get_num_threads(),
+         "note": "every case recorded again from the checkout that makes this change; the entries *_recorded_on above describe the earlier recordings"})
+    Path(path).write_text(json.dumps(ref, sort_keys=True), encoding="utf-8", newline="\n")
+
+
 def record_new_cases(path=REF_FILE):
     """``python tests/test_sim_durations.py --record-new``: record the reference games of issue 14 (``NEW_CASES``) on THIS platform, say
     which in the file, and drop the byte digests of the earlier layout."""
@@ -2011,7 +2033,11 @@ if __name__ == "__main__":
     ap.add_argument("--record-jobs", action="store_true", help="record the reference games of the job settings again, then stop")
     ap.add_argument("--record-new", action="store_true", help="record the reference games of issue 14 (late start, defended game), then stop")
     ap.add_argument("--record-weighted", action="store_true", help="add the position-weighted sums and the stock per env (issue 25) to every case, then stop")
+    ap.add_argument("--record-all", metavar="WHY", help="record every reference game again, the origin games too: only for an agreed change of the default game, named here")
     args = ap.parse_args()
+    if args.record_all:
+        record_all(why=args.record_all)
+        raise SystemExit(0)
     if args.record_new:
         record_new_cases()
         raise SystemExit(0)
