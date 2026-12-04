@@ -216,16 +216,12 @@ def _text_tree(name, facts) -> str:
 
 
 def _box_of_entity(gd, entity, centre) -> tuple:
-    """What a placed entity closes to a tree: its collision box about ``centre`` (the square that holds it when it is not square), else its tile footprint."""
+    """What a placed entity closes to a tree: its collision box about ``centre`` as the data gives it, else its tile footprint."""
     b = gd.collision_boxes.get(entity)
     if b is None:
         w, h = _tile_size(gd, entity)
         return (centre[0] - w / 2.0, centre[1] - h / 2.0, centre[0] + w / 2.0, centre[1] + h / 2.0)
-    (x0, y0), (x1, y1) = b
-    if abs((x1 - x0) - (y1 - y0)) > 1e-9:
-        r = max(abs(x0), abs(y0), abs(x1), abs(y1))
-        x0 = y0 = -r
-        x1 = y1 = r
+    (x0, y0), (x1, y1) = b                       # as the data gives it: the orientation of the footprint (w, h) used for the tiles
     return (centre[0] + x0, centre[1] + y0, centre[0] + x1, centre[1] + y1)
 
 

@@ -437,3 +437,19 @@ def test_g4_the_remarked_tile_keeps_the_own_entitys_prototype_and_gets_the_trees
     inside = [(x, y) for x, y in overlapped_tiles(9.8, 10.5, "tree-01") if g.own[y, x]]
     assert inside and all(g.proto_name(x, y) == "steam-engine" and int(g.entity_id[y, x]) == g.trees[0][0] for x, y in inside)
 
+
+
+@pytest.mark.parametrize("entity, centre", [("steam-engine", (30.5, 10.5)), ("boiler", (30.5, 10.0)), ("rocket-silo", (30.5, 10.5))])
+def test_a_non_square_machine_is_cleared_and_validated_by_the_same_box(gd, P, entity, centre):
+    """The box that decides which trees a placement must clear is the collision box as the data gives it, on both sides (a first version squared it in the
+    validator only: 35 of 119 fuzz plans with steam engines and boilers were refused)."""
+    rng = random.Random(11)
+    n = 0
+    for _ in range(25):
+        rows = [(centre[0] + rng.uniform(-4.5, 4.5), centre[1] + rng.uniform(-4.5, 4.5)) for _ in range(rng.randint(3, 12))]
+        g = put_trees(open_grid(60, 24), rows)
+        job = JobSpec.build(centre, [Placement(entity, *centre)], home=(5, 10))
+        plan = plan_job(job, gd, grid=g)
+        assert validate_plan(plan, job=job, grid=g, gd=gd, slots=P.slots, charges=None) == []
+        n += 1
+    assert n == 25

@@ -124,18 +124,13 @@ def solid_box(entity: str, gd) -> Optional[tuple]:
 
 
 def _placement_box(p, gd) -> tuple:
-    """(x0, y0, x1, y1) in grid coordinates of what a placement closes to a tree: the entity's collision box (the square that holds it when it is not square, the
-    direction being unknown), else its tile footprint."""
+    """(x0, y0, x1, y1) in grid coordinates of what a placement closes to a tree: the entity's collision box as the data gives it (the orientation of its footprint (w, h)), else its tile footprint."""
     ent = p.entity or p.item
     b = gd.collision_boxes.get(ent)
     if b is None:
         w, h = gd.tile_sizes.get(ent) or gd.footprints.get(ent, (1, 1))
         return (p.x - w / 2.0, p.y - h / 2.0, p.x + w / 2.0, p.y + h / 2.0)
-    (x0, y0), (x1, y1) = b
-    if abs((x1 - x0) - (y1 - y0)) > 1e-9:
-        r = max(abs(x0), abs(y0), abs(x1), abs(y1))
-        x0 = y0 = -r
-        x1 = y1 = r
+    (x0, y0), (x1, y1) = b                       # as the data gives it: the orientation the footprint (w, h) of the placement has
     return (p.x + x0, p.y + y0, p.x + x1, p.y + y1)
 
 
