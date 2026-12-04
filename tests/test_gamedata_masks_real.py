@@ -20,6 +20,20 @@ def _mismatches(rows, gd):
             if (n in gd.collision_boxes or n in gd.entity_types) and bool(player) != gd.blocks_character(n)]
 
 
+def _corrected_table(rows) -> str:
+    """The ``NO_PLAYER_BY_DEFAULT`` the game's masks give: the types none of whose prototypes has the player layer (the line to paste when a game version changes it)."""
+    by_type: dict = {}
+    for _, typ, player in rows:
+        by_type.setdefault(typ, set()).add(bool(player))
+    walk_over = sorted(typ for typ, v in by_type.items() if v == {False})
+    return "NO_PLAYER_BY_DEFAULT = frozenset({" + ", ".join(repr(x) for x in walk_over) + "})"
+
+
+def test_the_corrected_table_names_the_types_the_game_walks_over():
+    rows = [("a", "belt", False), ("b", "belt", False), ("c", "chest", True), ("d", "mixed", True), ("e", "mixed", False)]
+    assert _corrected_table(rows) == "NO_PLAYER_BY_DEFAULT = frozenset({'belt'})"
+
+
 def test_blocks_character_agrees_with_the_games_collision_masks(game):
     r = game.J("""
         local t = {}
@@ -30,7 +44,8 @@ def test_blocks_character_agrees_with_the_games_collision_masks(game):
         R.rows = t""")
     rows, gd = r["rows"], GameData.load()
     assert len(rows) > 300 and sum(1 for n, _, _ in rows if n in gd.collision_boxes) > 250
-    assert _mismatches(rows, gd) == []
+    bad = _mismatches(rows, gd)
+    assert bad == [], f"{bad}\nthe game's table (replace model.NO_PLAYER_BY_DEFAULT with it): {_corrected_table(rows)}"
     # the test can fail: flip the default of one type and it does (belts are walked over; chests are not)
     for typ, name in (("transport-belt", "transport-belt"), ("container", "wooden-chest")):
         flipped = set(model.NO_PLAYER_BY_DEFAULT) ^ {typ}

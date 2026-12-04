@@ -280,7 +280,7 @@ def test_the_solver_stack_is_not_imported_until_a_builder_is_made():
     """Issue 44 E5: every real game imports exec_builder (BUILDER_HASH) in its poll; with the builder off that must not load numpy and the solvers."""
     import subprocess
     import sys
-    code = ("import sys; import factorio_rl.exec_builder as e; assert e.BUILDER_HASH == 'solver:e3'; "
+    code = ("import sys; import factorio_rl.exec_builder as e; assert e.BUILDER_HASH.startswith('solver:e3'); "
             "bad = [m for m in sys.modules if m.startswith('factorio_rl.solvers')]; assert not bad, bad")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=str(paths.PROJECT_ROOT))
     assert out.returncode == 0, out.stderr[-600:]

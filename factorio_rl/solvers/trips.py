@@ -114,7 +114,7 @@ def solid_box(entity: str, gd) -> Optional[tuple]:
         return None
     b = gd.collision_boxes.get(entity)
     if b is None:
-        w, h = gd.footprints.get(entity, (1, 1))          # no box in the dump: the whole footprint
+        w, h = gd.tile_sizes.get(entity) or gd.footprints.get(entity, (1, 1))          # no box in the dump: the whole footprint
         return (-w / 2.0, -h / 2.0, w / 2.0, h / 2.0)
     (x0, y0), (x1, y1) = b
     if abs((x1 - x0) - (y1 - y0)) > 1e-9:
@@ -401,7 +401,7 @@ class _Work:
             have = {int(getattr(c, "entity_id", -1)) for c in self.clears}
             tiles = set()
             for p in stop.placements:
-                w, h = gd.footprints.get(p.entity or p.item, (1, 1))
+                w, h = (gd.tile_sizes.get(p.entity or p.item) or gd.footprints.get(p.entity or p.item, (1, 1)))
                 tiles |= {(x, y) for x in range(int(math.floor(p.x - w / 2 + 1e-7)), int(math.ceil(p.x + w / 2 - 1e-7)))
                           for y in range(int(math.floor(p.y - h / 2 + 1e-7)), int(math.ceil(p.y + h / 2 - 1e-7)))}
             for c in clearings_in(grid, sorted(tiles), gd, params):
@@ -410,7 +410,7 @@ class _Work:
                     have.add(int(c.entity_id))
         foot = set()                                        # the cliff tiles under the placements must be blown too, however thick the wall (issue 42, T4)
         for p in stop.placements:
-            w, h = gd.footprints.get(p.entity or p.item, (1, 1))
+            w, h = (gd.tile_sizes.get(p.entity or p.item) or gd.footprints.get(p.entity or p.item, (1, 1)))
             foot |= {(x, y) for x in range(int(math.floor(p.x - w / 2 + 1e-7)), int(math.ceil(p.x + w / 2 - 1e-7)))
                      for y in range(int(math.floor(p.y - h / 2 + 1e-7)), int(math.ceil(p.y + h / 2 - 1e-7)))}
         self.caps = list(capsule_tiles_for(grid, stop.capsule_tiles, sorted(foot), float((getattr(gd, "cliff", None) or {}).get("radius", 0.0))))
@@ -633,14 +633,22 @@ class _Planner:
             t_start = tl.t
             loaded = self.execute(tl, T)
             more = any(w.pending() for w in order)
-            dump = dict(T.yields)
-            for i, v in T.picks.items():
-                _bump(dump, i, v)
-            for i, v in loaded["surplus"].items():
-                _bump(dump, i, v)
+            def _dump() -> dict:
+                d: dict = {}
+                for st in tl.steps:                   # what the trip's mines really took (clearings and the trees a walk had to take out of its way), once each (P2, P8)
+                    if st.kind == "mine" and st.trip == k:
+                        for i, v in st.gain:
+                            _bump(d, i, float(v))
+                for i, v in T.picks.items():
+                    _bump(d, i, v)
+                for i, v in loaded["surplus"].items():
+                    _bump(d, i, v)
+                return d
+            dump = _dump()
             if more or rh:
                 if dump or rh:
                     tl.walk_to(self.home_c, p.chest_reach, note="to the stockpile")
+                    dump = _dump()                    # the walk home can mine trees too (P8): their wood goes to the stockpile with the rest
                 if dump:
                     first = True
                     for i, v in sorted(dump.items()):
@@ -802,12 +810,21 @@ def plan_job(job: JobSpec, gd, *, params: Optional[Params] = None, metric=None, 
         metric = GridMetric(grid, params) if grid is not None else StraightMetric(params.path_ratio)
     try:
         plan = _Planner(job, gd, params, metric, codec, grid).run()
-    except InventoryError:
-        # a walk that mines a tree in the way takes its wood (a stack of 100) into a slot the loads filled: plan again with one slot left free.  Only a plan that
-        # really overflows pays for it; a map whose trees are all out of the way plans as it did without trees.
+    except InventoryError as first:
+        # a walk that mines a tree in the way takes its wood (stacks of 100, 25 trees a slot) into the slots the loads filled: plan again with one to four slots
+        # left free for it.  Only a plan that really overflows pays for it; a map whose trees are all out of the way plans as it did without trees.  The wood goes
+        # to the stockpile with the rest of the yields (P8); a route that needs more than four slots of it is refused as ``Infeasible``, not left to a bare error.
         if not getattr(getattr(metric, "trees", None), "n0", 0):
             raise
-        plan = _Planner(job, gd, params, metric, codec, grid, reserve=1).run()
+        plan = None
+        for reserve in (1, 2, 3, 4):
+            try:
+                plan = _Planner(job, gd, params, metric, codec, grid, reserve=reserve).run()
+                break
+            except InventoryError:
+                continue
+        if plan is None:
+            raise Infeasible("capacity", f"the wood of the trees the walks have to mine does not fit the four slots kept free for it ({first})")
     if os.environ.get(VALIDATE_ENV):
         _self_check(plan, params, job, grid, gd)
     return plan
@@ -853,7 +870,7 @@ def job_from_route(route, *, kind: str = "connect", home: Tile = (0.0, 0.0), gd=
     The stop tile is the first piece; the placements keep the route's building order.  A piece stands at the CENTRE of its footprint (reach is measured
     to an entity's centre): its tile number plus half the footprint from ``gd.footprints`` (``gd`` None: one tile, half a tile)."""
     def centre(pc):
-        w, h = (gd.footprints.get(pc.entity, (1, 1)) if gd is not None else (1, 1))
+        w, h = ((gd.tile_sizes.get(pc.entity) or gd.footprints.get(pc.entity, (1, 1))) if gd is not None else (1, 1))
         return float(pc.x) + w / 2.0, float(pc.y) + h / 2.0
     pl = tuple(Placement(item=pc.entity, x=centre(pc)[0], y=centre(pc)[1], entity=pc.entity) for pc in route.pieces)
     first = (float(route.pieces[0].x), float(route.pieces[0].y)) if route.pieces else home       # a tile number, like every Stop.tile

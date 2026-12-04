@@ -39,7 +39,7 @@ def _solvers():
 
 _S = None
 
-BUILDER_HASH = "solver:e3"       # what the job records name as the builder's skill
+BUILDER_HASH = "solver:e3.1"     # what the job records name as the builder's skill; changed with the planner (trees as obstacles, issue 42 sixth review): the games the records group by it are the games of one planner
 PHASE = {"walk": "walk", "mine": "clear", "throw": "clear", "place": "place"}
 LUA_KIND = {"walk": "walk", "mine": "mine", "place": "place", "take": "take", "give": "give", "pick": "wait", "wait": "wait", "throw": "wait",
             "craft": "wait"}

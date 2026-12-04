@@ -11,7 +11,7 @@ from dataclasses import replace
 import pytest
 
 from factorio_rl.envs.real_backend import RealBackend, RealConfig
-from factorio_rl.exec_builder import BuilderConfig
+from factorio_rl.exec_builder import BUILDER_HASH, BuilderConfig
 from factorio_rl.exec_world import read_world
 from factorio_rl.solvers.grid import Terrain
 from factorio_rl.spec import MacroSpec
@@ -168,7 +168,7 @@ def test_a_planned_job_is_really_walked_mined_and_placed_and_nothing_is_lost(gam
     rec = until_job_ends(be)
     p1 = char_pos(inst)
     assert rec["executor"] == "e3" and rec["status"] == "connected", rec
-    assert rec["skill_hash"] == "solver:e3" and "displaced" not in str(rec.get("fail_reason"))
+    assert rec["skill_hash"] == BUILDER_HASH and "displaced" not in str(rec.get("fail_reason"))
     planned_walk = rec["planned"]["walk_tiles"]
     walked = sum(norm(s)[5] or 0 for s in rec["steplog"] if norm(s)[1] == "walk")
     assert planned_walk > 5 and 0.5 * planned_walk <= walked <= 2.0 * planned_walk + 3, (planned_walk, walked)   # the character moved about as far as planned

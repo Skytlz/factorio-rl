@@ -83,6 +83,12 @@ def grid_from_reply(res: dict) -> WorldGrid:
     g.wells = tuple((int(wx) - x0, int(wy) - y0) for wx, wy in (_list(res.get("wells")) or ()))
     g.rocks = tuple(r for r in rock_table if (g.entity_id == r[0]).any())      # none whose tiles an own entity took
     g.trees = tuple(t for t in table if not (ok(int(np.floor(t[2])), int(np.floor(t[3]))) and g.own[int(np.floor(t[3])), int(np.floor(t[2]))]))   # none under an own entity
+    for _, name, px, py in g.trees:                 # a tree that still stands keeps every tile its box overlaps, also the ones inside an own entity's tiles (issue 42, G4)
+        for x, y in overlapped_tiles(px, py, name):
+            if ok(x, y) and g.terrain[y, x] == int(Terrain.FREE):
+                g.terrain[y, x] = int(Terrain.TREE)
+                if g.entity_id[y, x] == 0:
+                    g.entity_id[y, x] = next(e for e, n, qx, qy in table if (n, qx, qy) == (name, px, py))
     return g
 
 
@@ -103,8 +109,10 @@ def with_wells_blocked(grid: WorldGrid) -> WorldGrid:
                     g.terrain[y, x] = int(Terrain.FOREIGN)
                     g.entity_id[y, x] = 0
                     blocked.add((x, y))
-    # the tables stay what the grid says: a tree whose tile became foreign ground and a rock none of whose tiles is left are no longer there for the cell planner
-    g.trees = tuple(t for t in g.trees if (int(np.floor(t[2])), int(np.floor(t[3]))) not in blocked)
+    # the tables stay what the grid says: a tree none of whose tiles is tree ground any more and a rock none of whose tiles is left are no longer there for the cell planner
+    def stands(t):            # a tree stays in the table while one of the tiles its box overlaps is still tree ground (the rule of grid_from_reply)
+        return any(g.in_bounds(x, y) and int(g.terrain[y, x]) == int(Terrain.TREE) for x, y in overlapped_tiles(t[2], t[3], t[1]))
+    g.trees = tuple(t for t in g.trees if stands(t))
     g.rocks = tuple(r for r in g.rocks if (g.entity_id == r[0]).any())
     return g
 

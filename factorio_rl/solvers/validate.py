@@ -26,7 +26,7 @@ Against that it checks every builder step of the plan:
   placement and clearing once, each listed capsule tile cleared by the blast of some throw (the dump's radius, this module's own geometry) before it is walked or
   built on, and no throw that opens nothing the job needs;
 * the job (issue 42, T2): every bill item taken from a store that holds it, within its reach; every delivery of a refuel job made; every pick-up of a
-  haul job made; the return to the stockpile when the job requires it, with nothing held but the wood of the mines that are no clearing of the job (decided from the job and the grid, never from a step's note);
+  haul job made; the return to the stockpile when the job requires it, with nothing held (the wood of the trees a walk mined on the way goes to the stockpile like every yield); a mine of a tree that is no clearing of the job must be crossed by a later walk of the plan;
 * the order and the inventory: the validator's own replay (a small inventory of its own, not ``trips.replay``) in time order: nothing is placed, given
   or thrown before it is held, the slots are never exceeded;
 * the reach to a tree or rock: ``_mine_reach`` works it from the data file's measured "yes" of the class, the entity that class was probed with and the dump's
@@ -51,6 +51,21 @@ _HARD = (Terrain.WATER, Terrain.CLIFF, Terrain.ROCK, Terrain.FOREIGN, Terrain.EN
 _OWN_HARD = (Own.PIPE, Own.PIPE_UG, Own.POLE, Own.OTHER)
 
 
+def _seg_in_box(p, q, box) -> bool:
+    """Does the segment p to q pass through the open interior of ``box`` (X0, Y0, X1, Y1)?  (Own code; touching is not passing.)"""
+    X0, Y0, X1, Y1 = box
+    if max(p[0], q[0]) <= X0 + 1e-7 or min(p[0], q[0]) >= X1 - 1e-7 or max(p[1], q[1]) <= Y0 + 1e-7 or min(p[1], q[1]) >= Y1 - 1e-7:
+        return False
+    lo, hi, ok = 0.0, 1.0, True
+    for a, d, A, B in ((p[0], q[0] - p[0], X0 + 1e-7, X1 - 1e-7), (p[1], q[1] - p[1], Y0 + 1e-7, Y1 - 1e-7)):
+        if abs(d) < 1e-12:
+            ok &= A < a < B
+        else:
+            t0, t1 = (A - a) / d, (B - a) / d
+            lo, hi = max(lo, min(t0, t1)), min(hi, max(t0, t1))
+    return bool(ok and hi - lo > 1e-12)
+
+
 class _Ground:
     """The grid as the plan changes it: blocked tiles (water, cliff, rock, foreign, enemy, unexplored, own pipes, poles, machines) and the standing trees,
     each a box at its true position (issue 21, T7): the grid's table, or one tree at the centre of every tree tile of a grid with no table; the box is the
@@ -66,7 +81,7 @@ class _Ground:
             for y, x in zip(*np.nonzero(t == int(Terrain.TREE))):
                 eid = int(grid.entity_id[y, x])
                 nm = grid.proto_name(int(x), int(y))
-                rows.append((eid if eid > 0 else -(int(y) * grid.W + int(x) + 1), nm if nm in boxes else "tree-01", int(x) + 0.5, int(y) + 0.5))
+                rows.append((eid if eid > 0 else -(int(y) * grid.W + int(x) + 1), nm if (nm in boxes and all(abs(v) <= 0.5 + 1e-9 for v in boxes[nm][0] + boxes[nm][1])) else "tree-01", int(x) + 0.5, int(y) + 0.5))
         self.t_eid = [r[0] for r in rows]
         self.t_name = [r[1] for r in rows]
         self.t_pos = [(r[2], r[3]) for r in rows]
@@ -137,6 +152,16 @@ class _Ground:
         return [i for i, (X0, Y0, X1, Y1) in enumerate(self.t_box[:self.n_trees])
                 if self.standing[i] and X0 + hw < fx1 - 1e-7 and X1 - hw > fx0 + 1e-7 and Y0 + hw < fy1 - 1e-7 and Y1 - hw > fy0 + 1e-7]
 
+    def on_tiles(self, tiles) -> list:
+        """The standing trees whose box touches any of the grid tiles ``tiles`` (a tree's tiles are blocked ground until it is mined)."""
+        hw, ts = self.hw, set(tiles)
+        out = []
+        for i, (X0, Y0, X1, Y1) in enumerate(self.t_box[:self.n_trees]):
+            if self.standing[i] and any((a, b) in ts for a in range(int(math.floor(X0 + hw + 1e-7)), int(math.ceil(X1 - hw - 1e-7)))
+                                        for b in range(int(math.floor(Y0 + hw + 1e-7)), int(math.ceil(Y1 - hw - 1e-7)))):
+                out.append(i)
+        return out
+
     def inside(self, pt) -> list:
         """The standing trees whose enlarged box contains the point (the character standing there would overlap them)."""
         return [i for i, (X0, Y0, X1, Y1) in enumerate(self.t_box) if self.standing[i] and X0 + 1e-7 < pt[0] < X1 - 1e-7 and Y0 + 1e-7 < pt[1] < Y1 - 1e-7]
@@ -166,6 +191,24 @@ class _Ground:
         return any(0 <= a < g.W and 0 <= b < g.H and not self.blocked[b, a] for a in xs for b in ys)
 
 
+def _tile_size(gd, entity) -> tuple:
+    """Tiles an entity covers, from the data file's own sizes (every entity with a collision box), not the 12 belt/pipe/pole footprints."""
+    s = gd.tile_sizes.get(entity)
+    if s:
+        return s
+    b = gd.collision_boxes.get(entity)
+    if b:
+        (x0, y0), (x1, y1) = b
+        return max(1, math.ceil(x1 - x0 - 1e-6)), max(1, math.ceil(y1 - y0 - 1e-6))
+    return gd.footprints.get(entity, (1, 1))
+
+
+def _text_tree(name, facts) -> str:
+    """The prototype of a tree of a grid with no table (one per tree tile, at its centre): its own when its box lies inside the tile, else ``tree-01`` (the planner's rule, written again here)."""
+    b = facts["collision_boxes"]["boxes"].get(name)
+    return name if b is not None and all(abs(v) <= 0.5 + 1e-9 for v in (*b[0], *b[1])) else "tree-01"
+
+
 def footprint_centre(tile, entity, gd) -> tuple:
     """The centre of the entity whose top-left tile is ``tile`` (a chest, furnace ...): the tile plus half its footprint (one tile when unknown)."""
     w, h = (gd.tile_sizes.get(entity) or (1, 1)) if entity else (1, 1)
@@ -176,7 +219,7 @@ def _dist(a, b) -> float:
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
-def _clear_info(c, grid, gd):
+def _clear_info(c, grid, gd, facts):
     """(proto, centre, tiles, complaint) of one clearing of the job, derived from the GRID and its tree and rock tables for both forms (a ``router.Clearing``: tile
     numbers and an entity id; a ``clearing.Clear``: the caller's point, tiles and id), never from the object's own position or tiles: the job names WHICH tree or
     rock (an entity id, else the tile its point or tile numbers lie on), the grid says where it stands and which tiles it covers.  ``complaint`` is None, or why the
@@ -202,7 +245,7 @@ def _clear_info(c, grid, gd):
             ys, xs = np.nonzero(grid.entity_id == int(row[0]))
             tiles = tuple(sorted((int(a), int(b)) for a, b in zip(xs, ys))) or ((int(math.floor(row[2])), int(math.floor(row[3]))),)
             return c.proto, (float(row[2]), float(row[3])), tiles, None
-        if not rows and on_grid and int(grid.terrain[ty, tx]) == int(Terrain.TREE) and grid.proto_name(tx, ty) == c.proto:
+        if not rows and on_grid and int(grid.terrain[ty, tx]) == int(Terrain.TREE) and c.proto == _text_tree(grid.proto_name(tx, ty), facts):
             return c.proto, (tx + 0.5, ty + 0.5), ((tx, ty),), None      # a grid with no table: one tree at the centre of its tile
         return c.proto, (px, py), (), f"the grid has no {c.proto} for the clearing at ({px:g}, {py:g})"
     for e in named:                                            # a rock: the tiles that share its id, the centre the grid's rock table gives, else of their box
@@ -360,7 +403,7 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
     clears = []
     for st in job.stops:
         for c in st.clearings:
-            proto, centre, tiles, why = _clear_info(c, grid, gd)
+            proto, centre, tiles, why = _clear_info(c, grid, gd, facts)
             if why:
                 errs.append(why)
             elif hasattr(c, "ticks") and hasattr(c, "reach") and grid is not None and _dist((float(c.x), float(c.y)), centre) > tol:
@@ -375,16 +418,23 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
     chests += [footprint_centre(st.tile, getattr(st, "entity", None), gd) for st in job.stops if st.give or st.take]
     left_pl, left_cl = list(placements), list(clears)
     cleared: set = set()                                     # the cliff tiles some throw's blast has opened so far (by this module's own geometry)
-    way_wood: dict = {}
+    pending_way: list = []                                    # (step index, tree index) of the mines of trees that are no clearing of the job: a later walk must cross each one
     needed_cliff = set()                                     # cliff tiles under the job's placements: capsules beyond the listed ones may blow them
     if grid is not None:
         for st in job.stops:
             for pl in st.placements:
-                fw, fh = gd.footprints.get(pl.entity or pl.item, (1, 1))
+                fw, fh = _tile_size(gd, pl.entity or pl.item)
                 needed_cliff |= {(a, b) for a in range(int(math.floor(pl.x - fw / 2 + 1e-7)), int(math.ceil(pl.x + fw / 2 - 1e-7)))
                                  for b in range(int(math.floor(pl.y - fh / 2 + 1e-7)), int(math.ceil(pl.y + fh / 2 - 1e-7)))
                                  if 0 <= a < grid.W and 0 <= b < grid.H and int(grid.terrain[b, a]) == int(Terrain.CLIFF)}
     want_clear = set(job_capsule_tiles) | needed_cliff
+    under_job: set = set()                                    # trees whose box a placement of the job covers: mining one is the job's own clearing (the validator's own footprint geometry)
+    if ground is not None:
+        for st in job.stops:
+            for pl in st.placements:
+                fw, fh = _tile_size(gd, pl.entity or pl.item)
+                under_job |= set(ground.on_tiles({(a, b) for a in range(int(math.floor(pl.x - fw / 2 + 1e-7)), int(math.ceil(pl.x + fw / 2 - 1e-7)))
+                                                  for b in range(int(math.floor(pl.y - fh / 2 + 1e-7)), int(math.ceil(pl.y + fh / 2 - 1e-7)))}))
     holders = [{"c": footprint_centre(s.tile, getattr(s, "entity", None), gd), "left": None if s.contents is None else dict(s.contents), "must": False} for s in (job.stores or ())]
     if not job.stores:                                       # no store listed: the stockpile at home holds what is asked for
         holders.append({"c": home_c, "left": None, "must": False})
@@ -452,6 +502,10 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
                         t = hit[0]
                         errs.append(f"step {i} ({s.note}): the character's box passes through the standing tree {ground.t_name[t]} at {ground.t_pos[t]} (segment {k} of the walk)")
                         break
+            if ground is not None:
+                for pw in pending_way:                         # a tree mined that is no clearing of the job must stand where a later walk crosses it
+                    if not pw[2] and any(_seg_in_box(p, q, tuple(v + d * 1e-4 for v, d in zip(ground.t_box[pw[1]], (-1, -1, 1, 1)))) for p, q in zip(pts, pts[1:])):
+                        pw[2] = True
             first_walk = False
             cur = tuple(s.to)
             prev = s
@@ -479,7 +533,7 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
             else:
                 left_pl.pop(m)
             ent = getattr(s, "entity", None) or s.item
-            fw, fh = gd.footprints.get(ent, (1, 1))
+            fw, fh = _tile_size(gd, ent)
             ftiles = {(a, b) for a in range(int(math.floor(s.to[0] - fw / 2 + 1e-7)), int(math.ceil(s.to[0] + fw / 2 - 1e-7)))
                       for b in range(int(math.floor(s.to[1] - fh / 2 + 1e-7)), int(math.ceil(s.to[1] + fh / 2 - 1e-7)))}
             if s.kind == "place":
@@ -541,8 +595,8 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
                     proto, centre, tiles = left_cl.pop(m)
                 else:                                              # a tree the walk had to take out of its way: any standing tree of the grid that is no clearing of the job
                     proto, centre, tiles = s.entity, ground.t_pos[extra], ()
-                    for item, n in _yields(gd, proto).items():
-                        way_wood[item] = way_wood.get(item, 0.0) + n
+                    if extra not in under_job:
+                        pending_way.append([i, extra, False])
                 kind = gd.clearables[proto]["kind"]
                 need = _mine_reach(proto, kind, facts, rule)
                 if need is None:
@@ -581,6 +635,9 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
             elif _dist(cur, s.to) > rng + tol:
                 errs.append(f"step {i} (throw): thrown from {_dist(cur, s.to):.3f} tiles, the range is {rng}")
         prev = s
+    for j, ti, seen in pending_way:
+        if not seen:
+            errs.append(f"step {j} (mine): the tree {ground.t_name[ti]} at {ground.t_pos[ti]} is neither a clearing of the job nor crossed by a later walk of the plan")
     r_errs, held = _replay(plan.steps, gd, n_slots)          # order and inventory: nothing is used before it is held, the slots are never exceeded
     errs += r_errs
     if t_end != plan.ticks and builder:
@@ -605,8 +662,7 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
     if rh and worked:                                         # the job returns to the stockpile: it ends within reach of it, with nothing left in the hands
         if _dist(cur, home_c) > reach_r + tol:
             errs.append(f"the job returns to the stockpile but ends at {cur}, {_dist(cur, home_c):.3f} tiles from {home_c}, the reach is {reach_r}")
-        wood = way_wood                                    # what the plan took out of its way (a mine that is no clearing of the job; no label is read) stays in the hands
-        left = {item: n for item, n in held.items() if n > wood.get(item, 0.0) + 1e-6}
+        left = {item: n for item, n in held.items() if n > 1e-6}
         if left:
             errs.append(f"the job returns to the stockpile but ends holding {sorted(left.items())}")
     for i, s in enumerate(plan.steps):

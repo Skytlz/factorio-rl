@@ -1135,8 +1135,8 @@ def _fuzz_jobs(gd, n, seed=21, params=None):
                 pts = [_free_point(g, rng, 3, 67) for _ in range(int(rng.integers(1, 5)))]
                 job = housekeeping_job("refuel", [(p, {"coal": 50}) for p in pts if p], home=home)
             else:
-                job = JobSpec.build((b[0] + 0.5, b[1] + 0.5), [Placement(FURN, b[0] + 0.5, b[1] + 0.5), Placement(FURN, b[0] + 1.5, b[1] + 0.5)], home=home,
-                                    clearings=clearings_in(g, [(b[0], b[1])], gd, params or Params.load(gd)))
+                job = JobSpec.build((b[0] + 1.0, b[1] + 1.0), [Placement(FURN, b[0] + 1.0, b[1] + 1.0), Placement(FURN, b[0] + 3.0, b[1] + 1.0)], home=home,
+                                    clearings=clearings_in(g, [(b[0] + i, b[1] + j) for i in range(4) for j in range(2)], gd, params or Params.load(gd)))   # two 2x2 furnaces: 4x2 tiles
             plan = plan_job(job, gd, grid=g, params=params)
         except (NoRoute, Unreachable, Infeasible):
             continue
@@ -1268,8 +1268,9 @@ def test_t7_a_walk_never_ends_on_a_tree_tile(gd):
             _put(g, int(x), int(y), 1, 1, "tree")
         free = [(x, y) for y in range(50) for x in range(50) if g.terrain[y, x] == 0]
         home = free[int(rng.integers(len(free)))]
-        sites = [free[int(rng.integers(len(free)))] for _ in range(3)]
-        job = JobSpec.build((sites[0][0] + 0.5, sites[0][1] + 0.5), [Placement(FURN, x + 0.5, y + 0.5) for x, y in sites], home=(float(home[0]), float(home[1])))
+        fit = [(x, y) for x, y in free if x < 49 and y < 49 and not g.terrain[y:y + 2, x:x + 2].any()]      # the furnace is 2x2 tiles
+        sites = [fit[int(rng.integers(len(fit)))] for _ in range(3)]
+        job = JobSpec.build((sites[0][0] + 1.0, sites[0][1] + 1.0), [Placement(FURN, x + 1.0, y + 1.0) for x, y in sites], home=(float(home[0]), float(home[1])))
         try:
             plan = plan_job(job, gd, grid=g)
         except Unreachable:

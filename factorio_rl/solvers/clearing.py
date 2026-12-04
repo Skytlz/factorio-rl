@@ -16,7 +16,7 @@ from .grid import Terrain, WorldGrid
 import numpy as np
 
 from .steps import Infeasible, Params, Timeline, mine_ticks
-from .trees import overlapped_tiles
+from .trees import overlapped_tiles, text_tree_name
 
 
 @dataclass(frozen=True)
@@ -143,6 +143,8 @@ def clearings_in(grid: WorldGrid, tiles: Iterable, gd, params: Params) -> tuple:
             continue
         seen.add(key)
         name = grid.proto_name(x, y)
+        if grid.terrain[y, x] == int(Terrain.TREE):
+            name = text_tree_name(name)                # a grid with no table: the tree the planner and the validator both put on the tile (P9)
         if name not in gd.clearables:
             raise Infeasible("clearing", f"{name!r} on tile {(x, y)} cannot be mined")
         cx, cy = centre_of(grid, eid, x, y)
@@ -169,6 +171,11 @@ def clearing_steps(tl: Timeline, clears: Iterable, gd, params: Params, grid=None
     """Append the steps that mine ``clears`` nearest first: walk to within each entity's reach, mine it (its ticks, its yield).  Returns the ticks added."""
     t0 = tl.t
     for c in nearest_first([as_clear(c, gd, params, grid) for c in clears], tl.pos):
+        key = (round(float(c.x), 6), round(float(c.y), 6))
+        if key in getattr(tl, "mined", ()):           # already mined by a walk on the way, or by another stop of the plan (issue 42, P2)
+            continue
+        if hasattr(tl, "mined"):
+            tl.mined.add(key)
         tl.walk_to((c.x, c.y), c.reach, note="to " + c.proto)
         tl.add("mine", c.ticks, to=(c.x, c.y), entity=c.proto, count=1, gain=c.yields, reach=c.reach)
         free = getattr(tl.metric, "clear", None)
