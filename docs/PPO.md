@@ -955,7 +955,7 @@ per ore placed before the pumpjacks, as a factory has them by then; `runs/pole_s
 
 | quantity | p10 / median / p90 |
 |---|---|
-| wells known to the executor | 4 / 8 / 21 (10 of 48 maps have 4 or fewer) |
+| wells known to the executor (measured at `min_wells` 3) | 4 / 8 / 21 (10 of 48 maps have 4 or fewer) |
 | oil fields per map | 1 on 17 maps, 2 on 22, 3 on 8, 4 on 1 |
 | wells of the first field | 1 / 4 / 10 (fewer than 3 on 14 maps) |
 | pole line to the first field | 6 / 27 / 70, at most 84 |
@@ -972,7 +972,7 @@ per ore placed before the pumpjacks, as a factory has them by then; `runs/pole_s
   and 96.9 % of 256 simulated games; the old policy scores 92.6 % in that simulator (97.3 % with
   one field), so the simulator reproduces the failure less often than the game shows it.
 * *A wider oil search* (`--min-wells 8` on `play.py` and `eval_real.py`; the executor's
-  `min_wells`, 8 by default since the commit that made it the default, 3 before).
+  `min_wells`, 8 by default since the pull request that made it the default (issue 18, proposal 2), 3 before).
 * *A stock cap of 200 for electric poles* (an experiment: `cap_base` of the pole items raised for
   the run; it is a change to the default game and is not part of this code).
 

@@ -12,8 +12,9 @@ MACRO_LUA = ROOT / "mod" / "factorio_rl_bridge" / "scripts" / "macro.lua"
 
 def _default_cfg() -> dict:
     src = MACRO_LUA.read_text(encoding="utf-8")
-    block = src[src.index("local DEFAULT_CFG = {"):]
-    return {k: int(v) for k, v in re.findall(r"^\s{2}(min_wells|max_wells)\s*=\s*(\d+)", block, re.M)}
+    start = src.index("local DEFAULT_CFG = {")
+    block = src[start:src.index("\n}", start)]  # up to the table's closing brace
+    return {k: int(re.search(rf"^\s{{2}}{k}\s*=\s*(\d+)", block, re.M).group(1)) for k in ("min_wells", "max_wells")}
 
 
 def test_min_wells_default_is_eight():

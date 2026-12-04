@@ -140,7 +140,9 @@ The survey (`macro_survey.lua`), all relative to the spawn:
   want of oil (`docs/PPO.md` section 13).  With 8 the same maps have 13 - 24 wells, the next
   field 38 - 93 poles away.  `min_wells` is a setting of the executor (`RealConfig(executor=
   {"min_wells": 3})` restores the old search; `play.py --min-wells N`, `eval_real.py --min-wells N`).
-  A map whose first ring holds 8 or more wells is surveyed exactly as before.
+  A map whose first ring holds 8 or more wells is surveyed exactly as before.  On 48 maps (seeds 3000 to 3094, even; default
+  search) the executor knows at least 8 wells everywhere (p10 9, median 16 - 17, 13 maps at the cap of 24); two maps (3036, 3062)
+  reach ring 32 only because of the change (reset 5.6 s to 10.4 s).  The search stops at ring 32 whether or not 8 wells were found.
 * **Solid ore** within 384 tiles (the first ring): totals per resource, drill slots on the
   block grid (section 5), and the 400 nearest tiles per resource for manual mining.
 * **Trees**: the nearest ones (up to 4000, searched in growing radii up to the whole
@@ -491,6 +493,17 @@ on the first command of a decision (RCON round trip 0.16 ms instead of 0.06 ms).
 * An engine built where no pole reaches stays unconnected until the stockpile holds the
   poles for the hook-up or an electric consumer is built.
 * With enemies: section 11.7.
+* Oil, found with `min_wells` 8 (issue 18; for the owner of the pole lattice and the real-game evaluation, not changed here):
+  (1) the pole planner can place a pole inside the footprint of a well that has no pumpjack yet, and the well is lost: on seed 1234
+  build 17 (need 2) puts a small pole at (-408.5, -531.5), inside the 3x3 footprint of the free well at (-409.5, -530.5), and 21 of the
+  22 wells can be built on (`test_pumpjacks_on_the_22_wells_of_the_default_search`); the planner does not reserve unused wells.
+  (2) Wells are built in order of distance from the spawn, not by pole cost, so more known wells can put a far-field well ahead of
+  cheap ones and keep BUILD masked under the pole cap of 50 (read from the code, not observed).
+  (3) The stock cap of crude oil (CAP_FLUID 10 000) stops the daemon's drain when nothing consumes oil, so most pumpjacks read
+  `waiting_for_space_in_destination` (17 of 21 in the test above, 60 % of the uncapped rate; the 30-tick drain itself keeps up).
+  (4) Under the default pole cap seed 1234 stops at 14 pumpjacks, because build 15 needs 129 poles (proposal 1 of issue 18).
+  (5) The simulator's `oil_wells` range (5, 18) no longer covers the real maps: up to 24 wells are known, and 21 of 48 surveyed maps are
+  above 18.
 
 ## 11. Defence: playing with enemies
 
