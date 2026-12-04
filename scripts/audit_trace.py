@@ -223,7 +223,7 @@ def main() -> int:
                 print("  fluids: " + _fn)
             if jobs is not None:  # fifth review, A3: what the job log can be trusted for
                 _w, _why = jobs_witness(tr, jobs, modlog, spec)
-                print("  job log: " + ("witnessed by the mod's own log (job_start / job lines agree with X.jobs.jsonl)" if _w else f"job log not independently witnessed ({_why}); "
+                print("  job log: " + ("witnessed by the mod's own log (job_start / job lines agree with X.jobs.jsonl): " + _why if _w else f"job log not independently witnessed ({_why}); "
                                        + ("the cells it lists are credited for real_moves only as before, and the residual of the virtual share covers it" if tr.backend == "real" else "no cell is credited from it")))
             if rv >= 3:
                 print("  evidence: " + ("consistent with the mod's unsigned log (X.modlog.jsonl): the trace's decisions and evidence agree with it; the log is not signed and was collected by the recorder's own process, so the version 2 residual thresholds apply (docs/LOGI_EVAL.md 5.6)" if evidence_log_consistent(spec, tr, modlog)

@@ -19,7 +19,7 @@ from test_trace import _honest  # noqa: E402
 @pytest.fixture(autouse=True)
 def _fluid_tests_edit_machine_counts(request, monkeypatch):
     """The A1 tests put machines into a trace without BUILD decisions (``_with_pair``): the per-snapshot rule of A2 is off for them, on for every other test of this file."""
-    if request.node.name.startswith(("test_a1", "test_fix3", "test_fix5")):
+    if request.node.name.startswith(("test_a1", "test_fix3", "test_fix5", "test_c2")):
         monkeypatch.setattr(T, "audit_snapshot_counts", lambda *a, **k: [])
 
 
@@ -286,17 +286,20 @@ def _full_jobs(spec):
     return out
 
 
-def _log3(spec, tr, jobs, skills=None):
+def _log3(spec, tr, jobs, skills=None, v=3):
     """The mod's log of format 3 for ``jobs``: job_start, job (with rh) and job_skill lines, exactly as macro_skill.lua writes them."""
     import hashlib
     v3 = _v3(_as(tr, "real"))
     recs = _modlog_records(spec, v3)
-    recs[0]["v"] = 3
+    recs[0]["v"] = v
     for j in jobs:
         recs.append({"k": "job_start", "job": j["job"], "kind": j["kind"], "t": j["t_start"], "tick": int(j["t_start"] * 60)})
         recs.append({"k": "job", "job": j["job"], "kind": j["kind"], "status": j["status"], "t_start": j["t_start"], "t_end": j["t_end"],
-                     "rh": hashlib.sha256(T.job_canon(j).encode("utf-8")).hexdigest(), "t": j["t_end"], "tick": int(j["t_end"] * 60)})
-        recs.append({"k": "job_skill", "job": j["job"], "skill_hash": (skills or {}).get(j["job"], j["skill_hash"]), "t": j["t_end"], "tick": int(j["t_end"] * 60)})
+                     "rh": hashlib.sha256(T.job_canon(j, machine_status=v >= 4).encode("utf-8")).hexdigest(), "t": j["t_end"], "tick": int(j["t_end"] * 60)})
+        sk = {"k": "job_skill", "job": j["job"], "skill_hash": (skills or {}).get(j["job"], j["skill_hash"]), "t": j["t_end"], "tick": int(j["t_end"] * 60)}
+        if v >= 4:
+            sk.update(window=j["window"], level=j["level"])
+        recs.append(sk)
     return v3, _chain(recs)
 
 
@@ -493,3 +496,64 @@ def test_fix7_the_depot_chests_the_job_protocol_grants_are_not_an_excess(logi, t
         out = capsys.readouterr().out
         line = next(ln for ln in out.splitlines() if "items owned or placed beyond start + produced" in ln)
         assert ("iron-chest" in line.split("produced:")[1].split("(the")[0]) == want_excess, (with_jobs, count, line)
+
+
+# ------------------------------------------------------------------------------------------------ confirmation review of issue 40
+def test_c1_the_real_builder_job_line_without_a_start_is_refused_and_a_complete_log_is_witnessed(logi):
+    """The mod's log of a real-builder game (format 4) holds job_start, job and job_skill for every job (macro_skill.lua writes the start with the end when the builder began the job itself)."""
+    spec, tr = logi
+    jobs = _full_jobs(spec)
+    v4, log = _log3(spec, tr, jobs, v=4)
+    assert T.jobs_witness(v4, jobs, log, spec)[0]
+    recs = [r for r in T.parse_modlog(log)[0] if not (r["k"] == "job_start" and r["job"] == 1)]  # what the builder path wrote before the fix: job lines, no start
+    assert any("not its start" in p for p in T.modlog_jobs_problems(recs, jobs, spec))
+
+
+def test_c3_machine_status_window_and_level_are_covered_from_format_4_and_a_format_3_log_stays_readable(logi):
+    spec, tr = logi
+    jobs = [{**j, "machine_status": {"working": 0.6, "no_ingredients": 0.4}} for j in _full_jobs(spec)]
+    v4, log4 = _log3(spec, tr, jobs, v=4)
+    assert T.jobs_witness(v4, jobs, log4, spec)[0]
+    edits = {
+        "machine_status": lambda j: {**j, "machine_status": {"working": 1.0}},
+        "machine_status removed": lambda j: {k: v for k, v in j.items() if k != "machine_status"},
+        "window": lambda j: {**j, "window": 99},  # asserted by the executor: the job_skill line carries it
+        "level": lambda j: {**j, "level": 7},
+    }
+    for what, edit in edits.items():
+        forged = [edit(jobs[0])] + jobs[1:]
+        assert T.modlog_jobs_problems(T.parse_modlog(log4)[0], forged, spec), what
+    v3, log3 = _log3(spec, tr, jobs, v=3)  # an older log: readable, with its weaker label (machine_status, window and level are not covered)
+    assert T.jobs_witness(v3, jobs, log3, spec)[0]
+    assert T.jobs_witness(v3, [{**jobs[0], "machine_status": {"working": 1.0}, "window": 99}] + jobs[1:], log3, spec)[0]
+    ok, why = T.jobs_witness(v4, jobs, log4, spec)
+    assert "ASSERTED BY THE EXECUTOR" in why and "skill_hash" in why
+    assert "NOT machine_status" in T.jobs_witness(v3, jobs, log3, spec)[1]
+
+
+def _direct_rebuilt(joined, spec, frac=0.7, banked=False):
+    """``joined`` with the water ``direct`` of its snapshots as a consumer lost and rebuilt at the half would report: its count starts again (``banked``: the mod adds what the lost consumer could have taken)."""
+    snaps = [joined.start] + [x["after"] for x in joined.steps]
+    cons = [float(s["consumed"].get("water", 0.0)) for s in snaps]
+    half = next(n for n, c in enumerate(cons) if c >= 0.3 * cons[-1])
+    t = copy.deepcopy(joined)
+    ss = [t.start] + [x["after"] for x in t.steps]
+    for n, s in enumerate(ss):
+        if isinstance(s.get("evidence"), dict):
+            s["evidence"]["direct"] = {"water": round(frac * cons[n] if (n < half or banked) else frac * (cons[n] - cons[half]), 1)}
+    return t
+
+
+def test_c2_a_consumer_destroyed_and_rebuilt_does_not_refuse_the_honest_game_and_does_not_free_the_forger(dflt):
+    from test_audit_a4 import _acid_like
+    _, joined = _fluid_trace(dflt, v4=True, direct={"water": 1.0}, unmeasured=[])
+    spec = dflt[0]
+    for banked in (False, True):  # the count restarts (an old mod, or a guard) / the mod banked the lost consumer's amount
+        t = _direct_rebuilt(joined, spec, banked=banked)
+        assert audit_counters(spec, t, _acid_like(_honest(t, spec), 0.40)) == [], banked  # honest: 70 % passed directly before AND after the rebuild
+        assert audit_counters(spec, t, _acid_like(_honest(t, spec), 0.05)), banked  # a forger hiding 95 % is refused whether the rebuild happened or not
+    # the restart guard alone (fluid_direct_cum): a falling number adds what it had reached
+    snaps = [joined.start] + [x["after"] for x in joined.steps]
+    vals = ([0, 10, 25, 4, 9, 30] + [30] * len(snaps))[:len(snaps)]
+    cum = T.fluid_direct_cum(spec, [{**s, "evidence": {**s["evidence"], "direct": {"water": v}}} for s, v in zip(snaps, vals)])
+    assert cum["water"][3] == 29 and cum["water"][4] == 34, cum["water"]  # 25 + 4, then 25 + 9

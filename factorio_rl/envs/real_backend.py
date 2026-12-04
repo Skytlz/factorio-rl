@@ -524,7 +524,7 @@ class RealBackend:
             # ``executor: "e3"`` says that the character walked, mined and placed it
             hash_ = BUILDER_HASH if raw.get("executor") == "e3" else (drv.skill_hash if drv is not None else ORACLE_SKILL_HASH)
             self.job_records[i].append(job_record(self.spec, raw, hash_, *self._job_geometry()))
-            told.append({"job": int(raw["job"]), "hash": hash_})
+            told.append({"job": int(raw["job"]), "hash": hash_, "window": self._job_geometry()[0], "level": self._job_geometry()[1]})
         if told:  # the mod logs the identity each finished job carries (a "job_skill" line): the job log's skill_hash is then witnessed too
             inst.call("macro_job_skills", skills=told)
 

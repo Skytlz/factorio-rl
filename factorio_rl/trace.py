@@ -115,7 +115,7 @@ def spec_for_fingerprint(fingerprint: str, gd=None, flags: dict | None = None) -
             raise UnknownFingerprint(f"trace fingerprint {fingerprint!r}: the header's spec_flags {flags} do not build a spec ({type(e).__name__}: {e})") from None
         if sp.fingerprint != fingerprint:
             raise UnknownFingerprint(f"trace fingerprint {fingerprint!r}: the flags of its header {flags} give the spec {sp.fingerprint!r} in this code "
-                                     f"(another game version or layout): refused")
+                                     f"(another game version, layout, or a retired spec version): refused")
         return sp
     if fingerprint not in variants:
         found = _craft_ticks_only(fingerprint, gd)  # a trace of before the spec flags were written: only the timing is not in the table
@@ -125,7 +125,7 @@ def spec_for_fingerprint(fingerprint: str, gd=None, flags: dict | None = None) -
         known = ", ".join(f"{fp} ({describe_variant(sp)})" for fp, sp in variants.items())
         raise UnknownFingerprint(
             f"trace fingerprint {fingerprint!r} matches no known MacroSpec variant of this code (game data version {sp0.gd.version}, "
-            f"logistics layout {LOGISTICS_LAYOUT}; a trace of another game version or layout, or of a variant of a later wave, has "
+            f"logistics layout {LOGISTICS_LAYOUT}; a trace of another game version, layout, or a retired spec version, or of a variant of a later wave, has "
             f"another fingerprint); known: {known}")
     return variants[fingerprint]
 
@@ -1025,9 +1025,9 @@ def rules_version(tr: "Trace") -> int:
 
 
 # ------------------------------------------------------------------------------------------------ the mod's own log (snapshot version 3)
-MODLOG_FORMAT = 3  # the first line of the mod's log says which format it is (scripts/macro_log.lua); 2 adds the job_start / job lines (fifth review, A3); 3 the hash of the whole job record
+MODLOG_FORMAT = 4  # the first line of the mod's log says which format it is (scripts/macro_log.lua); 2 adds the job_start / job lines (fifth review, A3); 3 the hash of the whole job record; 4 the hash also covers machine_status, job_skill carries window and level (confirmation review of issue 40)
 #   (``rh`` of the job line, ``job_canon``) and the job_skill lines (review of issue 40, fix 2)
-MODLOG_FORMATS = (1, 2, 3)
+MODLOG_FORMATS = (1, 2, 3, 4)
 MODLOG_JOB_TOL_S = 0.05  # a job record's t_start / t_end against the mod's job line (both are tick / 60: the same number)
 MODLOG_TICK_TOL = 1.0  # s: an action's game time against the end of the decision before it
 _MODLOG_ZERO = "0" * 64
@@ -1061,9 +1061,9 @@ def parse_modlog(text: str) -> tuple[list[dict], list[str]]:
     return recs, []
 
 
-def job_canon(j: dict) -> str:
+def job_canon(j: dict, machine_status: bool = True) -> str:
     """The canonical text of a job record of ``X.jobs.jsonl``: the fields the python side copies unchanged from the mod's raw record, in the order and with the number format
-    (``%.14g``) of ``canon_job`` in ``mod/.../macro_skill.lua``.  Its SHA-256 is the ``rh`` of the mod's job line (log format 3)."""
+    (``%.14g``) of ``canon_job`` in ``mod/.../macro_skill.lua``.  Its SHA-256 is the ``rh`` of the mod's job line (log format 3; ``machine_status`` is part of it from log format 4)."""
     def n(x) -> str:
         return "%.14g" % float(x)
 
@@ -1072,7 +1072,8 @@ def job_canon(j: dict) -> str:
     return "|".join([n(j["job"]), str(j["kind"]), str(j["status"]), str(j.get("fail_reason") or ""), n(j["t_start"]), n(j["t_end"]), n(j["ticks"]), n(an[0]), n(an[1]),
                      n(j["anchor_dist"]), n(j["store_dist"]), n(j["machines_at_start"]), n(j["walk_ticks"]), n(j["walk_tiles"]), n(j["trips"]), n(j["placements"]), n(j["removed"]),
                      n(j["invalid"]), sp, n(cl.get("trees", 0)), n(cl.get("rocks", 0)), "-" if j.get("flow") is None else n(j["flow"]),
-                     "-" if j.get("window_s") is None else n(j["window_s"]), n(j.get("actions") or 0)])
+                     "-" if j.get("window_s") is None else n(j["window_s"]), n(j.get("actions") or 0)]
+                    + ([",".join(f"{k}:{n(v)}" for k, v in sorted((j.get("machine_status") or {}).items())) or "-"] if machine_status else []))
 
 
 def modlog_jobs_problems(recs: list[dict], jobs: list[dict], spec: "MacroSpec | None" = None) -> list[str]:
@@ -1089,8 +1090,9 @@ def modlog_jobs_problems(recs: list[dict], jobs: list[dict], spec: "MacroSpec | 
     skills: dict = {}
     for r in recs:
         if r.get("k") == "job_skill":
-            skills.setdefault(r.get("job"), r.get("skill_hash"))
-    full = bool(recs) and recs[0].get("v", 0) >= 3
+            skills.setdefault(r.get("job"), r)
+    ver = recs[0].get("v", 0) if recs else 0
+    full = bool(recs) and ver >= 3
     out: list[str] = []
     if len(jobs) > len(lines):
         out.append(f"the job log has {len(jobs)} records but the mod's log has {len(lines)} job lines: records the mod never logged")
@@ -1112,10 +1114,13 @@ def modlog_jobs_problems(recs: list[dict], jobs: list[dict], spec: "MacroSpec | 
             continue
         why = None
         try:
-            if hashlib.sha256(job_canon(j).encode("utf-8")).hexdigest() != ln.get("rh"):
+            sk = skills.get(j.get("job"))
+            if hashlib.sha256(job_canon(j, machine_status=ver >= 4).encode("utf-8")).hexdigest() != ln.get("rh"):
                 why = "its content (items_spent, placements, flow, ... ) is not the record whose hash the mod logged"
-            elif skills.get(j.get("job")) != j.get("skill_hash"):
-                why = f"its skill_hash {j.get('skill_hash')!r} is not the one the executor reported to the mod ({skills.get(j.get('job'))!r})"
+            elif sk is None or sk.get("skill_hash") != j.get("skill_hash"):
+                why = f"its skill_hash {j.get('skill_hash')!r} is not the one the executor reported to the mod ({None if sk is None else sk.get('skill_hash')!r})"
+            elif ver >= 4 and any(sk.get(key) is None or abs(float(sk[key]) - float(j[key])) > 1e-9 for key in ("window", "level")):
+                why = f"its window {j.get('window')!r} / level {j.get('level')!r} are not the ones the executor reported to the mod ({sk.get('window')!r} / {sk.get('level')!r})"
             else:
                 fl, ideal, eta = j.get("flow"), j.get("ideal"), j.get("job_eta")
                 want = None if (fl is None or not ideal or float(ideal) <= 0) else min(2.0, max(0.0, float(fl) / float(ideal)))
@@ -1161,7 +1166,9 @@ def jobs_witness(tr: "Trace", jobs: list[dict] | None, modlog: str | None, spec:
         return False, "the mod's log has no job lines (format 1 or unreadable): the job log is not independently witnessed"
     if modlog_jobs_problems(recs, jobs, spec):
         return False, "the job log disagrees with the mod's log"
-    return True, ("every job record is the whole record the mod logged (format 3: hash of the record, skill identity)" if recs[0].get("v", 0) >= 3
+    v = recs[0].get("v", 0)
+    return True, ("every job record is the whole record the mod logged (format 4: the hash covers the record's counts, walk, clearing, flow, window_s and machine_status); the skill_hash, window and level are ASSERTED BY THE EXECUTOR (job_skill line), not measured by the mod; the real builder's extra fields (planned, actual, steplog, ...) are not covered" if v >= 4
+                  else "every job record is the record the mod logged (format 3: the hash covers the record's counts, walk, clearing, flow and window_s, NOT machine_status; the skill_hash is asserted by the executor, window and level are not covered)" if v >= 3
                   else "every job record is a job the mod logged (format 2: kind, status and times only)")
 
 
@@ -1543,8 +1550,8 @@ FLUID_DIRECT_SLACK = 1.0  # (the +1 craft in progress is in the mod's number alr
 
 def fluid_direct_cum(spec: MacroSpec, snaps: list[dict]) -> dict[str, list[float]] | None:
     """Per fluid, the most that machines whose fluid boxes join a maker's box could have consumed of it, at each snapshot of ``snaps``: ``evidence.direct`` of the mod (lua_version 4:
-    the joined consumers' ``products_finished`` x their recipe's amount of the fluid, plus the craft in progress; LuaEntity.get_fluid_box_neighbours), the largest value seen so far (a
-    consumer lost and rebuilt starts counting again).  None unless EVERY snapshot has evidence of lua_version 4; a fluid the mod listed as ``direct_unmeasured`` at any snapshot (a pipe or
+    the joined consumers' ``products_finished`` x their recipe's amount of the fluid, plus the craft in progress; LuaEntity.get_fluid_box_neighbours), the running total
+    over restarts: when the number falls (a consumer lost and rebuilt starts counting again) what it had reached is kept and added to what follows; the mod also banks what a lost consumer could have taken (``bank_direct``).  None unless EVERY snapshot has evidence of lua_version 4; a fluid the mod listed as ``direct_unmeasured`` at any snapshot (a pipe or
     a tank or a consumer with no recipe in the way) is left out: it is held to the unmeasured floor.  With a fluid in the result the floors are the full ``FLUID_FLOOR`` less this."""
     if not snaps or not all(isinstance(s.get("evidence"), dict) and int(s["evidence"].get("lua_version", 0)) >= 4 for s in snaps):
         return None
@@ -1552,10 +1559,13 @@ def fluid_direct_cum(spec: MacroSpec, snaps: list[dict]) -> dict[str, list[float
     for it in spec.items:
         if not spec.is_fluid[spec.item_index[it]] or any(it in (s["evidence"].get("direct_unmeasured") or []) for s in snaps):
             continue
-        cum, m = [], 0.0
+        cum, base, prev = [], 0.0, 0.0
         for s in snaps:
-            m = max(m, float((s["evidence"].get("direct") or {}).get(it, 0.0)))
-            cum.append(m)
+            d = float((s["evidence"].get("direct") or {}).get(it, 0.0))
+            if d < prev - 1e-9:  # a restart: a joined consumer was lost and its count began again (the mod banks what a lost consumer could have taken, so this is a guard: a drop can also be a lost maker, which only credits the honest game more)
+                base += prev
+            prev = d
+            cum.append(base + d)
         out[it] = cum
     return out
 
