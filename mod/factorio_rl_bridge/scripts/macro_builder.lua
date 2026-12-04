@@ -1,0 +1,524 @@
+-- The real builder (docs/SCRIPTED_EXECUTOR.md slice E3, docs/EXECUTOR.md section 15): a furnace-cell job that the character really walks, mines,
+-- and places, from a plan that Python made with the solvers (factorio_rl/exec_builder.py: the cell solver on a grid read by `macro_world`,
+-- the trip solver on the same grid).  Opt-in: `cfg.builder` (a table) turns it on; with it off none of this runs and the R1 job of
+-- macro_skill.lua is the job.
+--
+--   macro_builder_prepare {kind, items}   what Python needs before it plans: the planner's cell site (the hint), the character's position,
+--                                          the stock of the bill's items, the stockpile's home.
+--   macro_builder_plan    {kind, plan | fail}   the plan of the next BUILD of `kind` (valid for the tick it was made in)
+--   BUILD of the kind (macro.lua do_build) -> builder.begin: takes the plan's bill from the stockpile, commits the planner's block, starts the job.
+--
+-- The job's timeline is the plan's steps, run one at a time by an on_tick handler that is registered only while a job is in its `exec` phase:
+--   walk   the character follows the plan's polyline by setting `walking_state` every tick (8 compass directions: the game's own movement; E0
+--          probe, docs/EXECUTOR.md), no teleport; a character that does not move for `stall_ticks` is stuck and the job fails with the place,
+--   mine   `selected` + `mining_state` on the tree or rock until the game removes it (its mining time at the character's mining speed, its
+--          yield into the character's inventory: the game's own mining; E0 probe),
+--   place  a placement is checked when its step begins (build reach from the character's position, `can_place_entity`) and made when the
+--          step's `place_ticks` have passed; the game refusing it, or the character being out of reach, ends the job `failed` with the reason,
+--   take / give / wait   time only: the stockpile is the character's own inventory (inventory_bonus), so nothing moves.
+-- Every step records its planned and its actual ticks; the job record carries them per phase (walk, clear, place, other).
+-- What stays virtual: the stockpile (the 20 000 slot inventory is the store; a `take` and a `give` only cost their ticks), the daemon that
+-- fills the cell's input chest and empties its output chest (depot_hauling) and fuels the furnace (fuel), the planner's lattice (the cell's
+-- block and the other sites), the flat builds of every other kind, the character's invulnerability.
+local plan = require("scripts.macro_plan")
+local bridge = require("scripts.bridge")
+local skill = require("scripts.macro_skill")
+local world = require("scripts.macro_world")
+
+local builder = { hooks = {} }
+
+local floor, ceil, max, min, sqrt, atan2 = math.floor, math.ceil, math.max, math.min, math.sqrt, math.atan2
+local D = defines.direction
+local DIRS = { D.north, D.east, D.south, D.west }
+local COMPASS = { "east", "southeast", "south", "southwest", "west", "northwest", "north", "northeast" }
+local PHASES = { "walk", "clear", "place", "other" }
+local DEFAULTS = {
+  tol_mid = 0.45,      -- a waypoint of the path is reached within this many tiles
+  tol_end = 0.2,       -- the end of a walk
+  stall_ticks = 90,    -- ticks without moving that make the character "stuck"
+  walk_slack = 3.0, walk_slack_ticks = 240,   -- a walk may take this many times its planned ticks plus this many
+  mine_slack = 4.0, mine_slack_ticks = 300,
+  displaced = 3.0,     -- a jump of the character by more than this in one tick is a teleport (a flat build moved it)
+  side_tries = 2,      -- steps aside when the character stands where a placement goes
+}
+
+local function dist(ax, ay, bx, by) return sqrt((ax - bx) ^ 2 + (ay - by) ^ 2) end
+
+local function state()
+  local S = storage.macro
+  if not S then error("macro: no episode - call the 'macro_reset' op first") end
+  return S
+end
+
+--- Called by macro.reset after skill.setup: is the real builder armed for this game?
+function builder.setup(S)
+  S.builder, S.builder_plan = nil, nil
+  local B = S.cfg.builder
+  if type(B) ~= "table" or not next(S.job_kinds) then return end
+  local b = {}
+  for k, v in pairs(DEFAULTS) do b[k] = v end
+  for k, v in pairs(B) do
+    if DEFAULTS[k] ~= nil then b[k] = v end
+  end
+  b.bills = B.bills or {} -- the spec's bill of each job kind (factorio_rl/spec.py kind_bill): the machine, its inserters and chests
+  local cp = S.char.position
+  b.home = { cp.x, cp.y } -- the stockpile's place: where the character stands at the start of the game
+  b.reach = prototypes.entity["character"].build_distance
+  S.builder = b
+  S.job_stats.flat_why = {}
+end
+
+--- Is the spec's bill of kind `K` (the machine, the inserters, the chests) in stock?  (the plan may need more: poles)
+function builder.bill_in_stock(S, K)
+  local bill = S.builder and S.builder.bills[K.name]
+  if not bill then return false end
+  for name, n in pairs(bill) do
+    if S.inv.get_item_count(name) < n then return false end
+  end
+  return true
+end
+
+-- ------------------------------------------------------------------ walking and mining primitives
+local function stop_all(c)
+  if c and c.valid then
+    c.walking_state = { walking = false, direction = c.walking_state.direction }
+    c.mining_state = { mining = false }
+    c.selected = nil
+  end
+end
+
+local function steer(c, dx, dy)
+  local k = floor(atan2(dy, dx) / (math.pi / 4) + 0.5) % 8
+  c.walking_state = { walking = true, direction = defines.direction[COMPASS[k + 1]] }
+end
+
+-- ------------------------------------------------------------------ ending the job
+local function fail(S, J, reason)
+  local c = S.char
+  stop_all(c)
+  J.t_builder_end = game.tick
+  skill.finish(S, J, "failed", reason)
+end
+
+--- Called by skill.finish for every job: the walker stops, the blocks that only this job reserved are free again unless the cell stands.
+skill.hooks.cleanup = function(S, J)
+  if not J.ex then return end
+  stop_all(S.char)
+  if J.m == nil then
+    local P = S.P
+    for _, key in ipairs(J.reserved or {}) do
+      local blk = P.blocks[key]
+      if blk and blk.t == "e3" then P.blocks[key] = nil end
+    end
+    P.version = P.version + 1
+  end
+end
+
+--- Called by skill.finish: what the job record carries beyond the format (planned against actual ticks per phase).
+skill.hooks.record = function(S, J)
+  if not J.ex then return nil end
+  local out = { executor = "e3", planned = J.planned, actual = J.actual, counts = J.nsteps, steplog = J.steplog,
+                builder_ticks = (J.t_builder_end or game.tick) - J.t0, return_walk_ticks = J.home_ticks or 0,
+                walk_straight_tiles = J.planned and J.planned.walk_straight_tiles or 0, stuck = J.stuck, steps_done = J.ex.i - (J.ex.cur and 1 or 0),
+                steps_planned = #J.ex.steps, side_steps = J.side_steps or 0 }
+  return out
+end
+
+--- Called by skill.busy_seconds for a builder job: ticks until the builder is free (exact at the begin: the plan's ticks plus the window).
+skill.hooks.busy = function(S, J)
+  if not J.ex then return nil end
+  if J.phase == "exec" then
+    local ex = J.ex
+    local credit = 0
+    if ex.cur then credit = min(ex.cur.ticks or 0, game.tick - (ex.cur.t0 or game.tick)) end
+    return max(0, ex.left - credit) + S.cfg.measure_ticks
+  end
+  return max(0, J.due - game.tick)
+end
+
+-- ------------------------------------------------------------------ the steps
+local init_step, step_tick
+
+local function pole_registered(S, e)
+  -- a pole of the job joins the planner's network: a lattice node when it stands on one, else an off-lattice pole (healed like the others)
+  local P = S.P
+  local x, y = floor(e.position.x), floor(e.position.y)
+  local rx, ry = x - P.ox, y - P.oy - 3
+  if rx % plan.PITCH == 0 and ry % plan.PITCH == 0 then
+    local i, j = floor(rx / plan.PITCH), floor(ry / plan.PITCH)
+    local key = plan.nkey(i, j)
+    if not P.poles[key] then
+      P.poles[key] = e
+      P.pole_list[#P.pole_list + 1] = { i, j }
+      P.n_poles = P.n_poles + 1
+      P.unit_node[e.unit_number] = { i = i, j = j }
+      P.node_ok[key] = false
+    end
+  else
+    P.extra[#P.extra + 1] = { x = x, y = y, e = e }
+    P.unit_node[e.unit_number] = { x = x, y = y }
+  end
+  if not (P.any_pole and P.any_pole.valid) then P.any_pole = e end
+  P.version = P.version + 1
+end
+
+--- A part of the cell stands: it joins the machine's record (or waits for the machine).
+local function attach(S, J, e, role)
+  J.role = J.role or {}
+  J.role[e.unit_number] = role
+  local m = J.m
+  if not m then
+    J.pending[#J.pending + 1] = e
+    return
+  end
+  local c = m.cell
+  c.parts[#c.parts + 1] = e
+  S.units[e.unit_number] = m
+  if role == "chest-in" then
+    c.depot, c.in_inv = e, e.get_inventory(defines.inventory.chest) -- the input chest: the daemon fills it (depot_hauling)
+  elseif e.type == "container" or e.type == "logistic-container" then
+    c.outs[#c.outs + 1] = e.get_inventory(defines.inventory.chest) -- an output chest: the daemon empties it
+  end
+end
+
+local function make_entity(S, J, st)
+  local pos = { st.x, st.y }
+  local dir = (st.d and st.d >= 0) and DIRS[st.d + 1] or D.north
+  local e = S.surface.create_entity{ name = st.name, position = pos, direction = dir, force = S.force }
+  if not e then return nil end
+  J.hold[st.item] = (J.hold[st.item] or 0) - 1
+  J.placements = J.placements + 1
+  J.used = J.used + 1
+  S.placed = S.placed + 1
+  S.all_entities[#S.all_entities + 1] = e
+  local role = st.role
+  if role == "pole" then
+    pole_registered(S, e)
+  elseif role == "machine" then
+    local m = skill.hooks.register(S, J.K, J.k, e, nil)
+    m.site = J.site
+    S.real_cells = S.real_cells + 1
+    m.cell = { job = J, parts = { e }, outs = {}, depot = nil, in_inv = nil }
+    S.units[e.unit_number] = m
+    J.m = m
+    local waiting = J.pending
+    J.pending = {}
+    for _, p in ipairs(waiting) do
+      if p.valid then attach(S, J, p, J.role[p.unit_number]) end
+    end
+  else
+    attach(S, J, e, role)
+  end
+  return e
+end
+
+local function half_extent(name, d)
+  local p = prototypes.entity[name]
+  local w, h = p.tile_width, p.tile_height
+  if p.supports_direction and w ~= h and d and d % 2 == 1 then w, h = h, w end
+  return w / 2, h / 2
+end
+
+init_step = function(S, J, st)
+  local c, B, ex = S.char, S.builder, J.ex
+  local p = c.position
+  if st.k == "walk" then
+    st.wp, st.stall, st.walked = 1, 0, 0
+    st.last = { p.x, p.y }
+    st.limit = ceil((st.ticks or 0) * B.walk_slack + B.walk_slack_ticks)
+    if not st.via or #st.via == 0 then return fail(S, J, "walk step " .. ex.i .. " has no path") end
+  elseif st.k == "mine" then
+    local box = { { st.x - 0.6, st.y - 0.6 }, { st.x + 0.6, st.y + 0.6 } }
+    local found = S.surface.find_entities_filtered{ area = box, name = st.name }
+    if #found == 0 then found = S.surface.find_entities_filtered{ position = { st.x, st.y }, radius = 2.5, name = st.name } end
+    local e, best = nil, 1e9
+    for _, f in ipairs(found) do
+      local d = dist(f.position.x, f.position.y, st.x, st.y)
+      if d < best then e, best = f, d end
+    end
+    if not e then
+      st.gone = true -- the tree or rock is not there any more: what the step is for has happened
+      return
+    end
+    if not c.can_reach_entity(e) then
+      return fail(S, J, string.format("the character cannot reach the %s at (%.1f, %.1f) from (%.2f, %.2f): %.2f tiles", st.name, e.position.x,
+                                      e.position.y, p.x, p.y, dist(p.x, p.y, e.position.x, e.position.y)))
+    end
+    st.e, st.etype = e, e.type
+    st.limit = ceil((st.ticks or 0) * B.mine_slack + B.mine_slack_ticks)
+    c.selected = e
+    c.mining_state = { mining = true, position = e.position }
+  elseif st.k == "place" then
+    local hw, hh = half_extent(st.name, st.d)
+    -- the character standing where the entity goes: step aside first (a walk of its own, recorded as a side step)
+    if math.abs(p.x - st.x) < hw + 0.25 and math.abs(p.y - st.y) < hh + 0.25 then
+      st.side = (st.side or 0) + 1
+      if st.side > B.side_tries then return fail(S, J, "the character stands where the " .. st.name .. " goes and cannot step aside") end
+      local dx, dy = p.x - st.x, p.y - st.y
+      local n = sqrt(dx * dx + dy * dy)
+      if n < 0.01 then dx, dy, n = 1, 0, 1 end
+      local r = max(hw, hh) + 1.3
+      local want = { st.x + dx / n * r, st.y + dy / n * r }
+      local to = S.surface.find_non_colliding_position("character", want, 3, 0.1) or want
+      table.insert(ex.steps, ex.i, { k = "walk", ph = "walk", ticks = 0, via = { { p.x, p.y }, { to.x or to[1], to.y or to[2] } }, side = true })
+      ex.i = ex.i - 1
+      ex.cur = nil
+      J.side_steps = (J.side_steps or 0) + 1
+      return "again"
+    end
+    local d = dist(p.x, p.y, st.x, st.y)
+    if d > B.reach then
+      return fail(S, J, string.format("out of the builder's reach: the %s at (%.1f, %.1f) is %.2f tiles from (%.2f, %.2f), the reach is %.1f", st.name, st.x, st.y, d, p.x, p.y, B.reach))
+    end
+    if (J.hold[st.item] or 0) < 1 then return fail(S, J, "no " .. st.item .. " left in the job's hands") end
+    local dir = (st.d and st.d >= 0) and DIRS[st.d + 1] or D.north
+    if not skill.legal(S, st.name, { st.x, st.y }, dir) then
+      J.invalid = J.invalid + 1
+      return fail(S, J, string.format("the game refuses %s at (%.1f, %.1f)", st.name, st.x, st.y))
+    end
+  end
+end
+
+--- One tick of the current step.  -> "run" | "done" | nil (the job ended: failed)
+step_tick = function(S, J, st)
+  local c, B = S.char, S.builder
+  local now = game.tick
+  local p = c.position
+  if st.k == "walk" then
+    local moved = dist(p.x, p.y, st.last[1], st.last[2])
+    if moved > B.displaced then
+      return fail(S, J, string.format("the character was displaced by %.1f tiles (a flat build moved it) on the way to (%.1f, %.1f)", moved,
+                                      st.via[#st.via][1], st.via[#st.via][2]))
+    end
+    st.walked = st.walked + moved
+    J.walk_tiles = J.walk_tiles + moved
+    st.last = { p.x, p.y }
+    if moved < 0.02 then st.stall = st.stall + 1 else st.stall = 0 end
+    if st.stall >= B.stall_ticks then
+      local w = st.via[st.wp] or st.via[#st.via]
+      J.stuck = { p.x, p.y, w[1], w[2], now - st.t0 }
+      return fail(S, J, string.format("stuck at (%.2f, %.2f) for %d ticks, %d tiles into a walk to (%.1f, %.1f) (waypoint %d of %d at (%.2f, %.2f))",
+                                      p.x, p.y, st.stall, floor(st.walked), st.via[#st.via][1], st.via[#st.via][2], st.wp, #st.via, w[1], w[2]))
+    end
+    if now - st.t0 > st.limit then
+      J.stuck = { p.x, p.y, st.via[#st.via][1], st.via[#st.via][2], now - st.t0 }
+      return fail(S, J, string.format("a walk planned for %d ticks was not done in %d (at (%.2f, %.2f), %.1f tiles from its end)", st.ticks, now - st.t0,
+                                      p.x, p.y, dist(p.x, p.y, st.via[#st.via][1], st.via[#st.via][2])))
+    end
+    local w = st.via[st.wp]
+    while w do
+      local tol = (st.wp == #st.via) and B.tol_end or B.tol_mid
+      if dist(p.x, p.y, w[1], w[2]) < tol then
+        st.wp = st.wp + 1
+        w = st.via[st.wp]
+      else
+        break
+      end
+    end
+    if not w then
+      stop_all(c)
+      return "done"
+    end
+    steer(c, w[1] - p.x, w[2] - p.y)
+    return "run"
+  elseif st.k == "mine" then
+    if st.gone then return "done" end
+    if not st.e.valid then
+      stop_all(c)
+      if st.etype == "tree" then J.clearing.trees = J.clearing.trees + 1 else J.clearing.rocks = J.clearing.rocks + 1 end
+      return "done"
+    end
+    if now - st.t0 > st.limit then
+      stop_all(c)
+      return fail(S, J, string.format("mining the %s took more than %d ticks (planned %d)", st.name, st.limit, st.ticks))
+    end
+    if (now - st.t0) % 20 == 0 then
+      c.selected = st.e
+      c.mining_state = { mining = true, position = st.e.position }
+    end
+    return "run"
+  elseif st.k == "place" then
+    if now - st.t0 < st.ticks then return "run" end
+    local dir = (st.d and st.d >= 0) and DIRS[st.d + 1] or D.north
+    if not skill.legal(S, st.name, { st.x, st.y }, dir) then
+      J.invalid = J.invalid + 1
+      return fail(S, J, string.format("the game refuses %s at (%.1f, %.1f) after %d ticks of placing", st.name, st.x, st.y, st.ticks))
+    end
+    local e = make_entity(S, J, st)
+    if not e then return fail(S, J, "create_entity refused " .. st.name) end
+    return "done"
+  else -- take, give, wait: time only
+    if now - st.t0 < (st.ticks or 0) then return "run" end
+    return "done"
+  end
+end
+
+local function complete(S, J, st)
+  local ex = J.ex
+  local actual = game.tick - st.t0
+  local ph = st.ph or "other"
+  J.actual[ph] = (J.actual[ph] or 0) + actual
+  J.nsteps[ph] = (J.nsteps[ph] or 0) + 1
+  if st.k == "walk" then
+    J.walk_ticks = J.walk_ticks + actual
+    if st.home then J.home_ticks = (J.home_ticks or 0) + actual end
+  end
+  ex.left = ex.left - (st.ticks or 0)
+  if #J.steplog < 60 then
+    J.steplog[#J.steplog + 1] = { ex.i, st.k, st.ticks or 0, actual, st.note, st.k == "walk" and floor(st.walked * 100) / 100 or nil }
+  end
+end
+
+local on_tick
+local registered = false
+local function register()
+  if not registered then
+    script.on_event(defines.events.on_tick, on_tick)
+    registered = true
+  end
+end
+local function unregister()
+  if registered then
+    script.on_event(defines.events.on_tick, nil)
+    registered = false
+  end
+end
+
+on_tick = function()
+  local S = storage.macro
+  local J = S and S.active and S.job
+  if not (J and J.ex and J.phase == "exec") then return unregister() end
+  local c = S.char
+  if not (c and c.valid) then return end -- skill.advance ends the job: character_died
+  local ex = J.ex
+  for _ = 1, 64 do -- zero-tick steps run through in one tick
+    local st = ex.cur
+    if not st then
+      ex.i = ex.i + 1
+      st = ex.steps[ex.i]
+      if not st then
+        stop_all(c)
+        J.t_builder_end = game.tick
+        if not J.m then return fail(S, J, "the plan ended without the machine standing") end
+        skill.to_measure(S, J)
+        return unregister()
+      end
+      ex.cur = st
+      st.t0 = game.tick
+      local r = init_step(S, J, st)
+      if S.job ~= J or J.phase ~= "exec" then return end
+      if r == "again" then st = nil end
+    end
+    if st and ex.cur == st then
+      local r = step_tick(S, J, st)
+      if S.job ~= J or J.phase ~= "exec" then return end
+      if r == "done" then
+        complete(S, J, st)
+        ex.cur = nil
+      else
+        return
+      end
+    end
+  end
+end
+
+function builder.on_load()
+  local S = storage.macro
+  if S and S.active and S.job and S.job.ex and S.job.phase == "exec" then register() end
+end
+
+-- ------------------------------------------------------------------ begin
+local flat_reason = function(S, why)
+  local st = S.job_stats
+  st.flat_why = st.flat_why or {}
+  if #st.flat_why < 12 then st.flat_why[#st.flat_why + 1] = why end
+  return nil, why
+end
+
+--- BUILD of job kind `K` under the real builder (macro.lua do_build, after the builder was found idle).  -> true | nil, why (nil: no job
+--- starts and the BUILD is the flat build of the default game, which flat_build_time declares; `why` is counted in job_stats.flat_why).
+function builder.begin(S, K, k)
+  local bp = S.builder_plan
+  S.builder_plan = nil
+  -- the plan is for this BUILD when it was made a moment ago (the game idles between the bridge's calls, a few ticks can pass)
+  if not (bp and bp.tick <= game.tick and game.tick - bp.tick <= 60 and bp.kind == K.name) then return flat_reason(S, "no plan was made for this BUILD") end
+  if bp.fail then return flat_reason(S, bp.fail) end
+  local P, pl, inv = S.P, bp.plan, S.inv
+  builder.hooks.refresh_plans(S)
+  local cache = S.site_cache[K.cell_key]
+  local site = cache and cache.site
+  local h = pl.hint
+  if not (site and site.fp[1] == h[1] and site.fp[2] == h[2] and site.fp[3] == h[3] and site.fp[4] == h[4]) then
+    return flat_reason(S, "the planner's cell site is not the one that was planned")
+  end
+  for name, n in pairs(pl.bill) do
+    if inv.get_item_count(name) < n then return flat_reason(S, "the plan's bill is not in stock: " .. name) end
+  end
+  S.job_id = S.job_id + 1
+  local J = { id = S.job_id, K = K, k = k, site = site, t0 = game.tick, phase = "exec", hold = {}, taken = {}, returned = {}, pending = {}, owner = {},
+              placements = 0, removed = 0, invalid = 0, used = 0, walk_ticks = 0, walk_tiles = 0, clearing = { trees = 0, rocks = 0 },
+              actual = {}, nsteps = {}, steplog = {}, planned = pl.planned, due = 0, trips = pl.planned and pl.planned.trips or 0,
+              store_dist = pl.store_dist or 0, builder = true, reserved = {} }
+  J.machines_at_start = 0
+  for _, K2 in ipairs(S.kinds) do J.machines_at_start = J.machines_at_start + K2.n end
+  for name, n in pairs(pl.bill) do -- the bill: nothing is granted
+    inv.remove{ name = name, count = n }
+    J.hold[name], J.taken[name] = n, n
+  end
+  plan.commit_site(P, site)
+  -- the lattice blocks that the cell's rectangle reaches stay out of the planner's hands while the cell stands
+  local r, pitch = pl.rect, plan.PITCH
+  local key0 = plan.nkey(site.i, site.j)
+  for bi = floor((r[1] - P.ox) / pitch), floor((r[3] - P.ox) / pitch) do
+    for bj = floor((r[2] - P.oy) / pitch), floor((r[4] - P.oy) / pitch) do
+      local key = plan.nkey(bi, bj)
+      if key ~= key0 and not P.blocks[key] then
+        P.blocks[key] = { t = "e3", used = {} }
+        J.reserved[#J.reserved + 1] = key
+      end
+    end
+  end
+  P.version = P.version + 1
+  local cp = S.char.position
+  J.anchor_dist = dist(cp.x, cp.y, (site.fp[1] + site.fp[3] + 1) / 2, (site.fp[2] + site.fp[4] + 1) / 2)
+  local left = 0
+  for _, st in ipairs(pl.steps) do left = left + (st.ticks or 0) end
+  J.ex = { steps = pl.steps, i = 0, cur = nil, left = left }
+  S.job = J
+  S.job_stats.started = S.job_stats.started + 1
+  S.job_stats.builder = (S.job_stats.builder or 0) + 1
+  register()
+  return true
+end
+
+-- ------------------------------------------------------------------ ops
+--- What Python needs before it plans a BUILD of `kind`.
+bridge.register("macro_builder_prepare", function(req)
+  local S = state()
+  local B = S.builder
+  if not B then return { ok = false, why = "the real builder is off" } end
+  local k = S.kind_index[req.kind]
+  local K = k and S.kinds[k]
+  if not (K and S.job_kinds[K.name]) then return { ok = false, why = "not a job kind", flat = true } end
+  if S.job then return { ok = false, why = "builder_busy" } end
+  if #S.engines == 0 then return { ok = false, why = "no power" } end
+  builder.hooks.refresh_plans(S)
+  local c = S.site_cache[K.cell_key]
+  if not (c and c.site) then return { ok = false, why = "no cell site" } end
+  local stock = {}
+  for _, name in ipairs(req.items or {}) do stock[name] = S.inv.get_item_count(name) end
+  local cp = S.char.position
+  local fp = c.site.fp
+  return { ok = true, hint = { fp[1], fp[2], fp[3], fp[4] }, home = B.home, char = { cp.x, cp.y }, stock = stock, tick = game.tick,
+           origin = { S.P.ox, S.P.oy }, reach = B.reach }
+end)
+
+--- The plan of the next BUILD (or the reason there is none): valid for the tick it was made in.
+bridge.register("macro_builder_plan", function(req)
+  local S = state()
+  if not S.builder then return { ok = false, why = "the real builder is off" } end
+  S.builder_plan = { tick = game.tick, kind = req.kind, fail = req.fail, plan = req.plan }
+  return { ok = true, tick = game.tick }
+end)
+
+return builder

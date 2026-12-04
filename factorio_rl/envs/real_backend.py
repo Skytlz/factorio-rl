@@ -83,6 +83,10 @@ class RealConfig:
     # ``jt -> skill`` (default: the stub oracle, declared oracle_skill_stub; ``CheckpointSkill.load`` wraps an arena checkpoint).
     job_level: str = "level-4"
     skill: object = None
+    # The real builder (docs/EXECUTOR.md section 15, docs/SCRIPTED_EXECUTOR.md slice E3): ``None`` keeps the R1 job (the stub oracle, charged walk, free
+    # clearing); a ``factorio_rl.exec_builder.BuilderConfig`` (or True for the defaults) makes a BUILD of a job kind a job the character walks, mines and
+    # places in the game, from a plan of the cell and trip solvers on the map around the site.  Needs ``spec.logistics``.
+    builder: object = None
 
 
 class RealBackend:
@@ -132,6 +136,15 @@ class RealBackend:
             self._executor_cfg = {**self._executor_cfg, "job_task": task_request(self._jt)}
             make = self.cfg.skill or OracleSkillStub
             self._drivers = [SkillDriver(self._jt, make(self._jt)) for _ in range(self.num_envs)]
+        self._builder = None
+        self._builder_log: list = [[] for _ in range(self.num_envs)]
+        if self.cfg.builder:
+            from ..exec_builder import BuilderConfig, RealBuilder
+
+            if not spec.logistics:
+                raise ValueError("the real builder runs the jobs of the logistics variant: use a MacroSpec with logistics")
+            self._builder = RealBuilder(spec, self.cfg.builder if isinstance(self.cfg.builder, BuilderConfig) else BuilderConfig())
+            self._executor_cfg = {**self._executor_cfg, "builder": self._builder.cfg_for_lua()}
         self._pool = ThreadPoolExecutor(max_workers=self.num_envs, thread_name_prefix="factorio-env")
         self._obs: list[dict | None] = [None] * self.num_envs
         self._ups = [20000.0] * self.num_envs
@@ -332,6 +345,10 @@ class RealBackend:
             req["fail_ticks"] = ticks
         if inst.idle_speed:
             req["speed"] = inst.game_speed  # full speed while the ticks run; macro_obs drops it again
+        if verb == "build" and self._builder is not None:
+            rec = self._builder.prepare(inst, arg)  # plans the BUILD on the map around the site and sends the plan (or why there is none) to the mod
+            if not rec.get("skipped"):
+                self._builder_log[i].append(rec)
         t0 = time.perf_counter()
         res = inst.call("macro_step", **req)
         if not res.get("ok"):
@@ -474,6 +491,8 @@ class RealBackend:
         self._jobs_seen[i] = int(res["n"])
         self._builder_busy[i] = float(res.get("busy") or 0.0)
         for raw in res["new"] if isinstance(res.get("new"), list) else []:
+            # a real-builder job keeps the skill hash of the scripted skill ("oracle": scripted, not learned: trace.scripted_pieces); the record's own
+            # ``executor: "e3"`` says that the character walked, mined and placed it
             self.job_records[i].append(job_record(self.spec, raw, drv.skill_hash if drv is not None else ORACLE_SKILL_HASH, *self._job_geometry()))
 
     def counters_report(self, i: int = 0, force: bool = False, obs: dict | None = None) -> dict | None:

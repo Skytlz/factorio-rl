@@ -38,7 +38,8 @@ def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Name
         if a.ore_radius:
             executor["ore_radius"] = a.ore_radius
         return RealBackend(spec, 1, instance_ids=[a.instance], seed=a.seed,
-                           cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics)))
+                           cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics),
+                                          builder=True if getattr(a, "real_builder", False) else None))
     raise ValueError(kind)
 
 
@@ -108,8 +109,13 @@ def main() -> int:
     ap.add_argument("--job-materials", action="store_true",
                     help="real backend, --logistics inserters, --policy scripted: the strategist crafts a furnace cell's bill and waits for the builder, so that furnace "
                          "BUILDs run as jobs (docs/SCRIPTED_EXECUTOR.md 8, O).  Off by default: not yet shown to launch in 20 h games (docs/EXECUTOR.md 14.4)")
+    ap.add_argument("--real-builder", action="store_true",
+                    help="real backend, with --job-materials: a furnace cell's BUILD is built by the character walking, mining and placing it, from a plan of the "
+                         "cell and trip solvers on the map around the site (docs/EXECUTOR.md 15, slice E3).  Off by default: the R1 job")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
+    if a.real_builder and not a.job_materials:
+        ap.error("--real-builder needs --job-materials (the jobs it builds are the furnace cells' BUILDs)")
     if a.name is not None and (not a.name or a.name in (".", "..") or any(c in a.name for c in "/\\:") or ".." in a.name):  # the name builds the trace path and the sidecar names that are deleted before the run
         ap.error(f"--name {a.name!r} must be a plain file name: no path separator, no '..'")
     if a.job_materials and not (a.backend == "real" and a.logistics == "inserters" and a.policy == "scripted"):
@@ -217,6 +223,8 @@ def main() -> int:
 
             if a.job_materials:
                 tr.meta["job_materials"] = True
+            if getattr(a, "real_builder", False):
+                tr.meta["real_builder"] = True  # slice E3: still executor_step R1 below (no virtual scope is dropped), the furnace cells' jobs are physical
             if a.backend == "real":  # the simulator has no executor: nothing there is a step of it, and no piece table (its jobs are the spec's builder_jobs)
                 tr.meta["executor_step"] = "R1"
                 # every piece is scripted, and the cell skill is the oracle stub (oracle_skill_stub), unless a job of the game recorded another ``skill_hash``

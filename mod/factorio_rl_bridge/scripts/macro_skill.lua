@@ -171,6 +171,7 @@ end
 function skill.busy_seconds(S)
   local J = S.job
   if not J then return 0 end
+  if J.ex and skill.hooks.busy then return skill.hooks.busy(S, J) / 60 end -- the real builder (macro_builder.lua): the plan's ticks left
   local left = (S.task.steps - J.used) * S.cfg.place_ticks + S.cfg.measure_ticks
   local ticks
   if J.phase == "walk" then
@@ -305,17 +306,22 @@ local function finish(S, J, status, reason)
   end
   if J.m and status ~= "entity_destroyed" then skill.count_rebuilt(S, J) end -- the cell stands: it replaces a lost one, if there is one
   give_back(S, J)
+  if skill.hooks.cleanup then skill.hooks.cleanup(S, J) end -- the real builder: stop walking, free the blocks the job reserved
   local t_end = game.tick
   local rec = {
     job = J.id, kind = J.K.name, t_start = (J.t0 - S.tick0) / 60, t_end = (t_end - S.tick0) / 60, ticks = t_end - J.t0,
-    anchor = { J.site.fp[1], J.site.fp[2] }, anchor_dist = J.anchor_dist, store_dist = 0, machines_at_start = J.machines_at_start,
-    walk_ticks = J.walk_ticks, walk_tiles = J.walk_tiles, trips = 0, placements = J.placements, removed = J.removed,
+    anchor = { J.site.fp[1], J.site.fp[2] }, anchor_dist = J.anchor_dist, store_dist = J.store_dist or 0, machines_at_start = J.machines_at_start,
+    walk_ticks = J.walk_ticks, walk_tiles = J.walk_tiles, trips = J.trips or 0, placements = J.placements, removed = J.removed,
     invalid = J.invalid, items_spent = net_spent(J),
     clearing = J.clearing,
     status = status, fail_reason = reason, flow = J.flow, window_s = J.window_s, product = J.product, machine_status = J.machine_status,
     actions = J.used,
   }
   if J.m and J.m.cell then J.m.cell.job = nil end
+  local extra = skill.hooks.record and skill.hooks.record(S, J) -- the real builder: planned against actual ticks per phase
+  if extra then
+    for key, v in pairs(extra) do rec[key] = v end
+  end
   S.job_log[#S.job_log + 1] = rec
   S.job = nil
 end
@@ -644,6 +650,9 @@ function skill.step(S, req)
   return charged({ s = 0, x = x, y = y })
 end
 
+
+skill.legal = legal -- for the real builder (macro_builder.lua)
+skill.to_measure = to_measure
 
 -- ------------------------------------------------------------------ ops
 --- What the skill sees: the arena's observation of the window of the running job, as the game reports it.  The mod returns the raw

@@ -1,0 +1,168 @@
+"""The planner side of the real builder (docs/EXECUTOR.md section 15, docs/SCRIPTED_EXECUTOR.md slice E3).
+
+Python plans, Lua executes: before a BUILD of a job kind, ``RealBuilder.prepare`` asks the mod for the planner's cell site and the character's
+position (``macro_builder_prepare``), reads the map around it (``exec_world.read_world``), lays the cell out on that grid with the cell solver
+(``solvers.cells.plan_cell``, checked by ``validate_cell``), plans the job - the walks, the clearing, the placements - with the trip solver
+(``solvers.trips.plan_job``, checked by ``validate_plan``) on the same grid, turns the steps into the plain tables of ``macro_builder.lua`` and
+sends them (``macro_builder_plan``).  A plan that cannot be made is sent as a ``fail`` with the reason: the mod then builds the declared flat
+BUILD of the default game and counts the reason.  Nothing here guesses the game: the grid is what the game said, the reaches and times are the
+solvers' (data files), and every placement is asked of ``can_place_entity`` by the mod when its step runs.
+
+Coordinates: the grid's tile (x, y) is the world tile (x + x0, y + y0); the solvers work in grid coordinates and everything sent to the mod is
+in world coordinates.
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+
+from .exec_world import MAX_SIDE, read_world
+from .solvers import Terrain
+from .solvers.cells import CellKit, NoCell, validate_cell, plan_cell
+from .solvers.clearing import as_clear
+from .solvers.steps import GridMetric, Infeasible, Params, Unreachable
+from .solvers.trips import JobSpec, Placement, Stop, plan_job, validate_plan
+
+BUILDER_HASH = "solver:e3"       # what the job records name as the builder's skill
+PHASE = {"walk": "walk", "mine": "clear", "throw": "clear", "place": "place"}
+LUA_KIND = {"walk": "walk", "mine": "mine", "place": "place", "take": "take", "give": "give", "pick": "wait", "wait": "wait", "throw": "wait",
+            "craft": "wait"}
+
+
+@dataclass
+class BuilderConfig:
+    """What the real builder is asked for.  ``margin``: tiles of map read around the cell site, the home and the character.  ``radius``: how far
+    (Chebyshev) the cell solver may move the cell from the planner's site.  ``fuel``: the cell's fuel rule (``free``: the daemon fuels the
+    furnace, nothing is placed for it).  ``mode``: depot (a chest at the far end of each inserter)."""
+    margin: int = 20
+    radius: int = 2
+    fuel: str = "free"
+    mode: str = "depot"
+    power: str = "network"
+    tree_tile_cost: float | None = None      # override of the walking weight of a tree tile (inf: never walk through a tree)
+    lua: dict = field(default_factory=dict)  # overrides of the mod's tolerances (macro_builder.lua DEFAULTS)
+
+
+class RealBuilder:
+    """One per backend.  ``cfg_for_lua`` goes into ``macro_reset`` (``cfg.builder``), ``prepare`` runs before each BUILD of a job kind."""
+
+    def __init__(self, spec, cfg: BuilderConfig | None = None, kit: CellKit | None = None):
+        self.spec, self.cfg = spec, cfg or BuilderConfig()
+        self.gd = spec.gd
+        self.kit = kit or CellKit.load()
+        over = {"tree_tile_cost": self.cfg.tree_tile_cost} if self.cfg.tree_tile_cost is not None else {}
+        self.params = Params.load(self.gd, **over)
+        self.log: list = []          # one dict per prepared BUILD: what was planned, or why not
+        self.last_plan: dict | None = None   # the plan of the last prepared BUILD, as sent to the mod
+
+    # ----------------------------------------------------------------------------------------------------------------- the mod's side
+    def cfg_for_lua(self) -> dict:
+        """The spec's bill of every kind (the machine, its inserters, its chests) by item name, and the tolerances."""
+        from .spec import BILL_ITEMS  # noqa: F401  (the names the bill is made of are the spec's)
+        sp, bills = self.spec, {}
+        for k in sp.kinds:
+            row = sp.kind_bill[k.index]
+            bills[k.name] = {sp.items[i]: float(row[i]) for i in range(len(row)) if row[i] > 0}
+        return {"bills": bills, **self.cfg.lua}
+
+    def bill_items(self, kind: str) -> list:
+        from .spec import BILL_ITEMS
+        k = next(k for k in self.spec.kinds if k.name == kind)
+        row = self.spec.kind_bill[k.index]
+        return sorted({self.spec.items[i] for i in range(len(row)) if row[i] > 0} | {BILL_ITEMS["pole"]})
+
+    # ----------------------------------------------------------------------------------------------------------------- one BUILD
+    def prepare(self, inst, kind: str) -> dict:
+        """Plan the next BUILD of ``kind`` and send the plan (or the reason) to the mod.  -> the log entry (``ok``, ``why``, ``plan``...)."""
+        t0 = time.perf_counter()
+        rec: dict = {"kind": kind}
+        prep = inst.call("macro_builder_prepare", kind=kind, items=self.bill_items(kind))
+        if not prep.get("ok"):
+            rec.update(ok=False, why=str(prep.get("why")), skipped=True)  # not a job kind / busy / no power: macro_step decides and says why
+            return rec
+        try:
+            rec.update(self._plan(inst, kind, prep))
+        except (NoCell, Infeasible, Unreachable) as e:
+            rec.update(ok=False, why=f"{type(e).__name__}: {e}")
+        except ValueError as e:
+            rec.update(ok=False, why=f"ValueError: {e}")
+        rec["plan_s"] = round(time.perf_counter() - t0, 3)
+        self.last_plan = rec.get("lua_plan")
+        if rec["ok"]:
+            inst.call("macro_builder_plan", kind=kind, plan=rec.pop("lua_plan"))
+        else:
+            inst.call("macro_builder_plan", kind=kind, fail=rec["why"])
+        rec.pop("lua_plan", None)
+        self.log.append(rec)
+        return rec
+
+    def _plan(self, inst, kind: str, prep: dict) -> dict:
+        cfg, p, gd, kit = self.cfg, self.params, self.gd, self.kit
+        hint = [int(v) for v in prep["hint"]]
+        home, char = prep["home"], prep["char"]
+        xs = [hint[0], hint[2], home[0], char[0]]
+        ys = [hint[1], hint[3], home[1], char[1]]
+        import math
+        x0, y0 = int(math.floor(min(xs))) - cfg.margin, int(math.floor(min(ys))) - cfg.margin
+        w, h = int(math.floor(max(xs))) + cfg.margin - x0 + 1, int(math.floor(max(ys))) + cfg.margin - y0 + 1
+        if w > MAX_SIDE or h > MAX_SIDE:
+            return {"ok": False, "why": f"the site, the home and the character do not fit in a {MAX_SIDE} x {MAX_SIDE} window ({w} x {h})"}
+        grid = read_world(inst, x0, y0, w, h)
+        rec: dict = {"window": [x0, y0, w, h], "hint": hint}
+        from .spec import BILL_ITEMS
+        site = (hint[0] - x0, hint[1] - y0)
+        cp = plan_cell(kind, site, None, grid, None, kit=kit, mode=cfg.mode, radius=cfg.radius, fuel=cfg.fuel, power=cfg.power,
+                       chest=BILL_ITEMS["chest"], pole=BILL_ITEMS["pole"], inserters=(BILL_ITEMS["inserter"],))
+        errs = validate_cell(grid, cp, kit, fuel=cfg.fuel, power=cfg.power)
+        if errs:
+            return {"ok": False, "why": "validate_cell: " + "; ".join(errs[:3])}
+        rec["cell"] = {"anchor": list(cp.anchor), "rect": list(cp.rect), "bill": dict(cp.bill), "n": cp.n_entities, "clearings": len(cp.clearings)}
+        pieces = [(e.entity, e.x + e.w / 2.0, e.y + e.h / 2.0, e.direction, e.role) for e in cp.entities]
+        clears = [as_clear(c, gd, p, grid) for c in cp.clearings]
+        bill = {k: int(v) for k, v in cp.bill.items()}
+        mach = cp.entities[0]
+        centre = (mach.x + mach.w / 2.0, mach.y + mach.h / 2.0)
+        placements = tuple(Placement(item=e, x=x, y=y, entity=e) for e, x, y, _d, _r in pieces)
+        hm = (float(home[0]) - x0, float(home[1]) - y0)
+        st = (float(char[0]) - x0, float(char[1]) - y0)
+        job = JobSpec(kind="build", stops=(Stop(tile=centre, placements=placements, clearings=tuple(clears)),), home=hm, start=st)
+        metric = GridMetric(grid, p)
+        jp = plan_job(job, gd, params=p, metric=metric, grid=grid)
+        errs = validate_plan(jp)
+        if errs:
+            return {"ok": False, "why": "validate_plan: " + "; ".join(errs[:3])}
+        steps, ip = [], 0
+        for s in (s for s in jp.steps if s.track == "builder"):
+            k = LUA_KIND.get(s.kind, "wait")
+            d = {"k": k, "ph": PHASE.get(s.kind, "other"), "ticks": int(s.ticks), "note": s.note or s.kind}
+            if s.kind == "walk":
+                via = list(s.via) if s.via else [s.at, s.to]
+                d["via"] = [[x + x0, y + y0] for x, y in via]
+                d["home"] = s.note == "to the stockpile"
+            elif s.kind == "mine":
+                d["x"], d["y"] = s.to[0] + x0, s.to[1] + y0
+                d["name"] = s.entity or s.item or ""
+            elif s.kind == "place":
+                e, x, y, dr, role = pieces[ip]
+                ip += 1
+                d.update(name=e, item=e, x=x + x0, y=y + y0, d=int(dr), role=role)
+            steps.append(d)
+        if ip != len(pieces):
+            return {"ok": False, "why": f"the plan places {ip} of {len(pieces)} entities"}
+        by_pos = {(round(c.x + x0, 3), round(c.y + y0, 3)): c.proto for c in clears}
+        for d in steps:   # a mine step names the prototype of the Clear at its place
+            if d['k'] == 'mine':
+                d['name'] = by_pos.get((round(d['x'], 3), round(d['y'], 3)), d['name'])
+        ph: dict = {}
+        for d in steps:
+            ph[d["ph"]] = ph.get(d["ph"], 0) + d["ticks"]
+        planned = {"ticks": int(jp.ticks), "phases": ph, "trips": jp.n_trips, "walk_tiles": round(jp.walk_tiles, 3),
+                   "walk_straight_tiles": round(sum(t.straight_tiles for t in jp.trips), 3), "log": jp.log_fields()}
+        lua = {"hint": hint, "rect": [cp.rect[0] + x0, cp.rect[1] + y0, cp.rect[2] + x0, cp.rect[3] + y0], "bill": bill, "planned": planned,
+               "steps": steps, "store_dist": round(self._store_dist(hm, centre), 3)}
+        rec.update(ok=True, why="", planned=planned, lua_plan=lua, n_steps=len(steps))
+        return rec
+
+    @staticmethod
+    def _store_dist(home, centre) -> float:
+        return ((home[0] - centre[0]) ** 2 + (home[1] - centre[1]) ** 2) ** 0.5
