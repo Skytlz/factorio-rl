@@ -488,6 +488,8 @@ class GridMetric:
             pts.append(s0)
         pts += [(x + 0.5, y + 0.5) for x, y in path[1:-1]]
         pts.append(end)
+        if self.trees.n and any(self.trees.hits(p, q) for p, q in zip(pts, pts[1:])):
+            return self._approach_trees(a, ta, tx, ty, r, hw)       # the window grew onto a standing tree or a placed solid (issue 42, P1): the tree-aware search decides
         walked = 0.0
         for i, (p, q) in enumerate(zip(pts, pts[1:])):
             seg = math.hypot(q[0] - p[0], q[1] - p[1])
@@ -555,7 +557,7 @@ class GridMetric:
         res = self._refine(res, S, pre_cost, pre_blk, ta, tx, ty, r, hw, x0, y0, x1, y1)
         _, nodes, e = res
         pts = list(S) + [(x + 0.5, y + 0.5) for x, y in nodes] + [e]
-        return self._polyline(pts, tx, ty, r)
+        return self._polyline(pts, tx, ty, r, clamped=len(S) == 2)
 
     def _path_cost(self, res: tuple, S: list, pre_cost: float, pre_blk: tuple) -> tuple:
         """The true cost of the way ``res`` = (cost, tile path, end point) of ``_astar_trees``: its length plus the mining of every tree it passes through,
@@ -596,7 +598,7 @@ class GridMetric:
             break
         return res
 
-    def _polyline(self, pts: list, tx: float, ty: float, r: float) -> tuple:
+    def _polyline(self, pts: list, tx: float, ty: float, r: float, clamped: bool = False) -> tuple:
         """Walk the polyline ``pts``: stop at the first point within ``r`` of the target, and before every segment that crosses a standing tree mine the
         tree from the first point of the segment that is within its reach.  Sets ``last_via`` and ``last_mines``; returns (tiles walked, end point)."""
         T, P = self.trees, self.params
@@ -606,12 +608,15 @@ class GridMetric:
         walked = 0.0
         cur = pts[0]
         margin = float(P.reach_margin)
-        for q in pts[1:]:
+        for qi, q in enumerate(pts[1:]):
             if math.hypot(q[0] - cur[0], q[1] - cur[1]) < 1e-12:
                 continue
             while True:
                 blk = [i for i in T.hits(cur, q) if i not in cleared and T.standing[i]]
-                t_stop = _first_within(cur, q, (tx, ty), r)
+                if qi == 0 and clamped:      # the first step in from a tile edge (its points can be nearer the edge than the character's width): stop only at its end, within reach (issue 42, P3)
+                    t_stop = 1.0 if math.hypot(q[0] - tx, q[1] - ty) <= r else None
+                else:
+                    t_stop = _first_within(cur, q, (tx, ty), r)
                 t_blk = T._t_enter(cur, q, *(float(v[0]) for v in T.expanded([blk[0]]))) if blk else math.inf
                 seg = math.hypot(q[0] - cur[0], q[1] - cur[1])
                 if t_stop is not None and t_stop <= t_blk + 1e-12:
@@ -948,6 +953,7 @@ class Timeline:
         self.craft_free = 0
         self.steps: list = []
         self.trip = trip
+        self.mined: set = set()        # the (x, y) of every tree or rock this plan has mined, walk or clearing, in any stop: nothing is mined twice (issue 42, P2)
 
     def add(self, kind: str, ticks: int, **kw) -> Step:
         s = Step(kind=kind, ticks=int(ticks), t0=self.t, at=self.pos, trip=self.trip, **kw)
@@ -1011,6 +1017,7 @@ class Timeline:
             ticks, yields, rch = self.params.clear_info[name]
             self.add("mine", ticks, to=(float(centre[0]), float(centre[1])), entity=name, count=1, gain=yields, reach=rch, note="a tree in the way")
             self.metric.clear_trees((eid,), at=centre)
+            self.mined.add((round(float(centre[0]), 6), round(float(centre[1]), 6)))
             start = vi
         leg = via[start:]
         if len(leg) >= 2:

@@ -169,6 +169,11 @@ def clearing_steps(tl: Timeline, clears: Iterable, gd, params: Params, grid=None
     """Append the steps that mine ``clears`` nearest first: walk to within each entity's reach, mine it (its ticks, its yield).  Returns the ticks added."""
     t0 = tl.t
     for c in nearest_first([as_clear(c, gd, params, grid) for c in clears], tl.pos):
+        key = (round(float(c.x), 6), round(float(c.y), 6))
+        if key in getattr(tl, "mined", ()):           # already mined by a walk on the way, or by another stop of the plan (issue 42, P2)
+            continue
+        if hasattr(tl, "mined"):
+            tl.mined.add(key)
         tl.walk_to((c.x, c.y), c.reach, note="to " + c.proto)
         tl.add("mine", c.ticks, to=(c.x, c.y), entity=c.proto, count=1, gain=c.yields, reach=c.reach)
         free = getattr(tl.metric, "clear", None)

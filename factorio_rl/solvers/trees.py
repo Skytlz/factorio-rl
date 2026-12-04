@@ -108,10 +108,18 @@ class TreeSet:
         self.standing = np.ones(n, bool)
         self.n = self.n0 = n
         self.W, self.H = grid.W, grid.H
+        self.rext = self._extent(range(n))                  # how far any box reaches from its entity's centre (a rocket silo's is 5 tiles: issue 42, P4)
         self._by_eid = {int(e): i for i, e in enumerate(self.eid.tolist())}
         self._bucket: dict = {}
         for i in range(n):
             self._bucket.setdefault((int(math.floor(self.x[i])), int(math.floor(self.y[i]))), []).append(i)
+
+    def _extent(self, idx) -> float:
+        """The largest distance from an entity's centre to a corner of its box, over ``idx`` (at least 0.9: the trees' own)."""
+        r = 0.9
+        for i in idx:
+            r = max(r, math.hypot(max(abs(self.bx0[i] - self.x[i]), abs(self.bx1[i] - self.x[i])), max(abs(self.by0[i] - self.y[i]), abs(self.by1[i] - self.y[i]))))
+        return r
 
     # ------------------------------------------------------------------ solid boxes (the entities a plan places: the character walks round them, never through)
     def add_solid(self, name: str, x: float, y: float, box: tuple) -> int:
@@ -125,6 +133,7 @@ class TreeSet:
         self.standing = np.append(self.standing, True)
         self.n += 1
         self._bucket.setdefault((int(math.floor(x)), int(math.floor(y))), []).append(i)
+        self.rext = max(self.rext, self._extent([i]))
         return i
 
     def truncate(self) -> None:
@@ -133,6 +142,7 @@ class TreeSet:
         self.eid, self.x, self.y = self.eid[:n], self.x[:n], self.y[:n]
         self.bx0, self.by0, self.bx1, self.by1 = self.bx0[:n], self.by0[:n], self.bx1[:n], self.by1[:n]
         self.standing, self.name, self.n = self.standing[:n], self.name[:n], n
+        self.rext = self._extent(range(n))
         self._bucket = {}
         for i in range(n):
             self._bucket.setdefault((int(math.floor(self.x[i])), int(math.floor(self.y[i]))), []).append(i)
@@ -166,7 +176,7 @@ class TreeSet:
 
     def hits(self, p: tuple, q: tuple) -> list:
         """Indices of the standing trees whose box (enlarged by the character's half width) the segment p to q passes through, nearest to p first."""
-        rad = 1.2 + self.hw + 0.5 * math.hypot(q[0] - p[0], q[1] - p[1])
+        rad = self.rext + self.hw + PLAN_SLACK + 0.5 * math.hypot(q[0] - p[0], q[1] - p[1])
         cx, cy = 0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])
         cand = [i for i in self.near_indices(cx, cy, rad) if self.standing[i]]
         if not cand:
@@ -187,7 +197,7 @@ class TreeSet:
 
     def box_clear(self, x: float, y: float, extra: float = 0.0) -> bool:
         """Is the character's box at (x, y) clear of every standing tree?"""
-        for i in self.near_indices(x, y, 1.2 + self.hw):
+        for i in self.near_indices(x, y, self.rext + self.hw + extra):
             if self.standing[i]:
                 e = self.hw + extra
                 if self.bx0[i] - e < x < self.bx1[i] + e and self.by0[i] - e < y < self.by1[i] + e:
