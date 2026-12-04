@@ -7,9 +7,11 @@
 --   start     {k, v = FORMAT, tick, t}                          first line of an episode (the file is rewritten)
 --   action    {k, tick, t, v, arg, ok}                          one per macro_step: the verb and argument the mod was asked to run
 --   evidence  {k, tick, t, lua_version, held, held_fluid, real, real_in, real_out, machines}   one per macro_evidence call
+--   job_start {k, tick, t, job, kind}                           (format 2) a skill job began
+--   job       {k, tick, t, job, kind, status, t_start, t_end}    (format 2) it ended: the same job, kind, status and times as its record in X.jobs.jsonl
 local mlog = {}
 
-mlog.FORMAT = 1
+mlog.FORMAT = 2  -- 2: job_start / job lines (fifth review, A3); the reader accepts 1 too
 mlog.FILE = "macro_log.jsonl"
 local ZERO = string.rep("0", 64)
 

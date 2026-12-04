@@ -24,6 +24,7 @@ local plan = require("scripts.macro_plan")
 local planes = require("scripts.planes")
 local bridge = require("scripts.bridge")
 local logistics = require("scripts.macro_logistics")
+local mlog = require("scripts.macro_log")
 
 local skill = {}
 
@@ -324,6 +325,7 @@ local function finish(S, J, status, reason)
     for key, v in pairs(extra) do rec[key] = v end
   end
   S.job_log[#S.job_log + 1] = rec
+  if S.mlog then mlog.write(S, S.mlog, { k = "job", job = rec.job, kind = rec.kind, status = rec.status, t_start = rec.t_start, t_end = rec.t_end }) end -- the mod's own witness of the job log (fifth review, A3)
   S.job = nil
 end
 skill.finish = finish
@@ -492,6 +494,7 @@ function skill.begin(S, K, k, site, poles, pole_item, cleared0)
   -- flat BUILDs the strategist makes while the job runs (review 2, bug 8)
   J.clearing = { trees = P.cleared.trees - cleared0.trees, rocks = P.cleared.rocks - cleared0.rocks }
   S.job = J
+  if S.mlog then mlog.write(S, S.mlog, { k = "job_start", job = J.id, kind = J.K.name }) end
   S.job_stats.started = S.job_stats.started + 1
   return true
 end

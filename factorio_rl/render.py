@@ -63,7 +63,7 @@ _RES_COLORS = {"iron-ore": "#a5bfd6", "copper-ore": "#e8b08a", "coal": "#555555"
 
 
 def dump_world(inst: FactorioInstance, radius: int = 300) -> dict:
-    return json.loads(inst.lua(_DUMP % radius, timeout=300))
+    return inst.call("macro_world_dump", timeout=300, radius=radius)  # the mod's read-only op (a /sc here is a console line in the mod's log and refuses the game)
 
 
 def render_world(world: dict, path: str | Path, title: str | None = None, pad: float = 12.0) -> Path:

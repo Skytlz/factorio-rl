@@ -1402,7 +1402,7 @@ builder.hooks.refresh_plans = refresh_plans
 --- BEFORE it acts; `audit_modlog` refuses the evidence of a game whose log has one.  Executor protocol (macro_step, macro_reset, macro_jobs,
 --- macro_job_step, macro_builder_prepare, macro_builder_plan) is not a cheat and is not logged here: macro_step has its own "action" line, the others are
 --- audited by their own files (X.jobs.jsonl).  The read-only ops (ping, info, macro_obs, macro_info, macro_counters, macro_evidence, macro_log_flush,
---- macro_logi, macro_threat, macro_world, macro_job_obs) write nothing.
+--- macro_logi, macro_threat, macro_world, macro_world_dump, macro_job_obs) write nothing.
 local function note_op(S, name, extra)
   if not S.mlog then return end
   local rec = { k = "op", op = name }
@@ -1583,15 +1583,34 @@ end)
 -- format changes: the trace reader refuses a version it does not know.  Read-only: nothing here assigns to the game state or to `storage`
 -- (whether it is called must not change what the counters say).  While a log is kept (`S.mlog`, macro_reset's `record`) the report is also
 -- written to the mod's own chained log, beside the actions.
-local EVIDENCE_VERSION = 2
+local EVIDENCE_VERSION = 3 -- 3: `links` (which machines' fluid boxes share a fluid segment, fifth review A1); 2 had none
 bridge.register("macro_evidence", function(req)
   local S = state()
   local held, held_fluid, n_m = {}, {}, 0
+  local segs = {} -- [fluid][segment id] = { m = { kind = n }, u = { kind = n } }: machines whose OUTPUT / INPUT box of the fluid is in that fluid segment
   for _, K in ipairs(S.kinds) do
     for _, m in ipairs(K.recs) do
       local e = m.e
       if e and e.valid then
         n_m = n_m + 1
+        if e.fluids_count and e.fluids_count > 0 then
+          for i = 1, e.fluids_count do
+            local ok, f, pt, sid = pcall(function()
+              local flt = e.get_fluid_filter(i)
+              local proto = e.get_fluid_box_prototype(i)
+              if not (flt and proto) then return nil end
+              return flt.name, proto.production_type, e.get_fluid_segment_id(i)
+            end)
+            if ok and f and sid and (pt == "input" or pt == "output") then
+              local per = segs[f]
+              if not per then per = {}; segs[f] = per end
+              local seg = per[sid]
+              if not seg then seg = { m = {}, u = {} }; per[sid] = seg end
+              local side = pt == "output" and seg.m or seg.u
+              side[K.name] = (side[K.name] or 0) + 1
+            end
+          end
+        end
         local inv = m.out or m.chest
         if inv and inv.valid then
           for _, st in ipairs(inv.get_contents()) do held[st.name] = (held[st.name] or 0) + st.count end
@@ -1608,7 +1627,17 @@ bridge.register("macro_evidence", function(req)
     for name, n in pairs(real_in) do real[name] = n end
     for name, n in pairs(real_out) do real[name] = (real[name] or 0) + n end
   end
-  local res = { lua_version = EVIDENCE_VERSION, t = (game.tick - S.tick0) / 60, held = held, held_fluid = held_fluid, real = real, real_in = real_in, real_out = real_out, machines = n_m }
+  -- the fluid segments that join a machine making a fluid to a machine using it: what could pass between machines without the daemon (adjacent machines, pipes)
+  local links = {}
+  for f, per in pairs(segs) do
+    for _, seg in pairs(per) do
+      if next(seg.m) and next(seg.u) then
+        links[f] = links[f] or {}
+        links[f][#links[f] + 1] = { m = seg.m, u = seg.u }
+      end
+    end
+  end
+  local res = { lua_version = EVIDENCE_VERSION, t = (game.tick - S.tick0) / 60, held = held, held_fluid = held_fluid, real = real, real_in = real_in, real_out = real_out, machines = n_m, links = links }
   if S.mlog then
     local rec = { k = "evidence" }
     for k, v in pairs(res) do rec[k] = v end
@@ -1817,6 +1846,47 @@ bridge.register("macro_ground_ore", function(req)
     if s.is_chunk_generated(c) then n = n + 1 end
   end
   out.chunks_now = n
+  return out
+end)
+
+--- The world picture of `play.py --render` (the /sc that used to do this is a console command, which the mod's log records and `audit_modlog` refuses).  Reads only,
+--- writes nothing to the log (fifth review: a render game must not be refused by the log).
+bridge.register("macro_world_dump", function(req)
+  local R = tonumber(req.radius) or 600
+  local s = game.surfaces.nauvis
+  local f = game.forces.player
+  local c = f.get_spawn_position(s)
+  local area = { { c.x - R, c.y - R }, { c.x + R, c.y + R } }
+  local out = { center = { c.x, c.y }, radius = R, tick = game.tick, entities = {}, res = {}, wells = {}, water = {}, trees = {} }
+  for _, e in ipairs(s.find_entities_filtered{ area = area, force = f }) do
+    if e.type ~= "character" then
+      local b = e.bounding_box
+      out.entities[#out.entities + 1] = { e.name, e.type, b.left_top.x, b.left_top.y, b.right_bottom.x, b.right_bottom.y }
+    end
+  end
+  local CELL = 4
+  for _, name in ipairs({ "iron-ore", "copper-ore", "coal", "stone" }) do
+    local cells, list = {}, {}
+    for _, e in ipairs(s.find_entities_filtered{ area = area, type = "resource", name = name }) do
+      local k = math.floor(e.position.x / CELL) .. "," .. math.floor(e.position.y / CELL)
+      if not cells[k] then cells[k] = true; list[#list + 1] = { math.floor(e.position.x / CELL) * CELL, math.floor(e.position.y / CELL) * CELL } end
+    end
+    out.res[name] = list
+  end
+  for _, e in ipairs(s.find_entities_filtered{ area = area, type = "resource", name = "crude-oil" }) do
+    out.wells[#out.wells + 1] = { e.position.x, e.position.y }
+  end
+  local seen = {}
+  for _, t in ipairs(s.find_tiles_filtered{ area = area, collision_mask = "water_tile" }) do
+    local k = math.floor(t.position.x / CELL) .. "," .. math.floor(t.position.y / CELL)
+    if not seen[k] then seen[k] = true; out.water[#out.water + 1] = { math.floor(t.position.x / CELL) * CELL, math.floor(t.position.y / CELL) * CELL } end
+  end
+  out.cell = CELL
+  out.nests = {}
+  for _, e in ipairs(s.find_entities_filtered{ area = area, force = "enemy", type = { "unit-spawner", "turret" } }) do
+    out.nests[#out.nests + 1] = { e.position.x, e.position.y }
+  end
+  out.enemy_units = s.count_entities_filtered{ area = area, force = "enemy", type = "unit" }
   return out
 end)
 
