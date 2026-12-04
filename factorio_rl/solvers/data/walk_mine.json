@@ -23,6 +23,11 @@
     "reach_note": "E0 probes, verbatim: [farthest distance at which the character could reach, nearest at which it could not], to the entity centre, one entity per prototype; the reach lies between the two",
     "nothing_respawns_by_itself": true
   },
+  "collision_boxes": {
+    "source": "factorio_rl/gamedata/cache/data-raw-dump.json, Factorio 2.1.25: the collision_box of every clearable (tree or rock) whose box is not a square around its position (a test compares them with the dump and checks that every other clearable has a square one)",
+    "note": "read by Params.load for the box reading of the reach (issue 21): the probes measured the distance to the entity CENTRE; if the game measures to the nearest point of the collision box, a rock approached along its short side is reachable only to d_yes - (longest half side - shortest half side) from its centre. A prototype with no entry has a square box around its position and no such slack.",
+    "boxes": {"huge-rock": [[-1.5, -1.1], [1.5, 1.1]], "big-rock": [[-1.0, -0.9], [1.0, 1.0]], "dry-tree": [[-0.4, -0.8], [0.4, 0.2]]}
+  },
   "dump": {
     "source": "factorio_rl/gamedata/cache/data-raw-dump.json, Factorio 2.1.25, through GameData (never read by the code; these are the check values of tests/test_solvers_trips.py)",
     "running_speed": 0.15,
@@ -39,6 +44,8 @@
     "reach_used": {"chest": 10.0, "ore": 2.797, "tree": 3.0, "big-rock": 3.5, "huge-rock": 4.0},
     "reach_used_note": "the reach the planner stands at: the measured 'yes' (for chests the dump's reach_distance 10, below the measured yes 10.25); a distance the character did reach, so no walk is under-charged",
     "rock_reach_class": {"big-rock": "big-rock", "big-sand-rock": "big-rock", "huge-rock": "huge-rock"},
+    "reach_rule": "both",
+    "reach_rule_note": "which reading of the measured reach a walk satisfies (issue 21): 'centre' stands within the measured distance of the entity centre; 'both' also stands where the box reading would be met whatever side the probes came from (d_yes less the box's long-short half-side difference). Both readings fit the five brackets; the game probe that settles it is in docs/SOLVER_TRIPS.md",
     "rock_reach_class_note": "rock prototype -> measured class; a rock not listed is an error (the reach of an unmeasured prototype is not guessed)",
     "place_ticks": 30,
     "place_ticks_note": "game time charged for one placement or pick-up (docs/SCRIPTED_EXECUTOR.md open question 2: the game charges none inside reach, E2 charges 30)",

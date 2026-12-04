@@ -791,15 +791,22 @@ def test_fluid_port_tiles_must_be_buildable_ground_inside_the_grid_and_the_recta
     for x, y in ports:                                       # water on every port tile: nothing can be piped
         wet.terrain[y, x] = int(Terrain.WATER)
     assert validate_cell(wet, p, real_kit)                   # the validator rejects the old plan on its own ...
-    with pytest.raises(NoCell) as e:                         # ... and the planner no longer makes it
-        plan_cell("chemical-plant:plastic-bar", (15, 15), None, wet, None, kit=real_kit)
+    turned = plan_cell("chemical-plant:plastic-bar", (15, 15), None, wet, None, kit=real_kit)     # ... and since issue 21 (T10) the planner turns the machine
+    assert turned.entities[0].direction != 0 and validate_cell(wet, turned, real_kit) == []
+    ports_turned = _fluid_port_tiles(turned.entities[0], real_kit)
+    assert ports_turned.isdisjoint(ports) and all(wet.terrain[y, x] == int(Terrain.FREE) for x, y in ports_turned)
+    four = g.copy()                                          # water on the port tiles of every heading: nothing can be piped
+    for hd in range(4):
+        for x, y in _fluid_port_tiles(replace(p.entities[0], direction=hd), real_kit):
+            four.terrain[y, x] = int(Terrain.WATER)
+    with pytest.raises(NoCell) as e:
+        plan_cell("chemical-plant:plastic-bar", (15, 15), None, four, None, kit=real_kit)
     assert e.value.code == "no_site"
     one = g.copy()
     x, y = sorted(ports)[0]
-    one.terrain[y, x] = int(Terrain.CLIFF)                   # a single blocked port is enough
+    one.terrain[y, x] = int(Terrain.CLIFF)                   # a single blocked port blocks that heading
     assert validate_cell(one, p, real_kit)
-    with pytest.raises(NoCell):
-        plan_cell("chemical-plant:plastic-bar", (15, 15), None, one, None, kit=real_kit)
+    assert plan_cell("chemical-plant:plastic-bar", (15, 15), None, one, None, kit=real_kit).entities[0].direction != 0
     tree = g.copy()                                          # a tree on a port tile is cleared and listed, not refused
     tree.terrain[y, x], tree.proto[y, x], tree.entity_id[y, x] = int(Terrain.TREE), 0, 999
     q = plan_cell("chemical-plant:plastic-bar", (15, 15), None, tree, None, kit=real_kit)
@@ -810,10 +817,10 @@ def test_fluid_port_tiles_must_be_buildable_ground_inside_the_grid_and_the_recta
 def test_a_cell_whose_fluid_ports_would_lie_outside_the_grid_is_refused_and_the_layout_keeps_them_inside(real_kit):
     from factorio_rl.solvers.cells import _fluid_port_tiles
     g = mkgrid(48, 40, poles=[(2, 2)])
-    with pytest.raises(NoCell):                              # sulfur at (11, 0): its water inputs would be at y = -1
-        plan_cell("chemical-plant:sulfur", (11, 0), None, g, None, kit=real_kit, radius=0)
-    with pytest.raises(NoCell):
-        CellLayout(g, real_kit, origin=(11, 0), margin=0).plan_next("chemical-plant:sulfur")
+    with pytest.raises(NoCell):                              # sulfur at (0, 0): the ports of every heading would be at x or y = -1
+        plan_cell("chemical-plant:sulfur", (0, 0), None, g, None, kit=real_kit, radius=0)
+    q = plan_cell("chemical-plant:sulfur", (11, 0), None, g, None, kit=real_kit, radius=0)      # at (11, 0) only heading 0's water inputs (y = -1) are outside: it is turned (T10)
+    assert q.entities[0].direction != 0 and all(0 <= x < g.W and 0 <= y < g.H for x, y in _fluid_port_tiles(q.entities[0], real_kit))
     lay = CellLayout(g, real_kit, origin=(11, 0), margin=1)
     p = lay.plan_next("chemical-plant:sulfur")
     ports = _fluid_port_tiles(p.entities[0], real_kit)
@@ -959,3 +966,51 @@ def test_the_leech_flag_comes_from_gamedata_not_from_the_raw_dump(kit):
     raw["inserter"]["burner-inserter"]["allow_burner_leech"] = True
     assert CellProtos(GameData(raw)).leech["burner-inserter"] is True             # no raw dump handed to the view: the flag still arrives
     assert CellProtos(GameData(raw)).leech["inserter"] is False
+
+
+# ------------------------------------------------------------------------------------------------ issue 21, T10: a fluid machine may stand turned
+@needs_dump
+def test_t10_a_chemical_plant_with_water_at_its_north_and_south_ports_is_turned_and_the_validator_accepts_it(real_kit):
+    g = WorldGrid.empty(40, 40)
+    g.terrain[14, 13:20] = int(Terrain.WATER)                # the tiles in front of the north ports (15, 14), (17, 14) ...
+    g.terrain[18, 13:20] = int(Terrain.WATER)                # ... and of the south ports (15, 18), (17, 18)
+    p = plan_cell("chemical-plant:plastic-bar", (15, 15), None, g, None, kit=real_kit, radius=0, power="free")    # raised NoCell('no_site') before
+    assert p.entities[0].direction in (1, 3)                 # turned a quarter: the ports face east and west, which are free
+    assert validate_cell(g, p, real_kit, power="free") == []
+    used = {(x, y) for e in p.entities for x, y in e.tiles}
+    assert {(14, 15), (14, 17), (18, 15), (18, 17)}.isdisjoint(used)       # the tiles in front of the turned ports stay free for the pipes
+    assert (p.rect[0] <= 14 and p.rect[2] >= 18)                           # and lie inside the reserved rectangle
+
+
+@needs_dump
+def test_t10_a_machine_that_fits_unturned_is_not_turned_and_the_bill_does_not_change(real_kit):
+    g = WorldGrid.empty(40, 40)
+    p = plan_cell("chemical-plant:plastic-bar", (15, 15), None, g, None, kit=real_kit, radius=0, power="free")
+    assert p.entities[0].direction == 0
+    g2 = g.copy()
+    g2.terrain[14, 13:20] = int(Terrain.WATER)
+    g2.terrain[18, 13:20] = int(Terrain.WATER)
+    q = plan_cell("chemical-plant:plastic-bar", (15, 15), None, g2, None, kit=real_kit, radius=0, power="free")
+    assert q.bill["chemical-plant"] == 1 and 0 < q.utilisation <= p.utilisation      # the turned cell has less perimeter (water on two sides): the plan says how much it can run at
+    # kind_bill plans on an empty grid: every kind that was planned there is still planned at heading 0, so no bill changes (140 kinds: identical before and after)
+    for k in _kinds(real_kit):
+        if k.role == "miner":
+            continue
+        try:
+            plan = plan_cell(k, (6, 6), None, WorldGrid.empty(40, 40), None, kit=real_kit, power="free")
+        except NoCell:
+            continue
+        assert all(e.direction == 0 for e in plan.entities if e.role == "machine"), k.name
+        assert kind_bill(k, real_kit)["bill"] == plan.bill, k.name
+
+
+@needs_dump
+def test_t10_when_every_heading_is_blocked_the_site_is_still_refused(real_kit):
+    g = WorldGrid.empty(40, 40)
+    g.terrain[14, 13:20] = int(Terrain.WATER)
+    g.terrain[18, 13:20] = int(Terrain.WATER)
+    g.terrain[13:20, 14] = int(Terrain.WATER)
+    g.terrain[13:20, 18] = int(Terrain.WATER)
+    with pytest.raises(NoCell) as e:
+        plan_cell("chemical-plant:plastic-bar", (15, 15), None, g, None, kit=real_kit, radius=0, power="free")
+    assert e.value.code == "no_site"

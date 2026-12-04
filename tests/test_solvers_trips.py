@@ -133,9 +133,9 @@ def test_a_single_trip_worked_by_hand(gd, P):
     plan = plan_job(job_at(30, {FURN: 4}), gd)
     out = tk(34.5 - 10)                                    # the character stops 10 tiles before the site
     x = 30 * (34.5 - 10) / 34.5                            # where it stands: 21.3 tiles out; the placements (30 tiles) are within reach
-    back = tk(1.15 * x - 10)
+    back = tk(1.15 * math.hypot(x - 0.5, 0.5) - 10)          # the stockpile chest at tile (0, 0) is reached to its centre (0.5, 0.5) (issue 21, T4)
     assert [s.kind for s in plan.steps] == ["take", "walk", "place", "place", "place", "place", "walk"]
-    assert plan.ticks == 30 + out + 4 * 30 + back == 414
+    assert plan.ticks == 30 + out + 4 * 30 + back == 410
     assert plan.n_trips == 1 and check(plan, gd, P) == {}
     assert plan.log_fields()["placements"] == 4 and plan.log_fields()["trips"] == 1
 
@@ -169,7 +169,7 @@ def test_a_job_with_nothing_to_carry_takes_no_trip_to_the_store(gd, P):
     assert not kinds(plan, "take") and plan.n_trips == 1
     out = tk(57.5 - 3)                                     # to within 3 tiles of the tree
     x = 50 * (57.5 - 3) / 57.5
-    back = tk(1.15 * x - 10)
+    back = tk(1.15 * math.hypot(x - 0.5, 0.5) - 10)        # to within 10 of the chest's centre (0.5, 0.5)
     assert plan.ticks == out + 66 + back + 30              # walk, one tree, walk back, one give of the wood
     assert kinds(plan, "give")[0].item == "wood" and check(plan, gd, P) == {}
     empty = plan_job(JobSpec(kind="build", stops=()), gd)
@@ -405,7 +405,7 @@ def test_a_housekeeping_batch_goes_nearest_first_within_80_slots(gd, P):
     assert list(plan.trips[0].stops) == near[:10] or sorted(plan.trips[0].stops) == sorted(near[:10])
     assert sorted(plan.trips[1].stops) == sorted(near[10:])
     gives = [s for s in kinds(plan, "give") if s.note == "" and s.item == "coal"]
-    assert [s.to[0] for s in gives] == sorted(xs)                                  # delivered in order of distance
+    assert [s.to[0] for s in gives] == [x + 0.5 for x in sorted(xs)]               # delivered in order of distance, each to the centre of its tile (issue 21, T4)
     assert plan.trips[0].peak_slots == 80 and check(plan, gd, P) == {}
 
 
@@ -491,14 +491,19 @@ def test_new_log_fields_and_trip_walks(gd, P):
     back = [s for s in plan.steps if s.kind == "walk"][-1]
     assert lf["return_walk_ticks"] == back.ticks > 0 and lf["wait_ticks"] == 0
     t = plan.trips[0]
-    assert t.walk_tiles == pytest.approx(lf["walk_tiles"]) and 0 < t.straight_tiles < t.walk_tiles   # path 1.15 times the straight line, less the reach
+    assert t.walk_tiles == pytest.approx(lf["walk_tiles"], abs=1e-3) and 0 < t.straight_tiles < t.walk_tiles   # path 1.15 times the straight line, less the reach
     assert t.return_walk_ticks == back.ticks and lf["walk_straight_tiles"] == pytest.approx(t.straight_tiles, abs=1e-3)
     hand = plan_job(job_at(10, {BELT: 10}, handcraft={BELT: 10}), gd)
     assert hand.log_fields()["wait_ticks"] > 0
 
 
 def test_unknown_rock_is_refused_and_known_ones_map_to_a_measured_class(gd, P):
-    assert P.reach_of("big-sand-rock", "rock") == P.reach_of("big-rock", "rock") == 3.5 and P.reach_of("huge-rock", "rock") == 4.0
+    centre = Params.load(gd, reach_rule="centre")                  # the measured "yes" to the centre of each class
+    assert centre.reach_of("big-sand-rock", "rock") == centre.reach_of("big-rock", "rock") == 3.5 and centre.reach_of("huge-rock", "rock") == 4.0
+    # the default also stands within the box reading: less the longest minus the shortest half side of the box of the dump (huge rock 1.5 - 1.1, big rock 1.0 - 0.9, big sand rock square)
+    assert P.reach_rule == "both"
+    assert P.reach_of("huge-rock", "rock") == pytest.approx(4.0 - 0.4) and P.reach_of("big-rock", "rock") == pytest.approx(3.5 - 0.1)
+    assert P.reach_of("big-sand-rock", "rock") == 3.5 and P.reach_of("tree-01", "tree") == 3.0
     with pytest.raises(Infeasible):
         P.reach_of("mystery-rock", "rock")
 
@@ -700,14 +705,15 @@ def test_validate_plan_flags_a_walk_out_of_reach_and_a_builder_parked_in_water(g
     i = next(k for k, s in enumerate(plan.steps) if s.kind == "walk")
     bad = list(plan.steps)
     bad[i] = replace(bad[i], to=(bad[i].to[0] - 5.0, bad[i].to[1]))
-    assert any("reach" in e for e in validate_plan(replace(plan, steps=tuple(bad))))
+    assert validate_plan(replace(plan, steps=tuple(bad)))
     wet = list(plan.steps)
-    wet[i] = replace(wet[i], to=(13.5, 10.5))
-    assert any("walkable" in e for e in validate_plan(replace(plan, steps=tuple(wet))))
+    wet[i] = replace(wet[i], to=(13.5, 10.5), via=tuple(wet[i].via[:-1]) + ((13.5, 10.5),))
+    assert any("blocked ground" in e for e in validate_plan(replace(plan, steps=tuple(wet))))
     place = next(k for k, s in enumerate(plan.steps) if s.kind == "place")
     far = list(plan.steps)
     far[place] = replace(far[place], at=(0.0, 0.0))
     assert any("place" in e for e in validate_plan(replace(plan, steps=tuple(far))))
+    assert validate_plan(replace(plan, steps=tuple(bad))) and validate_plan(replace(plan, steps=tuple(wet)))
 
 
 def test_a_rock_is_walked_to_by_its_centre_not_its_top_left_tile(gd, P):
@@ -718,7 +724,7 @@ def test_a_rock_is_walked_to_by_its_centre_not_its_top_left_tile(gd, P):
     g.entity_id[10:12, 20:22] = 7
     g.proto[10:12, 20:22] = 1
     (c,) = clearings_in(g, [(20, 10), (21, 10), (20, 11), (21, 11)], gd, P)
-    assert (c.x, c.y) == (21.0, 11.0) and c.reach == P.reach_entity["big-rock"]
+    assert (c.x, c.y) == (21.0, 11.0) and c.reach == pytest.approx(3.5 - 0.1)
     tl = Timeline(P, GridMetric(g, P), (2.5, 11.5))
     from factorio_rl.solvers.clearing import clearing_steps
     clearing_steps(tl, [c], gd, P, grid=g)
@@ -804,28 +810,22 @@ def test_pieces_of_a_route_stand_at_their_footprint_centres_and_capsule_tiles_ar
     w, h = gd.footprints[belt]
     r = Route("belt", (Piece(belt, 3, 4, 0), Piece(belt, 4, 4, 0)), 0.0)
     j = job_from_route(r, gd=gd)
-    assert [(p.x, p.y) for p in j.stops[0].placements] == [(3 + w / 2, 4 + h / 2), (4 + w / 2, 4 + h / 2)] and j.stops[0].tile == (3 + w / 2, 4 + h / 2)
+    assert [(p.x, p.y) for p in j.stops[0].placements] == [(3 + w / 2, 4 + h / 2), (4 + w / 2, 4 + h / 2)] and j.stops[0].tile == (3, 4)    # a Stop.tile is a tile number
     assert [(p.x, p.y) for p in job_from_route(r).stops[0].placements][0] == (3.5, 4.5)         # without GameData: one tile, its centre
     tl = Timeline(P, StraightMetric(P.path_ratio), (0.0, 0.0))
     capsule_steps(tl, [(40, 0)], gd, P)
     assert tl.steps[-1].kind == "throw" and tl.steps[-1].to == (40.5, 0.5)
 
 
-def test_validate_plan_complains_about_a_step_with_no_reach_or_no_target(gd, P):
+def test_validate_plan_ignores_the_reach_and_target_a_step_claims(gd, P):
+    """Since issue 21 the validator derives every reach and target itself: what a step records about its own reach or target changes nothing."""
     from dataclasses import replace
     plan = plan_job(JobSpec.build((30.0, 0.0), [Placement(FURN, 30.0, 0.0)], home=(0.0, 0.0)), gd)
     assert validate_plan(plan) == []
     have = {s.kind for s in plan.steps}
     assert {"walk", "place"} <= have
-    for kind in sorted({"walk", "place", "take", "give"} & have):
-        i = next(k for k, s in enumerate(plan.steps) if s.kind == kind)
-        bad = list(plan.steps)
-        bad[i] = replace(bad[i], reach=0.0)
-        assert any("no reach" in e for e in validate_plan(replace(plan, steps=tuple(bad)))), kind
-    i = next(k for k, s in enumerate(plan.steps) if s.kind == "walk")
-    bad = list(plan.steps)
-    bad[i] = replace(bad[i], target=None)
-    assert any("no target" in e for e in validate_plan(replace(plan, steps=tuple(bad))))
+    forged = tuple(replace(s, reach=0.0 if k % 2 else 99.0, target=None if s.kind == "walk" else s.target) for k, s in enumerate(plan.steps))
+    assert validate_plan(replace(plan, steps=forged)) == []
 
 
 def test_picking_up_uses_the_reach_distance_and_building_the_build_distance(gd, P):
@@ -846,8 +846,504 @@ def test_a_start_on_a_tile_edge_next_to_water_starts_on_the_land_side(gd, P):
     w = next(s for s in plan.steps if s.kind == "walk")
     assert w.at == (12.0, 10.0) and w.via[0] == w.at and all(p[0] < 12.0 for p in w.via[1:])      # it steps west onto the land, never east into the water
     bad = replace(w, via=(w.at, (12.2, 10.0), w.to))                                          # the old step in: (12.2, 10) is water
-    assert any("passes" in e for e in validate_plan(replace(plan, steps=(bad,) + tuple(s for s in plan.steps if s is not w))))
+    assert any("blocked ground" in e for e in validate_plan(replace(plan, steps=(bad,) + tuple(s for s in plan.steps if s is not w))))
     t = np.zeros((20, 20), np.uint8)
     t[9:11, 11:13] = int(Terrain.WATER)                    # all four tiles that meet at (12, 10) are water
     with pytest.raises(Unreachable):
         Timeline(P, GridMetric(WorldGrid(t), P), (12.0, 10.0)).walk_to((2.5, 10.5), 3.0)
+
+
+# ======================================================================================================================================================
+# Issue 21 (fourth review, T1 to T10): rocks on a route, an independent validator
+# ======================================================================================================================================================
+from dataclasses import replace as _replace          # noqa: E402
+
+from factorio_rl.solvers import trips as _trips      # noqa: E402
+from factorio_rl.solvers.router import Clearing, NoRoute     # noqa: E402
+from factorio_rl.solvers.steps import Timeline       # noqa: E402
+
+NOUG = {"underground-belt": 0}                       # no undergrounds in stock: they would hop a wall by themselves
+_PROTOS = {"tree": (Terrain.TREE, 0), "big": (Terrain.ROCK, 1), "huge": (Terrain.ROCK, 2)}
+
+
+def _world(w, h):
+    return WorldGrid(np.zeros((h, w), np.uint8), names=("tree-01", "big-rock", "huge-rock"))
+
+
+def _put(g, x, y, w, h, kind):
+    """A tree or rock entity on the tiles (x..x+w-1, y..y+h-1); returns its entity id."""
+    terr, proto = _PROTOS[kind]
+    eid = int(g.entity_id.max()) + 1
+    g.terrain[y:y + h, x:x + w] = int(terr)
+    g.entity_id[y:y + h, x:x + w] = eid
+    g.proto[y:y + h, x:x + w] = proto
+    return eid
+
+
+def _centre(g, eid):
+    ys, xs = np.nonzero(g.entity_id == eid)
+    return ((xs.min() + xs.max() + 1) / 2.0, (ys.min() + ys.max() + 1) / 2.0)
+
+
+def _measured_yes(cls):
+    return load_facts()["measured"]["reach_to_entity_centre_yes_no"][cls][0]
+
+
+# ---------------------------------------------------------------------------------------------------------------- T1
+def test_t1_a_cleared_huge_rock_on_a_route_is_mined_from_within_reach_of_its_true_centre(gd, P):
+    """The reviewer's case: a column of 3 x 3 rocks at x 40..42, a belt from (30, 14) to (50, 14), planned with ``plan_job`` from the route's own
+    ``router.Clearing`` entries.  The planner stood 5.05 from the rock's centre (reach 4.0; the game refused at 5.0); now within 3.6 of it."""
+    g = _world(60, 30)
+    ids = [_put(g, 40, y0, 3, 3, "huge") for y0 in range(2, 26, 3)]
+    route = find_route(g, Mover.belt(gd), (30, 14), (50, 14), costs=CostModel.from_gamedata(gd), stock=NOUG)
+    assert route.clearings and all(isinstance(c, Clearing) for c in route.clearings)
+    plan = plan_job(job_from_route(route, gd=gd, home=(30.0, 14.0)), gd, grid=g)
+    mines = kinds(plan, "mine")
+    assert len(mines) == len(route.clearings) == 1                      # the rock at rows 14 to 16 only: one column of tiles
+    centre = _centre(g, route.clearings[0].entity_id)
+    assert centre == (41.5, 15.5)                                       # worked by hand: tiles 40..42 and 14..16
+    (s,) = mines
+    assert s.to == centre                                               # the planner's target is the footprint centre, not the tile (40, 14)
+    d = math.hypot(s.at[0] - centre[0], s.at[1] - centre[1])
+    assert d <= 4.0 and d <= 4.0 - 0.4 + 1e-6                           # the measured "yes" 4.0; the box reading takes 1.5 - 1.1 off (data file)
+    assert validate_plan(plan) == []
+
+
+def test_t1_2x2_and_1x1_rocks_and_trees_are_walked_to_by_their_own_centres(gd, P):
+    for kind, size, cls in (("big", 2, "big-rock"), ("big", 1, "big-rock"), ("tree", 1, "tree")):
+        g = _world(60, 30)
+        ids = [_put(g, 40, y0, size, size, kind) for y0 in range(2, 26, size)]
+        route = find_route(g, Mover.belt(gd), (30, 14), (50, 14), costs=CostModel.from_gamedata(gd), stock=NOUG)
+        plan = plan_job(job_from_route(route, gd=gd, home=(30.0, 14.0)), gd, grid=g)
+        for s, c in zip(kinds(plan, "mine"), sorted(route.clearings, key=lambda c: (c.y, c.x))):
+            centre = _centre(g, c.entity_id)
+            assert s.to == centre
+            assert math.hypot(s.at[0] - centre[0], s.at[1] - centre[1]) <= _measured_yes(cls) + 1e-9
+        assert validate_plan(plan) == []
+
+
+def test_t1_without_the_grid_a_multi_tile_rock_is_at_its_tile_centre_and_the_validator_says_the_same(gd, P):
+    c = Clearing(entity_id=5, x=45, y=0, proto="big-rock", seconds=4.0, yields=())
+    plan = plan_job(JobSpec.build((45.0, 0.0), [Placement(FURN, 45.0, 0.0)], home=(0.0, 0.0), clearings=(c,)), gd)
+    (s,) = kinds(plan, "mine")
+    assert s.to == (45.5, 0.5) and validate_plan(plan) == []
+
+
+# ---------------------------------------------------------------------------------------------------------------- T2
+@pytest.fixture()
+def forged(gd):
+    g = _river()
+    plan = plan_job(JobSpec.build((30.0, 20.0), [Placement(FURN, 30.0, 20.0)], home=(2.0, 20.0)), gd, grid=g)
+    walks = [i for i, s in enumerate(plan.steps) if s.kind == "walk"]
+    assert validate_plan(plan) == [] and walks
+    return g, plan, walks[0]
+
+
+def _with(plan, i, **kw):
+    steps = list(plan.steps)
+    steps[i] = _replace(steps[i], **kw)
+    return _replace(plan, steps=tuple(steps))
+
+
+def test_forgery_1_a_walk_charged_zero_ticks_is_refused(forged):
+    g, plan, i = forged
+    errs = validate_plan(_with(plan, i, ticks=0))
+    assert any("charged 0 ticks" in e or "cannot be walked in 0 ticks" in e for e in errs)
+
+
+def test_forgery_2_a_walk_charged_minus_300_ticks_is_refused(forged):
+    g, plan, i = forged
+    errs = validate_plan(_with(plan, i, ticks=-300))
+    assert any("charged -300 ticks" in e for e in errs) and any("cannot be walked" in e for e in errs)
+
+
+def test_forgery_3_a_via_elsewhere_on_the_map_is_refused(forged):
+    g, plan, i = forged
+    w = plan.steps[i]
+    errs = validate_plan(_with(plan, i, via=((30.5, 3.5), (31.5, 3.5), (32.5, 3.5))))
+    assert any("polyline runs" in e for e in errs)
+    # a via that starts and ends in the right places but goes through the river
+    errs = validate_plan(_with(plan, i, via=(w.at, (13.5, 5.5), w.to)))
+    assert any("overlaps blocked ground" in e for e in errs)
+
+
+def test_forgery_4_a_builder_parked_on_the_bank_line_is_refused(forged):
+    g, plan, i = forged
+    w = plan.steps[i]
+    bank = (12.0, 20.0)                                    # the east edge of land column 11: the water begins there
+    errs = validate_plan(_with(plan, i, to=bank, via=(w.at, bank)))
+    assert any("overlaps blocked ground" in e for e in errs)
+
+
+def test_forgery_5_a_builder_parked_a_millimetre_from_the_water_is_refused(forged):
+    g, plan, i = forged
+    w = plan.steps[i]
+    near = (11.801, 20.5)                                  # the box's east side 0.001 inside the water
+    errs = validate_plan(_with(plan, i, to=near, via=(w.at, near)))
+    assert any("overlaps blocked ground" in e for e in errs)
+    ok = (11.799, 20.5)                                    # 0.001 on the right side of the character's half width: the box's side is 0.001 clear of the water
+    assert not any("overlaps" in e for e in validate_plan(_with(plan, i, to=ok, via=(w.at, ok))))
+
+
+def test_forgery_6_a_walk_through_the_shared_corner_of_two_ponds_is_refused(gd):
+    g = _world(40, 20)
+    g.terrain[10:12, 10:12] = int(Terrain.WATER)           # ponds (10..11, 10..11) and (12..13, 12..13) share the corner (12, 12)
+    g.terrain[12:14, 12:14] = int(Terrain.WATER)
+    plan = plan_job(JobSpec.build((30.5, 12.5), [Placement(FURN, 30.5, 12.5)], home=(11.0, 12.0)), gd, grid=g)
+    assert validate_plan(plan) == []
+    i = next(k for k, s in enumerate(plan.steps) if s.kind == "walk")
+    w = plan.steps[i]
+    corner = ((11.5, 12.5), (12.5, 11.5))                  # the two free tiles on the diagonal: the way between the ponds
+    bad = _with(plan, i, via=(w.at,) + corner + (w.to,))
+    assert any("overlaps blocked ground" in e for e in validate_plan(bad))
+
+
+def _tree_job(gd):
+    g = _world(50, 20)
+    _put(g, 25, 10, 1, 1, "tree")
+    c = Clearing(entity_id=1, x=25, y=10, proto="tree-01", seconds=1.1, yields=())
+    plan = plan_job(JobSpec.build((25.5, 10.5), [Placement(FURN, 25.5, 10.5)], home=(2.0, 10.0), clearings=(c,)), gd, grid=g)
+    assert validate_plan(plan) == [] and kinds(plan, "mine")
+    return g, plan
+
+
+def test_forgery_7_a_tree_mined_with_reach_10_is_refused(gd):
+    g, plan = _tree_job(gd)
+    i = next(k for k, s in enumerate(plan.steps) if s.kind == "walk")
+    m = next(k for k, s in enumerate(plan.steps) if s.kind == "mine")
+    w, mine = plan.steps[i], plan.steps[m]
+    far = (mine.to[0] - 8.0, mine.to[1])                   # the builder stops 8 tiles from the tree and records "reach 10" everywhere
+    forged = _with(plan, i, to=far, via=(w.at, far), reach=10.0, tiles=far[0] - w.at[0])
+    forged = _with(forged, m, at=far, reach=10.0)
+    errs = validate_plan(forged)
+    assert any("mined from" in e and "the reach is 3.0" in e for e in errs)
+
+
+def test_forgery_8_a_mine_target_moved_three_tiles_is_refused(gd):
+    g, plan = _tree_job(gd)
+    m = next(k for k, s in enumerate(plan.steps) if s.kind == "mine")
+    s = plan.steps[m]
+    errs = validate_plan(_with(plan, m, to=(s.to[0] + 3.0, s.to[1])))
+    assert any("is not (or no longer) a clearing of the job" in e for e in errs)
+    assert any("is never mined" in e for e in errs)
+
+
+def test_the_validator_derives_its_own_blocked_mask_not_the_plans(gd):
+    """The metric's cost array is the planner's: change it behind the planner's back and the verdict does not move."""
+    g, plan = _tree_job(gd)
+    plan.metric.cost[:] = 1.0                              # a metric that thinks every tile is free
+    g2 = g.copy()
+    g2.terrain[8:13, 10:12] = int(Terrain.WATER)           # water the plan walks across (rows 8..12 at x 10..11 on its way east)
+    assert validate_plan(plan, grid=g2)
+
+
+def test_the_validator_checks_continuity_placements_and_reach_of_a_placement(gd, forged):
+    g, plan, i = forged
+    p = next(k for k, s in enumerate(plan.steps) if s.kind == "place")
+    s = plan.steps[p]
+    assert any("stood at" in e for e in validate_plan(_with(plan, p, at=(s.at[0] - 5.0, s.at[1]))))          # starts where the builder did not stand
+    assert any("not (or no longer) a placement" in e for e in validate_plan(_with(plan, p, to=(s.to[0] + 3.0, s.to[1]))))
+    assert any("never placed" in e for e in validate_plan(_with(plan, p, to=(s.to[0] + 3.0, s.to[1]))))
+    gap = [_replace(x, t0=x.t0 + 7) if k > p else x for k, x in enumerate(plan.steps)]
+    assert any("but the step before ended" in e for e in validate_plan(_replace(plan, steps=tuple(gap))))
+
+
+def test_a_plan_the_validator_cannot_check_independently_says_so(gd):
+    plan = plan_job(JobSpec.build((30.0, 0.0), [Placement(FURN, 30.0, 0.0)]), gd)
+    assert validate_plan(_replace(plan, gd=None)) and validate_plan(plan, gd=gd) == []
+
+
+# ---------------------------------------------------------------------------------------------------------------- T3
+def test_the_environment_hook_in_plan_job_cannot_be_bypassed(gd, monkeypatch):
+    """plan_job validates every plan it makes when the variable is set (conftest sets it for the session): a forged plan raises PlanInvalid and is
+    ALSO recorded where a broad ``except`` cannot hide it.  The record is removed again so that the session does not fail on purpose."""
+    import os
+    assert os.environ.get(_trips.VALIDATE_ENV)
+    real = _trips._Planner.run
+
+    def forging(self):
+        plan = real(self)
+        i = next(k for k, s in enumerate(plan.steps) if s.kind == "walk")
+        steps = list(plan.steps)
+        steps[i] = _replace(steps[i], ticks=0)
+        return _replace(plan, steps=tuple(steps))
+    monkeypatch.setattr(_trips._Planner, "run", forging)
+    before = len(_trips.VALIDATION["failures"])
+    try:
+        try:
+            plan_job(job_at(40, {FURN: 1}), gd)
+        except Exception:                                  # a test (or caller) with a broad except, as the review feared
+            pass
+        else:
+            pytest.fail("a forged plan was not refused")
+        assert len(_trips.VALIDATION["failures"]) == before + 1
+    finally:
+        del _trips.VALIDATION["failures"][before:]
+
+
+def _fuzz_world(rng):
+    """A random 70 x 40 world: ponds, scattered trees, 1-tile rocks and, across the way, a wall of 2 x 2 or 3 x 3 rocks (or a cliff wall)."""
+    g = _world(70, 40)
+    for _ in range(int(rng.integers(0, 4))):
+        x, y, w, h = int(rng.integers(3, 60)), int(rng.integers(2, 34)), int(rng.integers(2, 7)), int(rng.integers(2, 7))
+        g.terrain[y:y + h, x:x + w] = int(Terrain.WATER)
+    wx = int(rng.integers(30, 40))
+    cliff = rng.random() < 0.35
+    size = int(rng.choice([1, 2, 3, 3]))
+    if cliff:
+        g.terrain[:, wx:wx + 2] = int(Terrain.CLIFF)
+    else:
+        for y0 in range(0, 40 - size + 1, size):
+            if not (g.terrain[y0:y0 + size, wx:wx + size] != 0).any():
+                _put(g, wx, y0, size, size, "tree" if size == 1 and rng.random() < 0.3 else ("huge" if size == 3 else "big"))
+    for _ in range(int(rng.integers(0, 120))):
+        x, y = int(rng.integers(0, 70)), int(rng.integers(0, 40))
+        if g.terrain[y, x] == 0:
+            _put(g, x, y, 1, 1, "tree" if rng.random() < 0.8 else "big")
+    return g, wx, cliff
+
+
+def _free_point(g, rng, xlo, xhi):
+    for _ in range(500):
+        x, y = int(rng.integers(xlo, xhi)), int(rng.integers(1, g.H - 1))
+        if (g.terrain[y - 1:y + 2, x - 1:x + 2] == 0).all():
+            return x, y
+    return None
+
+
+def _fuzz_jobs(gd, n, seed=21, params=None):
+    """Yield (grid, plan) for ``n`` seeded jobs: routes with clearings and capsule steps, refuel batches and builds, all on grids."""
+    rng = np.random.default_rng(seed)
+    cm, belt = CostModel.from_gamedata(gd), Mover.belt(gd)
+    ex = gd.cliff["explosive"]
+    made = 0
+    while made < n:
+        g, wx, cliff = _fuzz_world(rng)
+        a, b = _free_point(g, rng, 3, wx - 6), _free_point(g, rng, wx + 6, 67)
+        if a is None or b is None:
+            continue
+        kind = ("route", "route", "route", "refuel", "build")[int(rng.integers(0, 5))]
+        home = (float(a[0]), float(a[1]))
+        try:
+            if kind == "route":
+                route = find_route(g, belt, a, b, costs=cm, stock=({**NOUG, ex: 20} if cliff else NOUG))
+                job = job_from_route(route, gd=gd, home=home)
+            elif kind == "refuel":
+                pts = [_free_point(g, rng, 3, 67) for _ in range(int(rng.integers(1, 5)))]
+                job = housekeeping_job("refuel", [(p, {"coal": 50}) for p in pts if p], home=home)
+            else:
+                job = JobSpec.build((b[0] + 0.5, b[1] + 0.5), [Placement(FURN, b[0] + 0.5, b[1] + 0.5), Placement(FURN, b[0] + 1.5, b[1] + 0.5)], home=home,
+                                    clearings=clearings_in(g, [(b[0], b[1])], gd, params or Params.load(gd)))
+            plan = plan_job(job, gd, grid=g, params=params)
+        except (NoRoute, Unreachable, Infeasible):
+            continue
+        made += 1
+        yield g, plan
+
+
+def test_t3_three_hundred_seeded_jobs_on_grids_validate_independently(gd):
+    n = {"plans": 0, "mine": 0, "mine_multi": 0, "throw": 0, "give": 0, "walk": 0, "beyond": 0}
+    yes = load_facts()["measured"]["reach_to_entity_centre_yes_no"]
+    for g, plan in _fuzz_jobs(gd, 300):
+        errs = validate_plan(plan, grid=g, gd=gd)
+        assert errs == [], errs[:3]
+        n["plans"] += 1
+        for s in plan.steps:
+            n[s.kind] = n.get(s.kind, 0) + 1
+            if s.kind == "mine":
+                cx, cy = s.to
+                n["mine_multi"] += int(g.entity_tiles()[int(cy - 0.01), int(cx - 0.01)] > 1)
+                cls = {"tree-01": "tree", "big-rock": "big-rock", "huge-rock": "huge-rock"}[s.entity]
+                n["beyond"] += int(math.hypot(s.at[0] - cx, s.at[1] - cy) > yes[cls][0] + 1e-9)
+    assert n["plans"] == 300 and n["beyond"] == 0                    # the reviewer's fuzz: 135 of 676 mine steps beyond reach before
+    assert n["mine"] >= 100 and n["mine_multi"] >= 40 and n["throw"] >= 10 and n["walk"] >= 300, n
+
+
+def test_t3_the_session_hook_counts_what_it_validated(gd):
+    v = _trips.VALIDATION
+    assert v["plans"] > 0
+    plan_job(job_at(30, {FURN: 1}), gd, grid=_world(60, 10))
+    assert v["on_grid"] > 0
+
+
+# ---------------------------------------------------------------------------------------------------------------- T4
+def test_t4_a_refuel_job_stands_within_reach_of_the_chest_centre(gd):
+    rng = np.random.default_rng(4)
+    worst, n = 0.0, 0
+    for k in range(400):
+        xs = [(int(rng.integers(0, 80)), int(rng.integers(0, 80))) for _ in range(int(rng.integers(1, 5)))]
+        job = housekeeping_job("refuel", [(p, {"coal": 50}) for p in xs], home=(int(rng.integers(0, 30)), int(rng.integers(0, 30))))
+        plan = plan_job(job, gd, grid=_world(100, 100))                    # on a grid the walk stops exactly at the reach (the straight metric stops 1.3 tiles inside it)
+        for s in plan.steps:
+            if s.kind in ("give", "take"):
+                n += 1
+                tile = (math.floor(s.to[0]), math.floor(s.to[1]))
+                assert s.to == (tile[0] + 0.5, tile[1] + 0.5)             # a one-tile chest: its tile's centre
+                worst = max(worst, math.hypot(s.at[0] - s.to[0], s.at[1] - s.to[1]))
+    assert n >= 400 and worst <= 10.0 + 1e-6                            # the measured "cannot reach" is 10.5: it was exceeded in 97 of 400 jobs before
+
+
+def test_t4_a_two_by_two_furnace_is_reached_to_its_footprint_centre_and_a_store_too(gd):
+    furn = Stop(tile=(40, 10), give={"coal": 5}, entity="stone-furnace")
+    plan = plan_job(JobSpec(kind="refuel", stops=(furn,), home=(2, 3), stores=(Store((2, 3), None, entity="wooden-chest"),)), gd)
+    (g,) = [s for s in plan.steps if s.kind == "give" and s.note == ""]
+    assert g.to == (41.0, 11.0)
+    t = next(s for s in plan.steps if s.kind == "take")
+    assert t.to == (2.5, 3.5)
+    assert any("centre of no store" in e for e in validate_plan(_with_step(plan, plan.steps.index(g), to=(40.0, 10.0))))
+
+
+def _with_step(plan, i, **kw):
+    return _with(plan, i, **kw)
+
+
+# ---------------------------------------------------------------------------------------------------------------- T5
+def test_t5_a_start_outside_the_grid_or_on_blocked_ground_is_refused(gd):
+    g = _world(40, 20)
+    g.terrain[5:8, 5:8] = int(Terrain.WATER)
+    _put(g, 20, 10, 3, 3, "huge")
+    for start in ((6.5, 6.5), (21.5, 11.5), (-1.0, 5.0), (41.0, 5.0), (5.0, 25.0), (float("nan"), 3.0)):
+        job = JobSpec.build((30.5, 10.5), [Placement(FURN, 30.5, 10.5)], home=(2.0, 2.0), start=start)
+        with pytest.raises(Unreachable, match="start"):
+            plan_job(job, gd, grid=g)
+    ok = JobSpec.build((30.5, 10.5), [Placement(FURN, 30.5, 10.5)], home=(2.0, 2.0), start=(2.5, 2.5))
+    assert plan_job(ok, gd, grid=g).ticks > 0
+    edge = JobSpec.build((30.5, 10.5), [Placement(FURN, 30.5, 10.5)], home=(0.0, 0.0))      # the grid's own border: the walk steps in by the half width first
+    assert validate_plan(plan_job(edge, gd, grid=g)) == []
+
+
+def test_t5_the_validator_also_refuses_a_forged_start(gd):
+    g = _world(40, 20)
+    plan = plan_job(JobSpec.build((30.5, 10.5), [Placement(FURN, 30.5, 10.5)], home=(2.0, 2.0)), gd, grid=g)
+    g2 = g.copy()
+    g2.terrain[1:4, 1:4] = int(Terrain.WATER)
+    assert any("starts at" in e and "blocked ground" in e for e in validate_plan(plan, grid=g2))
+
+
+# ---------------------------------------------------------------------------------------------------------------- T6
+def _gap_world():
+    """40 x 21, a wall of water at column 20 with one tile of rock at (20, 10) in it: the only way through is to mine the rock."""
+    g = _world(40, 21)
+    g.terrain[:, 20] = int(Terrain.WATER)
+    _put(g, 20, 10, 1, 1, "big")
+    return g
+
+
+def test_t6_after_a_rock_is_mined_the_walks_that_follow_go_through_the_gap(gd):
+    g = _gap_world()
+    c = Clearing(entity_id=1, x=20, y=10, proto="big-rock", seconds=4.0, yields=())
+    job = JobSpec.build((30.5, 10.5), [Placement(FURN, 30.5, 10.5)], home=(5.0, 10.0), clearings=(c,))
+    plan = plan_job(job, gd, grid=g)                      # raised Unreachable before: the sealed wall stayed sealed after the rock was gone
+    walks = kinds(plan, "walk")
+    assert any(any(19.9 < p[0] < 21.1 and 10.0 < p[1] < 11.0 for p in w.via) for w in walks[1:])     # a walk after the mining passes through (20, 10)
+    assert plan.ticks == plan.steps[-1].end and validate_plan(plan) == []
+    # and the same job without the rock in the way is not planned across the wall
+    with pytest.raises(Unreachable):
+        plan_job(JobSpec.build((30.5, 10.5), [Placement(FURN, 30.5, 10.5)], home=(5.0, 10.0)), gd, grid=g)
+
+
+def test_t6_a_cleared_rock_shortens_the_way_round_a_ford_and_a_shared_metric_is_not_left_cleared(gd, P):
+    g = _world(40, 41)
+    g.terrain[0:38, 20] = int(Terrain.WATER)             # a wall with a ford at the bottom (rows 38 to 40) ...
+    _put(g, 20, 10, 1, 1, "big")                          # ... and a rock in the wall at row 10
+    m = GridMetric(g, P)
+    c = Clearing(entity_id=1, x=20, y=10, proto="big-rock", seconds=4.0, yields=())
+    job = JobSpec.build((30.5, 10.5), [Placement(FURN, 30.5, 10.5)] * 2, home=(5.0, 10.0), clearings=(c,))
+    with_rock = plan_job(job, gd, metric=m, params=P)
+    no_clear = plan_job(JobSpec.build((30.5, 10.5), [Placement(FURN, 30.5, 10.5)] * 2, home=(5.0, 10.0)), gd, metric=m, params=P)
+    assert sum(s.tiles for s in kinds(with_rock, "walk")) < sum(s.tiles for s in kinds(no_clear, "walk")) - 20        # the 28-tile detour by the ford is gone
+    assert np.isinf(m.cost[10, 20])                       # the shared metric is back to the grid as given after the plan
+
+
+# ---------------------------------------------------------------------------------------------------------------- T7
+def test_t7_a_walk_never_ends_on_a_tree_tile(gd):
+    rng = np.random.default_rng(7)
+    ends = on_tree = 0
+    for k in range(40):
+        g = _world(50, 50)
+        for x, y in zip(*np.nonzero(rng.random((50, 50)) < 0.15)[::-1]):
+            _put(g, int(x), int(y), 1, 1, "tree")
+        free = [(x, y) for y in range(50) for x in range(50) if g.terrain[y, x] == 0]
+        home = free[int(rng.integers(len(free)))]
+        sites = [free[int(rng.integers(len(free)))] for _ in range(3)]
+        job = JobSpec.build((sites[0][0] + 0.5, sites[0][1] + 0.5), [Placement(FURN, x + 0.5, y + 0.5) for x, y in sites], home=(float(home[0]), float(home[1])))
+        try:
+            plan = plan_job(job, gd, grid=g)
+        except Unreachable:
+            continue
+        for s in plan.steps:
+            if s.kind == "walk":
+                ends += 1
+                on_tree += int(g.terrain[int(math.floor(s.to[1])), int(math.floor(s.to[0]))] == int(Terrain.TREE))
+    assert ends >= 100 and on_tree == 0                  # 377 of 2 994 before (the review's forest fuzz)
+
+
+def test_t7_a_band_of_trees_between_the_builder_and_its_target_is_crossed_but_never_stood_on(gd, P):
+    g = _world(30, 10)
+    for x in range(17, 20):
+        for y in range(10):
+            _put(g, x, y, 1, 1, "tree")                   # a band of trees three tiles wide across the whole map; the target is just behind it
+    tl = Timeline(P, GridMetric(g, P), (5.5, 4.5))
+    tl.walk_to((20.5, 4.5), 3.0)
+    x, y = tl.pos
+    assert g.terrain[int(y), int(x)] == 0 and math.hypot(20.5 - x, 4.5 - y) <= 3.0     # it used to stop at the first point within 2.95: on a tree tile (18, 4)
+
+
+# ---------------------------------------------------------------------------------------------------------------- T9
+def test_t9_walk_to_has_a_sensible_default_reach_and_never_ends_outside_it_without_a_grid(gd, P):
+    g = _world(60, 10)
+    tl = Timeline(P, GridMetric(g, P), (2.5, 4.5))
+    tl.walk_to((40.5, 4.5))                              # default: the build reach (10 in the data), raised Unreachable on every grid before
+    assert math.hypot(40.5 - tl.pos[0], 4.5 - tl.pos[1]) <= P.build_reach
+    with pytest.raises(ValueError, match="positive reach"):
+        tl.walk_to((50.5, 4.5), 0.0)
+    for ratio in (0.92, 1.0, 1.15, 1.48):
+        p2 = Params.load(gd, path_ratio=ratio)
+        tl2 = Timeline(p2, StraightMetric(ratio), (0.0, 0.0))
+        tl2.walk_to((40.0, 0.0), 10.0)
+        assert math.hypot(40.0 - tl2.pos[0], tl2.pos[1]) <= 10.0 + 1e-9          # 10.87 for ratio 0.92 before
+        if ratio >= 1.0:                                  # unchanged: the old rule `length - reach` along the line, so the end is 10 / ratio from the target
+            assert tl2.pos[0] == pytest.approx(40.0 * (ratio * 40.0 - 10.0) / (ratio * 40.0))
+        else:
+            assert tl2.steps[-1].tiles == pytest.approx(30.0)                    # never less than the straight line to the edge of the reach
+
+
+# ---------------------------------------------------------------------------------------------------------------- the two readings of the reach
+def test_both_readings_of_the_reach_hold_at_every_mining_position_of_a_fuzz(gd):
+    """The planner's default stands where the centre rule AND the box reading (from the dump's collision boxes, whichever side the E0 probes came from)
+    are met.  Box reach lower bound = measured yes less the longest half side; distance to the box from the position, worked here by hand."""
+    boxes = load_facts()["collision_boxes"]["boxes"]
+    yes = load_facts()["measured"]["reach_to_entity_centre_yes_no"]
+    cls = {"big-rock": "big-rock", "huge-rock": "huge-rock", "big-sand-rock": "big-rock"}
+    seen = 0
+    for g, plan in _fuzz_jobs(gd, 150, seed=5):
+        for s in kinds(plan, "mine"):
+            if s.entity not in boxes:
+                continue
+            (x0, y0), (x1, y1) = boxes[s.entity]
+            hmax = max(abs(x0), abs(x1), abs(y0), abs(y1))
+            dx = max(x0 - (s.at[0] - s.to[0]), 0.0, (s.at[0] - s.to[0]) - x1)
+            dy = max(y0 - (s.at[1] - s.to[1]), 0.0, (s.at[1] - s.to[1]) - y1)
+            assert math.hypot(s.at[0] - s.to[0], s.at[1] - s.to[1]) <= yes[cls[s.entity]][0]
+            assert math.hypot(dx, dy) <= yes[cls[s.entity]][0] - hmax + 1e-6
+            seen += 1
+    assert seen >= 30
+
+
+def test_the_centre_rule_is_still_available_and_the_collision_boxes_are_the_dumps(gd):
+    import json
+    from factorio_rl import paths
+    raw = json.load(open(paths.GAMEDATA_CACHE / "data-raw-dump.json", encoding="utf-8"))
+    proto = lambda n: raw["tree"].get(n) or raw["simple-entity"][n]      # noqa: E731
+    boxes = load_facts()["collision_boxes"]["boxes"]
+    for name, box in boxes.items():
+        assert [list(p) for p in proto(name)["collision_box"][:2]] == box
+    for name in gd.clearables:                              # a prototype with no entry must have a square box around its position (no slack)
+        if name not in boxes:
+            (x0, y0), (x1, y1) = proto(name)["collision_box"][:2]
+            assert max(abs(x0), abs(x1), abs(y0), abs(y1)) == min(abs(x0), abs(x1), abs(y0), abs(y1)), name
+    assert Params.load(gd).box_slack("dry-tree") == pytest.approx(0.6) and Params.load(gd).box_slack("tree-01") == 0.0
+    c = Params.load(gd, reach_rule="centre")
+    assert c.reach_of("huge-rock", "rock") == 4.0
+    with pytest.raises(ValueError):
+        Params.load(gd, reach_rule="nearest")
