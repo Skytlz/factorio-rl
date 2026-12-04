@@ -336,6 +336,8 @@ class GridMetric:
         """Take the trees ``eids`` (entity ids of the grid) out of the world: they were mined.  ``at`` (x, y): a tree standing there when no id matches."""
         done = False
         for e in eids:
+            if int(e) == -1:                    # no id (the default of a job's clearing); also the synthetic id of the tree on tile (0, 0) of a grid without a table: that one goes by ``at``
+                continue
             i = self.trees.index_of(e)
             if i is not None and self.trees.standing[i]:
                 self._remove_tree(i)

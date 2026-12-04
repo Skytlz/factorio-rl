@@ -284,3 +284,15 @@ def test_p9_a_grid_without_a_tree_table_has_one_model_on_both_sides(gd, P):
         assert validate_plan(plan, job=job, grid=g, gd=gd, slots=P.slots, charges=None) == []
         n += 1
     assert n >= 40
+
+
+# ------------------------------------------------------------------------------------------------------------------ P11
+def test_p11_clear_trees_does_not_take_the_tree_on_tile_0_0_for_a_job_without_an_id(gd, P):
+    """-1 is a clearing's 'no id' and also the synthetic id of the tree on tile (0, 0) of a grid without a table: the lookup took that tree out."""
+    g = open_grid(20, 20)
+    g.terrain[0, 0] = int(Terrain.TREE)
+    g.terrain[5, 5] = int(Terrain.TREE)
+    m = GridMetric(g, P)
+    m.clear_trees((-1,), at=(5.5, 5.5))
+    assert m.trees.index_near(0.5, 0.5, 1e-3) is not None and m.trees.standing[m.trees.index_near(0.5, 0.5, 1e-3)]
+    assert m.trees.index_near(5.5, 5.5, 1e-3) is None, 'the tree at the given point is taken'
