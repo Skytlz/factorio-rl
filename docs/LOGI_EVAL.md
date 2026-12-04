@@ -331,14 +331,20 @@ out of the spec-based figures (the statistics cover the spec's items only).
   `play.py` can still save the trace.  `play.py` deletes the sidecars of an earlier game of the same `--name` before it starts (`trace.SIDECAR_SUFFIXES`: a stale marker or counters file would
   otherwise be read as this game's).  `logi_eval.kill_tree` also looks for a leftover Factorio server, but only when `play.py` did not exit cleanly (the wall limit, an error, a nonzero exit; after a clean exit our own server is closed, so any match would be
   someone else's).  A process is stopped only if ALL of this holds, and a process with a field that cannot be read is left alone: its parent process id is the pid of the `play.py` this run started (Windows keeps `ParentProcessId`
-  after the parent dies; on POSIX an orphan is re-parented, so there a server whose parent is no longer `play.py` is not proven ours and survives); its executable is the Factorio binary this checkout launches
+  after the parent dies; on POSIX an orphan is re-parented, so there the parent link proves nothing and the lock of the instance directory is the proof instead, see the end of this item); its executable is the Factorio binary this checkout launches
   (`paths.factorio_binary()`, `FACTORIO_HOME`, resolved paths compared, never a name); its command line has `--start-server` and this checkout's absolute `<INSTANCES_DIR>/instNN` path; it was created at or after the start of
   this game; and, where the table still holds a process with `play.py`'s pid, that process started at or after the game's start and not after the server (a reused pid).  The ports never match, and another agent's
   command that merely quotes these strings (another image) or a second run on the same directory (another parent) is not touched.  **So a server left by a `play.py` that died may survive when its parentage cannot be
   proven (the safe side).**  Find it by hand: the process whose command line has `--start-server ...\.instances\instNN\...` (`Get-CimInstance Win32_Process | Where CommandLine -like '*--start-server*inst94*'` on Windows,
   `pgrep -af -- --start-server` on POSIX), check that its image is the Factorio binary and that nobody else is using the instance, then stop that one pid.
   **Measured on the PC (review): under a venv launcher (`.venv\Scripts\python.exe` on Windows runs the real interpreter as a child) `proc.pid` is the launcher, `play.py` runs in its child and the
-  Factorio server's parent is that child, so the parent check never matches and the leftover search stops nothing on such a setup.  That is the safe side and is accepted.**  `taskkill /T` on a `play.py` that is still alive
+  Factorio server's parent is that child, so the parent check never matches and the leftover search stops nothing on such a setup.  That is the safe side and is accepted.**
+  **POSIX (issue 26, measured on Linux with a real headless server).**  The search runs after `play.py` is dead, and by then its server has another parent, so the parent rule found nothing: a `play.py` that exited
+  with an error or was killed left its server up, and the next game on that instance found its ports busy.  `kill_leftover_servers` now also takes the lock of the instance directory
+  (`.instances/instNN/.pylock`, which `FactorioInstance` holds for as long as a Python process owns the directory, and which the server never holds).  With the lock in hand nobody owns the directory, and a
+  process of this checkout's Factorio binary with `--start-server` and this `instNN` path that started inside this game's window is stopped (the parent and the reused-pid rules are left out; the others hold).
+  The lock is kept until it is stopped.  If the lock is taken, a concurrent run owns the directory and nothing is touched.  Windows is unchanged.  A process table that cannot be read (`ps` or PowerShell
+  missing or timing out) is said in `kill_tree`'s result and no longer raises out of `run_set`.  `taskkill /T` on a `play.py` that is still alive
   stops its whole tree as before, so only the case of a dead `play.py` is left to the hand: close that server yourself, as above.  Possible hardening, not done: skip a pid that appears twice in the process table.
 * **What ties the daemon counters to reality.**  The check that `moved` sums to `path.daemon_inserted` and `daemon_removed` is a
   **consistency** check of the record with itself: it proves nothing when the emitter defines `daemon_*` as that sum (the executor does).
@@ -679,7 +685,7 @@ is noise**; differences between rows, and between these rows and `DESIGN.md`, ar
 * The wall-clock start tick (ledger follow-up) decides whether a row of this table can be reproduced; until fixed every row is one draw.
 * Relax `lab_packs` and `silo_parts` in the stage 1 minimum `virtual_scope` once the executor makes lab and silo feeding real (they are
   required virtual today because stage 2 is where the design removes them).
-* `kill_tree` also looks for a leftover server of this run (section 5.1: not after a clean exit; parent = this run's play.py, the Factorio binary, this checkout's write-data path and the game's start in the match; never the ports; what cannot be proven is left running).  Its POSIX path has not been run (section 1).
+* `kill_tree` also looks for a leftover server of this run (section 5.1: not after a clean exit; parent = this run's play.py, the Factorio binary, this checkout's write-data path and the game's start in the match; never the ports; what cannot be proven is left running).  On POSIX the proof is the lock of the instance directory, not the parent (section 5.1, issue 26; run on Linux against a real headless server).
 * **The mod should report the contents of the machines' output slots**, measured and summed over the machine records, in the counters: the removal rule's `held` term (section 5.1, rule (2)) is a bound (stack size x
   machines that make the item), and a measured figure would replace it, which is what remains of the removal residual of short games.  Specified here, not implemented.
 * **A mod bug to fix**: in the steam loop `remove_fluid` takes `r.amount` while `insert_fluid` may insert less, and the difference is counted as removed but never inserted.  Reported, not fixed (the mod's Lua is not this slice's file).
