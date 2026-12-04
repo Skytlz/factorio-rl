@@ -86,3 +86,26 @@ def test_probe_mining_reach_to_box(game):
             say("reach_box_" + r["name"], box=r["box"], rays=r["rays"], worst_abs_yes_minus_rr_plus_h=worst)
     print("PROBE_RESULTS_JSON_BEGIN\n" + json.dumps(out) + "\nPROBE_RESULTS_JSON_END")
     assert any(r.get("made") for r in rows)
+    assert_the_rule(out)
+
+
+STEP = 0.05
+
+
+def assert_the_rule(out, step=STEP):
+    """The rule, not only that rows exist (issue 42, T7): on every measured ray the farthest "yes" lies in (rr + h - step, rr + h] and the nearest "no" in
+    (rr + h, rr + h + step] (rr = resource_reach_distance, h the support of the entity's box in the ray's direction), for at least 20 prototypes and at
+    least 6 rays of each (a ray where the teleport did not land within 0.02 of the asked distance counts no row); the 2.7 is the dump's own number."""
+    rr = out["resource_reach_distance"]
+    assert rr == pytest.approx(2.7)
+    tol = 1e-3
+    made = [r for r in out["rows"] if r.get("made")]
+    assert len(made) >= 20, f"only {len(made)} prototypes were created"
+    for r in made:
+        rays = [(d, v) for d, v in r["rays"].items() if v["yes"] > 0]
+        assert len(rays) >= 6, f"{r['name']}: only {len(rays)} rays measured"
+        for d, v in rays:
+            th = rr + v["h"]
+            assert th - step - tol <= v["yes"] <= th + tol, f"{r['name']} {d}: farthest yes {v['yes']} is not within one step below {th}"
+            if v["no"] < 1e8:
+                assert th - tol <= v["no"] <= th + step + tol, f"{r['name']} {d}: nearest no {v['no']} is not within one step above {th}"

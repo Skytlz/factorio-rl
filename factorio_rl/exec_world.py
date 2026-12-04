@@ -55,8 +55,10 @@ def grid_from_reply(res: dict) -> WorldGrid:
                 g.terrain[y, x] = int(Terrain.TREE)
                 if g.entity_id[y, x] == 0:
                     g.entity_id[y, x], g.proto[y, x] = eid, pid(name)
-    for name, _, _, lx, ly, rx, ry in (_list(res.get("rocks")) or ()):
+    rock_table = []
+    for name, rpx, rpy, lx, ly, rx, ry in (_list(res.get("rocks")) or ()):
         eid += 1
+        rock_table.append((eid, name, float(rpx) - x0, float(rpy) - y0))      # a rock is at the position the game reports (issue 42 T6), not at the centre of its tiles
         for y in range(int(ly) - y0, int(ry) - y0 + 1):
             for x in range(int(lx) - x0, int(rx) - x0 + 1):
                 if ok(x, y) and g.terrain[y, x] in (int(Terrain.ROCK), int(Terrain.TREE)):
@@ -76,6 +78,7 @@ def grid_from_reply(res: dict) -> WorldGrid:
                     if g.terrain[y, x] in (int(Terrain.TREE), int(Terrain.ROCK)):  # the game's own placement removed it; the read can still see its box
                         g.terrain[y, x], g.entity_id[y, x] = int(Terrain.FREE), 0
     g.names = tuple(names)
+    g.rocks = tuple(r for r in rock_table if (g.entity_id == r[0]).any())      # none whose tiles an own entity took
     g.trees = tuple(t for t in table if not (ok(int(np.floor(t[2])), int(np.floor(t[3]))) and g.own[int(np.floor(t[3])), int(np.floor(t[2]))]))   # none under an own entity
     return g
 

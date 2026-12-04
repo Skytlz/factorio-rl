@@ -15,7 +15,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Optional
 
-from .clearing import as_clear, capsule_item, capsule_steps, clearing_steps, nearest_first
+from .clearing import as_clear, capsule_item, capsule_steps, capsule_tiles_for, clearing_steps, nearest_first
 from .steps import GridMetric, Infeasible, Params, Step, StraightMetric, Tile, Timeline, Unreachable
 
 VALIDATE_ENV = "FACTORIO_RL_VALIDATE_PLANS"   # when set (the tests' conftest sets it for the whole session), ``plan_job`` checks every plan it makes with ``validate_plan``
@@ -388,7 +388,13 @@ class _Work:
         self.pl = nearest_first(pl, origin) if reorder else pl
         self.give = {k: float(v) for k, v in stop.give.items() if v > 0}
         self.take = {k: float(v) for k, v in stop.take.items() if v > 0}
-        self.clears = [as_clear(c, gd, params, grid) for c in stop.clearings]
+        self.clears = []
+        seen_ids = set()                                    # a multi-tile rock listed once per tile (or twice by two callers) is mined once (issue 42, T8)
+        for c in (as_clear(c, gd, params, grid) for c in stop.clearings):
+            if int(c.entity_id) > 0 and int(c.entity_id) in seen_ids:
+                continue
+            seen_ids.add(int(c.entity_id))
+            self.clears.append(c)
         table = getattr(grid, "trees", ()) or ()
         if table and stop.placements:                       # a tile can hold two trees, the grid keeps one id per tile: the table is the source (issue 21, T7)
             from .clearing import clearings_in
@@ -402,7 +408,12 @@ class _Work:
                 if int(c.entity_id) not in have:
                     self.clears.append(c)
                     have.add(int(c.entity_id))
-        self.caps = [tuple(t) for t in stop.capsule_tiles]
+        foot = set()                                        # the cliff tiles under the placements must be blown too, however thick the wall (issue 42, T4)
+        for p in stop.placements:
+            w, h = gd.footprints.get(p.entity or p.item, (1, 1))
+            foot |= {(x, y) for x in range(int(math.floor(p.x - w / 2 + 1e-7)), int(math.ceil(p.x + w / 2 - 1e-7)))
+                     for y in range(int(math.floor(p.y - h / 2 + 1e-7)), int(math.ceil(p.y + h / 2 - 1e-7)))}
+        self.caps = list(capsule_tiles_for(grid, stop.capsule_tiles, sorted(foot), float((getattr(gd, "cliff", None) or {}).get("radius", 0.0))))
         self.cleared, self.thrown = not self.clears, not self.caps
 
     def pending(self) -> bool:
@@ -650,8 +661,10 @@ class _Planner:
 
     def allocate(self, taken: dict, pos: Tile) -> list:
         """Split ``taken`` over the stores: nearest store first (straight lines).  Returns [(store index, {item: n})]; raises ``Infeasible('stock')``."""
-        order = sorted(range(len(self.stores)), key=lambda i: (math.hypot(self.stores[i]["store"].tile[0] - pos[0],
-                                                                         self.stores[i]["store"].tile[1] - pos[1]), i))
+        # nearest first; on a tie (to 1e-9) the store with the smaller tile x, then y, so the order the caller lists the stores in does not decide (issue 42, T8)
+        order = sorted(range(len(self.stores)), key=lambda i: (round(math.hypot(self.stores[i]["store"].tile[0] - pos[0],
+                                                                               self.stores[i]["store"].tile[1] - pos[1]), 9),
+                                                               self.stores[i]["store"].tile[0], self.stores[i]["store"].tile[1], i))
         got: dict = {}
         short: dict = {}
         for item, n in sorted(taken.items()):
@@ -689,8 +702,9 @@ class _Planner:
                     _bump(surplus, i, g - (n if i == item else 0.0))
         visits = list(self.allocate(taken, tl.pos))
         while visits:
-            j = min(range(len(visits)), key=lambda q: (math.hypot(self.stores[visits[q][0]]["store"].tile[0] - tl.pos[0],
-                                                                  self.stores[visits[q][0]]["store"].tile[1] - tl.pos[1]), visits[q][0]))
+            j = min(range(len(visits)), key=lambda q: (round(math.hypot(self.stores[visits[q][0]]["store"].tile[0] - tl.pos[0],
+                                                                        self.stores[visits[q][0]]["store"].tile[1] - tl.pos[1]), 9),
+                                                       self.stores[visits[q][0]]["store"].tile[0], self.stores[visits[q][0]]["store"].tile[1], visits[q][0]))
             si, items = visits.pop(j)
             st = self.stores[si]["store"]
             sc = chest_centre(st.tile, st.entity, gd)
@@ -799,10 +813,21 @@ def plan_job(job: JobSpec, gd, *, params: Optional[Params] = None, metric=None, 
     return plan
 
 
+def _charges_are_the_data(plan: JobPlan) -> bool:
+    """Was the plan made with the data file's charges (walking speed, ticks of a placement, a transfer, a throw, mining speed)?  A sensitivity run or a test that
+    overrides them is validated for everything but the size of the charges, which the validator reads from the data file only."""
+    try:
+        d = Params.load(plan.gd)
+    except Exception:
+        return True
+    p = plan.params
+    return all(getattr(p, k) == getattr(d, k) for k in ("walk_speed", "follow_factor", "place_ticks", "transfer_ticks", "throw_settle_ticks", "throw_cooldown_ticks", "mining_speed"))
+
+
 def _self_check(plan: JobPlan) -> None:
     """The environment hook: validate the plan ``plan_job`` just made, count what was validated, and keep every failure where a broad ``except`` cannot
     hide it (the conftest fails the session if ``VALIDATION['failures']`` is not empty)."""
-    errs = validate_plan(plan)
+    errs = validate_plan(plan, slots=plan.params.slots, charges=_charges_are_the_data(plan))
     v = VALIDATION
     v["plans"] += 1
     if plan.grid is not None:

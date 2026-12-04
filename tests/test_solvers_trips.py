@@ -14,7 +14,7 @@ import pytest
 from factorio_rl import paths
 from factorio_rl.gamedata.model import GameData
 from factorio_rl.solvers import Mover, CostModel, Terrain, WorldGrid, find_route
-from factorio_rl.solvers.clearing import Clear, clearings_in
+from factorio_rl.solvers.clearing import Clear, clearings_in, yields_of
 from factorio_rl.solvers.steps import (GridMetric, Infeasible, Params, StraightMetric, Unreachable, load_facts, mine_ticks, ore_ticks, step_ticks,
                                        walk_ticks)
 from factorio_rl.solvers.trips import (Inventory, InventoryError, JobSpec, Placement, Stop, Store, duration, estimate_duration, housekeeping_job,
@@ -311,7 +311,7 @@ def test_trees_and_a_big_rock_on_the_site(gd, P):
 
 def test_clearing_walks_to_the_entity_reach_not_to_its_centre(gd, P):
     for proto, reach in (("tree-01", 3.0), ("big-rock", 3.5), ("huge-rock", 4.0)):
-        c = Clear(-1, 40, 0, proto, "tree" if "tree" in proto else "rock", mine_ticks(gd, proto, P), (), reach)
+        c = Clear(-1, 40, 0, proto, "tree" if "tree" in proto else "rock", mine_ticks(gd, proto, P), yields_of(gd, proto), reach)
         plan = plan_job(JobSpec(kind="rebuild", stops=(Stop(tile=(40, 0), clearings=(c,)),), return_home=False), gd)
         assert kinds(plan, "walk")[0].ticks == tk(1.15 * 40 - reach)
         assert plan.ticks == tk(1.15 * 40 - reach) + c.ticks
@@ -956,7 +956,7 @@ def test_forgery_1_a_walk_charged_zero_ticks_is_refused(forged):
 def test_forgery_2_a_walk_charged_minus_300_ticks_is_refused(forged):
     g, plan, i = forged
     errs = validate_plan(_with(plan, i, ticks=-300))
-    assert any("charged -300 ticks" in e for e in errs) and any("cannot be walked" in e for e in errs)
+    assert any("charged -300 ticks" in e for e in errs) and any("step model of the data file charges" in e for e in errs)
 
 
 def test_forgery_3_a_via_elsewhere_on_the_map_is_refused(forged):
@@ -1438,7 +1438,7 @@ def test_forgery_11_a_clearing_that_is_not_on_the_grid_and_a_capsule_tile_that_i
     g2 = g.copy()
     g2.terrain[10, 25] = int(Terrain.GRASS) if hasattr(Terrain, "GRASS") else 0           # the tree is not there in the world the validator is given
     errs = validate_plan(plan, grid=g2)
-    assert any("not a tree on the grid" in e for e in errs)
+    assert any("has no tree-01" in e for e in errs)
     ex = gd.cliff["explosive"]
     w = _world(50, 20)
     w.terrain[10, 25] = int(Terrain.CLIFF)
