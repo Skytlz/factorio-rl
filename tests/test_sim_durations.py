@@ -1546,8 +1546,9 @@ def test_the_fit_leaves_timeouts_out_keeps_failed_jobs_apart_and_the_simulator_d
     row = t.rows["*"]
     assert int(row.n_timeout.sum()) == 300 and int(row.n_jobs.sum()) == 6000  # counted, and in no other number
     # a timeout has no success duration; it is a failure that lasts the ticks its record says (format 2, issue 41), here the cap 10 ** 6
-    assert float(row.ticks_q.max()) < 1e5 and float(row.ticks_q_fail.max()) == 10 ** 6 and t.version == 2
-    assert float(row.ticks_q_fail[:2].max()) < 1e5  # the buckets without timeouts keep the failed jobs' own ticks
+    # (the fit keeps the timeouts as an exact point mass: their share and their cap, apart from the failed jobs' own ticks)
+    assert float(row.ticks_q.max()) < 1e5 and float(row.ticks_q_fail.max()) < 1e5 and t.version == 2
+    assert float(row.timeout_ticks.max()) == 10 ** 6 and bool((row.timeout_ticks[:2] == 0).all()) and bool((row.timeout_ticks[2:] == 10 ** 6).all())
     assert bool((row.ticks_q_fail[:, 16] > 1.8 * row.ticks_q[:, 16]).all())  # the failed ones are slower than the connected ones
     assert 0.005 < float(row.p_partial[0]) < 0.03 and float(row.p_success.max()) < 0.95
     assert all(not r.p_partial is None for r in t.rows.values())

@@ -161,9 +161,10 @@ def test_d5_a_kind_that_mostly_fails_keeps_its_measured_failure_durations_and_bo
 
 
 def test_d5_failures_are_borrowed_on_their_own_count_not_on_the_successes(lspec):
-    """A bucket with 100 successes and 5 failures keeps its successes and borrows its failure durations: its own failures pooled over the
-    buckets of the kind (95 of them), before any other row's, and its draw is counted as borrowed (nothing else of the bucket is)."""
-    recs = jobs(DRILL, 0, 100, 5, ok_ticks=700, bad_ticks=111) + jobs(DRILL, 500, 10, 90, ok_ticks=800, bad_ticks=222)
+    """A bucket with 100 successes and 3 failures (under ``min_fail``) keeps its successes and borrows its failure durations: those of the
+    nearest bucket of the kind that has ``min_fail`` (bucket 1, 90 failures), before any other row's, and its draw is counted as borrowed
+    (nothing else of the bucket is)."""
+    recs = jobs(DRILL, 0, 100, 3, ok_ticks=700, bad_ticks=111) + jobs(DRILL, 500, 10, 90, ok_ticks=800, bad_ticks=222)
     recs += jobs(FURNACE, 0, 300, 100, ok_ticks=900, bad_ticks=333) + jobs(FURNACE, 500, 500, 100, ok_ticks=900, bad_ticks=333)  # (more up there: the edge)
     t = fit_table(recs, n_buckets=2, min_jobs=30)
     assert t.bucket_edges.tolist() == [500.0]
@@ -171,7 +172,7 @@ def test_d5_failures_are_borrowed_on_their_own_count_not_on_the_successes(lspec)
     k = lspec.kind_index[DRILL]
     assert b.tq[k, 0, 0] == 700.0 and b.tq[k, 1, 0] == 700.0  # bucket 1 has 10 successes: it reads bucket 0's
     assert b.tqf[k, 1, 0] == 222.0  # bucket 1 has 90 failures of its own
-    assert b.tqf[k, 0, 0] == 111.0 and b.tqf[k, 0, 16] == 222.0 and b.tqf[k, 0, 32] == 222.0  # bucket 0 has 5: the kind's own 95, pooled (5 % at 111)
+    assert b.tqf[k, 0].tolist() == [222.0] * NQ  # bucket 0 has 3 (< 5): bucket 1's, the nearest of the kind with 5 or more
     assert not torch.equal(b.tqf[k, 0], b.tqf[lspec.kind_index[FURNACE], 0])  # (and not the pool's, whose failures took 333)
     assert b.borrowed_by["failure_ticks"][k].tolist() == [True, False] and b.borrowed_by["success_ticks"][k].tolist() == [False, True]
     assert b.borrowed_by["rate"][k].tolist() == [False, False] and b.borrowed[k].tolist() == [True, True]
@@ -283,7 +284,8 @@ def test_d9_every_quantity_of_a_thin_bucket_is_read_from_the_source_of_its_own_c
     assert b.ppart[k].tolist() == pytest.approx([20 / 110, 20 / 110])  # p_partial of the same source (not the bucket's own 0.2 and not 0)
     assert b.tq[k, :, 0].tolist() == [222.0, 222.0]  # success durations
     # failure durations: bucket 1's own (40 jobs of 22 ticks and its 10 timeouts at the 10**6 they cost); bucket 0 (4 failures) reads the kind's pooled
-    assert b.tqf[k, 1, 0] == 22.0 and b.tqf[k, 1, 32] == 10 ** 6 and b.tqf[k, 0, 0] == 11.0 and b.tqf[k, 0, 32] == 10 ** 6
+    assert b.tqf[k, 1, 0] == 22.0 and b.tshare[k, 1] == pytest.approx(10 / 50) and b.tcap[k, 1] == 10 ** 6  # (40 failures of 22 ticks, 10 timeouts at the cap)
+    assert b.tqf[k, 0, 0] == 22.0 and b.tshare[k, 0] == pytest.approx(10 / 50) and b.tcap[k, 0] == 10 ** 6  # bucket 0 (4 failures < 8): bucket 1's
     assert b.plc[k].tolist() == [7.0, 7.0]
     assert b.borrowed[k].tolist() == [True, False]
     for q in b.borrowed_by:
@@ -292,7 +294,7 @@ def test_d9_every_quantity_of_a_thin_bucket_is_read_from_the_source_of_its_own_c
 
 def test_d9_the_union_of_the_borrowed_quantities_is_the_flag_of_the_draw(lspec):
     """Bucket 0 of the kind has everything of its own except one quantity at a time: that alone marks its draws as borrowed."""
-    for ok, bad, flag in ((100, 100, False), (100, 5, True), (5, 100, True)):  # (successes, failures): failure durations / success durations thin
+    for ok, bad, flag in ((100, 100, False), (100, 4, True), (5, 100, True)):  # (successes, failures): failure durations / success durations thin
         recs = jobs(DRILL, 0, ok, bad, ok_ticks=300, bad_ticks=40) + jobs(DRILL, 500, 100, 100, ok_ticks=300, bad_ticks=40)
         recs += jobs(FURNACE, 0, 200, 50) + jobs(FURNACE, 500, 200, 50)
         b = bind(fit_table(recs, n_buckets=2, min_jobs=30), lspec)
@@ -386,10 +388,17 @@ class Oracle:
     that has them; the failure durations in between take the row's own failures pooled over its buckets (the timeouts are failures, at
     their ticks); the pool stands only where ``min_jobs`` finished jobs stand behind its rate and failures."""
 
-    def __init__(self, recs, edges, min_jobs):
-        self.edges, self.nb, self.mj = np.asarray(edges), len(edges) + 1, min_jobs
+    def __init__(self, recs, edges, min_jobs, min_fail=D.DEFAULT_MIN_FAIL):
+        self.edges, self.nb, self.mj, self.mf = np.asarray(edges), len(edges) + 1, min_jobs, min_fail
         self.typ = lambda r: r.get("job_type", "build")
-        self.pool = self.stats([r for r in recs if self.typ(r) == "build"])
+        builds = [r for r in recs if self.typ(r) == "build"]
+        self.pool = self.stats(builds)
+        for b, s in enumerate(self.pool):  # the pool stands where finished jobs do, or the jobs of the kinds other than its largest
+            per_kind = {}
+            for r in builds:
+                if int(np.searchsorted(self.edges, r["machines_at_start"], side="right")) == b:
+                    per_kind[r["kind"]] = per_kind.get(r["kind"], 0) + 1
+            s["stands"] = s["jobs"] >= min_jobs or s["all"] - max(per_kind.values(), default=0) >= min_jobs
         self.recs = recs
 
     def stats(self, sel):
@@ -414,21 +423,23 @@ class Oracle:
         return rows[cand[int(np.argmin([abs(i - b) for i in cand]))]] if cand else None
 
     def source(self, own, b, count, pool_needs_finished=False):
-        """The stats of the source bucket of ``b``: own row first, then the pool (which, for the rate and the failures, needs ``min_jobs`` finished jobs)."""
+        """The stats of the source bucket of ``b``: own row first, then the pool (which, for the rate and the failures, needs its evidence)."""
         s = self.nearest(own, b, lambda s: count(s) >= self.mj)
         if s is not None:
             return s
-        return self.nearest(self.pool, b, lambda s: count(s) >= self.mj and (not pool_needs_finished or s["jobs"] >= self.mj))
+        return self.nearest(self.pool, b, lambda s: count(s) >= self.mj and (not pool_needs_finished or s["stands"]))
 
     def failure_range(self, own, b, is_pool_row):
-        """(min, max) of the failure ticks that bucket ``b`` may draw from, or None (nothing measured: the success durations)."""
-        if not is_pool_row:
-            if len(own[b]["fail"]) >= self.mj:
-                return min(own[b]["fail"]), max(own[b]["fail"])
-            allf = [x for s in own for x in s["fail"]]
-            if len(allf) >= self.mj:
-                return min(allf), max(allf)
-        s = self.nearest(self.pool, b, lambda s: len(s["fail"]) >= self.mj and s["jobs"] >= self.mj)
+        """(min, max) of the failure ticks that bucket ``b`` may draw from, or None (nothing measured: the success durations): the own bucket
+        with ``min_fail`` failures, else the nearest own bucket with them, else (a row of its own) all its failures if they number ``min_fail``,
+        else the pool's nearest bucket with them where the pool stands."""
+        s = self.nearest(own, b, lambda s: len(s["fail"]) >= self.mf)
+        if s is not None:
+            return min(s["fail"]), max(s["fail"])
+        allf = [x for s in own for x in s["fail"]]
+        if not is_pool_row and len(allf) >= self.mf:
+            return min(allf), max(allf)
+        s = self.nearest(self.pool, b, lambda s: len(s["fail"]) >= self.mf and s["stands"])
         return None if s is None else (min(s["fail"]), max(s["fail"]))
 
 
@@ -440,7 +451,7 @@ def test_property_random_logs_bind_each_quantity_from_its_own_population(lspec):
         recs = random_log(g, names)
         mj = int(g.choice([10, 20, 30]))
         t = fit_table(recs, n_buckets=int(g.integers(1, 5)), min_jobs=mj)
-        orc = Oracle(recs, t.bucket_edges, mj)
+        orc = Oracle(recs, t.bucket_edges, mj, t.min_fail)
         try:
             b = bind(t, lspec)
         except DurationError:  # (the pooled builds have no bucket with min_jobs successes: refused, and the oracle agrees)
@@ -483,9 +494,9 @@ def test_property_random_logs_bind_each_quantity_from_its_own_population(lspec):
                 if float(b.pok[r, bk]) < 1.0:  # a failure duration: the failures of its source (a timeout is one), else the success durations
                     f = b.ticks(row_t, bk_t, u, torch.zeros(N, dtype=torch.bool))
                     assert float(f.min()) >= lo_f - 1e-3 and float(f.max()) <= hi_f + 1e-3, where
-                    mixed_cells += len(own[bk]["fail"]) < mj <= sum(len(s["fail"]) for s in own) and not is_pool_row
+                    mixed_cells += all(len(s["fail"]) < t.min_fail for s in own) and sum(len(s["fail"]) for s in own) >= t.min_fail and not is_pool_row
                 checked += 1
-    assert skipped <= 12 and checked > 2000 and own_rates > 300 and thin_rates > 300 and mixed_cells > 20, (skipped, checked, own_rates, thin_rates, mixed_cells)
+    assert skipped <= 12 and checked > 2000 and own_rates > 300 and thin_rates > 300 and mixed_cells > 10, (skipped, checked, own_rates, thin_rates, mixed_cells)
 
 
 # ============================================================================= review of dc77c76: the rate source against the placements source
@@ -725,18 +736,192 @@ def test_d6_a_table_with_a_zero_knot_in_a_bucket_that_holds_jobs_is_refused():
             DurationTable.from_dict(d)
 
 
-def test_d7_the_fitted_top_knot_is_no_sample_maximum_and_the_mean_does_not_grow_with_the_log():
-    g = np.random.default_rng(5)
-    law = lambda n: np.exp(g.normal(6.0, 1.2, n))
-    means, tops = [], []
-    for n in (300, 3000, 30000):
-        x = law(n)
-        recs = [{"kind": FURNACE, "machines_at_start": 5, "status": "connected", "ticks": int(v) + 1, "placements": 4, "items_spent": {}, "job_eta": None} for v in x]
-        q = np.asarray(fit_table(recs, n_buckets=1, min_jobs=30).rows["*"].ticks_q[0], float)
-        means.append(q.mean())
-        tops.append((q[-1], max(r["ticks"] for r in recs)))
-        assert q[-1] <= np.quantile([r["ticks"] for r in recs], 0.995) * 1.001 and q[-1] < tops[-1][1]
-    assert max(means) / min(means) < 1.35 and means[-1] < means[0] * 1.2
+def knots_mean(q):
+    q = np.asarray(q, float)
+    return (q[0] + q[-1]) / 2 / (NQ - 1) + q[1:-1].sum() / (NQ - 1)
+
+
+def lognormal_log(g, sigma, n, med=800.0):
+    return [{"kind": FURNACE, "machines_at_start": 5, "status": "connected", "ticks": int(med * np.exp(sigma * g.standard_normal())) + 1, "placements": 4,
+             "items_spent": {}, "job_eta": None} for _ in range(n)]
+
+
+def test_d7_the_fitted_knots_keep_the_mean_of_the_log_whatever_its_size_and_no_knot_is_a_sample_maximum():
+    """Fix 5: the ends of the quantile function carry the means of their end cells, so its mean is the sample's (a clip at the 99.5 % quantile
+    lost 1.5 % at sigma 1 and 3.5 to 5 % at sigma 1.5, a clip at 95 % far more) and does not grow with the size of the log (a sample maximum would)."""
+    for sigma, ns in ((0.5, (300, 3000, 30000)), (1.0, (300, 3000, 30000)), (1.5, (3000, 30000))):
+        for n in ns:
+            g = np.random.default_rng(int(sigma * 10) + n)
+            recs = lognormal_log(g, sigma, n)
+            q = np.asarray(fit_table(recs, n_buckets=1, min_jobs=30).rows["*"].ticks_q[0], float)
+            ticks = np.array([r["ticks"] for r in recs], float)
+            assert q[-1] <= ticks.max() and q[-1] >= q[-2] and q[0] >= ticks.min()
+            assert knots_mean(q) / ticks.mean() == pytest.approx(1.0, abs=0.03), (sigma, n)
+    assert knots_mean(fit_table(lognormal_log(np.random.default_rng(1), 1.5, 3000), n_buckets=1, min_jobs=30).rows["*"].ticks_q[0]) > 0  # (it fits)
+
+
+# ============================================================================= the sixth round (issue 41, reviewer's findings 1 to 7)
+def failing_rows(ms, per_bucket, grow=None, ok=200, bad_ticks=1000):
+    """A drill whose failures per machine-count bucket are ``per_bucket`` (``grow``: their ticks), next to healthy furnaces failing at 3000 ticks."""
+    recs = sum((jobs(FURNACE, m, 300 + 60 * j, 120, ok_ticks=700, bad_ticks=3000) for j, m in enumerate(ms)), [])  # (a growing share of the jobs: three buckets)
+    for j, m in enumerate(ms):
+        recs += jobs(DRILL, m, ok, per_bucket[j], ok_ticks=800, bad_ticks=bad_ticks * (1.0 if grow is None else grow[j]))
+    return recs
+
+
+def test_f1_failures_that_grow_with_the_machine_count_are_each_buckets_own_from_min_fail_failures(lspec):
+    """The reviewer's case: x1, x3, x9 over three buckets with 20 failures each (below ``min_jobs``): the failures of the bucket, not the mixture of
+    all (4.06 to 4.52 times the law in the first bucket, 0.45 to 0.50 in the last)."""
+    ms = (5, 60, 400)
+    t = fit_table(failing_rows(ms, (20, 20, 20), grow=(1.0, 3.0, 9.0)), n_buckets=3, min_jobs=30)
+    assert t.n_buckets == 3 and t.min_fail == D.DEFAULT_MIN_FAIL
+    b = bind(t, lspec)
+    k = lspec.kind_index[DRILL]
+    for j, want in enumerate((1000.0, 3000.0, 9000.0)):
+        assert b.tqf[k, j].tolist() == [want] * NQ and float(b.tshare[k, j]) == 0.0
+    assert not b.borrowed_by["failure_ticks"][k].any()
+
+
+def test_f1_the_failure_tiers_in_order_own_bucket_nearest_bucket_all_own_then_the_pool(lspec):
+    ms = (5, 60, 400)
+    mf = D.DEFAULT_MIN_FAIL
+
+    def drill(nf):
+        recs = failing_rows(ms, nf)
+        for m, n, ticks in zip(ms, nf, (100.0, 200.0, 300.0)):  # (the failures of bucket j take 100 * (j + 1) ticks)
+            recs = [r for r in recs if not (r["kind"] == DRILL and r["machines_at_start"] == m and r["status"] == "failed")] + jobs(DRILL, m, bad=n, bad_ticks=ticks)
+        b = bind(fit_table(recs, n_buckets=3, min_jobs=30), lspec)
+        return b, lspec.kind_index[DRILL]
+
+    b, k = drill((mf, mf - 1, 0))  # bucket 0 has min_fail: its own; bucket 1 has fewer: the NEAREST bucket that has min_fail (0), not its own 7; bucket 2 likewise
+    assert b.tqf[k, 0, 0] == 100.0 and b.tqf[k, 1, 0] == 100.0 and b.tqf[k, 2, 0] == 100.0
+    assert b.borrowed_by["failure_ticks"][k].tolist() == [False, True, False]  # (bucket 2 cannot fail: nothing of it is drawn, so nothing is borrowed)
+    b, k = drill((mf - 1, mf - 2, mf - 3))  # none has min_fail, all together do: their failures mixed (7, 6, 5 at 100, 200, 300)
+    assert b.tqf[k, 0, 0] == 100.0 and b.tqf[k, 0, 32] == 300.0 and 100.0 < float(b.tqf[k, 0, 16]) < 300.0
+    assert torch.equal(b.tqf[k, 0], b.tqf[k, 1]) and torch.equal(b.tqf[k, 1], b.tqf[k, 2])
+    assert 2 + 1 + 1 < mf
+    b, k = drill((2, 1, 1))  # fewer than min_fail in all: the pool's (the furnaces' 3000), counted as borrowed
+    other = next(n for n in lspec.kind_index if n not in (FURNACE, DRILL))
+    assert torch.equal(b.tqf[k, 0], b.tqf[lspec.kind_index[other], 0]) and b.tqf[k, 0, 16] == 3000.0  # the pool's (the furnaces' failures, and the drill's few)
+    assert b.borrowed_by["failure_ticks"][k].all()
+    assert DRILL in b.report["row_fallbacks_by"]["failure_ticks"]
+
+
+def test_f1_a_small_log_keeps_the_failures_of_its_row_where_the_pool_fails_ten_times_as_long(bspec):
+    """400 removes, 21 failures in all (7 a bucket) at 450 ticks next to a pool whose failures take 3000: master and the first fix drew the pool's
+    (1.4 to 1.5 times the law; 2.2 to 2.4 at 9000)."""
+    ms = (5, 60, 400)
+    recs = sum((jobs(FURNACE, m, 300, 120, ok_ticks=700, bad_ticks=3000) for m in ms), [])
+    recs += sum((jobs("-", m, 127, 7, ok_ticks=300, bad_ticks=450, job_type="remove") for m in ms), [])
+    t = fit_table(recs, n_buckets=3, min_jobs=30)
+    b = bind(t, bspec)
+    assert t.n_buckets == 3
+    for bk in range(3):
+        assert b.tqf[b.row_remove, bk].tolist() == [450.0] * NQ
+
+
+def test_f1_min_fail_is_part_of_the_table_and_of_its_meta():
+    t = fit_table(jobs(FURNACE, 5, 80, 20), n_buckets=1, min_jobs=30, min_fail=5)
+    assert t.min_fail == 5 and t.to_dict()["min_fail"] == 5 and t.meta()["min_fail"] == 5
+    assert DurationTable.from_dict(json.loads(json.dumps(t.to_dict()))).min_fail == 5
+    assert t.hash != fit_table(jobs(FURNACE, 5, 80, 20), n_buckets=1, min_jobs=30, min_fail=6).hash
+    p = DurationTable.load()  # the prior (format 1) has none: its file, hash and meta are as they were
+    assert "min_fail" not in p.to_dict() and "min_fail" not in p.meta() and p.min_fail == D.DEFAULT_MIN_FAIL
+    for bad in (0, -1, 2.5, "3", True):
+        d = copy.deepcopy(t.to_dict())
+        d["min_fail"] = bad
+        d["hash"] = content_hash(d)
+        with pytest.raises(DurationError, match="min_fail"):
+            DurationTable.from_dict(d)
+
+
+def test_f2_jobs_cut_by_the_end_of_the_game_are_left_out_of_the_fit_and_counted():
+    base = jobs(FURNACE, 5, 80, 20) + jobs(DRILL, 5, 60, 10, cut=5)
+    cut = jobs(FURNACE, 5, cut=50, fail_reason=D.GAME_END_REASON) + jobs(DRILL, 5, cut=7, fail_reason=D.GAME_END_REASON)
+    for r in cut:
+        r["ticks"] = 123  # (cut short by the end of the game: not the cap)
+    t0, t1 = fit_table(base, n_buckets=1, min_jobs=30), fit_table(base + cut, n_buckets=1, min_jobs=30)
+    assert t1.header["game_end_aborts"] == 57 and "game_end_aborts" not in t0.header
+    assert t1.to_dict()["rows"] == t0.to_dict()["rows"]  # no rate, no duration, no arrival counts them
+    assert t1.rows[FURNACE].n_timeout.tolist() == [0] and t1.rows[DRILL].n_timeout.tolist() == [5]  # (a timeout at the cap is not an abort)
+    with pytest.raises(DurationError, match="end of the game"):
+        fit_table(cut, n_buckets=1)
+
+
+def test_f3_timeouts_of_two_kinds_set_the_pooled_rate_and_those_of_one_kind_do_not(lspec):
+    ms = (5, 600, 900)
+    base = jobs(FURNACE, 5, 40, 20)
+    one = fit_table(base + jobs(DRILL, 600, cut=80) + jobs(DRILL, 900, cut=80), n_buckets=3, min_jobs=30)
+    both = fit_table(base + jobs(DRILL, 600, cut=40) + jobs(DRILL, 900, cut=40) + jobs(FURNACE, 600, cut=40) + jobs(FURNACE, 900, cut=40), n_buckets=3, min_jobs=30)
+    other = next(n for n in lspec.kind_index if n not in (FURNACE, DRILL))
+    k = lspec.kind_index[other]
+    b1, b2 = bind(one, lspec), bind(both, lspec)
+    assert b1.pok[k].tolist() == pytest.approx([2 / 3] * 3, abs=1e-6)  # the reviewer's original case: one kind's 160 timeouts say nothing about the others
+    assert b2.pok[k].tolist() == pytest.approx([2 / 3, 0.0, 0.0], abs=1e-6)  # two kinds' 160 say the pool times out there
+    assert b2.tshare[k, 1:].tolist() == [1.0, 1.0] and b2.tcap[k, 1:].tolist() == [10 ** 6, 10 ** 6]
+    assert both.rows["*"].max_kind.tolist() == [60, 40, 40] and one.rows["*"].max_kind.tolist() == [60, 80, 80]
+
+
+@pytest.mark.parametrize("n_timeouts", [12, 200, 2000])
+def test_f4_the_timeouts_are_a_point_mass_at_the_cap_of_the_size_the_log_says(lspec, n_timeouts):
+    """12 of 4000 failures (0.3 %), 200 (5 %), 2000 (50 %): the share drawn at the cap is the log's (33 knots drew 0.0, 3.1 and 49 %; the
+    99.5 % clip removed the cap of 0.3 %), and so is the mean."""
+    cap = 14401
+    fails = jobs(DRILL, 5, bad=4000 - n_timeouts, bad_ticks=1200) + jobs(DRILL, 5, cut=n_timeouts)
+    for i, r in enumerate(fails):
+        if r["status"] == "timeout":
+            r["ticks"] = cap
+        else:
+            r["ticks"] = 600 + (i * 7919) % 1200  # the other failures spread over 600 to 1799 (a constant would not show how the rest of u is spent)
+    fmean = float(np.mean([r["ticks"] for r in fails if r["status"] != "timeout"]))
+    recs = jobs(FURNACE, 5, 300, 20) + jobs(DRILL, 5, 4000, ok_ticks=800) + fails
+    t = fit_table(recs, n_buckets=1, min_jobs=30)
+    b = bind(t, lspec)
+    k = lspec.kind_index[DRILL]
+    N = 300_000
+    u = torch.rand(N, generator=torch.Generator().manual_seed(3))
+    x = b.ticks(torch.full((N,), k, dtype=torch.long), torch.zeros(N, dtype=torch.long), u, torch.zeros(N, dtype=torch.bool)).double()
+    share = n_timeouts / 4000
+    assert float((x >= cap).double().mean()) == pytest.approx(share, abs=4.5 * (share * (1 - share) / N) ** 0.5 + 1e-4)
+    assert float(x.mean()) == pytest.approx((1 - share) * fmean + share * cap, rel=0.01)
+    assert float(x[x < cap].mean()) == pytest.approx(fmean, rel=0.01)  # the rest of u spreads over the other failures' quantile function (u, not u / (1 - s), would crowd it into the low end)
+    assert float(b.tshare[k, 0]) == pytest.approx(share) and float(b.tcap[k, 0]) == cap
+
+
+def test_f5_a_heavy_tail_keeps_its_mean_at_every_log_size():
+    """The level pinned: the mean of the fitted function over the sample's is within 3 % (a clip at 95 % loses 15 %, at 99.5 % 4 % at sigma 1.5)."""
+    for n in (3000, 30000):
+        recs = lognormal_log(np.random.default_rng(n), 1.5, n)
+        q = fit_table(recs, n_buckets=1, min_jobs=30).rows["*"].ticks_q[0]
+        assert knots_mean(q) / np.mean([r["ticks"] for r in recs]) > 0.985, n
+
+
+def test_f5_the_ends_of_a_mixture_and_the_bottom_end_keep_their_cell_means():
+    """A mixture of two heavy-tailed functions has the weighted mean of theirs (its top knot the mean of its top cell, not the largest knot), and a
+    sample with a few very low values does not take its minimum as the bottom knot."""
+    qa = fit_table(lognormal_log(np.random.default_rng(5), 1.5, 3000, med=400.0), n_buckets=1, min_jobs=30).rows["*"].ticks_q[0]
+    qb = fit_table(lognormal_log(np.random.default_rng(6), 1.5, 3000, med=1500.0), n_buckets=1, min_jobs=30).rows["*"].ticks_q[0]
+    m = D.mix_quantiles(np.stack([qa, qb]), np.array([0.3, 0.7]))
+    assert knots_mean(m) == pytest.approx(0.3 * knots_mean(qa) + 0.7 * knots_mean(qb), rel=0.02)
+    recs = jobs(FURNACE, 5, 1, ok_ticks=10) + [{**jobs(FURNACE, 5, 1)[0], "ticks": 500 + i % 500} for i in range(2999)]
+    q = fit_table(recs, n_buckets=1, min_jobs=30).rows["*"].ticks_q[0]
+    assert q[0] > 400 and knots_mean(q) == pytest.approx(np.mean([r["ticks"] for r in recs]), rel=0.005)
+
+
+def test_f7_a_row_that_cannot_fail_is_no_row_that_reads_its_failures_from_the_pool(lspec):
+    """A kind whose every job connected has no failure durations of its own and the pool's would be 'borrowed' by name only: they are never drawn
+    (``p_success`` 1), so the report does not list the row; a row that can fail in a bucket where it has too few failures is listed."""
+    pool = jobs(FURNACE, 0, 80, 40, bad_ticks=300) + jobs(FURNACE, 500, 300, 100, bad_ticks=300)  # (more up there: the edge at 500)
+    k = lspec.kind_index[DRILL]
+    t = fit_table(pool + jobs(DRILL, 0, 100) + jobs(DRILL, 500, 10, 40), n_buckets=2, min_jobs=30)
+    b = bind(t, lspec)
+    assert t.bucket_edges.tolist() == [500.0]
+    assert b.pok[k].tolist() == pytest.approx([1.0, 0.2]) and b.borrowed_by["failure_ticks"][k].tolist() == [False, False]  # 40 failures: its own
+    b = bind(fit_table(pool + jobs(DRILL, 0, 100) + jobs(DRILL, 500, 49, 1), n_buckets=2, min_jobs=30), lspec)
+    assert b.pok[k].tolist() == pytest.approx([1.0, 0.98]) and b.borrowed_by["failure_ticks"][k].tolist() == [False, True]  # can fail at 500, has 1: the pool's
+    assert DRILL in b.report["row_fallbacks_by"]["failure_ticks"]
+    b = bind(fit_table(jobs(FURNACE, 5, 80, 40, bad_ticks=300) + jobs(DRILL, 5, 100), n_buckets=1, min_jobs=30), lspec)
+    assert b.pok[k].tolist() == [1.0] and DRILL not in b.report["row_fallbacks_by"]["failure_ticks"]  # cannot fail: nothing is drawn, nothing is borrowed
 
 
 def test_d5_the_two_refusals_exit_two_with_the_reason_and_no_traceback(tmp_path, capsys):
