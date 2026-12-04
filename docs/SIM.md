@@ -184,6 +184,9 @@ state small and everything vectorised:
   together; `site_ok` of every miner kind of `r` needs `spots_free[r] >= 1` (and ore in the
   ground).  Without `remove` drills are never removed, so a slot is spent for good; with `remove` (14.4) a removed drill gives its slot
   back (`spots_free` follows `machines`), and the ore in the reach of its kind falls by its share, 1 / the drills of the kind.
+  A drill built after that brings a slot's ore or, if that is less, the ore in the ground that no standing drill reaches
+  (`FactorySim._unclaimed_ore`): a slot that a removed drill had mined out is not fresh ore (it was until 2026-12-04, issue 15).  The
+  bound exists only with `remove`; a drill the enemy destroys and one built in its place are not bound by it.
 * **A drill brings the ore of its slot.**  BUILD adds `slot_ore[r]` to the *reach* of the kind for
   an electric drill and `burner_share x slot_ore[r]` for a burner drill (its 2x2 tiles cover about
   a third of the slot; in general: every drill type with a smaller mining area than the largest
@@ -221,8 +224,22 @@ coordinator measured on real maps with the executor (`scripts/slot_survey.py`, 1
 | share of a slot under a burner drill | 0.30-0.36 | 0.32-0.34 on every map and resource |
 | pole line to a patch | 3-13 poles; crude oil 26-75 | nearest slot 24-89 tiles away, poles on a 7-tile lattice; nearest well 179 / 260 / 396 tiles, first pumpjack roughly 26-75 poles |
 | oil wells | 5-18 | 5 / 12 / 18 known wells |
+| oil fields (`oil_fields`, opt-in) | one field (default); surveyed mix 35 / 46 / 17 / 2 % for 1 - 4 fields, line to a further field 25-110 poles | `scripts/pole_survey.py`, 48 maps: 1 / 2 / 3 / 4 fields on 17 / 22 / 8 / 1 maps; first field 1 / 4 / 10 wells; line to the first field 6 / 27 / 70 poles, to a later one 27 / 47 / 105 (max 168); wells known 4 / 8 / 21 |
 | mean well yield | 130-170 % | 1.34 / 1.48 / 1.66 |
 | wood within reach | 3.5k-9k | 916 / 1908 / 2301 trees, 4 wood each |
+
+**Oil fields.**  By default the wells of an episode are one field: the first pumpjack takes the
+pole line, every later one a single pole.  On real maps the wells lie in one to four fields and
+the first pumpjack of each field needs a line of its own, longer than the first
+(`docs/PPO.md` section 13).  `SimConfig(oil_fields=SURVEYED_OIL_FIELDS)` (`--sim-cfg
+"oil_fields=(0.35,0.46,0.17,0.02)"`) draws the number of fields with those probabilities,
+splits the wells among them at random (at least one each, filled in order), keeps
+`pole_line["crude-oil"]` for the first field and draws the line of every further field from
+`oil_field_line` (25-110).  `pole_need` of the pumpjack is then the line of the field the next
+pumpjack opens, and 1 inside a field; a field's line stays paid when its pumpjacks are destroyed.
+Without the setting nothing else is drawn, so a seed gives the same map as before.  Not modelled:
+the well count of the survey (median 8; the default range is 5-18) and the line growing shorter
+as the factory spreads.
 
 `SimConfig.deterministic()` (= `randomize=False`) gives every env and every episode the midpoint
 of each range: iron 85 slots x 11k = 935k ore, copper 78 x 11k = 858k, coal 53 x 13k = 689k, stone
@@ -1070,8 +1087,20 @@ slice D2 fixes (MINE while busy, REMOVE of a drill, `working`, the table's rows)
 **Known limits of the reference (slice D3).**  The scripted defence strategist's decisions are no longer pinned to a recording (the
 platform-gated pin of `tests/test_scripted_jobs.py` is gone: those decisions change with the CPU's vector kernels); only the same-run guard
 remains, that the job settings left off do not change them.  Every defence mutation of the table rests on the one `defence+attack`
-game.  The `repaired` counter of the threat model is observed by no reference game (no game stocks repair packs).  The changes of the job
+game (it starts with repair packs and uses them, so the `repaired` counter and the two repair mutations of the fourth review are seen by it).  No reference game has a
+natural attack group (`threat.waves` stays 0; only injected attacks are played): the path from pollution to a wave rests on the unit tests of `tests/test_sim.py`.  The changes of the job
 path (a removed drill taking 1/(n+1) of the reach, the MINE gate, the housekeeping rate) are checked by unit tests only.
+
+**Two more layers (issue 25, 2026-12-04).**  A plain sum of a field over the batch and its columns cannot see a value that lands in the wrong env or the
+wrong column, and two whole items of tolerance on `raw.stock` cannot see an item that appears or vanishes once.  Measured in the fourth review: the ore
+of every resource reported under its neighbour's name, and the power of env e reported for env e + 1, passed all 11 games; so did one battery less in
+one env at one step.  Every case of the reference now also has (a) `wsums`: the sum of every float field weighted by position (`position_weights`:
+weights in [1, 2) that differ by more than 0.3 between neighbours), compared at twice the plain sum's tolerance; and (b) `stock_env`: the simulator's own
+stock of every env, fractions included, summed over the items, at every step, with the float tolerance of a sum (it has no whole number to fall on the
+other side of).  One item is 10 to 50 times the tolerance of an env's stock.  They were recorded on Linux (torch 2.15) from games that match the recorded
+layers, the origin cases included, so for those they are the origin's to the tolerance of the plain sums.  Share of the tolerance used against that
+recording: CPU with 1, 4 and 16 threads and `ATEN_CPU_CAPABILITY=default` at most 0.013 (weighted) and 0.001 (stock); CUDA (RTX 4070 SUPER) 0.48 and 0.31.
+The reference file grows from 250 kB to 730 kB.  Still not seen by any game: a float error below about 1e-6 of a sum.
 
 **What the origin games never do, and the two games that do (slice D3, issue 14).**  The nine origin and job games of 16 random envs for 90
 steps complete no research and no lab works at all in the default and research-switch cases (doubling the lab speed passed those two),
