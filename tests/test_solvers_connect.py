@@ -906,3 +906,41 @@ def test_candidates_past_the_route_limit_make_the_refusal_a_search_cap_not_a_ver
     with pytest.raises(NoConnect) as e:
         plan_connect(w, "iron-plate")
     assert e.value.code == "search_cap"
+
+
+@pytest.mark.parametrize("budget", [5_000, 16_000, 20_000, 50_000])
+def test_connect_reads_no_path_for_a_producer_behind_a_closed_wall_at_every_budget(kit, budget):
+    """R1 (fifth review): CONNECT is shielded by its component check; this keeps it so on a grid of 130 x 200 whatever the budget (the guard for the fluid planners is in
+    tests/test_solvers_fluids.py)."""
+    import dataclasses
+    w = wall_world(kit, behind=True, easy=False)
+    g = w.grid.copy()
+    g.terrain[:, 38:46] = int(Terrain.WATER)                                       # close the gap at the bottom of the wall
+    w = dataclasses.replace(w, grid=g)
+    with pytest.raises(NoConnect) as e:
+        plan_connect(w, "iron-plate", budget=budget)
+    assert e.value.code == "no_path", e.value
+
+
+def test_a_cheaper_re_plan_that_needs_fewer_belts_but_more_of_another_item_is_not_taken(kit, monkeypatch):
+    """R2 (fifth review): ``_needs_no_more`` compares every item of the bill, not only the mover count: a re-plan with fewer belts and one more underground belt is cheaper
+    to run but the mask billed (and the codec checks) the undergrounds too, so the mask plan stays.  Cut down to the mover count this test fails."""
+    import dataclasses
+    from factorio_rl.spec import MacroSpec
+    spec = MacroSpec(kit.gd, logistics="belts")
+    monkeypatch.setattr(C, "MASK_BUDGET", 300)
+    _, w, _ = scenery_world(kit, 5, n=30, w=120, h=90)
+    m = connect_masks(w, spec.connect_items)
+    t = "iron-plate"
+    mp = m.plans[t]
+    assert not mp.proven
+    exe = plan_connect(w, t)
+    assert exe.mover_count <= mp.mover_count and exe.cost < mp.cost - 1e-6                    # as in the test above the re-plan would be taken
+    ug = "underground-belt"
+    fewer = dataclasses.replace(exe, mover_count=mp.mover_count - 1, bill={**exe.bill, "transport-belt": mp.bill["transport-belt"] - 1, ug: mp.bill.get(ug, 0) + 1})
+    assert fewer.mover_count < mp.mover_count and fewer.bill[ug] > mp.bill.get(ug, 0)
+    monkeypatch.setattr(C, "_plan_belt", lambda *a, **k: fewer)
+    assert plan_connect(w, t, masks=m) is mp
+    same = dataclasses.replace(fewer, bill={**fewer.bill, ug: mp.bill.get(ug, 0)})              # the same re-plan with no more undergrounds IS taken
+    monkeypatch.setattr(C, "_plan_belt", lambda *a, **k: same)
+    assert plan_connect(w, t, masks=m) is same

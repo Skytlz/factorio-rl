@@ -1073,8 +1073,9 @@ def _kind_sequence(call, budgets):
     return out
 
 
-def test_the_verdict_of_every_fluid_planner_is_monotone_in_the_budget(gd, data):
-    """R6 (fifth review): the sweep covered one planner.  Once a planner has an answer (a plan or a refusal other than ``search_cap``) a larger budget gives the same
+def test_the_verdict_of_every_fluid_planner_is_monotone_in_the_budget_on_small_worlds(gd, data):
+    """R6 (fifth review): the sweep covered one planner (it does not guard R1: its worlds are 60 x 30 to 80 x 40 and it passes on e995dd6, where the regression only moved
+    the window of budgets; the test below guards R1 on grids of 150 and more).  Once a planner has an answer (a plan or a refusal other than ``search_cap``) a larger budget gives the same
     kind of answer, for ``plan_power``, ``plan_fluid_machine``, ``plan_pumpjacks`` and ``plan_oil_field``, on a world it can solve and on one behind a water wall."""
     budgets = [50, 200, 600, 2_000, 5_000, 10_000, 16_000, 20_000, 40_000, 100_000, 400_000]
     calls = {}
@@ -1124,3 +1125,41 @@ def test_a_candidate_that_never_finds_a_run_does_not_starve_a_later_one_that_the
     params = F._with_budget(FluidParams(search_budget=1_000_000))
     res, errs, cut = F._fair(params, [0, 1, 2, 3, 4], run, cost_of=lambda it, r: r.cost, lb_of=lambda it: 0.0)
     assert sorted(res) == [0, 2, 3, 4], (sorted(res), sorted(cut))
+
+
+# (planner, budget) pairs that must read ``no_path`` on the 160 x 100 grid below.  Recorded on acbae1d, e995dd6 and this branch (units of ``FluidParams.search_budget``):
+#   pumpjacks      acbae1d no_path from 16 000, e995dd6 from 20 000, branch from 5 000
+#   fluid_machine  acbae1d no_path from 100 000, e995dd6 from 100 000, branch from 10 000
+#   oil_field      acbae1d no_path at 1 000 000 only, e995dd6 the same, branch from 100 000
+# A plan with several candidates (the machine's port orders, the oil field's sites) spreads its budget over them, and a candidate that gets no search or too small a
+# share legitimately reads ``search_cap``: the pairs below are the budgets from which the branch gives the verdict, and every budget where acbae1d gave ``no_path`` is among
+# them or above them; the budgets under them (for the oil field everything below 100 000) are NOT guarded because ``search_cap`` is a right answer there.
+_UNREACHABLE = [("pumpjacks", b) for b in (5_000, 16_000, 20_000, 50_000)] + [("fluid_machine", b) for b in (10_000, 16_000, 20_000, 50_000, 100_000)] + \
+               [("oil_field", b) for b in (100_000, 1_000_000)]
+
+
+@pytest.mark.parametrize("planner,budget", _UNREACHABLE)
+def test_an_unreachable_goal_reads_no_path_from_the_recorded_budget_on_for_every_fluid_planner_on_a_big_grid(gd, data, planner, budget):
+    """R1 (fifth review), the guard on a grid of 160 x 100: the verdict for a goal behind a 12-wide wall of water equals the recorded expectation, ``no_path``, at each of the
+    budgets of ``_UNREACHABLE`` (see the table above it: which planners and budgets are guarded, and why the others are not).  Fails on e995dd6 for ``pumpjacks`` at 5 000
+    and 16 000, for ``fluid_machine`` at 10 000 to 50 000 and for ``oil_field`` at 100 000 (7 of the 11 cases)."""
+    n, m = 160, 100
+    g = WorldGrid.empty(n, m)
+    g.terrain[:, 74:86] = int(Terrain.WATER)
+    p = FluidParams(search_budget=budget)
+    with pytest.raises(FluidError) as e:
+        if planner == "fluid_machine":
+            net(g, 4, 50, 6)
+            net(g, 155, 5, 9)
+            plan_fluid_machine(g, data, gd, "oil-refinery", "basic-oil-processing", (30, 50, 0), feeds={"crude-oil": FluidEnd((5, 50), W_)},
+                               sinks={"petroleum-gas": FluidEnd((155, 6), N_)}, fluid_ids={"crude-oil": 6, "petroleum-gas": 9}, params=p)
+        elif planner == "oil_field":
+            g.terrain[50, 150] = int(Terrain.ORE)
+            net(g, 5, 50, 9)
+            plan_oil_field(g, data, gd, [(150, 50)], "oil-refinery", "basic-oil-processing", None, sinks={"petroleum-gas": FluidEnd((6, 50), W_)}, near=(142, 50),
+                           count=1, fluid_ids={"crude-oil": 6, "petroleum-gas": 9}, params=p)
+        else:
+            g.terrain[50, 150] = int(Terrain.ORE)
+            net(g, 5, 50, 6)
+            plan_pumpjacks(g, data, gd, [(150, 50)], FluidEnd((6, 50), W_), count=1, fluid_ids={"crude-oil": 6}, params=p)
+    assert e.value.code == "no_path", e.value

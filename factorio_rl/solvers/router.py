@@ -250,7 +250,7 @@ def fair_first_share(left: int, guar: int, later: int, reserve: int) -> int:
 def fair_later_set(left: int, gaves: list) -> list:
     """Which of the waiting candidates run in the next round with ``left`` units (``gaves``: the share each had last time, in the order of their turn): the
     positions, in order.  A search starts again from nothing, so it needs more than it had.  (1) Every candidate whose last share is at most half of an equal share
-    of what is left among ALL the waiting (``left // len(gaves)``) runs: the rule of the code before the fifth review, which no candidate can lose by.  (2) If there
+    of what is left among ALL the waiting (``left // len(gaves)``) runs: the rule of the code before the fifth review.  It is not free of loss: in 1 call of 60 000 the old code solves a needy candidate that these rounds starve, one that sits behind a candidate that never finds a run (the cause is the first-pass shares, not the rounds).  (2) If there
     is none, the most candidates, from the front of those that qualify, that can each get an equal share of at least twice their last one.  (3) If still none, the
     first candidate that can get more than it had runs alone and takes everything that is left.  Empty when nobody can usefully run, i.e. every waiting candidate
     had at least as much as is left (then no budget is left that a waiting candidate could use)."""
