@@ -37,6 +37,7 @@ class NoRoute(Exception):
     def __init__(self, code: str, message: str, needs: dict | None = None):
         super().__init__(f"{code}: {message}")
         self.code, self.reason = code, message
+        self.cap = None                 # for ``search_cap``: which bound stopped the search (``work``, ``entries`` or ``states``)
         self.needs = dict(needs or {})  # for ``stock``: item -> count that the run would consume, so that the executor knows what to craft
 
 
@@ -160,7 +161,8 @@ def _pair_clash(a, b, c, d, W) -> bool:
     return any(lo1 < v < hi1 for v in (lo2, hi2)) or any(lo2 < v < hi2 for v in (lo1, hi1))
 
 
-# Counters for the tests, reset by the caller: ``searches`` relaxed searches run, ``expanded`` node expansions, ``peak_entries`` the most dict and heap entries one
+# Counters for the tests.  They ACCUMULATE over calls of ``find_route`` and are never reset by the router (a caller that wants the numbers of one call sets them
+# to 0 before it; the tests do): ``searches`` relaxed searches run, ``expanded`` node expansions, ``peak_entries`` the most dict and heap entries one
 # search held (best + prev + pushes: about 3 entries of 100 bytes per node), ``nodes`` branch-and-bound nodes (searches of ``_solve_stages``).
 STATS = {"searches": 0, "expanded": 0, "peak_entries": 0, "nodes": 0}
 
@@ -182,11 +184,37 @@ class _Neg(dict):
 # ``_MIGRATE`` states the two dicts become flat arrays indexed by the packed state (16 bytes a state instead of about 110) when the state space is at most
 # ``_ARRAY_MAX``.  About 150 bytes a heap entry, so the heap is at most about 70 MB; with the arrays a call on 512 x 512 stays under 200 MB.
 _HEAP_SOFT, _HEAP_CAP, _MIGRATE, _ARRAY_MAX, _STATE_CAP = 300_000, 450_000, 150_000, 6_500_000, 1_500_000
+_QM, _TIE, _TIE_REL = 1e6, 2e-10, 1e-13     # the heap orders by f rounded to 6 decimals (int(f * _QM + 0.5): a cheap round) (then by h: the deeper node first), so that equal-cost runs tie although their float sums differ by dust
 _CHECK = 8191     # the bounds are checked every 8 192 expansions (a mask: the tests set it to 0 to exercise them on small grids)
 
 
+class _Disconnected(Exception):
+    """Internal: the connectivity pre-check found no run can exist (``_solve_run`` answers None)."""
+
+
+class _Gate:
+    """One-shot trip wire of a ``_solve_run``: when its budget falls below ``trig`` (that much work done), ``_search`` charges ``cost`` and calls ``check``
+    (False: ``_Disconnected``), once."""
+
+    def __init__(self, trig, check, cost):
+        self.trig, self.check, self.cost, self.armed = trig, check, cost, True
+
+    def fire(self, budget):
+        self.armed = False
+        budget[0] -= self.cost
+        if budget[0] < 0:
+            raise _SearchCap("work")
+        if not self.check():
+            raise _Disconnected()
+
+
 class _SearchCap(Exception):
-    """Internal: a search used up its node budget (``find_route`` turns it into ``NoRoute("search_cap")``)."""
+    """Internal: a search was cut off (``find_route`` turns it into ``NoRoute("search_cap")``).  ``kind`` says which bound did it: ``work`` (the work budget,
+    ``max_nodes``), ``entries`` (live heap entries over ``_HEAP_CAP``) or ``states`` (dict states over ``_STATE_CAP``); ``size`` is the count that crossed it."""
+
+    def __init__(self, kind: str = "work", size: int = 0):
+        super().__init__(kind)
+        self.kind, self.size = kind, size
 
 
 # Work units: one node expansion of the relaxed search is 1 (about 19 us of CPython on 256 x 256 maps with real prices).  A call's budget counts
@@ -194,6 +222,8 @@ class _SearchCap(Exception):
 # (determinism).
 
 
+_TRIP_MAX = 40_000   # ... but never later than this many units (so that the 50 000 units of a mask search still get it)
+_STAGE1 = 2000    # a ``_solve_run`` that has not ended after this many units (or W x H, if more, up to ``_TRIP_MAX``) gets the connectivity pre-check (see there)
 SEARCH_BUDGET = 1_000_000   # work units of a ``find_route`` call by default (execution-time planning); CONNECT's mask-time planning passes far less
 
 
@@ -206,6 +236,30 @@ def default_search_cap(W: int = 0, H: int = 0) -> int:
     shared one-item list; CONNECT passes 50 000 per target when it builds the masks (``connect.MASK_BUDGET``), shared out in round-robin slices
     among the candidates of a target."""
     return SEARCH_BUDGET
+
+
+def fair_first_share(left: int, guar: int, later: int, reserve: int) -> int:
+    """The work units a candidate's FIRST search gets when ``left`` units remain (CONNECT and the fluid planners share the rule, issue 11 and R2 of the fourth review):
+    about a quarter of what is left once the guarantee ``guar`` of each of the ``later`` candidates still to come is set aside, never less than ``guar``.  The
+    last candidate (``later`` 0) takes everything the candidates that are already waiting cannot use anyway: a search starts again from nothing when it is cut, so a
+    lone candidate that needs 60 % of the budget must get that much at once (``reserve`` = twice the last share of each waiting candidate, the least a second
+    search of it needs to be worth running)."""
+    a = min(left, max(guar, (left - guar * later) // 4))
+    if later <= 0:
+        a = max(a, left - reserve)
+    return max(0, min(left, a))
+
+
+def fair_later_count(left: int, gaves: list) -> int:
+    """How many of the waiting candidates (``gaves``: the share each had last time, in the order of their turn) run in the next round with ``left`` units: the
+    most, from the front, that can each get an equal share of at least twice their last one (a search that starts again needs more than it had); if not even
+    two can, the first alone takes everything that is left as long as that is more than it had.  0 when nobody can usefully run (then nothing is left that
+    a waiting candidate could use)."""
+    for k in range(len(gaves), 0, -1):
+        share = left // k
+        if all(share >= 2 * g for g in gaves[:k]) or (k == 1 and share > gaves[0]):
+            return k
+    return 0
 
 
 def _same_part(surch, W: int, H: int, P: tuple, T: tuple, reach: int) -> bool:
@@ -249,7 +303,7 @@ def _same_part(surch, W: int, H: int, P: tuple, T: tuple, reach: int) -> bool:
 
 
 def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, max_u, max_k, start_heads=(0, 1, 2, 3),
-            src_hop=None, dst_hop=None, budget=None, floor=0, sban=None, eban=None):
+            src_hop=None, dst_hop=None, budget=None, floor=0, sban=None, eban=None, gate=None):
     """The RELAXED search: the cheapest run in the state graph, or None.  Node = (tile index, heading, inside a hop, hops used, capsules used, blast cover
     left), packed in ONE int (``base + 8 W H * extra``, ``base = (tile * 4 + heading) * 2 + inside``) so that the dicts hold ints, not tuples; the hops and
     capsules are carried only where they matter: ``max_u`` / ``max_k`` None means the count is not tracked (``_solve_stages`` checks it afterwards).
@@ -287,33 +341,42 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
                 continue
             n = b0 + N8 * U * (k0 + K * c0)
             best[n], prev[n] = cost0, -1
-            heap.append((cost0 + h0, h0, cnt, n))
+            heap.append((int((cost0 + h0) * _QM + 0.5), h0, cnt, n, cost0 + h0))
             cnt += 1
     heapq.heapify(heap)
-    goal = None
+    goal, goal_q, goal_g = None, 0.0, 0.0
     nexp = 0
+    lim = gate.trig if gate is not None and gate.armed and gate.trig >= floor else floor
     try:
         while heap:
-            f, _, _, node = heapq.heappop(heap)
+            qf, _, _, node, f = heapq.heappop(heap)
             base, ext = node % N8, node // N8
             via, h, idx = base & 1, (base >> 1) & 3, base >> 3
             x, y = idx % W, idx // W
             g = best[node]
             if f != g + hs * (abs(x - tx) + abs(y - ty)):      # a superseded entry (the node was reached cheaper after this one was pushed)
                 continue
+            if goal is not None and (qf > goal_q or f >= goal_g - _TIE - _TIE_REL * goal_g):     # after a goal: only a node that can still beat it is worth an expansion
+                if qf > goal_q:
+                    break
+                continue
             nexp += 1
             if budget is not None:
                 budget[0] -= 1
-                if budget[0] < floor:
-                    raise _SearchCap()
+                if budget[0] < lim:
+                    if gate is not None and gate.armed:
+                        gate.fire(budget)
+                    lim = floor
+                    if budget[0] < floor:
+                        raise _SearchCap("work")
             if not nexp & _CHECK:
                 if len(heap) > hmax:
                     hmax = len(heap)
                 if len(heap) > _HEAP_SOFT:
-                    heap = [e for e in heap if e[0] == best[e[3]] + hs * (abs((e[3] % N8 >> 3) % W - tx) + abs((e[3] % N8 >> 3) // W - ty))]
+                    heap = [e for e in heap if e[4] == best[e[3]] + hs * (abs((e[3] % N8 >> 3) % W - tx) + abs((e[3] % N8 >> 3) // W - ty))]
                     heapq.heapify(heap)
                     if len(heap) > _HEAP_CAP:
-                        raise _SearchCap()
+                        raise _SearchCap("entries", len(heap))
                 if isinstance(best, dict):
                     if len(best) > _MIGRATE and SZ <= _ARRAY_MAX:
                         nb_, np_ = array("d", [INF]) * SZ, array("q", [-1]) * SZ
@@ -323,7 +386,7 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
                             np_[k_] = v_
                         best, prev = nb_, np_
                     elif len(best) > _STATE_CAP:
-                        raise _SearchCap()
+                        raise _SearchCap("states", len(best))
             if ext:
                 u = ext % U
                 k = (ext // U) % K
@@ -331,8 +394,8 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
             else:
                 u = k = c = 0
             if idx == tidx and (not via or dst_hop is not None):
-                goal = node
-                break
+                goal, goal_q, goal_g = node, qf, g         # not the end yet: the nodes of the same price bucket may still be cheaper by float dust
+                continue
             x, y = idx % W, idx // W
             back = -1 if idx == pidx else h ^ 2   # a step straight back would stand on the tile just left: no valid run does it (the first heading is only the hop direction)
             for m in range(4):
@@ -365,7 +428,7 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
                 nn = nb + N8 * (u + U * (nk + K * nc))
                 if ng < best[nn]:
                     best[nn], prev[nn] = ng, node
-                    heapq.heappush(heap, (ng + hh, hh, cnt, nn))
+                    heapq.heappush(heap, (int((ng + hh) * _QM + 0.5), hh, cnt, nn, ng + hh))
                     cnt += 1
             if hop and not via and (max_u is None or u < max_u) and not bad[h % 2][idx] and not (idx == pidx and src_hop is not None and h != src_hop):
                 ax, bd, pcs = h % 2, bad[h % 2], pc[h % 2]
@@ -394,7 +457,7 @@ def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_p
                                 nn = nb + N8 * ((u + 1 if max_u is not None else 0) + U * (nk + K * nc))
                                 if ng < best[nn]:
                                     best[nn], prev[nn] = ng, node
-                                    heapq.heappush(heap, (ng + hh, hh, cnt, nn))
+                                    heapq.heappush(heap, (int((ng + hh) * _QM + 0.5), hh, cnt, nn, ng + hh))
                                     cnt += 1
                     if nogap[e] or pcs[e]:
                         break
@@ -482,27 +545,26 @@ def _closed_off(surch, W: int, H: int, A: tuple, B: tuple, reach: int, nogap, pc
 
 
 def _solve_run(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, budget):
-    """``_solve_stages`` with a cheap exit for the goal that no run reaches: the stages first get an eighth of ``budget``; if that is not enough, the
-    connectivity pre-check (``_same_part``) says whether the goal can be reached at all, and only then do they go on with the rest."""
+    """``_solve_stages`` with a cheap exit for the goal that no run reaches: once the search has used ``min(max(_STAGE1, W x H), _TRIP_MAX)`` units of ``budget`` without a
+    verdict, the connectivity pre-check (``_same_part``, charged W x H / 20 units) says whether the goal can be reached at all, and the search goes on only
+    if it can.  The same single search carries on (no restart) and the trip point does not depend on the size of the budget, so the verdict is
+    monotone in the budget: a call that gives a verdict with ``max_nodes = n`` gives the same one with every larger number."""
     total = budget[0]
     if total <= 0:
-        raise _SearchCap()
+        raise _SearchCap("work")
     jump = reach if pug is not None else 0
     if _closed_off(surch, W, H, T, P, jump, nogap, pc, dst_hop is not None) or _closed_off(surch, W, H, P, T, jump, nogap, pc, src_hop != -1):
         return None
     args = (W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, budget)
-    if total // 8 >= 2000:
-        try:
-            return _solve_stages(*args, total - total // 8)
-        except _SearchCap:
-            pass
-        budget[0] -= W * H // 20
-        if not _same_part(surch, W, H, P, T, reach if pug is not None else 0):
-            return None
-    return _solve_stages(*args, 0)
+    trip = min(max(_STAGE1, W * H), _TRIP_MAX)
+    gate = _Gate(total - trip, lambda: _same_part(surch, W, H, P, T, reach if pug is not None else 0), W * H // 20) if total > trip else None
+    try:
+        return _solve_stages(*args, 0, gate)
+    except _Disconnected:
+        return None
 
 
-def _solve_stages(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, budget, floor):
+def _solve_stages(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, budget, floor, gate=None):
     """The cheapest valid run, or None; ``_SearchCap`` if the work budget falls below ``floor``.  Exact (no budget-dependent "cheapest", no hash):
     branch and bound over relaxed searches.  ``_search`` knows no path rule, so its answer is a lower bound; a node of the tree is a set of bans
     (``sban``: states of a tile; ``eban``: hops) and carries the cheapest run of the relaxed search under them.  The node of the least cost is taken:
@@ -522,7 +584,7 @@ def _solve_stages(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc,
 
     def run(sb, eb):
         return _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug if trk[0] else None, cap_k if trk[1] else None,
-                       starts, src_hop, dst_hop, budget, floor, sb or None, eb or None)
+                       starts, src_hop, dst_hop, budget, floor, sb or None, eb or None, gate)
     heap, seen, cnt = [], set(), 0
 
     def push(sb, eb):
@@ -763,18 +825,30 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
     elif mover.kind == "belt":
         fx, fy = dst[0] + DIRV[int(end_heading)][0], dst[1] + DIRV[int(end_heading)][1]
         forced = fy * W + fx if grid.in_bounds(fx, fy) else None
+        if forced is not None and int(grid.own[fy, fx]) in (int(Own.BELT), int(Own.UNDERGROUND)) and int(grid.own_dir[fy, fx]) == (int(end_heading) + 2) % 4:
+            raise NoRoute("no_path", f"the last belt at {dst} would face head-on into the own belt at {(fx, fy)}, which faces back at it (items would meet): no run ends so")
     bud = max_nodes if isinstance(max_nodes, list) else [default_search_cap(W, H) if max_nodes is None else int(max_nodes)]
     budget_n = bud[0]
     reach = mover.hop_reach if hop_name else 0
 
-    def cap_error():
-        return NoRoute("search_cap", f"the search used up its work budget (of {budget_n} units at the start of the call) between {src} and {dst} on a {W}x{H} grid: "
-                                     "no verdict (a run may or may not exist); pass a larger max_nodes to search on")
+    def cap_error(cut):
+        where = f"between {src} and {dst} on a {W}x{H} grid"
+        if cut.kind == "entries":
+            e = NoRoute("search_cap", f"the search held {cut.size} live heap entries {where}, over its memory bound of {_HEAP_CAP}: no verdict (a run may or may "
+                                      "not exist); max_nodes does not raise this bound (it is router._HEAP_CAP, about 150 bytes an entry); route in shorter pieces or raise it")
+        elif cut.kind == "states":
+            e = NoRoute("search_cap", f"the search stored {cut.size} states {where}, over its memory bound of {_STATE_CAP}: no verdict (a run may or may not exist); "
+                                      "max_nodes does not raise this bound (it is router._STATE_CAP); route in shorter pieces or raise it")
+        else:
+            e = NoRoute("search_cap", f"the search used up its work budget (of {budget_n} units at the start of the call) {where}: "
+                                      "no verdict (a run may or may not exist); pass a larger max_nodes to search on")
+        e.cap = cut.kind
+        return e
     try:
         res = _solve_end(W, H, surch_l, cliff_l, bad, pc, nogap, src, dst, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop,
                          own_belt, forced, bud)
-    except _SearchCap:
-        raise cap_error() from None
+    except _SearchCap as cut:
+        raise cap_error(cut) from None
     if res is None:
         hop_stock = mover.hop_entity is not None and mover.hop_reach >= 2 and stock[mover.hop_entity] != INF
         cap_stock = bool(costs.explosive) and bool(cliff.any()) and ncaps != INF      # explosives matter only where there is a cliff
@@ -784,8 +858,8 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
                 r2 = _solve_end(W, H, sl_on, cl_all, bad, pc, nogap, src, dst, pb, costs.piece_price(mover.hop_entity) if full else None,
                                 mover.hop_reach if full else 0, tpc, costs.capsule_price() if costs.explosive or costs.unit_prices else 0.0,
                                 max_hops if full else None, None, starts, src_hop, dst_hop, own_belt, forced, bud)
-            except _SearchCap:
-                raise cap_error() from None
+            except _SearchCap as cut:
+                raise cap_error(cut) from None
             if r2 is not None:
                 h2 = sum(1 for k in r2[1] if k == "hop")
                 c2 = len(_capsule_idx(r2[0], r2[1], cl_all))
@@ -1175,6 +1249,10 @@ def validate_route(grid: WorldGrid, route: Route, mover: Mover, *, costs: CostMo
             errs.append("the last belt does not face the heading that was asked for")
         elif belt and (last.x + DIRV[last.direction][0], last.y + DIRV[last.direction][1]) in set(tiles):     # a given heading may point at an own belt, never into the run
             errs.append("the last belt faces into the run")
+        elif belt:                  # nor head-on into an own belt that faces back at it
+            fx, fy = last.x + DIRV[last.direction][0], last.y + DIRV[last.direction][1]
+            if grid.in_bounds(fx, fy) and int(grid.own[fy, fx]) in (int(Own.BELT), int(Own.UNDERGROUND)) and int(grid.own_dir[fy, fx]) == (last.direction + 2) % 4:
+                errs.append("the last belt faces head-on into an own belt")
     else:
         known = costs.gd.poles if costs is not None and costs.gd is not None else {}
         src = [(int(x), int(y)) for x, y in sources]
