@@ -552,3 +552,25 @@ def test_the_strategists_patience_counts_every_container_for_the_chest_role(bspe
     assert agent._bill_held(avail, ix["iron-chest"]) == 2.0  # (only the design's chest item is the role)
     avail[ix["wooden-chest"]] = 0.6  # a part of a chest is no chest
     assert agent._bill_held(avail, ix["wooden-chest"]) == 2.0
+
+
+def test_the_patience_clock_of_a_bill_does_not_start_when_iron_chests_fill_the_chest_role(bspec):
+    """The call site of ``_bill_held`` in ``claim_bill``: 6 iron chests, inserters and a furnace in stock, no wood, drills standing.  The furnace cell's
+    chest role is held by the iron chests, so its bill is complete and the clock of ``bill_patience`` (``mem.bill_t0``) never starts for it: the second
+    decision, taken while the builder is busy with the first, would start it if the claim counted wooden chests alone, and the third builds the cell."""
+    codec, sim, env, mask = make_game(bspec, 2, 3, None, None)
+    sim.set_state(stock={"wood": 0.0, "stone-furnace": 1.0, "iron-chest": 6.0, "inserter": 4.0, "coal": 50.0},
+                  machines={"burner-mining-drill:iron-ore": 2, "burner-mining-drill:coal": 1, "burner-mining-drill:stone": 1}, techs=["electronics"])
+    env._raw = sim.raw()
+    env._state = codec.init_state(env._raw)
+    _, mask = env._observe()
+    agent = ScriptedStrategist(bspec)
+    agent.reset()
+    kind = bspec.kind_index[FURNACE]
+    acts = []
+    for _ in range(3):
+        a = agent.act(env.raw, mask)
+        acts.append(bspec.describe_action(int(a[0])))
+        assert kind not in agent._mem[0].bill_t0, acts
+        _, mask, _, _, _ = env.step(a)
+    assert acts[2] == f"build({FURNACE})", acts

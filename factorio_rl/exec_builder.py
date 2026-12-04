@@ -39,11 +39,16 @@ class BuilderConfig:
     fuel: str = "free"
     mode: str = "depot"
     power: str = "network"
-    tree_walk: str = "avoid"                 # "avoid": plan the walks around trees (a tree's tile is blocked), and through them only when that finds no way;
-                                             # "weighted": the solver's designed weight of a tree tile.  The real character cannot walk through a tree.
-    tree_tile_cost: float | None = None      # override of the walking weight of a tree tile for the "weighted" plan
+    tree_walk: str = "boxes"                 # the only rule: trees are solid boxes at their true positions, a walk never crosses a standing tree and mines the tree first
+                                             # where that is cheaper than walking round or there is no way round (docs/SOLVER_TRIPS.md section 11).  ("avoid" and
+                                             # "weighted", the tile rules of the first builder, are gone: the real character cannot walk through a tree.)
+    tree_tile_cost: float | None = None      # the weight of a tree tile in the old tile search (no effect on a walk past a tree: the box rule decides)
     place_ticks: int | None = None           # ticks a placement is charged (a header parameter): None takes the data file's designed value (30)
     lua: dict = field(default_factory=dict)  # overrides of the mod's tolerances (macro_builder.lua DEFAULTS)
+
+    def __post_init__(self):
+        if self.tree_walk != "boxes":
+            raise ValueError(f"BuilderConfig.tree_walk is 'boxes' (the tile rules 'avoid' and 'weighted' are gone), not {self.tree_walk!r}")
 
 
 class RealBuilder:
@@ -57,7 +62,6 @@ class RealBuilder:
         if self.cfg.place_ticks is not None:
             over["place_ticks"] = int(self.cfg.place_ticks)
         self.params = Params.load(self.gd, **over)
-        self.params_avoid = Params.load(self.gd, **{**over, "tree_tile_cost": float("inf")})
         self.lua_tol: dict = {}      # the mod's tolerances in force, from the first prepare
         self.log: list = []          # one dict per prepared BUILD: what was planned, or why not
         self.last_plan: dict | None = None   # the plan of the last prepared BUILD, as sent to the mod
@@ -158,17 +162,9 @@ class RealBuilder:
         st = (float(char[0]) - x0, float(char[1]) - y0)
         home_tile = (math.floor(hm[0]), math.floor(hm[1]))   # ``home`` of a JobSpec is a TILE NUMBER (the reach is to the tile's centre, issue 21); the mod's home is a position
         job = JobSpec(kind="build", stops=(Stop(tile=centre, placements=placements, clearings=tuple(clears)),), home=home_tile, start=st)
-        attempts = ([("avoid", self.params_avoid)] if cfg.tree_walk == "avoid" else []) + [("weighted", self.params)]
-        jp, last = None, None
-        for how, pw in attempts:
-            try:
-                jp = plan_job(job, gd, params=pw, metric=GridMetric(grid, pw), grid=grid)
-                rec["tree_walk"] = how
-                break
-            except Unreachable as e:
-                last = e
-        if jp is None:
-            raise last
+        jp = plan_job(job, gd, params=self.params, metric=GridMetric(grid, self.params), grid=grid)   # trees are boxes; the ones in the way are mined (Unreachable only where no way exists)
+        rec["tree_walk"] = cfg.tree_walk
+        rec["mined_on_the_way"] = sum(1 for s in jp.steps if s.kind == "mine" and s.note == "a tree in the way")
         errs = validate_plan(jp)
         if errs:
             return {"ok": False, "why": "validate_plan: " + "; ".join(errs[:3])}

@@ -22,6 +22,7 @@ from typing import Mapping, Optional
 
 import numpy as np
 
+from .trees import TreeSet, PLAN_SLACK
 from .grid import Own, Terrain, WorldGrid
 
 DATA_FILE = Path(__file__).with_name("data") / "walk_mine.json"
@@ -100,6 +101,7 @@ class Params:
     box_half: Mapping = field(default_factory=dict)       # tree or rock prototype -> (shortest, longest) half side of its collision box (data file, from the dump)
     probe_half: Mapping = field(default_factory=dict)     # reach class -> longest half side of the entity its measured reach was probed with (data file reach_probe)
     reach_rule: str = "both"                              # "centre": the measured distance to the entity centre; "both": also the box reading (issue 21)
+    clear_info: Mapping = field(default_factory=dict)     # tree prototype -> (mining ticks, yields, reach to its centre): what a walk charges for taking a tree out of its way
 
     def __post_init__(self):
         if self.reach_rule not in ("centre", "both"):
@@ -131,6 +133,9 @@ class Params:
                 probe_half={c: _box_sides(f["collision_boxes"]["boxes"][n])[1] for c, n in f.get("reach_probe", {}).get("probed", {}).items()},
                 reach_rule=str(d.get("reach_rule", "both")))
 
+        from .clearing import yields_of
+        info = {n: (mine_ticks(gd, n, p), yields_of(gd, n), p.reach_of(n, "tree")) for n, c in gd.clearables.items() if c["kind"] == "tree"}
+        p = replace(p, clear_info=info)
         return replace(p, **override) if override else p
 
     def reach_of(self, proto: str, kind: str) -> float:
@@ -306,13 +311,47 @@ class GridMetric:
         self.cost = cost
         self.tree = (t == int(Terrain.TREE)) & ~blocked      # tiles the character may cross (weight) but not stand on (issue 21, T7)
         self._cost0, self._tree0 = cost.copy(), self.tree.copy()
+        # the trees as boxes (issue 21, T7; docs/SOLVER_TRIPS.md section 11): a walk never crosses a standing tree; ``cnt[k, y, x]`` is how many standing trees
+        # block the move k from the tile centre (x + 0.5, y + 0.5) (k = 8: cover the centre itself); a tree is crossed by mining it, charged as walking
+        self.params = params
+        self.trees = TreeSet(grid, float(params.char_half_width))
+        self.cost_t = np.where(blocked, np.inf, 1.0)           # the terrain alone: tree tiles are free ground for the box graph
+        self._cost_t0 = self.cost_t.copy()
+        self.cnt = np.zeros((len(_MOVES) + 1, grid.H, grid.W), np.int16)
+        if self.trees.n:
+            k, y, x = self.trees.effects(range(self.trees.n), _MOVES)
+            np.add.at(self.cnt, (k, y, x), 1)
+        self._cnt0, self._standing0 = self.cnt.copy(), self.trees.standing.copy()
+        tpt = float(params.walk_speed) / float(params.follow_factor) if params.follow_factor else float(params.walk_speed)
+        self._cross = np.array([(params.clear_info[n][0] * tpt) if n in params.clear_info else np.inf for n in self.trees.name], float)
+        self.last_mines: tuple = ()    # the trees the last ``approach`` mines on the way: (index into ``last_via``, entity id, prototype, centre)
+        self._blk_cache: dict = {}
         self._cache: dict = {}
         self._acache: dict = {}
         self._saved = None             # the caches of the uncleared grid while a plan has cleared tiles
         self.last_via: tuple = ()      # the polyline of the last ``approach``
         self.searches = 0
 
-    def clear(self, tiles) -> None:
+    def clear_trees(self, eids=(), at=None) -> None:
+        """Take the trees ``eids`` (entity ids of the grid) out of the world: they were mined.  ``at`` (x, y): a tree standing there when no id matches."""
+        done = False
+        for e in eids:
+            i = self.trees.index_of(e)
+            if i is not None and self.trees.standing[i]:
+                self._remove_tree(i)
+                done = True
+        if at is not None and not done:
+            i = self.trees.index_near(float(at[0]), float(at[1]), 1e-3)
+            if i is not None:
+                self._remove_tree(i)
+
+    def _remove_tree(self, i: int) -> None:
+        self.trees.standing[i] = False
+        k, y, x = self.trees.effects([i], _MOVES)
+        np.add.at(self.cnt, (k, y, x), -1)
+        self._blk_cache = {}
+
+    def clear(self, tiles, trees=(), at=None) -> None:
         """Tiles whose tree, rock or cliff has been mined or blown away become walkable for the walks that follow (issue 21, T6).  Only tiles that
         were a tree, rock or cliff and carry no own pipe, pole or machine are freed.  ``reset`` undoes it; ``plan_job`` resets after every plan."""
         g = self.grid
@@ -325,14 +364,49 @@ class GridMetric:
                     and int(g.own[y, x]) not in (int(Own.PIPE), int(Own.PIPE_UG), int(Own.POLE), int(Own.OTHER)):
                 self.cost[y, x] = 1.0
                 self.tree[y, x] = False
+                self.cost_t[y, x] = 1.0
+        if trees or at is not None:
+            self.clear_trees(trees, at)
+
+    def can_stand(self, x: float, y: float, hw: float) -> bool:
+        """Can the character's box (half width ``hw``) stand at (x, y): inside the grid, on walkable tiles, clear of every standing tree?"""
+        g = self.grid
+        for cx in (x - hw + 1e-7, x + hw - 1e-7):
+            for cy in (y - hw + 1e-7, y + hw - 1e-7):
+                tx, ty = int(math.floor(cx)), int(math.floor(cy))
+                if not (0 <= tx < g.W and 0 <= ty < g.H) or not math.isfinite(self.cost_t[ty, tx]):
+                    return False
+        return self.trees.box_clear(x, y)
+
+    def solid(self, name: str, x: float, y: float, box: tuple) -> None:
+        """An entity of the plan now stands at (x, y) with the collision box ``box`` (x0, y0, x1, y1 about its centre): the walks that follow go round it, never
+        through it (it is a tree that cannot be mined).  ``reset`` takes it away again."""
+        if self._saved is None:
+            self._saved = (self._cache, self._acache)
+        self._cache, self._acache = {}, {}
+        i = self.trees.add_solid(name, float(x), float(y), box)
+        self._cross = np.append(self._cross, math.inf)
+        k, yy, xx = self.trees.effects([i], _MOVES)
+        np.add.at(self.cnt, (k, yy, xx), 1)
+        self._blk_cache = {}
 
     def reset(self) -> None:
         """Forget every ``clear``: the grid as it was given."""
         if self._saved is not None:
             self.cost[...] = self._cost0
             self.tree[...] = self._tree0
+            self.cost_t[...] = self._cost_t0
             self._cache, self._acache = self._saved
             self._saved = None
+        if self.trees.n != self.trees.n0:
+            self.trees.truncate()
+            self._cross = self._cross[:self.trees.n0]
+            self.cnt[...] = self._cnt0
+            self._blk_cache = {}
+        if not np.array_equal(self.trees.standing, self._standing0):
+            self.trees.standing[...] = self._standing0
+            self.cnt[...] = self._cnt0
+            self._blk_cache = {}
 
     def check_start(self, a: Tile) -> None:
         """Refuse a start the character cannot be at (issue 21, T5): outside the grid, or on blocked ground (a tile edge counts as the walkable
@@ -395,6 +469,9 @@ class GridMetric:
         Raises ``Unreachable``."""
         ta = self._start_tile(a)
         tx, ty, r, hw = float(target[0]), float(target[1]), float(r), float(hw)
+        self.last_mines = ()
+        if self.trees.n and self._trees_near(ta, tx, ty, r):
+            return self._approach_trees(a, ta, tx, ty, r, hw)
         key = (ta, (tx, ty), r, hw)
         path = self._acache.get(key, 0)
         if path == 0:
@@ -425,6 +502,255 @@ class GridMetric:
             walked += seg
         self.last_via = tuple(pts)
         return walked, pts[-1]
+
+    # ------------------------------------------------------------------ trees as boxes (issue 21, T7)
+    def _trees_near(self, ta: tuple, tx: float, ty: float, r: float) -> bool:
+        """Does a standing tree block anything in the window the search starts with?  (When none does the old tile search is the whole story.)"""
+        g = self.grid
+        x0, x1 = max(0, min(ta[0], int(math.floor(tx - r))) - self.margin), min(g.W - 1, max(ta[0], int(math.floor(tx + r))) + self.margin)
+        y0, y1 = max(0, min(ta[1], int(math.floor(ty - r))) - self.margin), min(g.H - 1, max(ta[1], int(math.floor(ty + r))) + self.margin)
+        return bool(self.cnt[:, y0:y1 + 1, x0:x1 + 1].any())
+
+    def _blockers(self, p: Tile, q: Tile) -> tuple:
+        return tuple(self.trees.hits(p, q))
+
+    def _mblk(self, x: int, y: int, k: int) -> tuple:
+        """The standing trees that block the move k from tile (x, y) (a cache over ``cnt``)."""
+        key = (x, y, k)
+        got = self._blk_cache.get(key)
+        if got is None:
+            dx, dy, _ = _MOVES[k]
+            got = self._blockers((x + 0.5, y + 0.5), (x + dx + 0.5, y + dy + 0.5))
+            self._blk_cache[key] = got
+        return got
+
+    def _xcost(self, blk: tuple, prev: tuple) -> float:
+        return float(sum(self._cross[i] for i in blk if i not in prev))
+
+    def _approach_trees(self, a: Tile, ta: tuple, tx: float, ty: float, r: float, hw: float) -> tuple:
+        """``approach`` with the trees as boxes: the shortest way, over tile centres, that never crosses a standing tree unless it mines it first (a mine
+        step charged as the walking of the same number of ticks), ending within ``r`` of the target.  Sets ``last_via`` and ``last_mines``."""
+        T = self.trees
+        p0 = (float(a[0]), float(a[1]))
+        s0 = (min(max(p0[0], ta[0] + hw), ta[0] + 1.0 - hw), min(max(p0[1], ta[1] + hw), ta[1] + 1.0 - hw))
+        S = [p0] if s0 == p0 else [p0, s0]
+        pre_blk = self._blockers(p0, s0) if len(S) == 2 else ()
+        pre_cost = (math.hypot(s0[0] - p0[0], s0[1] - p0[1]) + self._xcost(pre_blk, ())) if len(S) == 2 else 0.0
+        g = self.grid
+        margin = self.margin
+        lo_x, hi_x = min(ta[0], int(math.floor(tx - r))), max(ta[0], int(math.floor(tx + r)))
+        lo_y, hi_y = min(ta[1], int(math.floor(ty - r))), max(ta[1], int(math.floor(ty + r)))
+        while True:
+            x0, x1 = max(0, lo_x - margin), min(g.W - 1, hi_x + margin)
+            y0, y1 = max(0, lo_y - margin), min(g.H - 1, hi_y + margin)
+            full = x0 == 0 and y0 == 0 and x1 == g.W - 1 and y1 == g.H - 1
+            res = self._astar_trees(S[-1], pre_cost, pre_blk, ta, tx, ty, r, hw, x0, y0, x1, y1)
+            if full:
+                break
+            if res is not None and res[0] <= self._ring_bound_circle(ta, tx, ty, r, x0, y0, x1, y1) + 1e-9:
+                break
+            margin *= 2
+        if res is None:
+            raise Unreachable(f"no walkable tile within {r} of {(tx, ty)} is reachable from {ta}")
+        res = self._refine(res, S, pre_cost, pre_blk, ta, tx, ty, r, hw, x0, y0, x1, y1)
+        _, nodes, e = res
+        pts = list(S) + [(x + 0.5, y + 0.5) for x, y in nodes] + [e]
+        return self._polyline(pts, tx, ty, r)
+
+    def _path_cost(self, res: tuple, S: list, pre_cost: float, pre_blk: tuple) -> tuple:
+        """The true cost of the way ``res`` = (cost, tile path, end point) of ``_astar_trees``: its length plus the mining of every tree it passes through,
+        each tree once however often the path meets it (the search charges a tree again when the move before did not pass it).  -> (cost, set of trees)."""
+        _, nodes, e = res
+        pts = [(x + 0.5, y + 0.5) for x, y in nodes]
+        length = pre_cost - sum(self._cross[i] for i in pre_blk)
+        crossed = set(pre_blk)
+        prev = S[-1]
+        for p in pts + [e]:
+            length += math.hypot(p[0] - prev[0], p[1] - prev[1])
+            crossed.update(self._blockers(prev, p))
+            prev = p
+        return length + sum(self._cross[i] for i in crossed), crossed
+
+    def _refine(self, res: tuple, S: list, pre_cost: float, pre_blk: tuple, ta: tuple, tx: float, ty: float, r: float, hw: float,
+                x0: int, y0: int, x1: int, y1: int) -> tuple:
+        """The search charges a tree once per run of moves, so a way that meets the same tree twice pays for it twice.  Search again with the trees the best
+        way mines free of charge, keep a cheaper true cost, repeat until none is cheaper (exact on every small grid the brute force in the tests tries)."""
+        best, trees = self._path_cost(res, S, pre_cost, pre_blk)
+        for _ in range(4):
+            if len(trees) < 1:
+                break
+            saved = {i: self._cross[i] for i in trees}
+            for i in trees:
+                self._cross[i] = 0.0
+            try:
+                alt = self._astar_trees(S[-1], pre_cost, pre_blk, ta, tx, ty, r, hw, x0, y0, x1, y1)
+            finally:
+                for i, v in saved.items():
+                    self._cross[i] = v
+            if alt is None:
+                break
+            c, more = self._path_cost(alt, S, pre_cost, pre_blk)
+            if c < best - 1e-9:
+                res, best, trees = (c, alt[1], alt[2]), c, trees | more
+                continue
+            break
+        return res
+
+    def _polyline(self, pts: list, tx: float, ty: float, r: float) -> tuple:
+        """Walk the polyline ``pts``: stop at the first point within ``r`` of the target, and before every segment that crosses a standing tree mine the
+        tree from the first point of the segment that is within its reach.  Sets ``last_via`` and ``last_mines``; returns (tiles walked, end point)."""
+        T, P = self.trees, self.params
+        via = [pts[0]]
+        mines: list = []
+        cleared: set = set()
+        walked = 0.0
+        cur = pts[0]
+        margin = float(P.reach_margin)
+        for q in pts[1:]:
+            if math.hypot(q[0] - cur[0], q[1] - cur[1]) < 1e-12:
+                continue
+            while True:
+                blk = [i for i in T.hits(cur, q) if i not in cleared and T.standing[i]]
+                t_stop = _first_within(cur, q, (tx, ty), r)
+                t_blk = T._t_enter(cur, q, *(float(v[0]) for v in T.expanded([blk[0]]))) if blk else math.inf
+                seg = math.hypot(q[0] - cur[0], q[1] - cur[1])
+                if t_stop is not None and t_stop <= t_blk + 1e-12:
+                    e = (cur[0] + t_stop * (q[0] - cur[0]), cur[1] + t_stop * (q[1] - cur[1]))
+                    if t_stop * seg > 1e-12:
+                        via.append(e)
+                        walked += t_stop * seg
+                    self.last_via, self.last_mines = tuple(via), tuple(mines)
+                    return walked, via[-1]
+                if not blk:
+                    via.append(q)
+                    walked += seg
+                    cur = q
+                    break
+                i = blk[0]
+                name = T.name[i]
+                if name not in P.clear_info:
+                    raise Unreachable(f"a tree ({name}) stands in the way and the planner has no mining time for it")
+                reach = P.clear_info[name][2] - margin
+                c = T.centre(i)
+                iv = _within_interval(cur, q, c, reach)
+                if iv is None:
+                    raise Unreachable(f"the tree {name} at {c} blocks the way and no point of the way is within {reach:.2f} of it")
+                tm = iv[0]
+                if tm > 1e-12:
+                    m = (cur[0] + tm * (q[0] - cur[0]), cur[1] + tm * (q[1] - cur[1]))
+                    via.append(m)
+                    walked += tm * seg
+                    cur = m
+                mines.append((len(via) - 1, int(T.eid[i]), name, c))
+                cleared.add(i)
+        self.last_via, self.last_mines = tuple(via), tuple(mines)
+        return walked, via[-1]
+
+    def _astar_trees(self, base: Tile, pre_cost: float, pre_blk: tuple, ta: tuple, tx: float, ty: float, r: float, hw: float,
+                     x0: int, y0: int, x1: int, y1: int):
+        """A* over tile centres in the window with trees as boxes.  A move costs its length plus the mining of every standing tree it passes through that
+        the move before did not already pass through.  The goal is an end point (a point hw inside a walkable tile within ``r`` of the target) that a
+        segment from the last centre (or from ``base``) reaches, charged the same way.  -> (cost, tile path, end point) or None."""
+        self.searches += 1
+        T, g = self.trees, self.grid
+        w, h = x1 - x0 + 1, y1 - y0 + 1
+        sub = self.cost_t[y0:y1 + 1, x0:x1 + 1].tolist()
+        inf = math.inf
+        cnt = [self.cnt[k, y0:y1 + 1, x0:x1 + 1].tolist() for k in range(len(_MOVES))]
+        best = [inf] * (w * h)
+        geo = [0.0] * (w * h)
+        par = [-1] * (w * h)
+        pbl: list = [()] * (w * h)
+        cx, cy = tx - x0, ty - y0
+
+        def hfun(x, y):
+            return max(0.0, math.hypot(max(x - cx, 0.0, cx - x - 1.0), max(y - cy, 0.0, cy - y - 1.0)) - r)
+
+        def finish(pc: Tile, tile: tuple, gc: float, prev: tuple):
+            """The cheapest end point reached from the point ``pc`` standing in or beside ``tile``: (total cost, point) or None."""
+            cands = []
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    gx, gy = tile[0] + dx, tile[1] + dy
+                    if not (0 <= gx < g.W and 0 <= gy < g.H) or not math.isfinite(self.cost_t[gy, gx]):
+                        continue
+                    if dx and dy and not (math.isfinite(self.cost_t[tile[1], gx]) and math.isfinite(self.cost_t[gy, tile[0]])):
+                        continue           # no corner cutting: both tiles beside the diagonal step must be walkable
+                    pts = [(min(max(tx, gx + hw), gx + 1.0 - hw), min(max(ty, gy + hw), gy + 1.0 - hw))]
+                    pts += [(gx + fx, gy + fy) for fx in (hw, 0.5, 1.0 - hw) for fy in (hw, 0.5, 1.0 - hw)]
+                    for e in pts:
+                        if math.hypot(e[0] - tx, e[1] - ty) <= r - _GOAL_SLACK:
+                            cands.append((math.hypot(e[0] - pc[0], e[1] - pc[1]), e))
+            if not cands:
+                return None
+            cands.sort()
+            bestc = None
+            for d, e in cands[:8]:
+                tot = gc + d + self._xcost(self._blockers(pc, e), prev)
+                if bestc is None or tot < bestc[0]:
+                    bestc = (tot, e)
+            return bestc
+
+        heap: list = []
+
+        def push_goal(pc, tile, gc, prev, node):
+            fin = finish(pc, tile, gc, prev)
+            if fin is not None and math.isfinite(fin[0]):
+                heapq.heappush(heap, (fin[0], 0, fin[0], node[0], node[1], fin[1][0], fin[1][1]))
+
+        # the first nodes: the centres of the start tile and its walkable neighbours that the real position can step to
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                nx, ny = ta[0] + dx, ta[1] + dy
+                if not (x0 <= nx <= x1 and y0 <= ny <= y1):
+                    continue
+                if (dx or dy) and (not math.isfinite(self.cost_t[ny, nx]) or (dx and dy and (not math.isfinite(self.cost_t[ta[1], nx]) or not math.isfinite(self.cost_t[ny, ta[0]])))):
+                    continue
+                c = (nx + 0.5, ny + 0.5)
+                blk = self._blockers(base, c)
+                cost = pre_cost + math.hypot(c[0] - base[0], c[1] - base[1]) + self._xcost(blk, pre_blk)
+                i = (ny - y0) * w + (nx - x0)
+                if cost < best[i]:
+                    best[i], geo[i], par[i], pbl[i] = cost, 0.0, -1, blk
+                    heapq.heappush(heap, (cost + hfun(nx - x0, ny - y0), 1, cost, nx - x0, ny - y0, 0.0, 0.0))
+        push_goal(base, ta, pre_cost, pre_blk, (-1, -1))
+        while heap:
+            f, kind, gc, x, y, ex, ey = heapq.heappop(heap)
+            if kind == 0:
+                path, i = [], (y * w + x) if x >= 0 else -1
+                while i >= 0:
+                    path.append((x0 + i % w, y0 + i // w))
+                    i = par[i]
+                return gc, path[::-1], (ex, ey)
+            idx = y * w + x
+            if gc > best[idx] + 1e-12:
+                continue
+            gx, gy = x0 + x, y0 + y
+            if math.hypot(gx + 0.5 - tx, gy + 0.5 - ty) <= r + 2.0:
+                push_goal((gx + 0.5, gy + 0.5), (gx, gy), gc, pbl[idx], (x, y))
+            for k, (dx, dy, ln) in enumerate(_MOVES):
+                nx, ny = x + dx, y + dy
+                if nx < 0 or ny < 0 or nx >= w or ny >= h:
+                    continue
+                if sub[ny][nx] == inf:
+                    continue
+                if dx and dy and (sub[y][nx] == inf or sub[ny][x] == inf):
+                    continue
+                if cnt[k][y][x]:
+                    blk = self._mblk(gx, gy, k)
+                    extra = self._xcost(blk, pbl[idx])
+                    if extra == inf:
+                        continue
+                else:
+                    blk, extra = (), 0.0
+                g2 = gc + ln + extra
+                ni = ny * w + nx
+                if g2 < best[ni] - 1e-12:
+                    best[ni] = g2
+                    par[ni] = idx
+                    pbl[ni] = blk
+                    heapq.heappush(heap, (g2 + hfun(nx, ny), 1, g2, nx, ny, 0.0, 0.0))
+        return None
 
     def _first_standable(self, p: Tile, q: Tile, centre: Tile, r: float) -> Optional[float]:
         """The first parameter t of the segment p to q at which the character is within ``r`` of ``centre`` AND stands on a tile that is not a tree
@@ -664,10 +990,34 @@ class Timeline:
             else:                      # a metric that only measures: the straight line by the fraction walked
                 frac = min(1.0, walk / max(length, d)) if max(length, d) > 0 else 1.0
                 new = (self.pos[0] + frac * (tx - self.pos[0]), self.pos[1] + frac * (ty - self.pos[1]))
-        ticks = walk_ticks(walk, self.params)
-        self.add("walk", ticks, to=new, tiles=walk, note=note, target=(tx, ty), reach=float(reach), via=via)
-        self.pos = new
-        return ticks
+        mines = tuple(getattr(self.metric, "last_mines", ()) or ()) if approach is not None else ()
+        if not mines:
+            ticks = walk_ticks(walk, self.params)
+            self.add("walk", ticks, to=new, tiles=walk, note=note, target=(tx, ty), reach=float(reach), via=via)
+            self.pos = new
+            return ticks
+        return self._walk_and_mine(via, mines, new, (tx, ty), float(reach), note)
+
+    def _walk_and_mine(self, via: tuple, mines: tuple, new: Tile, target: Tile, reach: float, note: str) -> int:
+        """The walk of ``via`` with the trees it has to take out of its way mined where the walk meets them (the grid metric's ``last_mines``)."""
+        t0 = self.t
+        start = 0
+        for vi, eid, name, centre in mines:
+            leg = via[start:vi + 1]
+            if len(leg) >= 2:
+                length = sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(leg, leg[1:]))
+                self.add("walk", walk_ticks(length, self.params), to=leg[-1], tiles=length, note=note, target=target, reach=reach, via=tuple(leg))
+                self.pos = (float(leg[-1][0]), float(leg[-1][1]))
+            ticks, yields, rch = self.params.clear_info[name]
+            self.add("mine", ticks, to=(float(centre[0]), float(centre[1])), entity=name, count=1, gain=yields, reach=rch, note="a tree in the way")
+            self.metric.clear_trees((eid,), at=centre)
+            start = vi
+        leg = via[start:]
+        if len(leg) >= 2:
+            length = sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(leg, leg[1:]))
+            self.add("walk", walk_ticks(length, self.params), to=new, tiles=length, note=note, target=target, reach=reach, via=tuple(leg))
+            self.pos = new
+        return self.t - t0
 
     def wait_until(self, tick: int) -> int:
         if tick > self.t:
