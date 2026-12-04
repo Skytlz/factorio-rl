@@ -15,7 +15,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Optional
 
-from .clearing import as_clear, capsule_item, capsule_steps, clearing_steps, nearest_first
+from .clearing import as_clear, capsule_item, capsule_steps, capsule_tiles_for, clearing_steps, nearest_first
 from .steps import GridMetric, Infeasible, Params, Step, StraightMetric, Tile, Timeline, Unreachable
 
 VALIDATE_ENV = "FACTORIO_RL_VALIDATE_PLANS"   # when set (the tests' conftest sets it for the whole session), ``plan_job`` checks every plan it makes with ``validate_plan``
@@ -114,13 +114,29 @@ def solid_box(entity: str, gd) -> Optional[tuple]:
         return None
     b = gd.collision_boxes.get(entity)
     if b is None:
-        w, h = gd.footprints.get(entity, (1, 1))          # no box in the dump: the whole footprint
+        w, h = gd.tile_sizes.get(entity) or gd.footprints.get(entity, (1, 1))          # no box in the dump: the whole footprint
         return (-w / 2.0, -h / 2.0, w / 2.0, h / 2.0)
     (x0, y0), (x1, y1) = b
     if abs((x1 - x0) - (y1 - y0)) > 1e-9:
         r = max(abs(x0), abs(y0), abs(x1), abs(y1))
         return (-r, -r, r, r)
     return (x0, y0, x1, y1)
+
+
+def _placement_box(p, gd) -> tuple:
+    """(x0, y0, x1, y1) in grid coordinates of what a placement closes to a tree: the entity's collision box as the data gives it (the orientation of its footprint (w, h)), else its tile footprint."""
+    ent = p.entity or p.item
+    b = gd.collision_boxes.get(ent)
+    if b is None:
+        w, h = gd.tile_sizes.get(ent) or gd.footprints.get(ent, (1, 1))
+        return (p.x - w / 2.0, p.y - h / 2.0, p.x + w / 2.0, p.y + h / 2.0)
+    (x0, y0), (x1, y1) = b                       # as the data gives it: the orientation the footprint (w, h) of the placement has
+    return (p.x + x0, p.y + y0, p.x + x1, p.y + y1)
+
+
+def _overlaps(tree_box, tree_xy, box) -> bool:
+    tx0, ty0, tx1, ty1 = tree_box
+    return (tree_xy[0] + tx0 < box[2] - 1e-7 and tree_xy[0] + tx1 > box[0] + 1e-7 and tree_xy[1] + ty0 < box[3] - 1e-7 and tree_xy[1] + ty1 > box[1] + 1e-7)
 
 
 def step_off(tl, entity: str, x: float, y: float, gd) -> None:
@@ -388,21 +404,36 @@ class _Work:
         self.pl = nearest_first(pl, origin) if reorder else pl
         self.give = {k: float(v) for k, v in stop.give.items() if v > 0}
         self.take = {k: float(v) for k, v in stop.take.items() if v > 0}
-        self.clears = [as_clear(c, gd, params, grid) for c in stop.clearings]
+        self.clears = []
+        seen_ids = set()                                    # a multi-tile rock listed once per tile (or twice by two callers) is mined once (issue 42, T8)
+        for c in (as_clear(c, gd, params, grid) for c in stop.clearings):
+            if int(c.entity_id) > 0 and int(c.entity_id) in seen_ids:
+                continue
+            seen_ids.add(int(c.entity_id))
+            self.clears.append(c)
         table = getattr(grid, "trees", ()) or ()
         if table and stop.placements:                       # a tile can hold two trees, the grid keeps one id per tile: the table is the source (issue 21, T7)
             from .clearing import clearings_in
             have = {int(getattr(c, "entity_id", -1)) for c in self.clears}
             tiles = set()
             for p in stop.placements:
-                w, h = gd.footprints.get(p.entity or p.item, (1, 1))
+                w, h = (gd.tile_sizes.get(p.entity or p.item) or gd.footprints.get(p.entity or p.item, (1, 1)))
                 tiles |= {(x, y) for x in range(int(math.floor(p.x - w / 2 + 1e-7)), int(math.ceil(p.x + w / 2 - 1e-7)))
                           for y in range(int(math.floor(p.y - h / 2 + 1e-7)), int(math.ceil(p.y + h / 2 - 1e-7)))}
+            from .trees import box_of
+            boxes = [_placement_box(p, gd) for p in stop.placements]
             for c in clearings_in(grid, sorted(tiles), gd, params):
+                if c.kind == "tree" and not any(_overlaps(box_of(c.proto), (c.x, c.y), b) for b in boxes):
+                    continue                                # the tree touches a tile of the footprint but not the machine's collision box: the game places over it (issue 42, sixth review)
                 if int(c.entity_id) not in have:
                     self.clears.append(c)
                     have.add(int(c.entity_id))
-        self.caps = [tuple(t) for t in stop.capsule_tiles]
+        foot = set()                                        # the cliff tiles under the placements must be blown too, however thick the wall (issue 42, T4)
+        for p in stop.placements:
+            w, h = (gd.tile_sizes.get(p.entity or p.item) or gd.footprints.get(p.entity or p.item, (1, 1)))
+            foot |= {(x, y) for x in range(int(math.floor(p.x - w / 2 + 1e-7)), int(math.ceil(p.x + w / 2 - 1e-7)))
+                     for y in range(int(math.floor(p.y - h / 2 + 1e-7)), int(math.ceil(p.y + h / 2 - 1e-7)))}
+        self.caps = list(capsule_tiles_for(grid, stop.capsule_tiles, sorted(foot), float((getattr(gd, "cliff", None) or {}).get("radius", 0.0))))
         self.cleared, self.thrown = not self.clears, not self.caps
 
     def pending(self) -> bool:
@@ -622,14 +653,22 @@ class _Planner:
             t_start = tl.t
             loaded = self.execute(tl, T)
             more = any(w.pending() for w in order)
-            dump = dict(T.yields)
-            for i, v in T.picks.items():
-                _bump(dump, i, v)
-            for i, v in loaded["surplus"].items():
-                _bump(dump, i, v)
+            def _dump() -> dict:
+                d: dict = {}
+                for st in tl.steps:                   # what the trip's mines really took (clearings and the trees a walk had to take out of its way), once each (P2, P8)
+                    if st.kind == "mine" and st.trip == k:
+                        for i, v in st.gain:
+                            _bump(d, i, float(v))
+                for i, v in T.picks.items():
+                    _bump(d, i, v)
+                for i, v in loaded["surplus"].items():
+                    _bump(d, i, v)
+                return d
+            dump = _dump()
             if more or rh:
                 if dump or rh:
                     tl.walk_to(self.home_c, p.chest_reach, note="to the stockpile")
+                    dump = _dump()                    # the walk home can mine trees too (P8): their wood goes to the stockpile with the rest
                 if dump:
                     first = True
                     for i, v in sorted(dump.items()):
@@ -650,8 +689,10 @@ class _Planner:
 
     def allocate(self, taken: dict, pos: Tile) -> list:
         """Split ``taken`` over the stores: nearest store first (straight lines).  Returns [(store index, {item: n})]; raises ``Infeasible('stock')``."""
-        order = sorted(range(len(self.stores)), key=lambda i: (math.hypot(self.stores[i]["store"].tile[0] - pos[0],
-                                                                         self.stores[i]["store"].tile[1] - pos[1]), i))
+        # nearest first; on a tie (to 1e-9) the store with the smaller tile x, then y, so the order the caller lists the stores in does not decide (issue 42, T8)
+        order = sorted(range(len(self.stores)), key=lambda i: (round(math.hypot(self.stores[i]["store"].tile[0] - pos[0],
+                                                                               self.stores[i]["store"].tile[1] - pos[1]), 9),
+                                                               self.stores[i]["store"].tile[0], self.stores[i]["store"].tile[1], i))
         got: dict = {}
         short: dict = {}
         for item, n in sorted(taken.items()):
@@ -689,8 +730,9 @@ class _Planner:
                     _bump(surplus, i, g - (n if i == item else 0.0))
         visits = list(self.allocate(taken, tl.pos))
         while visits:
-            j = min(range(len(visits)), key=lambda q: (math.hypot(self.stores[visits[q][0]]["store"].tile[0] - tl.pos[0],
-                                                                  self.stores[visits[q][0]]["store"].tile[1] - tl.pos[1]), visits[q][0]))
+            j = min(range(len(visits)), key=lambda q: (round(math.hypot(self.stores[visits[q][0]]["store"].tile[0] - tl.pos[0],
+                                                                        self.stores[visits[q][0]]["store"].tile[1] - tl.pos[1]), 9),
+                                                       self.stores[visits[q][0]]["store"].tile[0], self.stores[visits[q][0]]["store"].tile[1], visits[q][0]))
             si, items = visits.pop(j)
             st = self.stores[si]["store"]
             sc = chest_centre(st.tile, st.entity, gd)
@@ -774,7 +816,7 @@ def replay(steps, gd, params: Params, *, slots: Optional[int] = None):
         peaks[trip] = max(peaks.get(trip, 0), inv.used())
     return peaks, dict(inv.contents)
 
-from .validate import validate_plan  # noqa: E402  (the independent check lives in validate.py; kept importable from here)
+from .validate import charges_of, validate_plan, validate_recorded  # noqa: E402  (the independent check lives in validate.py; kept importable from here)
 
 # ---------------------------------------------------------------------------------------------------------------- entry points
 def plan_job(job: JobSpec, gd, *, params: Optional[Params] = None, metric=None, codec=None, grid=None) -> JobPlan:
@@ -788,21 +830,30 @@ def plan_job(job: JobSpec, gd, *, params: Optional[Params] = None, metric=None, 
         metric = GridMetric(grid, params) if grid is not None else StraightMetric(params.path_ratio)
     try:
         plan = _Planner(job, gd, params, metric, codec, grid).run()
-    except InventoryError:
-        # a walk that mines a tree in the way takes its wood (a stack of 100) into a slot the loads filled: plan again with one slot left free.  Only a plan that
-        # really overflows pays for it; a map whose trees are all out of the way plans as it did without trees.
+    except InventoryError as first:
+        # a walk that mines a tree in the way takes its wood (stacks of 100, 25 trees a slot) into the slots the loads filled: plan again with one to four slots
+        # left free for it.  Only a plan that really overflows pays for it; a map whose trees are all out of the way plans as it did without trees.  The wood goes
+        # to the stockpile with the rest of the yields (P8); a route that needs more than four slots of it is refused as ``Infeasible``, not left to a bare error.
         if not getattr(getattr(metric, "trees", None), "n0", 0):
             raise
-        plan = _Planner(job, gd, params, metric, codec, grid, reserve=1).run()
+        plan = None
+        for reserve in (1, 2, 3, 4):
+            try:
+                plan = _Planner(job, gd, params, metric, codec, grid, reserve=reserve).run()
+                break
+            except InventoryError:
+                continue
+        if plan is None:
+            raise Infeasible("capacity", f"the wood of the trees the walks have to mine does not fit the four slots kept free for it ({first})")
     if os.environ.get(VALIDATE_ENV):
-        _self_check(plan)
+        _self_check(plan, params, job, grid, gd)
     return plan
 
 
-def _self_check(plan: JobPlan) -> None:
+def _self_check(plan: JobPlan, params: Params, job: JobSpec, grid, gd) -> None:
     """The environment hook: validate the plan ``plan_job`` just made, count what was validated, and keep every failure where a broad ``except`` cannot
     hide it (the conftest fails the session if ``VALIDATION['failures']`` is not empty)."""
-    errs = validate_plan(plan)
+    errs = validate_plan(plan, job=job, grid=grid, gd=gd, slots=params.slots, charges=charges_of(params))   # what the caller gave the planner, not what the plan says
     v = VALIDATION
     v["plans"] += 1
     if plan.grid is not None:
@@ -839,7 +890,7 @@ def job_from_route(route, *, kind: str = "connect", home: Tile = (0.0, 0.0), gd=
     The stop tile is the first piece; the placements keep the route's building order.  A piece stands at the CENTRE of its footprint (reach is measured
     to an entity's centre): its tile number plus half the footprint from ``gd.footprints`` (``gd`` None: one tile, half a tile)."""
     def centre(pc):
-        w, h = (gd.footprints.get(pc.entity, (1, 1)) if gd is not None else (1, 1))
+        w, h = ((gd.tile_sizes.get(pc.entity) or gd.footprints.get(pc.entity, (1, 1))) if gd is not None else (1, 1))
         return float(pc.x) + w / 2.0, float(pc.y) + h / 2.0
     pl = tuple(Placement(item=pc.entity, x=centre(pc)[0], y=centre(pc)[1], entity=pc.entity) for pc in route.pieces)
     first = (float(route.pieces[0].x), float(route.pieces[0].y)) if route.pieces else home       # a tile number, like every Stop.tile

@@ -336,6 +336,8 @@ class GridMetric:
         """Take the trees ``eids`` (entity ids of the grid) out of the world: they were mined.  ``at`` (x, y): a tree standing there when no id matches."""
         done = False
         for e in eids:
+            if int(e) == -1:                    # no id (the default of a job's clearing); also the synthetic id of the tree on tile (0, 0) of a grid without a table: that one goes by ``at``
+                continue
             i = self.trees.index_of(e)
             if i is not None and self.trees.standing[i]:
                 self._remove_tree(i)
@@ -488,6 +490,8 @@ class GridMetric:
             pts.append(s0)
         pts += [(x + 0.5, y + 0.5) for x, y in path[1:-1]]
         pts.append(end)
+        if self.trees.n and any(self.trees.hits(p, q) for p, q in zip(pts, pts[1:])):
+            return self._approach_trees(a, ta, tx, ty, r, hw)       # the window grew onto a standing tree or a placed solid (issue 42, P1): the tree-aware search decides
         walked = 0.0
         for i, (p, q) in enumerate(zip(pts, pts[1:])):
             seg = math.hypot(q[0] - p[0], q[1] - p[1])
@@ -555,7 +559,7 @@ class GridMetric:
         res = self._refine(res, S, pre_cost, pre_blk, ta, tx, ty, r, hw, x0, y0, x1, y1)
         _, nodes, e = res
         pts = list(S) + [(x + 0.5, y + 0.5) for x, y in nodes] + [e]
-        return self._polyline(pts, tx, ty, r)
+        return self._polyline(pts, tx, ty, r, clamped=len(S) == 2)
 
     def _path_cost(self, res: tuple, S: list, pre_cost: float, pre_blk: tuple) -> tuple:
         """The true cost of the way ``res`` = (cost, tile path, end point) of ``_astar_trees``: its length plus the mining of every tree it passes through,
@@ -596,7 +600,7 @@ class GridMetric:
             break
         return res
 
-    def _polyline(self, pts: list, tx: float, ty: float, r: float) -> tuple:
+    def _polyline(self, pts: list, tx: float, ty: float, r: float, clamped: bool = False) -> tuple:
         """Walk the polyline ``pts``: stop at the first point within ``r`` of the target, and before every segment that crosses a standing tree mine the
         tree from the first point of the segment that is within its reach.  Sets ``last_via`` and ``last_mines``; returns (tiles walked, end point)."""
         T, P = self.trees, self.params
@@ -606,12 +610,15 @@ class GridMetric:
         walked = 0.0
         cur = pts[0]
         margin = float(P.reach_margin)
-        for q in pts[1:]:
+        for qi, q in enumerate(pts[1:]):
             if math.hypot(q[0] - cur[0], q[1] - cur[1]) < 1e-12:
                 continue
             while True:
                 blk = [i for i in T.hits(cur, q) if i not in cleared and T.standing[i]]
-                t_stop = _first_within(cur, q, (tx, ty), r)
+                if qi == 0 and clamped:      # the first step in from a tile edge (its points can be nearer the edge than the character's width): stop only at its end, within reach (issue 42, P3)
+                    t_stop = 1.0 if math.hypot(q[0] - tx, q[1] - ty) <= r else None
+                else:
+                    t_stop = _first_within(cur, q, (tx, ty), r)
                 t_blk = T._t_enter(cur, q, *(float(v[0]) for v in T.expanded([blk[0]]))) if blk else math.inf
                 seg = math.hypot(q[0] - cur[0], q[1] - cur[1])
                 if t_stop is not None and t_stop <= t_blk + 1e-12:
@@ -935,6 +942,12 @@ class GridMetric:
 
 
 # ---------------------------------------------------------------------------------------------------------------- the timeline
+def mine_key(eid, x, y) -> tuple:
+    """What identifies a mined tree or rock inside one plan: its entity id (two stacked trees share a position, not an id), the rounded position only when there is no id."""
+    e = int(eid) if eid is not None else -1
+    return ("id", e) if e not in (-1, 0) else ("at", round(float(x), 6), round(float(y), 6))
+
+
 class Timeline:
     """The builder's one timeline plus the hand-craft queue.  ``walk_to`` stops at ``reach`` from the target (straight line: a target within reach
     needs no walk) and puts the character where the walk ends ALONG THE PATH the metric measured (``metric.along``; a metric with no grid runs it
@@ -948,6 +961,7 @@ class Timeline:
         self.craft_free = 0
         self.steps: list = []
         self.trip = trip
+        self.mined: set = set()        # the key (``mine_key``: the entity id, else the position) of every tree or rock this plan has mined, walk or clearing, in any stop: nothing is mined twice (issue 42, P2)
 
     def add(self, kind: str, ticks: int, **kw) -> Step:
         s = Step(kind=kind, ticks=int(ticks), t0=self.t, at=self.pos, trip=self.trip, **kw)
@@ -1011,6 +1025,7 @@ class Timeline:
             ticks, yields, rch = self.params.clear_info[name]
             self.add("mine", ticks, to=(float(centre[0]), float(centre[1])), entity=name, count=1, gain=yields, reach=rch, note="a tree in the way")
             self.metric.clear_trees((eid,), at=centre)
+            self.mined.add(mine_key(eid, centre[0], centre[1]))
             start = vi
         leg = via[start:]
         if len(leg) >= 2:

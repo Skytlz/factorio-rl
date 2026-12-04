@@ -244,6 +244,7 @@ def main() -> int:
                 tr.meta["real_builder"] = {**backend._builder.settings(), "planning": backend._builder.summary()}
             if a.backend == "real":  # the simulator has no executor: nothing there is a step of it, and no piece table (its jobs are the spec's builder_jobs)
                 tr.meta["executor_step"] = "R1"
+                tr.meta["min_wells"] = backend.info()["min_wells"]  # the executor's effective value (the mod's default when --min-wells is not given), issue 44 E6
                 # every piece is scripted, and the cell skill is the oracle stub (oracle_skill_stub), unless a job of the game recorded another ``skill_hash``
                 game_jobs = backend.job_archive[0][-1] if backend.job_archive[0] else backend.job_records[0]
                 tr.meta["pieces"] = scripted_pieces(game_jobs)

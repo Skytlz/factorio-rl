@@ -85,8 +85,10 @@ local hook_up_pending, heal_poles, find_site -- defined below (they need the pla
 local function on_period()
   local S = storage.macro
   if S and S.active then
-    if #S.P.broken > 0 then heal_poles(S) end
-    if #S.P.pending > 0 then hook_up_pending(S) end
+    if not builder.walking(S) then -- both place poles, and placing teleports the character off the site (move_character_away): not while a builder job walks it
+      if #S.P.broken > 0 then heal_poles(S) end
+      if #S.P.pending > 0 then hook_up_pending(S) end
+    end
     if S.job then skill.advance(S) end
     logistics.run(S)
   end
@@ -619,6 +621,10 @@ local function do_build(S, name)
     S.job_stats.blocked = S.job_stats.blocked + 1
     return blocked(S, "builder_busy: the builder is busy with job " .. S.job.id)
   end
+  if builder.walking(S) then -- every flat build prepares a site and teleports the character off it (move_character_away): not while a builder job walks it
+    S.job_stats.blocked = S.job_stats.blocked + 1
+    return blocked(S, "builder_busy: the builder is walking job " .. S.job.id .. " (a flat BUILD of " .. name .. " would move the character)")
+  end
   local counted = false -- the real builder counts the reason of every flat build of a job kind (job_stats.flat_why sums to job_stats.flat)
   if job and S.builder then -- the real builder: the plan Python made for this BUILD, or the flat build with the reason counted
     if builder.begin(S, K, k) then return true end
@@ -880,6 +886,7 @@ end
 local function relocate_drill(S, m)
   local K = S.kinds[m.k]
   if K.role ~= "miner" or K.site_key == "unsupported" then return end
+  if builder.walking(S) then return end -- a move prepares a site and teleports the character off it: asked again next period
   if K.w == 2 and gather_slot_ore(S, m, K) then return end
   if move_drill(S, m, K) then return end
   empty_into_stockpile(S, m.chest, "drill_output")
@@ -1450,7 +1457,7 @@ bridge.register("macro_info", function(req)
   refresh_plans(S)
   local P = S.P
   local out = {
-    tick = game.tick, t = (game.tick - S.tick0) / 60, period = S.period, runs = S.runs,
+    tick = game.tick, t = (game.tick - S.tick0) / 60, period = S.period, runs = S.runs, min_wells = S.cfg.min_wells,
     rejects = S.rejects, last_reject = S.last_reject, poles = P.n_poles, extra_poles = #P.extra,
     pending = #P.pending, machines = #S.mach, engines = #S.engines, boilers = #S.boilers,
     offshore = S.n_offshore, survey = S.survey, planner = P.stats, launched = S.launched,
@@ -1470,7 +1477,8 @@ bridge.register("macro_info", function(req)
   -- the builder (docs/EXECUTOR.md section 14): the running job, the registry's size, the finished jobs
   local J = S.job
   out.job = J and { id = J.id, phase = J.phase, placements = J.placements, used = J.used, invalid = J.invalid,
-                    machine = J.m ~= nil, clock = J.clock or J.due, due = J.due, t_measure = J.t_measure, t0 = J.t0, now = game.tick } or false
+                    machine = J.m ~= nil, clock = J.clock or J.due, due = J.due, t_measure = J.t_measure, t0 = J.t0, now = game.tick,
+                    step = (J.ex and J.ex.cur) and { k = J.ex.cur.k, age = game.tick - (J.ex.cur.t0 or game.tick) } or false } or false
   local nu = 0
   for _ in pairs(S.units) do nu = nu + 1 end
   out.units, out.job_log = nu, #(S.job_log or {})

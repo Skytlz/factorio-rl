@@ -38,7 +38,8 @@ local DEFAULTS = {
   stall_ticks = 90,    -- ticks without moving that make the character "stuck"
   walk_slack = 3.0, walk_slack_ticks = 240,   -- a walk may take this many times its planned ticks plus this many
   mine_slack = 4.0, mine_slack_ticks = 300,
-  displaced = 3.0,     -- a jump of the character by more than this in one tick is a teleport (a flat build moved it)
+  displaced = 0.5,     -- a move of the character by more than this many tiles in one tick, in ANY phase, is a teleport (it runs 0.15 tiles per tick)
+  fault_tick = 0,      -- a test hook: when > 0 the job raises a Lua error this many ticks after it began (on_tick's xpcall must end the job, not the server)
   side_tries = 2,      -- steps aside when the character stands where a placement goes
   unstick_tries = 4, unstick_max = 12, unstick_radius = 2.5,  -- a stalled walk mines the tree or rock in its way (per walk, per job, how near)
   reactive_max = 12,   -- trees and rocks mined because the game said they stand where an entity goes (not in the plan), per job
@@ -72,6 +73,12 @@ function builder.setup(S)
   S.job_stats.flat_why = {}
 end
 
+--- Is a builder job in its exec phase (the character is walking, mining or placing for it)?  Nothing else may move the character then.
+function builder.walking(S)
+  local J = S.job
+  return S.builder ~= nil and J ~= nil and J.ex ~= nil and J.phase == "exec"
+end
+
 --- Is the spec's bill of kind `K` (the machine, the inserters, the chests) in stock?  (the plan may need more: poles)
 function builder.bill_in_stock(S, K)
   local bill = S.builder and S.builder.bills[K.name]
@@ -97,10 +104,24 @@ local function steer(c, dx, dy)
 end
 
 -- ------------------------------------------------------------------ ending the job
+local function account(J, st)
+  if st.acct then return 0 end
+  st.acct = true
+  local n = game.tick - st.t0
+  local ph = st.ph or "other"
+  J.actual[ph] = (J.actual[ph] or 0) + n
+  if st.k == "walk" then
+    J.walk_ticks = J.walk_ticks + n
+    if st.home then J.home_ticks = (J.home_ticks or 0) + n end
+  end
+  return n
+end
+
 local function fail(S, J, reason)
   local c = S.char
   stop_all(c)
   J.t_builder_end = game.tick
+  if J.ex and J.ex.cur then account(J, J.ex.cur) end
   skill.finish(S, J, "failed", reason)
 end
 
@@ -227,7 +248,7 @@ init_step = function(S, J, st)
   local c, B, ex = S.char, S.builder, J.ex
   local p = c.position
   if st.k == "walk" then
-    st.wp, st.stall, st.walked = 1, 0, 0
+    st.wp, st.stall, st.walked, st.still, st.noprog, st.bestd, st.bestwp = 1, 0, 0, 0, 0, 1e9, 0
     st.last = { p.x, p.y }
     st.limit = ceil((st.ticks or 0) * B.walk_slack + B.walk_slack_ticks)
     if not st.via or #st.via == 0 then return fail(S, J, "walk step " .. ex.i .. " has no path") end
@@ -343,7 +364,16 @@ step_tick = function(S, J, st)
     st.walked = st.walked + moved
     J.walk_tiles = J.walk_tiles + moved
     st.last = { p.x, p.y }
-    if moved < 0.02 then st.stall = st.stall + 1 else st.stall = 0 end
+    -- a stall is a character that does not move, or one that moves (slides along a tree) without getting nearer to its waypoint for as long
+    if moved < 0.02 then st.still = st.still + 1 else st.still = 0 end
+    local wnow = st.via[st.wp] or st.via[#st.via]
+    local dw = dist(p.x, p.y, wnow[1], wnow[2])
+    if st.bestwp ~= st.wp or dw < st.bestd - 0.05 then
+      st.bestwp, st.bestd, st.noprog = st.wp, dw, 0
+    else
+      st.noprog = st.noprog + 1
+    end
+    st.stall = st.still > st.noprog and st.still or st.noprog
     if st.stall >= B.stall_ticks and (st.unstuck or 0) < B.unstick_tries and (J.unstuck or 0) < B.unstick_max then
       -- stuck on a tree or a rock that the grid's tile did not show (a collision box is not a tile): do what a player does, mine what is in the way
       local w = st.via[st.wp] or st.via[#st.via]
@@ -432,6 +462,11 @@ step_tick = function(S, J, st)
       J.invalid = J.invalid + 1
       return fail(S, J, string.format("the game refuses %s at (%.1f, %.1f) after %d ticks of placing", st.name, st.x, st.y, st.ticks))
     end
+    -- the reach is asked again at the moment of placing (create_entity ignores it): the character may stand elsewhere than when the step began
+    if not c.can_place_entity{ name = st.name, position = { st.x, st.y }, direction = dir } then
+      return fail(S, J, string.format("out of the builder's reach at the moment of placing: the %s at (%.1f, %.1f) from (%.2f, %.2f), the reach is %.1f",
+                                      st.name, st.x, st.y, p.x, p.y, B.reach))
+    end
     local e = make_entity(S, J, st)
     if not e then return fail(S, J, "create_entity refused " .. st.name) end
     return "done"
@@ -443,14 +478,9 @@ end
 
 local function complete(S, J, st)
   local ex = J.ex
-  local actual = game.tick - st.t0
   local ph = st.ph or "other"
-  J.actual[ph] = (J.actual[ph] or 0) + actual
+  local actual = account(J, st)
   J.nsteps[ph] = (J.nsteps[ph] or 0) + 1
-  if st.k == "walk" then
-    J.walk_ticks = J.walk_ticks + actual
-    if st.home then J.home_ticks = (J.home_ticks or 0) + actual end
-  end
   ex.left = ex.left - (st.ticks or 0)
   if #J.steplog < 60 then
     J.steplog[#J.steplog + 1] = { ex.i, st.k, st.ticks or 0, actual, st.note or (st.adjust and "adjust") or (st.side and "side") or st.k,
@@ -473,13 +503,23 @@ local function unregister()
   end
 end
 
-on_tick = function()
+local function tick_body()
   local S = storage.macro
   local J = S and S.active and S.job
   if not (J and J.ex and J.phase == "exec") then return unregister() end
   local c = S.char
   if not (c and c.valid) then return end -- skill.advance ends the job: character_died
   local ex = J.ex
+  local B = S.builder
+  if (B.fault_tick or 0) > 0 and game.tick - J.t0 >= B.fault_tick then error("injected fault (builder.fault_tick)") end
+  -- no other code path may move the character while a job walks it: a move of more than `displaced` tiles in one tick, in any phase, ends the job
+  local p0 = c.position
+  local lp = J.lastpos
+  J.lastpos = { p0.x, p0.y }
+  if lp and dist(p0.x, p0.y, lp[1], lp[2]) > B.displaced then
+    return fail(S, J, string.format("the character was displaced by %.2f tiles in one tick (not by walking: some other code moved it) during %s",
+                                    dist(p0.x, p0.y, lp[1], lp[2]), ex.cur and ex.cur.k or "a step"))
+  end
   for _ = 1, 64 do -- zero-tick steps run through in one tick
     local st = ex.cur
     if not st then
@@ -492,11 +532,15 @@ on_tick = function()
         skill.to_measure(S, J)
         return unregister()
       end
+      if not ex.started then -- the ticks between the job's begin and its first step belong to a phase too
+        ex.started = true
+        if game.tick > J.t0 then J.actual.other = (J.actual.other or 0) + (game.tick - J.t0) end
+      end
       ex.cur = st
-      st.t0 = game.tick
+      st.t0, st.acct = game.tick, nil
       local r = init_step(S, J, st)
       if S.job ~= J or J.phase ~= "exec" then return end
-      if r == "again" then st = nil end
+      if r == "again" then account(J, st) st = nil end
     end
     if st and ex.cur == st then
       local r = step_tick(S, J, st)
@@ -505,12 +549,24 @@ on_tick = function()
         complete(S, J, st)
         ex.cur = nil
       elseif r == "again" then
+        account(J, st) -- the ticks of a stalled walk (unstick) or an adjust are counted, not dropped
         ex.cur = nil
       else
         return
       end
     end
   end
+end
+
+--- on_tick runs outside the bridge's xpcall: a Lua error here would stop the server.  It ends the job with the error text and the game goes on.
+on_tick = function()
+  local ok, err = xpcall(tick_body, debug.traceback)
+  if ok then return end
+  local S = storage.macro
+  local J = S and S.job
+  local text = "lua error in the builder: " .. string.sub(tostring(err), 1, 400)
+  if J and J.ex and J.phase == "exec" then pcall(fail, S, J, text) end
+  pcall(unregister)
 end
 
 function builder.on_load()
@@ -535,12 +591,58 @@ end
 
 --- BUILD of job kind `K` under the real builder (macro.lua do_build, after the builder was found idle).  -> true | nil, why (nil: no job
 --- starts and the BUILD is the flat build of the default game, which flat_build_time declares; `why` is counted in job_stats.flat_why).
+local STEP_KINDS = { walk = true, mine = true, place = true, take = true, give = true, wait = true }
+local function isnum(v) return type(v) == "number" end
+local function ispoint(v) return type(v) == "table" and isnum(v[1]) and isnum(v[2]) end
+
+--- The shape of a plan from Python, checked BEFORE anything is taken or committed: a malformed one is a flat build with a counted reason, never a Lua error
+--- in the middle of begin (after the bill was taken) or on a tick.  -> nil, or the text of what is wrong.
+local function check_plan(pl)
+  if type(pl) ~= "table" then return "the plan is not a table" end
+  if type(pl.bill) ~= "table" then return "the bill is not a table" end
+  for name, n in pairs(pl.bill) do
+    if type(name) ~= "string" or not isnum(n) then return "a bill entry is not an item name and a number" end
+  end
+  for _, key in ipairs{ "hint", "rect" } do
+    local v = pl[key]
+    if type(v) ~= "table" then return key .. " is not a table" end
+    for i = 1, 4 do
+      if not isnum(v[i]) then return key .. " does not hold four numbers" end
+    end
+  end
+  if pl.store_dist ~= nil and not isnum(pl.store_dist) then return "store_dist is not a number" end
+  if type(pl.steps) ~= "table" then return "the steps are not a list" end
+  local n = 0
+  for i, st in ipairs(pl.steps) do
+    n = i
+    if type(st) ~= "table" then return "step " .. i .. " is not a table" end
+    if not STEP_KINDS[st.k] then return "step " .. i .. " has an unknown kind" end
+    if st.ticks ~= nil and not isnum(st.ticks) then return "step " .. i .. " has ticks that are not a number" end
+    if st.k == "walk" then
+      if type(st.via) ~= "table" or #st.via < 1 then return "walk step " .. i .. " has no waypoints" end
+      for _, w in ipairs(st.via) do
+        if not ispoint(w) then return "walk step " .. i .. " has a waypoint that is not a point" end
+      end
+    elseif st.k == "mine" or st.k == "place" then
+      if not (isnum(st.x) and isnum(st.y)) then return st.k .. " step " .. i .. " has no numeric position" end
+      if type(st.name) ~= "string" then return st.k .. " step " .. i .. " has no entity name" end
+      if st.d ~= nil and not isnum(st.d) then return "step " .. i .. " has a direction that is not a number" end
+    end
+  end
+  local cnt = 0
+  for _ in pairs(pl.steps) do cnt = cnt + 1 end
+  if cnt ~= n then return "the steps are not a plain list" end
+  return nil
+end
+
 function builder.begin(S, K, k)
   local bp = S.builder_plan
   S.builder_plan = nil
   -- the plan is for this BUILD when it was made a moment ago (the game idles between the bridge's calls, a few ticks can pass)
   if not (bp and bp.tick <= game.tick and game.tick - bp.tick <= 60 and bp.kind == K.name) then return flat_reason(S, "no plan was made for this BUILD") end
   if bp.fail then return flat_reason(S, bp.fail) end
+  local malformed = check_plan(bp.plan)
+  if malformed then return flat_reason(S, "malformed plan: " .. malformed) end
   local P, pl, inv = S.P, bp.plan, S.inv
   builder.hooks.refresh_plans(S)
   local cache = S.site_cache[K.cell_key]
@@ -582,6 +684,7 @@ function builder.begin(S, K, k)
   local left = 0
   for _, st in ipairs(pl.steps) do left = left + (st.ticks or 0) end
   J.ex = { steps = pl.steps, i = 0, cur = nil, left = left }
+  J.lastpos = { cp.x, cp.y }
   S.job = J
   S.job_stats.started = S.job_stats.started + 1
   S.job_stats.builder = (S.job_stats.builder or 0) + 1

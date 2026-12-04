@@ -61,6 +61,8 @@ class WorldGrid:
     * ``gap``: see ``GAP_BIT``.
     * ``trees``: the table of the trees with their true positions (a tree is a box at a point that is not on the tile grid; ``Terrain.TREE`` marks every
       tile its box overlaps).  Empty: the grid has one tree at the centre of every ``Terrain.TREE`` tile (``trees.tree_list``).
+    * ``rocks``: the same for the rocks: (entity id, prototype, x, y) at the position the game reports (the centre of the rock's collision box); the tiles of
+      the rock share the id in ``entity_id``.  Empty: a rock is at the centre of the box of its tiles (``clearing.centre_of``).
     """
     terrain: np.ndarray
     own: np.ndarray | None = None
@@ -72,6 +74,7 @@ class WorldGrid:
     names: tuple = ()
     origin: Tile = (0, 0)
     trees: tuple = ()              # the trees of a grid read from the game: (entity id, prototype, x, y) at the true position, grid coordinates (solvers/trees.py)
+    rocks: tuple = ()              # the rocks of a grid read from the game: (entity id, prototype, x, y) at the position the game reports, grid coordinates
 
     def __post_init__(self):
         t = np.ascontiguousarray(self.terrain, dtype=np.uint8)
