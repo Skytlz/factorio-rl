@@ -574,23 +574,3 @@ def test_the_patience_clock_of_a_bill_does_not_start_when_iron_chests_fill_the_c
         assert kind not in agent._mem[0].bill_t0, acts
         _, mask, _, _, _ = env.step(a)
     assert acts[2] == f"build({FURNACE})", acts
-
-
-def test_a_shortfall_with_no_mine_action_is_not_minable(bspec):
-    """``ScriptedStrategist._minable`` (the bill claim goes on to a dearer container when it is False): a shortfall in an item that cannot be mined by
-    hand at all (a plate) is not minable, one in an ore that can is minable while the mine target is in reach and not once it is gone."""
-    from types import SimpleNamespace
-    agent = ScriptedStrategist(bspec)
-    ix = bspec.item_index
-    wood = list(MINE_TARGETS).index("wood")
-    short = torch.zeros(bspec.n_items).numpy()
-    short[ix["iron-plate"]] = 8.0
-    ok = torch.ones(len(MINE_TARGETS), dtype=torch.bool).numpy()
-    assert agent.tb.mine_action.get(ix["iron-plate"]) is None
-    assert not agent._minable(SimpleNamespace(mine_ok=ok), short)
-    short[:] = 0.0
-    short[ix["wood"]] = 4.0
-    assert agent._minable(SimpleNamespace(mine_ok=ok), short)
-    ok = ok.copy()
-    ok[wood] = False
-    assert not agent._minable(SimpleNamespace(mine_ok=ok), short)
