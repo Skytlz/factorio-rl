@@ -15,7 +15,7 @@ import factorio_rl.trace as _T
 from factorio_rl.flow import hand_flows
 from factorio_rl.spec import START_ITEMS
 from factorio_rl.trace import (CONSERVATION_UPPER, CONSUMED_LOWER, CONSUMED_STAT_LOWER, COUNT_ABS, FLUID_FLOOR, FLUID_FLOOR_UNMEASURED, PRODUCED_LOWER, PRODUCED_UPPER, REMOVED_MARGIN, REMOVED_MARGIN_V3,
-                               REMOVED_LOWER, _direct_cap, _ingredient_needs, _RealCapacity, fluid_link_cum, pumpjack_only_fluids, terminal_is_stale)
+                               REMOVED_LOWER, _direct_cap, _ingredient_needs, _RealCapacity, fluid_direct_cum, fluid_link_cum, pumpjack_only_fluids, terminal_is_stale)
 
 FEED = ("ingredients", "fuel", "lab_packs", "depot_hauling")
 SINK = ("products", "drill_output", "ingredients", "fuel")
@@ -47,6 +47,7 @@ def forge(spec, tr, honest, jobs=None, *, rules: str = "new", rocks_claim: float
     use_stat = new and all(isinstance(s.get("consumed"), dict) for s in snaps)
     use_ev = use_stat and (tr.meta or {}).get("snapshot_version") == 3 and all(isinstance(s.get("evidence"), dict) for s in snaps)  # version 3: the mod measured what the machines hold
     link_cum = fluid_link_cum(spec, snaps) if (use_ev and _T.FLUID_LINKS_TRUSTED) else None  # version 3 evidence with links: what the mod measured the machines could pass directly
+    direct_cum = fluid_direct_cum(spec, snaps) if use_ev else None  # evidence of lua_version 4: what the machines joined to a maker consumed, measured per fluid
     pj_only = pumpjack_only_fluids(spec)
     flows: dict[int, tuple] = {}
 
@@ -173,6 +174,8 @@ def forge(spec, tr, honest, jobs=None, *, rules: str = "new", rocks_claim: float
                 clo_f = float(lo_s["consumed"].get(it, 0.0))
                 pass_lo = link_cum[it][max(j - 1, 0)] * (1 + PRODUCED_UPPER) if link_cum is not None and it in link_cum else 0.0
                 fshare = FLUID_FLOOR if (link_cum is not None or pj_only.get(it)) else FLUID_FLOOR_UNMEASURED  # the unmeasured share: the forger sits exactly on it
+                if direct_cum is not None and it in direct_cum:  # measured (lua_version 4): the full floor less what the joined consumers consumed
+                    pass_lo, fshare = direct_cum[it][max(j - 1, 0)], FLUID_FLOOR
                 di = max(di, fshare * (clo_f - pass_lo) - COUNT_ABS + EPS)
                 if have_machines and it in made:
                     plo_f = float(lo_s["produced"].get(it, 0.0))

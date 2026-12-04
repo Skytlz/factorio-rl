@@ -70,7 +70,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.spec import START_ITEMS  # noqa: E402
-from factorio_rl.trace import (jobs_witness, Trace, UnknownFingerprint, audit_counters, check_trace_numbers, jobs_evidence_missing, rules_version, evidence_log_consistent, counters_state, describe_variant, final_report_is_forced,  # noqa: E402
+from factorio_rl.envs.micro_levels import SCENERY_CHEST  # noqa: E402
+from factorio_rl.trace import (fluid_hiding_note, jobs_witness, Trace, UnknownFingerprint, audit_counters, check_trace_numbers, jobs_evidence_missing, rules_version, evidence_log_consistent, counters_state, describe_variant, final_report_is_forced,  # noqa: E402
                                load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, run_settings, sidecar_path,
                                spec_for_trace, spec_variants, terminal_is_stale, AUDIT_REVISION)
 
@@ -133,9 +134,15 @@ def main() -> int:
                 if ent in NON_MACHINE_ENTITIES:
                     placed[ent] += n
         excess = []
+        grants = 0  # the job protocol's free depot chests (docs/EXECUTOR.md 14.3: the executor grants, at every job, a chest of the level's scenery type, which stands in the cell): not produced by anything
+        jpath0 = sidecar_path(path, ".jobs.jsonl")
+        if spec.logistics and jpath0.exists():
+            grants = sum(1 for ln in jpath0.read_text(encoding="utf-8").splitlines() if ln.strip())
         for item in spec.items:
             got = START_ITEMS.get(item, 0) + end["produced"].get(item, 0.0)
             used = end["stock"].get(item, 0.0) + placed.get(item, 0.0)
+            if item == SCENERY_CHEST:
+                got += grants  # (a game with 10 jobs has up to 10 such chests that no machine made: review of issue 40, fix 7; the free-chest excess was reported on every --job-materials game)
             if used > got + 1e-6:
                 excess.append((item, used, got))
         done = set(final.get("techs", []))  # a trace without the key is not a traceback: the job-log rules then call it UNAUDITED (jobs_evidence_missing)
@@ -145,7 +152,7 @@ def main() -> int:
         short = {p: (made[p], need[p]) for p in need if made[p] + 1e-6 < need[p]}
         print(f"{path.name}: {len(tr.steps)} decisions, {final['t'] / 3600:.2f} game hours, launched={final['launched']}, "
               f"{len(done)}/{spec.n_techs} technologies, invalid actions {sum(1 for s in tr.steps if not s['valid'])}")
-        print(f"  items owned or placed beyond start + produced: {excess if excess else 'none'}"
+        print(f"  items owned or placed beyond start + produced: {excess if excess else 'none'}" + (f" (the {SCENERY_CHEST} count allows the {grants} depot chests the job protocol granted, one per job)" if grants else "")
               + ("" if have_counts else "   (no .counts.json: chests and poles on the map not included)"))
         print(f"  science packs produced vs needed for the completed research: "
               + ", ".join(f"{p.replace('-science-pack', '')} {int(made[p])}/{int(need[p])}" for p in need)
@@ -208,9 +215,14 @@ def main() -> int:
             if ex["no_repairs"]:
                 print("  note: no repairs (an operator label until the executor writes it: the game is labelled so, the audit relaxes `repairs` at R5 on it)")
             rv = rules_version(tr)
-            print(f"  audit rule set: snapshot version {rv}, revision {AUDIT_REVISION} (" + ("the game's own consumption statistic bounds consumption, fuel and fluids included" + ("; the mod's measured output-slot and fluid-box contents bound the removals and the fluid balance" if rv >= 3 else "") if rv >= 2 else "the recipe floor; fuel and fluids unbounded: a game recorded before `consumed`, weaker evidence") + ")")
+            _stamp = (tr.meta or {}).get("snapshot_version")
+            _stamped = f"{_stamp} (stamped; the content is of version {rv}: a finding)" if isinstance(_stamp, int) and not isinstance(_stamp, bool) and _stamp != rv else str(rv)  # fix 4: a stamp finding names the STAMP
+            print(f"  audit rule set: snapshot version {_stamped}, revision {AUDIT_REVISION} (" + ("the game's own consumption statistic bounds consumption, fuel and fluids included" + ("; the mod's measured output-slot and fluid-box contents bound the removals and the fluid balance" if rv >= 3 else "") if rv >= 2 else "the recipe floor; fuel and fluids unbounded: a game recorded before `consumed`, weaker evidence") + ")")
+            _fn = fluid_hiding_note(spec, tr)
+            if _fn:  # review of issue 40, fix 3: say what the fluid rules leave open
+                print("  fluids: " + _fn)
             if jobs is not None:  # fifth review, A3: what the job log can be trusted for
-                _w, _why = jobs_witness(tr, jobs, modlog)
+                _w, _why = jobs_witness(tr, jobs, modlog, spec)
                 print("  job log: " + ("witnessed by the mod's own log (job_start / job lines agree with X.jobs.jsonl)" if _w else f"job log not independently witnessed ({_why}); "
                                        + ("the cells it lists are credited for real_moves only as before, and the residual of the virtual share covers it" if tr.backend == "real" else "no cell is credited from it")))
             if rv >= 3:

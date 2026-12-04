@@ -287,7 +287,7 @@ def _jobs_state(spec, tr, counters, counters_file, ex, jobs, final_forced, marke
     key = id(tr)
     if key in _JOBS_STATE_CACHE:
         return _JOBS_STATE_CACHE[key]
-    witnessed = jobs_witness(tr, jobs, modlog)[0]
+    witnessed = jobs_witness(tr, jobs, modlog, spec)[0]
     credit = False
     if jobs and not witnessed and counters:
         with_jobs = audit_status_fn(spec, tr, counters, counters_file, ex["executor_step"], jobs=jobs, final_forced=final_forced, marker=marker, modlog=modlog,

@@ -19,13 +19,16 @@ from test_audit_p3 import dflt  # noqa: F401  (fixture)
 from test_trace import _honest
 
 
-def _v3(tr, held=None, fluid=None, real=None, real_in=None, real_out=None, links=None, lua_version=None):
+def _v3(tr, held=None, fluid=None, real=None, real_in=None, real_out=None, links=None, lua_version=3, direct=None, unmeasured=None):
     """The trace as the version 3 recorder writes it: every snapshot carries the mod's measurement (here: the same contents all game long)."""
     out = copy.deepcopy(tr)
     for s in _snaps(out):
-        s["evidence"] = {"lua_version": lua_version or T.EVIDENCE_LUA_VERSION, "t": s["t"], "held": dict(held or {}), "held_fluid": dict(fluid or {}), "real": dict(real or {}), "real_in": dict((real if real_in is None else real_in) or {}), "real_out": dict((real if real_out is None else real_out) or {})}
-        if (lua_version or T.EVIDENCE_LUA_VERSION) >= 3:
+        s["evidence"] = {"lua_version": lua_version, "t": s["t"], "held": dict(held or {}), "held_fluid": dict(fluid or {}), "real": dict(real or {}), "real_in": dict((real if real_in is None else real_in) or {}), "real_out": dict((real if real_out is None else real_out) or {})}
+        if lua_version == 3:
             s["evidence"]["links"] = copy.deepcopy(links or {})  # which fluid segments join a maker to a user (the mod's measurement; none by default)
+        if lua_version >= 4:  # review of issue 40, fix 3: the fluid that machines joined to a maker could have consumed, per fluid
+            s["evidence"]["direct"] = dict(direct or {})
+            s["evidence"]["direct_unmeasured"] = list(unmeasured or [])
     out.meta["snapshot_version"] = 3
     return out
 
@@ -253,7 +256,7 @@ def test_a_log_or_evidence_of_a_format_the_reader_does_not_know_is_refused(dflt)
     v3, log = _logged(spec, tr)
     future = copy.deepcopy(v3)
     for s in _snaps(future):
-        s["evidence"]["lua_version"] = T.EVIDENCE_LUA_VERSION + 1
+        s["evidence"]["lua_version"] = T.EVIDENCE_LUA_VERSIONS[-1] + 1
     with pytest.raises(ValueError, match="knows only the format of lua_version"):
         check_trace_numbers(future)
     old = copy.deepcopy(v3)
@@ -264,7 +267,7 @@ def test_a_log_or_evidence_of_a_format_the_reader_does_not_know_is_refused(dflt)
     recs[0]["v"] = T.MODLOG_FORMAT + 1
     assert any("format" in p for p in T.audit_modlog(spec, v3, _chain(recs)))
     recs = _modlog_records(spec, v3)
-    recs[1]["lua_version"] = T.EVIDENCE_LUA_VERSION + 1
+    recs[1]["lua_version"] = T.EVIDENCE_LUA_VERSIONS[-1] + 1
     assert any("lua_version" in p for p in T.audit_modlog(spec, v3, _chain(recs)))
 
 
@@ -297,7 +300,7 @@ def test_an_untraced_backend_makes_no_evidence_call_and_a_recording_one_makes_on
     class Inst:
         def call(self, op, **kw):
             calls.append(op)
-            return {"lua_version": T.EVIDENCE_LUA_VERSION}
+            return {"lua_version": 3}
 
     be = RealBackend.__new__(RealBackend)
     be.instances = [Inst(), Inst()]
