@@ -18,7 +18,7 @@ from factorio_rl.solvers.clearing import Clear, clearings_in
 from factorio_rl.solvers.steps import (GridMetric, Infeasible, Params, StraightMetric, Unreachable, load_facts, mine_ticks, ore_ticks, step_ticks,
                                        walk_ticks)
 from factorio_rl.solvers.trips import (Inventory, InventoryError, JobSpec, Placement, Stop, Store, duration, estimate_duration, housekeeping_job,
-                                       job_from_route, plan_job, replay)
+                                       job_from_route, plan_job, replay, validate_plan)
 
 V = 38 / 256            # measured walking speed, tiles per tick (E0)
 FURN, BELT, IRON = "stone-furnace", "transport-belt", "iron-plate"
@@ -354,7 +354,7 @@ def test_capsule_steps_stand_within_range_of_the_cliff(gd, P):
     ex = gd.cliff["explosive"]
     j = JobSpec(kind="connect", stops=(Stop(tile=(30, 0), capsule_tiles=((30, 0), (30, 4))),), stores=(Store((0, 0), {ex: 2}),))
     plan = plan_job(j, gd)
-    assert kinds(plan, "walk")[0].ticks == tk(1.15 * 30 - 10)                      # range 10 from the dump, not the tile itself
+    assert kinds(plan, "walk")[0].ticks == tk(1.15 * math.hypot(30.5, 0.5) - 10)  # range 10 from the dump, to the centre of the tile (30.5, 0.5)
     assert len(kinds(plan, "throw")) == 2 and plan.trips[0].load == {ex: 2}
 
 
@@ -549,7 +549,7 @@ def test_walk_to_parks_the_builder_on_the_path_and_never_in_the_lake(gd, P):
     x, y = tl.pos
     assert int(g.terrain[int(math.floor(y)), int(math.floor(x))]) != int(Terrain.WATER)
     assert math.hypot(chest[0] - x, chest[1] - y) <= P.chest_reach + 1e-6           # within reach of the chest, as the path length said
-    assert tl.steps[-1].tiles == pytest.approx(full - P.chest_reach)
+    assert full - P.chest_reach - 1.0 <= tl.steps[-1].tiles <= full - P.chest_reach + 1.0    # the path less the reach, give or take the tile-centre geometry
     tl.walk_to(home, P.chest_reach, note="to the stockpile")  # raised Unreachable when the builder had been parked in the middle of the lake
     for s in tl.steps:
         assert int(g.terrain[int(math.floor(s.to[1])), int(math.floor(s.to[0]))]) != int(Terrain.WATER)
@@ -589,3 +589,265 @@ def test_the_ore_probe_is_derived_from_gamedata_and_the_dump_group_is_never_read
     q.write_text(json.dumps(f), encoding="utf-8")
     with pytest.raises(Infeasible):
         Params.load(gd, path=q)
+
+
+# ------------------------------------------------------------------------------------------------------------------- issue 12: the builder stops within reach
+def _stands_within(tl, g, target, reach):
+    x, y = tl.pos
+    assert math.hypot(target[0] - x, target[1] - y) <= reach + 1e-9, (tl.pos, target, reach)
+    if g is not None:
+        assert int(g.terrain[int(math.floor(y)), int(math.floor(x))]) not in (int(Terrain.WATER), int(Terrain.CLIFF), int(Terrain.ROCK))
+
+
+def test_issue_12_open_ground_walk_ends_within_ten_tiles_of_the_target(gd, P):
+    from factorio_rl.solvers.steps import Timeline
+    g = WorldGrid(np.zeros((40, 40), np.uint8))
+    a, b = (2.7, 20.7), (30.9, 20.9)                  # the reported walk: it used to end at (20, 20), 10.94 from the target
+    tl = Timeline(P, GridMetric(g, P), a)
+    tl.walk_to(b, 10.0, note="to a chest")
+    _stands_within(tl, g, b, 10.0)
+    d = math.hypot(b[0] - a[0], b[1] - a[1])
+    assert d - 10.0 <= tl.steps[-1].tiles <= d - 10.0 + 0.3          # no shorter than the straight line allows, and not much longer (it stops short of 10 by the margin)
+
+
+def test_issue_12_tree_walk_ends_within_the_measured_reach(gd, P):
+    from factorio_rl.solvers.steps import Timeline
+    g = WorldGrid(np.zeros((40, 40), np.uint8))
+    a, tree = (2.5, 20.5), (30.5, 25.5)                # it used to end 3.54 away; the E0 probe measured "cannot reach" at 3.2
+    tl = Timeline(P, GridMetric(g, P), a)
+    tl.walk_to(tree, P.reach_entity["tree"], note="to tree-01")
+    _stands_within(tl, g, tree, P.reach_entity["tree"])
+    assert math.hypot(tree[0] - tl.pos[0], tree[1] - tl.pos[1]) <= load_facts()["measured"]["reach_to_entity_centre_yes_no"]["tree"][0]
+
+
+def _river():
+    """40 x 40; a river 3 tiles wide at columns 12-14, rows 0-29: the ford is the open ground at rows 30-39."""
+    t = np.zeros((40, 40), np.uint8)
+    t[0:30, 12:15] = int(Terrain.WATER)
+    return WorldGrid(t)
+
+
+def test_issue_12_a_target_across_a_river_within_reach_is_charged_about_one_tile(gd, P):
+    from factorio_rl.solvers.steps import Timeline
+    g = _river()
+    a, b = (10.5, 20.5), (17.5, 20.5)                  # 7 tiles away, across 3 tiles of river, reach 6
+    m = GridMetric(g, P)
+    assert m.walk(a, b) > 20                           # the path to the target goes round by the ford: it used to be charged this length less the reach
+    tl = Timeline(P, m, a)
+    ticks = tl.walk_to(b, 6.0, note="to a placement")
+    _stands_within(tl, g, b, 6.0)
+    assert 0.9 <= tl.steps[-1].tiles <= 1.3            # the bank is at 11.55: one tile and a bit
+    assert ticks == walk_ticks(tl.steps[-1].tiles, P) and ticks < 10
+
+
+def test_issue_12_a_blocked_target_with_no_reachable_ground_in_reach_is_unreachable(gd, P):
+    from factorio_rl.solvers.steps import Timeline
+    t = np.zeros((20, 20), np.uint8)
+    t[:, 8:] = int(Terrain.WATER)                      # everything east of column 8 is water: a target at (15, 10) is 7 from the bank
+    tl = Timeline(P, GridMetric(WorldGrid(t), P), (2.5, 10.5))
+    with pytest.raises(Unreachable):
+        tl.walk_to((15.5, 10.5), 3.0)
+
+
+def _scattered(rng, water):
+    t = np.zeros((64, 64), np.uint8)
+    if water:
+        t[rng.random((64, 64)) < 0.06] = int(Terrain.WATER)
+        for _ in range(3):                             # and a few lakes
+            x, y, w, h = rng.integers(5, 50), rng.integers(5, 50), rng.integers(3, 10), rng.integers(3, 10)
+            t[y:y + h, x:x + w] = int(Terrain.WATER)
+    return WorldGrid(t)
+
+
+@pytest.mark.parametrize("water", [False, True])
+def test_issue_12_two_thousand_seeded_walks_end_within_reach_and_never_on_water(gd, P, water):
+    from factorio_rl.solvers.steps import Timeline
+    rng = np.random.default_rng(12 + int(water))
+    reaches = [P.chest_reach, P.build_reach, P.reach_entity["tree"], P.reach_entity["big-rock"], P.reach_entity["huge-rock"]]
+    done = skipped = 0
+    g = _scattered(rng, water)
+    land = np.argwhere(g.terrain == 0)
+    m = GridMetric(g, P)
+    while done < 2000:
+        if water and done % 200 == 0:
+            g = _scattered(rng, water)
+            land = np.argwhere(g.terrain == 0)
+            m = GridMetric(g, P)
+        (sy, sx), (ty, tx) = land[rng.integers(len(land))], land[rng.integers(len(land))]
+        a = (sx + float(rng.random()), sy + float(rng.random()))
+        b = (tx + float(rng.random()), ty + float(rng.random()))
+        r = float(reaches[int(rng.integers(len(reaches)))])
+        tl = Timeline(P, m, a)
+        try:
+            tl.walk_to(b, r)
+        except Unreachable:
+            skipped += 1
+            assert water
+            continue
+        done += 1
+        _stands_within(tl, g, b, r)
+        walked = sum(s.tiles for s in tl.steps)
+        assert walked >= max(0.0, math.hypot(b[0] - a[0], b[1] - a[1]) - r) - 1e-9      # never charged less than the straight line allows
+    assert skipped < 400
+
+
+def test_validate_plan_flags_a_walk_out_of_reach_and_a_builder_parked_in_water(gd, P):
+    from dataclasses import replace
+    from factorio_rl.solvers.trips import validate_plan
+    g = _river()
+    plan = plan_job(JobSpec.build((30.0, 20.0), [Placement(FURN, 30.0, 20.0)], home=(2.0, 20.0)), gd, grid=g)
+    assert validate_plan(plan) == []
+    i = next(k for k, s in enumerate(plan.steps) if s.kind == "walk")
+    bad = list(plan.steps)
+    bad[i] = replace(bad[i], to=(bad[i].to[0] - 5.0, bad[i].to[1]))
+    assert any("reach" in e for e in validate_plan(replace(plan, steps=tuple(bad))))
+    wet = list(plan.steps)
+    wet[i] = replace(wet[i], to=(13.5, 10.5))
+    assert any("walkable" in e for e in validate_plan(replace(plan, steps=tuple(wet))))
+    place = next(k for k, s in enumerate(plan.steps) if s.kind == "place")
+    far = list(plan.steps)
+    far[place] = replace(far[place], at=(0.0, 0.0))
+    assert any("place" in e for e in validate_plan(replace(plan, steps=tuple(far))))
+
+
+def test_a_rock_is_walked_to_by_its_centre_not_its_top_left_tile(gd, P):
+    from factorio_rl.solvers.steps import Timeline
+    t = np.zeros((30, 40), np.uint8)
+    t[10:12, 20:22] = int(Terrain.ROCK)                # a 2 x 2 rock: tiles (20..21, 10..11), centre (21, 11)
+    g = WorldGrid(t, names=("tree-01", "big-rock"))
+    g.entity_id[10:12, 20:22] = 7
+    g.proto[10:12, 20:22] = 1
+    (c,) = clearings_in(g, [(20, 10), (21, 10), (20, 11), (21, 11)], gd, P)
+    assert (c.x, c.y) == (21.0, 11.0) and c.reach == P.reach_entity["big-rock"]
+    tl = Timeline(P, GridMetric(g, P), (2.5, 11.5))
+    from factorio_rl.solvers.clearing import clearing_steps
+    clearing_steps(tl, [c], gd, P, grid=g)
+    assert math.hypot(21.0 - tl.pos[0], 11.0 - tl.pos[1]) <= c.reach
+    # a lone tree: its tile centre
+    t2 = np.zeros((30, 40), np.uint8)
+    t2[5, 5] = int(Terrain.TREE)
+    g2 = WorldGrid(t2, names=("tree-01", "big-rock"))
+    g2.entity_id[5, 5] = 1
+    g2.proto[5, 5] = 0
+    (tr,) = clearings_in(g2, [(5, 5)], gd, P)
+    assert (tr.x, tr.y) == (5.5, 5.5)
+
+
+# ------------------------------------------------------------------------------------------------------------------- review of issue 12: clearance, centres, reach recorded
+def _blocked_grid(style, rng):
+    t = np.zeros((64, 64), np.uint8)
+    W = int(Terrain.WATER)
+    if style == "scattered":
+        t[rng.random((64, 64)) < 0.08] = W
+        for _ in range(3):
+            x, y, w, h = rng.integers(5, 50), rng.integers(5, 50), rng.integers(3, 10), rng.integers(3, 10)
+            t[y:y + h, x:x + w] = W
+    elif style == "maze":                                   # walls on every other row with one or two gaps, and short walls between
+        for y in range(2, 62, 2):
+            t[y, :] = W
+            for gx in rng.integers(0, 64, 2):
+                t[y, gx] = 0
+        t[rng.random((64, 64)) < 0.03] = W
+    else:                                                   # "corners": many small blocks, so that inner and outer corners are everywhere
+        for _ in range(60):
+            x, y, w, h = rng.integers(0, 60), rng.integers(0, 60), rng.integers(1, 5), rng.integers(1, 5)
+            t[y:y + h, x:x + w] = W
+    return WorldGrid(t)
+
+
+def _clearance(m, pos):
+    """The distance from ``pos`` to the nearest blocked tile (the tile boxes), looked up over the 5 x 5 tiles around it."""
+    ix, iy = int(math.floor(pos[0])), int(math.floor(pos[1]))
+    best = math.inf
+    H, W = m.cost.shape
+    for y in range(max(0, iy - 2), min(H, iy + 3)):
+        for x in range(max(0, ix - 2), min(W, ix + 3)):
+            if math.isinf(m.cost[y, x]):
+                best = min(best, math.hypot(max(x - pos[0], 0.0, pos[0] - x - 1.0), max(y - pos[1], 0.0, pos[1] - y - 1.0)))
+    return best
+
+
+@pytest.mark.parametrize("style", ["scattered", "maze", "corners"])
+def test_the_walk_ends_at_least_the_characters_half_width_from_blocked_ground_and_within_reach(gd, P, style):
+    from factorio_rl.solvers.steps import Timeline
+    hw = gd.character["collision_half_width"]
+    assert 0.1 < hw < 0.5 and P.char_half_width == hw       # from the data: the character's collision box, about +-0.2
+    rng = np.random.default_rng(77 + len(style))
+    reaches = [P.chest_reach, P.reach_entity["tree"], P.reach_entity["big-rock"], P.reach_entity["huge-rock"]]
+    walked = 0
+    for k in range(10):
+        g = _blocked_grid(style, rng)
+        m = GridMetric(g, P)
+        land = np.argwhere(g.terrain == 0)
+        for _ in range(200):
+            (sy, sx), (ty, tx) = land[rng.integers(len(land))], land[rng.integers(len(land))]
+            a = (sx + float(rng.random()), sy + float(rng.random()))
+            b = (tx + float(rng.random()), ty + float(rng.random()))
+            r = float(reaches[int(rng.integers(len(reaches)))])
+            tl = Timeline(P, m, a)
+            try:
+                tl.walk_to(b, r)
+            except Unreachable:
+                continue
+            _stands_within(tl, g, b, r)
+            if tl.steps:
+                walked += 1
+                assert _clearance(m, tl.pos) >= hw - 1e-9, (style, a, b, r, tl.pos)
+    assert walked > 300
+
+
+def test_pieces_of_a_route_stand_at_their_footprint_centres_and_capsule_tiles_are_walked_to_by_centre(gd, P):
+    from factorio_rl.solvers.router import Piece, Route
+    from factorio_rl.solvers.clearing import capsule_steps
+    from factorio_rl.solvers.steps import Timeline
+    belt = "transport-belt"
+    w, h = gd.footprints[belt]
+    r = Route("belt", (Piece(belt, 3, 4, 0), Piece(belt, 4, 4, 0)), 0.0)
+    j = job_from_route(r, gd=gd)
+    assert [(p.x, p.y) for p in j.stops[0].placements] == [(3 + w / 2, 4 + h / 2), (4 + w / 2, 4 + h / 2)] and j.stops[0].tile == (3 + w / 2, 4 + h / 2)
+    assert [(p.x, p.y) for p in job_from_route(r).stops[0].placements][0] == (3.5, 4.5)         # without GameData: one tile, its centre
+    tl = Timeline(P, StraightMetric(P.path_ratio), (0.0, 0.0))
+    capsule_steps(tl, [(40, 0)], gd, P)
+    assert tl.steps[-1].kind == "throw" and tl.steps[-1].to == (40.5, 0.5)
+
+
+def test_validate_plan_complains_about_a_step_with_no_reach_or_no_target(gd, P):
+    from dataclasses import replace
+    plan = plan_job(JobSpec.build((30.0, 0.0), [Placement(FURN, 30.0, 0.0)], home=(0.0, 0.0)), gd)
+    assert validate_plan(plan) == []
+    have = {s.kind for s in plan.steps}
+    assert {"walk", "place"} <= have
+    for kind in sorted({"walk", "place", "take", "give"} & have):
+        i = next(k for k, s in enumerate(plan.steps) if s.kind == kind)
+        bad = list(plan.steps)
+        bad[i] = replace(bad[i], reach=0.0)
+        assert any("no reach" in e for e in validate_plan(replace(plan, steps=tuple(bad)))), kind
+    i = next(k for k, s in enumerate(plan.steps) if s.kind == "walk")
+    bad = list(plan.steps)
+    bad[i] = replace(bad[i], target=None)
+    assert any("no target" in e for e in validate_plan(replace(plan, steps=tuple(bad))))
+
+
+def test_picking_up_uses_the_reach_distance_and_building_the_build_distance(gd, P):
+    p2 = Params.load(gd, build_reach=6.0)                    # a character whose build distance is shorter than its reach distance
+    far = JobSpec.build((40.0, 0.0), [Placement(FURN, 40.0, 0.0)], home=(0.0, 0.0))
+    built = plan_job(far, gd, params=p2)
+    picked = plan_job(JobSpec.build((40.0, 0.0), [Placement(FURN, 40.0, 0.0)], home=(0.0, 0.0), kind="remove"), gd, params=p2)
+    assert kinds(built, "place")[0].reach == 6.0 and kinds(picked, "pick")[0].reach == P.chest_reach == gd.character["reach_distance"]
+    assert kinds(picked, "walk")[0].tiles < kinds(built, "walk")[0].tiles            # the pick-up walk stops 4 tiles earlier
+
+
+def test_a_start_on_a_tile_edge_next_to_water_starts_on_the_land_side(gd, P):
+    from dataclasses import replace
+    from factorio_rl.solvers.steps import Timeline
+    g = _river()                                           # water at columns 12 to 14, rows 0 to 29
+    plan = plan_job(JobSpec.build((5.0, 20.0), [Placement(FURN, 5.0, 20.0)], home=(12.0, 10.0)), gd, grid=g)   # the home is the east edge of land column 11
+    assert validate_plan(plan) == []
+    w = next(s for s in plan.steps if s.kind == "walk")
+    assert w.at == (12.0, 10.0) and w.via[0] == w.at and all(p[0] < 12.0 for p in w.via[1:])      # it steps west onto the land, never east into the water
+    bad = replace(w, via=(w.at, (12.2, 10.0), w.to))                                          # the old step in: (12.2, 10) is water
+    assert any("passes" in e for e in validate_plan(replace(plan, steps=(bad,) + tuple(s for s in plan.steps if s is not w))))
+    t = np.zeros((20, 20), np.uint8)
+    t[9:11, 11:13] = int(Terrain.WATER)                    # all four tiles that meet at (12, 10) are water
+    with pytest.raises(Unreachable):
+        Timeline(P, GridMetric(WorldGrid(t), P), (12.0, 10.0)).walk_to((2.5, 10.5), 3.0)

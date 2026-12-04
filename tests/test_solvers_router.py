@@ -404,7 +404,7 @@ def test_validator_rejects_a_belt_facing_into_its_own_run(unit, belt):
     from factorio_rl.solvers import Piece, Route
     g = WorldGrid.empty(5, 5)
     ps = (Piece(BELT, 1, 1, 1), Piece(BELT, 2, 1, 2), Piece(BELT, 2, 2, 3), Piece(BELT, 1, 2, 0))  # the last one faces north into the first
-    errs = validate_route(g, Route("belt", ps, 4.0), belt)
+    errs = validate_route(g, _R("belt", ps, 4.0), belt)
     assert any("faces into the run" in e for e in errs)
 
 
@@ -412,11 +412,11 @@ def test_validator_rejects_broken_pairs(belt):
     from factorio_rl.solvers import Piece, Route
     g = WorldGrid.empty(12, 3)
     far = (Piece(UG, 0, 1, 1, "input"), Piece(UG, 7, 1, 1, "output"))  # 7 apart, the reach is 5
-    assert validate_route(g, Route("belt", far, 2.0), belt)
+    assert validate_route(g, _R("belt", far, 2.0), belt)
     ok = (Piece(UG, 0, 1, 1, "input"), Piece(UG, 5, 1, 1, "output"))
-    assert validate_route(g, Route("belt", ok, 2.0), belt) == []
+    assert validate_route(g, _R("belt", ok, 2.0), belt) == []
     wrong = (Piece(UG, 0, 1, 1, "input"), Piece(UG, 3, 1, 3, "output"))
-    assert validate_route(g, Route("belt", wrong, 2.0), belt)
+    assert validate_route(g, _R("belt", wrong, 2.0), belt)
 
 
 def test_two_routes_never_cross_when_the_grid_is_stamped_in_between(unit, belt):
@@ -437,16 +437,16 @@ def test_two_routes_never_cross_when_the_grid_is_stamped_in_between(unit, belt):
 def test_a_second_underground_may_not_stand_between_the_ends_of_a_pair_of_the_same_axis(unit, belt):
     g = grid(*["~~~~~~~~~~~~"] * 3)
     from factorio_rl.solvers import Piece, Route
-    first = Route("belt", (Piece(UG, 2, 1, 1, "input"), Piece(UG, 6, 1, 1, "output")), 2.0)
+    first = _R("belt", (Piece(UG, 2, 1, 1, "input"), Piece(UG, 6, 1, 1, "output")), 2.0)
     g.terrain[1, 0:] = int(Terrain.FREE)  # a free row to run on
     g2 = g.with_route(first)
     assert g2.gap[1, 3:6].tolist() == [2, 2, 2] and g2.own[1, 2] == int(Own.UNDERGROUND)
     # a run that wants to land its own horizontal underground on tile 4 (inside the gap) is refused
-    bad = Route("belt", (Piece(UG, 3, 1, 1, "input"), Piece(UG, 8, 1, 1, "output")), 2.0)
+    bad = _R("belt", (Piece(UG, 3, 1, 1, "input"), Piece(UG, 8, 1, 1, "output")), 2.0)
     assert any("gap" in e or "under another" in e for e in validate_route(g2, bad, belt))
     # a vertical run crossing the gap is fine (other axis)
     g3 = grid(*["..........."] * 5)
-    g3b = g3.with_route(Route("belt", (Piece(UG, 2, 2, 1, "input"), Piece(UG, 6, 2, 1, "output")), 2.0))
+    g3b = g3.with_route(_R("belt", (Piece(UG, 2, 2, 1, "input"), Piece(UG, 6, 2, 1, "output")), 2.0))
     r = check(g3b, find_route(g3b, belt, (4, 0), (4, 4), costs=unit), belt)
     assert not any(p.tile in ((2, 2), (6, 2)) for p in r.pieces)
 
@@ -513,9 +513,9 @@ def test_a_pipe_next_to_a_foreign_fluid_is_refused_by_the_validator(gd):
     pm = Mover.pipe(gd)
     g = WorldGrid.empty(6, 3)
     g.own[1, 3], g.own_fluid[1, 3] = int(Own.PIPE), 9  # a foreign pipe at (3, 1)
-    touching = Route("pipe", (Piece(PIPE, 2, 2), Piece(PIPE, 2, 1), Piece(PIPE, 2, 0)), 3.0)  # (2, 1) joins it
+    touching = _R("pipe", (Piece(PIPE, 2, 2), Piece(PIPE, 2, 1), Piece(PIPE, 2, 0)), 3.0)  # (2, 1) joins it
     assert any("foreign" in e for e in validate_route(g, touching, pm, fluid=1))
-    apart = Route("pipe", (Piece(PIPE, 1, 2), Piece(PIPE, 1, 1), Piece(PIPE, 1, 0)), 3.0)
+    apart = _R("pipe", (Piece(PIPE, 1, 2), Piece(PIPE, 1, 1), Piece(PIPE, 1, 0)), 3.0)
     assert validate_route(g, apart, pm, fluid=1) == []
 
 
@@ -828,11 +828,11 @@ def test_a_pipe_end_may_not_touch_a_different_fluid(gd):
     ok = find_route(g2, pm, (0, 4), (9, 4), costs=cm, fluid=2)  # a free row between: fine
     assert validate_route(g2, ok, pm, fluid=2) == [] and not any(p.y == 3 for p in ok.pieces)
     from factorio_rl.solvers import Piece, Route
-    touching = Route("pipe", (Piece(PIPE, 0, 3), Piece(PIPE, 0, 4)), 2.0)  # the first piece joins the fluid-1 pipe at (0, 2)
+    touching = _R("pipe", (Piece(PIPE, 0, 3), Piece(PIPE, 0, 4)), 2.0)  # the first piece joins the fluid-1 pipe at (0, 2)
     assert any("foreign" in x for x in validate_route(g2, touching, pm, fluid=2))
-    pg = Route("pipe", (Piece(PTG, 3, 3, 3, "input"), Piece(PTG, 3, 5, 1, "output")), 2.0)  # entry's open side faces west, away from (3, 2)
+    pg = _R("pipe", (Piece(PTG, 3, 3, 3, "input"), Piece(PTG, 3, 5, 1, "output")), 2.0)  # entry's open side faces west, away from (3, 2)
     assert not any("foreign" in x for x in validate_route(g2, pg, pm, fluid=2))
-    pg_bad = Route("pipe", (Piece(PTG, 3, 3, 0, "input"), Piece(PTG, 3, 5, 2, "output")), 2.0)  # open side faces north: touches (3, 2)
+    pg_bad = _R("pipe", (Piece(PTG, 3, 3, 0, "input"), Piece(PTG, 3, 5, 2, "output")), 2.0)  # open side faces north: touches (3, 2)
     assert any("foreign" in x for x in validate_route(g2, pg_bad, pm, fluid=2))
 
 
@@ -866,7 +866,7 @@ def test_an_underground_entry_at_a_fed_source_must_face_the_feed(unit, belt):
     with pytest.raises(NoRoute):
         find_route(h, belt, (1, 1), (6, 1), costs=unit, src_feed=0)  # only a sideways entry could cross
     from factorio_rl.solvers import Piece, Route
-    side = Route("belt", (Piece(UG, 1, 1, 1, "input"), Piece(UG, 4, 1, 1, "output")), 2.0)
+    side = _R("belt", (Piece(UG, 1, 1, 1, "input"), Piece(UG, 4, 1, 1, "output")), 2.0)
     assert any("side-loaded" in x for x in validate_route(h, side, belt, endpoints_fed_ok=True))
 
 
@@ -876,9 +876,9 @@ def test_pole_validator_uses_the_smaller_wire_reach_of_the_source(gd):
     medium = Mover.pole(gd, "medium-electric-pole")
     g = WorldGrid.empty(30, 5)
     g.own[2, 0], g.proto[2, 0], g.names = int(Own.POLE), 0, (POLE,)  # a SMALL pole at the source: reach 7.5
-    far = Route("pole", (Piece("medium-electric-pole", 8, 2),), 1.0)  # 8 tiles away: within the medium pole's 9 but not the small one's 7.5
+    far = _R("pole", (Piece("medium-electric-pole", 8, 2),), 1.0)  # 8 tiles away: within the medium pole's 9 but not the small one's 7.5
     assert validate_route(g, far, medium, costs=cm, sources=[(0, 2)])
-    near = Route("pole", (Piece("medium-electric-pole", 7, 2),), 1.0)
+    near = _R("pole", (Piece("medium-electric-pole", 7, 2),), 1.0)
     assert validate_route(g, near, medium, costs=cm, sources=[(0, 2)]) == []
     r = find_pole_line(g, medium, [(0, 2)], [(20, 2)], costs=cm)
     assert math.hypot(r.pieces[0].x, r.pieces[0].y - 2) <= 7.5 + 1e-9
@@ -968,7 +968,7 @@ def test_pipe_end_rule_at_the_sink_for_each_heading(gd, heading):
     for kw in ({"dst_open": None}, {"dst_open": -1}):
         assert find_route(g, pm, src, dst, costs=cm, **kw).pieces == base.pieces
     from factorio_rl.solvers import Piece, Route
-    ug_end = Route("pipe", (Piece(PTG, 0, 2, 3, "input"), Piece(PTG, 10, 2, 1, "output")), 2.0)
+    ug_end = _R("pipe", (Piece(PTG, 0, 2, 3, "input"), Piece(PTG, 10, 2, 1, "output")), 2.0)
     assert (validate_route(g, ug_end, pm, dst_open=heading) == []) == (heading == 1)
     assert validate_route(g, ug_end, pm) == [] and validate_route(g, ug_end, pm, dst_open=-1) != []
 
@@ -1178,7 +1178,8 @@ def _brute_cost(g, mover, costs, src, dst, end_heading=None, max_pairs=None):
     """The exact cheapest self-avoiding run by exhaustive depth-first search (branch and bound), written from the rules alone: a run is a
     sequence of straight moves, a belt turns anywhere, an underground pair of 2..reach tiles starts in the heading the run arrived in and is
     followed by a straight step, nothing stands on a tile twice, two pairs on one line never nest or overlap, the sink is entered by a plain piece,
-    and (``end_heading`` None) some heading from the sink faces neither the run nor an own belt (off the grid is free).  Returns the cost or None.
+    and the last belt faces no tile of the run (``end_heading`` given: that heading; None: some heading from the sink that also faces no own belt, off the
+    grid is free).  Returns the cost or None.
     Only free ground and own belts occur on the grids that use it (no cliffs, no gaps, no own undergrounds)."""
     W, H = g.W, g.H
     pb, pug, reach = costs.piece_price(mover.entity), costs.piece_price(mover.hop_entity), mover.hop_reach
@@ -1193,8 +1194,10 @@ def _brute_cost(g, mover, costs, src, dst, end_heading=None, max_pairs=None):
     best = [math.inf]
 
     def end_ok(used):
-        if end_heading is not None or mover.kind != "belt":
+        if mover.kind != "belt":
             return True
+        if end_heading is not None:
+            return (dst[0] + V[end_heading][0], dst[1] + V[end_heading][1]) not in used
         for dx, dy in V:
             f = (dst[0] + dx, dst[1] + dy)
             if not (0 <= f[0] < W and 0 <= f[1] < H) or (f not in used and not (g.own[f[1], f[0]] in (int(Own.BELT), int(Own.UNDERGROUND)))):
@@ -1319,7 +1322,7 @@ def test_belt_router_equals_an_exhaustive_search_on_random_grids(gd, belt, model
         cmp += 1
         found += 1
         hopping += r.hops > 0
-    assert cmp > 250 and found > 100 and hopping > (15 if model == "unit" else 5)
+    assert cmp > 250 and found > 100 and hopping > (10 if model == "unit" else 5)     # (the head-on end heading is no run now: fewer runs hop)
 
 
 def test_pipe_router_equals_an_exhaustive_search_on_random_grids(gd):
@@ -1394,7 +1397,17 @@ def test_a_search_cap_ends_a_hopeless_search_with_a_clear_code(gd, belt):
 
 # ---- validate_route: what it used to accept
 def _route(kind, *pieces, capsules=(), clearings=()):
-    return Route_(kind, tuple(Piece_(*p) for p in pieces), 0.0, {}, tuple(clearings), tuple(capsules), 0.0)
+    return _R(kind, tuple(Piece_(*p) for p in pieces), 0.0, clearings=tuple(clearings), capsules=tuple(capsules))
+
+
+def _R(kind, pieces, cost, clearings=(), capsules=()):
+    """A hand-built route whose ``needs`` are what its pieces count (``validate_route`` checks them), plus the explosives of its capsules."""
+    needs = {}
+    for p in pieces:
+        needs[p.entity] = needs.get(p.entity, 0) + 1
+    if capsules:
+        needs[EXPL] = len(capsules)
+    return Route_(kind, tuple(pieces), cost, needs, tuple(clearings), tuple(capsules), 0.0)
 
 
 from factorio_rl.solvers.router import Piece as Piece_, Route as Route_  # noqa: E402
@@ -1508,8 +1521,10 @@ def _brute2(g, mover, cm, src, dst, *, eh=None, max_pairs=None, max_caps=0, src_
     lb = min(pb, (2 * pug - pb) / reach)
 
     def end_ok(used):
-        if eh is not None or not belt:
+        if not belt:
             return True
+        if eh is not None:      # the last belt faces a tile that is not a tile of the run
+            return (dst[0] + _V[eh][0], dst[1] + _V[eh][1]) not in used
         return any(not inb(f) or (f not in used and not ownbelt(*f)) for f in ((dst[0] + dx, dst[1] + dy) for dx, dy in _V))
 
     def dfs(t, h, used, pairs, cost, via, caps, cover):
@@ -1753,3 +1768,217 @@ def test_one_work_budget_bounds_the_whole_call_including_the_diagnosis(gd, belt)
     with pytest.raises(NoRoute) as e:
         find_route(g, belt, (0, 0), (c + 1, c), costs=cm, max_nodes=shared)
     assert e.value.code == "search_cap"
+
+
+# ------------------------------------------------------------------------------------------------------------ slice H4 (issues 10 and 15)
+# The hardest small grids that a seeded random search (``rev_brute.make_grid`` widened to 100 to 400 tiles with own belts, and pipes of 15 to 60 tiles, 50 000 work
+# units) found at b4f37a4: every one of them ended in ``search_cap`` there.  ``expect`` is the verdict of this router (the pipe cases were also checked against the
+# exhaustive search ``_brute2``); ``units`` the work it used from a budget of 1 000 000.
+HARD_CASES = [
+
+    {"rows":[">....v.....#.#...^","...#.~~...v~>v.<.~","~#^#^...<.#<v.~^.#",">~~#.#>.~......~<#","<....<#v~>...#...^","~..#v.~~......~.v.","...~.~~~###>.#<~#~","....~..^>.>v^#~<#>",">.#^>.v#....~#....","...^.#vv~~...>~..~",">..~.#..<v.~.^#..>","~..~.~...#..^~..##","#.v^<#..~#.<~.~<#.","...^.#~.v#^....^.^","#<>..>^....~...<^.","#~~..~<.>#.#..^~~.",".~~~v<.~#>.#.^.#.#","..##.<.^.v~v~#..#.","<>.^<>...~.>.#..#.",".v.#...v.....~.^<v"],"a":[11,13],"b":[4,0],"stock":{"cliff-explosives":2},"kw":{"end_heading":0},"ug":[[1,4,2,3,0],[4,4,2,3,0]],"gap":[[2,4,2],[3,4,2]],"kind":"belt","expect":"stock","units":4391},
+    {"rows":["v<^~..>#.#v..#~^","##<><..<^~..^~..","..#.<...#.^#v~^~","...#..~.#..<....","~v..^v.#~..~#~v<","#..~>.~v...#~.#<","..#.~.#~.#<....#","^.#v#.^.~>...#~.","v..~..~.^....><.",".<..#.#>.#^...##","<^.#...#~#.>.>..","v.~^<#>^......><","....#^.~#.#~<.^<","..^v.....^..<<#.",".#.>~..~~^<...v#","#<v~.^.<vv~~..^v",".~.>.#.v~><v<.#v","<.<v^^.##.#..~~<","~~>###.~.~v.#~#.","v.......##~.v.v."],"a":[1,6],"b":[11,19],"stock":{"cliff-explosives":1,"underground-belt":4},"kw":{"end_heading":1,"allow_fed_dst":True},"ug":[[11,1,2,3,0],[14,1,2,3,0]],"gap":[[12,1,2],[13,1,2]],"kind":"belt","expect":"stock","units":2432},
+    {"rows":["v>#^~~.v....~.","..><~#~...~.~~","#...<~#.#.##v.","~v.<..~~~.>#..","..<...>..v>##>",">..~.v.#^##..<","~#~#..~..#<#~.","#..^~..#>..~#<","...~^<.>#~~.v^",".>~<..^>>.....",".^~#^<<.v^.v~.","^<~~...#>^~##~","....##v^....^.","^.v..~v~#.#~^<",".^>..~>~.v~><#","v~...><.v....~","...>#~<~<..^.v",".<..#.<>~.~#..","v..v.#~<..v~<^","..<^.#~#..>..."],"a":[8,0],"b":[10,5],"stock":{"cliff-explosives":9,"underground-belt":0},"kw":{"end_heading":3},"ug":[],"gap":[],"kind":"belt","expect":"no_path","units":1966},
+    {"rows":[".#...~.<#>.~^.~.^","^.<..^#..~..#>##.","v#.>~^^~.v...v~<.","...~~~>^.v#.<^^>>","...<~.#~~..<~<~~.",".#..>vv<>~<~#.>v#","~.><.#^#.v^...v.<",".v<.v^...#..>~~<.","...~....v.<^#>.^.","##....~..~...#...","^>~~~#~~#.<#~>~.#","^#..~....#>##.###"],"a":[6,8],"b":[11,6],"stock":{"cliff-explosives":0,"underground-belt":4},"kw":{"end_heading":None},"ug":[],"gap":[],"kind":"belt","expect":"no_path","units":1952},
+    {"rows":["~~#","...","...",".~~","~..","..~","~#.",".~#",".~#",".~#","#~#","...","..#","#..","..~","#~#","...","~#.","..."],"a":[2,6],"b":[1,2],"stock":{"cliff-explosives":1},"kw":{"src_open":3},"ug":[[0,1,4,0,1],[0,3,4,2,1]],"gap":[[0,2,4]],"kind":"pipe","expect":"stock","units":13414},
+    {"rows":[".##..~##..","..##~#.#..","~...#~~#.#",".....~...~","........~~","~.~#.##~.."],"a":[0,3],"b":[5,1],"stock":{"cliff-explosives":1},"kw":{},"ug":[],"gap":[],"kind":"pipe","expect":"stock","units":1263},
+    {"rows":["...",".~.","~.#","#.#","~#.",".#~",".~#","~..","...","..~","..#","~..","#..",".#.","...","#.#",".~~","~..","~~."],"a":[0,13],"b":[0,3],"stock":{"cliff-explosives":1},"kw":{"src_open":3},"ug":[],"gap":[],"kind":"pipe","expect":"stock","units":481},
+]
+
+
+def _hard_grid(c):
+    g = WorldGrid.from_text(c["rows"])
+    for x, y, o, d, fl in c["ug"]:
+        g.own[y, x], g.own_dir[y, x], g.own_fluid[y, x] = o, d, fl
+    for x, y, b in c["gap"]:
+        g.gap[y, x] = b
+    return g
+
+
+@pytest.mark.parametrize("i", range(len(HARD_CASES)))
+def test_the_hardest_small_grids_of_the_random_search_get_a_verdict_in_bounded_work(gd, unit, i):
+    """Issue 10, point 1: no ``search_cap`` on a small grid.  The bounds are fixed numbers of work units and of held entries (a proxy for time and for memory,
+    ``router.STATS``), not a clock: 50 000 units are 1 s, 250 000 entries are about 25 MB."""
+    from factorio_rl.solvers import router as R
+    c = HARD_CASES[i]
+    g = _hard_grid(c)
+    mover = Mover.pipe(gd) if c["kind"] == "pipe" else Mover.belt(gd)
+    for k in R.STATS:
+        R.STATS[k] = 0
+    bud = [50_000]
+    try:
+        r = find_route(g, mover, tuple(c["a"]), tuple(c["b"]), costs=unit, stock=c["stock"], max_nodes=bud, **c["kw"])
+        code = "ok"
+        assert validate_route(g, r, mover, costs=unit, end_heading=c["kw"].get("end_heading"), endpoints_fed_ok=bool(c["kw"].get("allow_fed_dst")),
+                              src_open=c["kw"].get("src_open"), dst_open=c["kw"].get("dst_open")) == []
+    except NoRoute as e:
+        code = e.code
+    assert code == c["expect"]
+    assert 50_000 - bud[0] <= 30_000, 50_000 - bud[0]
+    assert R.STATS["peak_entries"] <= 250_000
+
+
+def test_the_verdict_does_not_depend_on_the_budget_once_there_is_one(gd, unit):
+    """The old search for a cheaper run kept the run found when its slice ran out, so "cheapest" depended on the budget (issue 10, smaller points).  Now the
+    cost and the code are the same at every budget that is enough."""
+    for c in HARD_CASES:
+        g = _hard_grid(c)
+        mover = Mover.pipe(gd) if c["kind"] == "pipe" else Mover.belt(gd)
+        got = []
+        for mn in (60_000, 200_000, 1_000_000):
+            try:
+                r = find_route(g, mover, tuple(c["a"]), tuple(c["b"]), costs=unit, stock=c["stock"], max_nodes=mn, **c["kw"])
+                got.append(("ok", r.cost, r.pieces))
+            except NoRoute as e:
+                got.append((e.code,))
+        assert got[0] == got[1] == got[2], c["rows"]
+
+
+@pytest.mark.parametrize("n", [60, 128])
+def test_a_sink_whose_only_free_neighbour_is_the_run_has_no_run_and_the_proof_is_cheap(unit, belt, n):
+    """Issue 10, point 2 (memory): three own belts around the sink face away from it, so the one free neighbour is part of every run, and then the last belt
+    would face the run: no run.  The old exact search walked every self-avoiding run of the open field to find that out (650 to 920 MB at 60 x 60 and
+    128 x 128, ended in ``search_cap``); now the neighbour is banned and the sink is shut in."""
+    from factorio_rl.solvers import router as R
+    g = WorldGrid.empty(n, n)
+    c = n // 2
+    for (x, y, d) in ((c, c - 1, 0), (c + 1, c, 1), (c, c + 1, 2)):
+        g.own[y, x], g.own_dir[y, x], g.proto[y, x] = int(Own.BELT), d, 2
+    for k in R.STATS:
+        R.STATS[k] = 0
+    with pytest.raises(NoRoute) as ei:
+        find_route(g, belt, (0, 0), (c, c), costs=unit)
+    assert ei.value.code == "no_path"
+    assert R.STATS["expanded"] <= 6 * n * n and R.STATS["peak_entries"] <= 30 * n * n, R.STATS
+
+
+def test_a_sink_shut_in_by_unexplored_ground_is_answered_without_a_search(unit, belt):
+    """Issue 10, point 1: "a sink ringed by unexplored tiles gives search_cap after 10.8 s on 256 x 256": the part of the ground the sink is in is 2 tiles."""
+    from factorio_rl.solvers import router as R
+    n, c = 256, 128
+    g = WorldGrid.empty(n, n)
+    g.terrain[c - 2:c + 3, c - 2:c + 4] = int(Terrain.UNEXPLORED)
+    g.terrain[c, c] = int(Terrain.FREE)
+    g.terrain[c, c + 1] = int(Terrain.FREE)
+    for k in R.STATS:
+        R.STATS[k] = 0
+    with pytest.raises(NoRoute) as ei:
+        find_route(g, belt, (0, 0), (c, c), costs=unit)
+    assert ei.value.code == "no_path"
+    assert R.STATS["expanded"] == 0, R.STATS
+
+
+def test_a_cliff_hop_gap_and_a_dead_end_exit_do_not_make_the_search_wander(gd, unit, belt):
+    """Branch and bound: a hop exit is followed by a forced straight step, so the cheapest relaxed run can turn back over its own exit tile; the bans of
+    ``_solve_stages`` settle it in a few nodes (the old exact search needed 6 000 to 27 000 work units on this 8 x 19 grid, and ran out at 50 000)."""
+    from factorio_rl.solvers import router as R
+    rows = [".##.~#v~", "v.><....", "....#.#~", "..^....~", "#v<<#.#>", "#~<.<.^v", ".^<..~~v", "v.....^.", ".<.>.#~.", "..^...#<", ">#..^#.>", "#.>.>.#~",
+            "~..~..^v", "^.<.^^..", ".~<..#~#", "~~>#~#.~", ".>..#.>^", "#.<..~v.", "..~#..v~"]
+    g = WorldGrid.from_text(rows)
+    for k in R.STATS:
+        R.STATS[k] = 0
+    bud = [50_000]
+    try:
+        r = find_route(g, belt, (5, 15), (1, 2), costs=unit, stock={EXPL: 9}, end_heading=3, allow_fed_dst=True, max_nodes=bud)
+    except NoRoute as e:
+        assert e.code in ("no_path", "stock")
+    else:
+        assert validate_route(g, r, belt, costs=unit, end_heading=3, endpoints_fed_ok=True) == []
+    assert 50_000 - bud[0] <= 5_000 and R.STATS["nodes"] <= 200, (50_000 - bud[0], R.STATS)
+
+
+def test_an_end_heading_that_points_back_into_the_run_is_no_run_and_the_validator_says_so(unit, belt):
+    """Issue 15: ``end_heading`` toward the previous tile gave a head-on last belt that ``find_route`` and ``validate_route`` accepted."""
+    g = WorldGrid.empty(6, 2)
+    r = find_route(g, belt, (0, 0), (3, 0), costs=unit, end_heading=3)       # the last belt faces west: the run must come from the other side
+    tiles = [p.tile for p in r.pieces]
+    assert (2, 0) not in tiles and r.pieces[-1].direction == 3 and r.cost == 6.0
+    assert validate_route(g, r, belt, end_heading=3) == []
+    head_on = _R("belt", tuple(Piece_(BELT, x, 0, 1 if x < 3 else 3) for x in range(4)), 4.0)
+    assert "the last belt faces into the run" in validate_route(g, head_on, belt, end_heading=3)
+    with pytest.raises(NoRoute) as ei:      # only way in is the facing tile: no run
+        find_route(WorldGrid.from_text([".....", "~~~~~"]), belt, (0, 0), (3, 0), costs=unit, end_heading=3)
+    assert ei.value.code == "no_path"
+    assert find_route(WorldGrid.empty(6, 2), belt, (3, 0), (3, 0), costs=unit, end_heading=3).pieces[0].direction == 3       # one piece: it faces nothing of the run
+
+
+def test_validate_route_checks_the_piece_entities_and_the_needs(gd, belt):
+    """Issue 15: a belt run made of pipe pieces, a fast belt piece, and one belt of ``needs`` for six pieces all validated."""
+    g = WorldGrid.empty(8, 2)
+    good = _R("belt", tuple(Piece_(BELT, x, 0, 1) for x in range(6)), 6.0)
+    assert validate_route(g, good, belt, end_heading=1) == []
+    pipes = _R("belt", tuple(Piece_(PIPE, x, 0, 1) for x in range(6)), 6.0)
+    assert any("pipe" in e and "places" in e for e in validate_route(g, pipes, belt, end_heading=1))
+    fast = _R("belt", tuple(Piece_("fast-transport-belt" if x == 2 else BELT, x, 0, 1) for x in range(6)), 6.0)
+    assert any("fast-transport-belt" in e for e in validate_route(g, fast, belt, end_heading=1))
+    lie = Route_("belt", good.pieces, 6.0, {BELT: 1}, (), (), 0.0)
+    assert any("needs" in e for e in validate_route(g, lie, belt, end_heading=1))
+    no_needs = Route_("belt", good.pieces, 6.0, {}, (), (), 0.0)
+    assert any("needs" in e for e in validate_route(g, no_needs, belt, end_heading=1))
+    assert validate_route(g, find_route(g, belt, (0, 0), (5, 0), costs=CostModel.unit(gd)), belt) == []
+
+
+def test_max_hops_zero_is_no_path_not_a_stock_shortage(belt, unit):
+    """Issue 15: ``max_hops=0`` with unlimited stock raised ``stock`` ("the stock holds no undergrounds"); ``max_hops`` is the caller's cap, not a stock."""
+    g = WorldGrid.from_text(["..~.."])
+    assert find_route(g, belt, (0, 0), (4, 0), costs=unit).hops == 1
+    assert find_route(g, belt, (0, 0), (4, 0), costs=unit, max_hops=1).hops == 1
+    with pytest.raises(NoRoute) as ei:
+        find_route(g, belt, (0, 0), (4, 0), costs=unit, max_hops=0)
+    assert ei.value.code == "no_path"
+    with pytest.raises(NoRoute) as ei:
+        find_route(g, belt, (0, 0), (4, 0), costs=unit, stock={UG: 0})
+    assert ei.value.code == "stock" and ei.value.needs == {UG: 2}
+    with pytest.raises(NoRoute) as ei:      # a real stock shortage still says what to craft, and ``max_hops`` still binds in the diagnosis
+        find_route(g, belt, (0, 0), (4, 0), costs=unit, stock={UG: 0}, max_hops=0)
+    assert ei.value.code == "no_path"
+
+
+def test_the_flat_array_and_compacted_heap_paths_give_the_same_runs_as_the_dict_path(gd, unit, monkeypatch):
+    """Slice H4 review (memory): past ``_MIGRATE`` states the search keeps ``best`` and ``prev`` in flat arrays and a big heap is compacted; the bounds are checked every
+    ``_CHECK`` + 1 expansions.  Force both on small grids (check at every expansion, migrate at once, compact at once) and compare with the default path."""
+    from factorio_rl.solvers import router as R
+    belt = Mover.belt(gd)
+    rng = random.Random(41)
+    grids = []
+    for _ in range(40):
+        W, H = rng.randint(6, 14), rng.randint(6, 14)
+        rows = ["".join(rng.choice("......~~#") for _ in range(W)) for _ in range(H)]
+        rows[0] = "." + rows[0][1:]
+        rows[-1] = rows[-1][:-1] + "."
+        grids.append(WorldGrid.from_text(rows))
+
+    def run():
+        out = []
+        for g in grids:
+            try:
+                r = find_route(g, belt, (0, 0), (g.W - 1, g.H - 1), costs=unit)
+                out.append((round(r.cost, 6), [(p.x, p.y, p.direction, p.role) for p in r.pieces]))
+            except NoRoute as e:
+                out.append(e.code)
+        return out
+    base = run()
+    assert any(isinstance(o, tuple) for o in base) and any(isinstance(o, str) for o in base)
+    monkeypatch.setattr(R, "_CHECK", 0)
+    monkeypatch.setattr(R, "_MIGRATE", 0)
+    monkeypatch.setattr(R, "_HEAP_SOFT", 0)
+    assert run() == base
+
+
+def test_a_search_with_too_many_live_entries_is_a_search_cap(gd, unit, monkeypatch):
+    """The entry bounds are a deterministic second budget: past ``_HEAP_CAP`` live heap entries, or ``_STATE_CAP`` states, the call raises ``search_cap``."""
+    from factorio_rl.solvers import router as R
+    belt = Mover.belt(gd)
+    g = WorldGrid.empty(40, 40)
+    monkeypatch.setattr(R, "_CHECK", 0)
+    monkeypatch.setattr(R, "_HEAP_SOFT", 0)
+    monkeypatch.setattr(R, "_HEAP_CAP", 5)
+    with pytest.raises(NoRoute) as ei:
+        find_route(g, belt, (0, 0), (39, 39), costs=unit)
+    assert ei.value.code == "search_cap"
+    monkeypatch.undo()
+    monkeypatch.setattr(R, "_CHECK", 0)
+    monkeypatch.setattr(R, "_STATE_CAP", 50)
+    with pytest.raises(NoRoute) as ei:
+        find_route(g, belt, (0, 0), (39, 39), costs=unit)
+    assert ei.value.code == "search_cap"

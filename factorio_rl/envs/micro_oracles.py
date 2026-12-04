@@ -114,6 +114,9 @@ class Oracle:
         self._note = ""
         self.plan_seconds = 0.0
         self.invalid_plan_actions = 0
+        self._claim: bool | None = None       # ``optimal`` as the class (or ``__init__``) declares it, read at the first ``act``
+        self._plan_optimal = True             # a ``plan`` that falls back to a plan that is not the fewest placements sets this False
+        self._arena_optimal: list = []        # per arena: was its plan from the last call that made one optimal?
 
     def kind(self, k: str) -> str:
         if k not in self.kinds:
@@ -139,6 +142,7 @@ class Oracle:
         if self._agent_built(pl, m):
             return None, "prefix-assisted arena: entities of the agent already stand, and the oracle plans only from an empty arena"
         self._note = ""
+        self._plan_optimal = True
         try:
             plan = self.plan(View(spec, pl, m))
         except NoPlan as e:
@@ -157,8 +161,11 @@ class Oracle:
         pl = spec.unflatten(obs.detach().cpu()).numpy()
         m = mask.detach().cpu().numpy()
         N = pl.shape[0]
+        if self._claim is None:
+            self._claim = bool(self.optimal)
         if self._plans is None or len(self._plans) != N:
             self._plans = [None] * N
+            self._arena_optimal = [True] * N
             self.reasons, self.notes, self.plan_lengths = [""] * N, [""] * N, [0] * N
         t = np.rint((1.0 - pl[:, spec.C_TIME, 0, 0]) * spec.placement_steps).astype(int)  # steps taken so far
         out = np.full(N, spec.A_DONE, np.int64)
@@ -167,11 +174,13 @@ class Oracle:
                 t0 = time.perf_counter()
                 self._plans[i], self.reasons[i] = self._solve(pl[i], m[i])
                 self.notes[i] = self._note
+                self._arena_optimal[i] = self._plan_optimal
                 self.plan_lengths[i] = len(self._plans[i]) if self._plans[i] is not None else 0
                 self.plan_seconds += time.perf_counter() - t0
             p = self._plans[i]
             if p is not None and t[i] < len(p):
                 out[i] = p[t[i]]
+        self.optimal = self._claim and all(self._arena_optimal)   # per plan, not for ever: a later call whose plans are all optimal says so again
         return torch.from_numpy(out)
 
     __call__ = act
@@ -319,7 +328,7 @@ class Level6Oracle(Oracle):
                 if (b[0], b[1]) != (f[0], f[1]):
                     return [(I, f[0], f[1], f[2], None), (I, b[0], b[1], b[2], None)]
         self._note = "the boiler cannot be fed by a second inserter from the chest: only the furnace is fed"
-        self.optimal = False  # one inserter feeds only the furnace: the arena is not solved under measure='share', so no optimality claim
+        self._plan_optimal = False  # one inserter feeds only the furnace: the arena is not solved under measure='share', so no optimality claim for THIS plan
         f = to_f[0]
         return [(I, f[0], f[1], f[2], None)]
 

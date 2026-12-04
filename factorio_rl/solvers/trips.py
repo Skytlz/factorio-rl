@@ -517,7 +517,7 @@ class _Planner:
                 if dump:
                     first = True
                     for i, v in sorted(dump.items()):
-                        tl.add("give", p.transfer_ticks if first else 0, item=i, count=v, to=job.home, note="to the stockpile")
+                        tl.add("give", p.transfer_ticks if first else 0, item=i, count=v, to=job.home, note="to the stockpile", reach=p.chest_reach)
                         first = False
             trips.append((k, loaded["taken"], tuple(a.w.idx for a in T.acts), t_start, tl.t))
             k += 1
@@ -580,7 +580,7 @@ class _Planner:
             tl.walk_to(st.tile, p.chest_reach, note="to a store")
             first = True
             for item, n in sorted(items.items()):
-                tl.add("take", p.transfer_ticks if first else 0, item=item, count=n, to=st.tile)
+                tl.add("take", p.transfer_ticks if first else 0, item=item, count=n, to=st.tile, reach=p.chest_reach)
                 first = False
         ready: dict = {}
         for item, (con, gain, secs) in vecs.items():
@@ -594,28 +594,28 @@ class _Planner:
         for a in T.acts:
             w = a.w
             if a.clear:
-                clearing_steps(tl, w.clears, gd, p)
+                clearing_steps(tl, w.clears, gd, p, grid=getattr(self.metric, "grid", None))
             if a.throw:
                 capsule_steps(tl, w.caps, gd, p)
             for pl in a.pl:
-                tl.walk_to((pl.x, pl.y), p.build_reach, note="to a placement")
+                tl.walk_to((pl.x, pl.y), p.chest_reach if self.remove else p.build_reach, note="to a placement")   # picking up uses the reach distance, building the build distance
                 if self.remove:
-                    tl.add("pick", p.place_ticks, item=pl.item, count=1, entity=pl.entity or pl.item, to=(pl.x, pl.y))
+                    tl.add("pick", p.place_ticks, item=pl.item, count=1, entity=pl.entity or pl.item, to=(pl.x, pl.y), reach=p.chest_reach)
                 else:
                     use_crafted(pl.item, 1.0)
-                    tl.add("place", p.place_ticks, item=pl.item, count=1, entity=pl.entity or pl.item, to=(pl.x, pl.y))
+                    tl.add("place", p.place_ticks, item=pl.item, count=1, entity=pl.entity or pl.item, to=(pl.x, pl.y), reach=p.build_reach)
             if a.give:
                 tl.walk_to(w.stop.tile, p.chest_reach, note="to a chest")
                 first = True
                 for item, n in sorted(a.give.items()):
                     use_crafted(item, n)
-                    tl.add("give", p.transfer_ticks if first else 0, item=item, count=n, to=w.stop.tile)
+                    tl.add("give", p.transfer_ticks if first else 0, item=item, count=n, to=w.stop.tile, reach=p.chest_reach)
                     first = False
             if a.take:
                 tl.walk_to(w.stop.tile, p.chest_reach, note="to a chest")
                 first = True
                 for item, n in sorted(a.take.items()):
-                    tl.add("take", p.transfer_ticks if first else 0, item=item, count=n, to=w.stop.tile, note="pickup")
+                    tl.add("take", p.transfer_ticks if first else 0, item=item, count=n, to=w.stop.tile, note="pickup", reach=p.chest_reach)
                     first = False
         return {"taken": taken, "surplus": surplus}
 
@@ -651,6 +651,51 @@ def replay(steps, gd, params: Params, *, slots: Optional[int] = None):
         peaks[trip] = max(peaks.get(trip, 0), inv.used())
     return peaks, dict(inv.contents)
 
+def validate_plan(plan, *, tol: float = 1e-6) -> list:
+    """Independent check of a ``JobPlan``'s positions; returns the list of complaints (empty: fine).  Every walk ends within the reach it relied on of
+    its target (the distance the game measures, to the entity's centre) and, when the plan was made on a grid, on a walkable tile (never water,
+    cliff, rock, foreign ground); every ``place``, ``pick``, ``take``, ``give``, ``mine`` and ``throw`` is done from within its reach of the tile it works
+    on.  It reads the steps only (``Step.at``, ``to``, ``target``, ``reach``), none of the planner's helpers."""
+    errs = []
+    cost = getattr(plan.metric, "cost", None)
+    for i, s in enumerate(plan.steps):
+        if s.track != "builder" or s.kind not in ("walk", "place", "pick", "take", "give", "mine", "throw"):
+            continue
+        if s.reach <= 0:
+            errs.append(f"step {i} ({s.kind}): no reach recorded, so none can be checked")
+            continue
+        if s.kind == "walk" and s.target is None:
+            errs.append(f"step {i} ({s.note}): a walk with no target")
+            continue
+        if s.kind != "walk" and s.to is None:
+            errs.append(f"step {i} ({s.kind}): no tile recorded")
+            continue
+        if s.kind == "walk":
+            if s.target is not None and math.hypot(s.to[0] - s.target[0], s.to[1] - s.target[1]) > s.reach + tol:
+                errs.append(f"step {i} ({s.note}): the walk ends at {s.to}, {math.hypot(s.to[0] - s.target[0], s.to[1] - s.target[1]):.3f} from {s.target}, reach {s.reach}")
+            if cost is not None:
+                def ok(pt):          # on walkable ground: the tile it floors to, or (on a tile edge) any of the tiles that meet there
+                    ix, iy = int(math.floor(pt[0] + 1e-9)), int(math.floor(pt[1] + 1e-9))
+                    xs = [ix - 1, ix] if abs(pt[0] - round(pt[0])) < 1e-9 else [ix]
+                    ys = [iy - 1, iy] if abs(pt[1] - round(pt[1])) < 1e-9 else [iy]
+                    return any(0 <= x < cost.shape[1] and 0 <= y < cost.shape[0] and math.isfinite(cost[y, x]) for x in xs for y in ys)
+                if not ok(s.to):
+                    errs.append(f"step {i} ({s.note}): the builder is parked at {s.to}, which is not walkable ground")
+                if not ok(s.at):
+                    errs.append(f"step {i} ({s.note}): the walk starts at {s.at}, which is not walkable ground")
+                pts = list(s.via) or [s.at, s.to]
+                for p, q in zip(pts, pts[1:]):
+                    n = max(1, int(math.ceil(math.hypot(q[0] - p[0], q[1] - p[1]) / 0.25)))
+                    for k in range(1, n):
+                        m = (p[0] + (q[0] - p[0]) * k / n, p[1] + (q[1] - p[1]) * k / n)
+                        if not ok(m):
+                            errs.append(f"step {i} ({s.note}): the walk passes {m}, which is not walkable ground")
+                            break
+        elif s.to is not None and math.hypot(s.to[0] - s.at[0], s.to[1] - s.at[1]) > s.reach + tol:
+            errs.append(f"step {i} ({s.kind}): done from {s.at}, {math.hypot(s.to[0] - s.at[0], s.to[1] - s.at[1]):.3f} from {s.to}, reach {s.reach}")
+    return errs
+
+
 # ---------------------------------------------------------------------------------------------------------------- entry points
 def plan_job(job: JobSpec, gd, *, params: Optional[Params] = None, metric=None, codec=None, grid=None) -> JobPlan:
     """Plan ``job``: trips, steps, times.  ``metric`` (anything with ``walk(a, b) -> tiles``) wins over ``grid``; with neither, walks are
@@ -684,10 +729,14 @@ def housekeeping_job(kind: str, gives, *, home: Tile = (0.0, 0.0), takes=(), **k
     return JobSpec(kind=kind, stops=tuple(stops), home=home, **kw)
 
 
-def job_from_route(route, *, kind: str = "connect", home: Tile = (0.0, 0.0), **kw) -> JobSpec:
+def job_from_route(route, *, kind: str = "connect", home: Tile = (0.0, 0.0), gd=None, **kw) -> JobSpec:
     """A ``JobSpec`` for a ``router.Route``: its pieces are the placements (the item is the entity), its clearings and capsule tiles ride along.
-    The stop tile is the first piece; the placements keep the route's building order."""
-    pl = tuple(Placement(item=pc.entity, x=float(pc.x), y=float(pc.y), entity=pc.entity) for pc in route.pieces)
-    first = (float(route.pieces[0].x), float(route.pieces[0].y)) if route.pieces else home
+    The stop tile is the first piece; the placements keep the route's building order.  A piece stands at the CENTRE of its footprint (reach is measured
+    to an entity's centre): its tile number plus half the footprint from ``gd.footprints`` (``gd`` None: one tile, half a tile)."""
+    def centre(pc):
+        w, h = (gd.footprints.get(pc.entity, (1, 1)) if gd is not None else (1, 1))
+        return float(pc.x) + w / 2.0, float(pc.y) + h / 2.0
+    pl = tuple(Placement(item=pc.entity, x=centre(pc)[0], y=centre(pc)[1], entity=pc.entity) for pc in route.pieces)
+    first = centre(route.pieces[0]) if route.pieces else home
     return JobSpec(kind=kind, stops=(Stop(tile=first, placements=pl, clearings=tuple(route.clearings),
                                           capsule_tiles=tuple(route.capsules)),), home=home, **kw)

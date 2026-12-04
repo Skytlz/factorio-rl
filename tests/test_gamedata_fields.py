@@ -41,6 +41,7 @@ def raw():
         "inserter": {"inserter": {"pickup_position": [0, -1], "insert_position": [0, 1.2], "rotation_speed": 0.014, "extension_speed": 0.035,
                                   "energy_source": {"type": "electric"}},
                      "burner-inserter": {"pickup_position": [0, -1], "insert_position": [0, 1.2], "rotation_speed": 0.01, "extension_speed": 0.02,
+                                         "allow_burner_leech": True,
                                          "energy_source": {"type": "burner", "fuel_categories": ["chemical"], "effectivity": 0.5}},
                      "broken": {"insert_position": [0, 1]}},
         "container": {"wooden-chest": {"collision_box": [[-0.35, -0.35], [0.35, 0.35]], "inventory_size": 16},
@@ -83,8 +84,10 @@ def gd():
 
 def test_inserters_containers_and_fuels(gd):
     assert gd.inserter_protos == {
-        "inserter": {"pickup": (0, -1), "drop": (0, 1.2), "energy_source": "electric", "rotation_speed": 0.014, "extension_speed": 0.035},
-        "burner-inserter": {"pickup": (0, -1), "drop": (0, 1.2), "energy_source": "burner", "rotation_speed": 0.01, "extension_speed": 0.02}}   # "broken" has no pickup
+        "inserter": {"pickup": (0, -1), "drop": (0, 1.2), "energy_source": "electric", "rotation_speed": 0.014, "extension_speed": 0.035,
+                     "allow_burner_leech": False},                                                                                       # the flag defaults to false
+        "burner-inserter": {"pickup": (0, -1), "drop": (0, 1.2), "energy_source": "burner", "rotation_speed": 0.01, "extension_speed": 0.02,
+                            "allow_burner_leech": True}}   # "broken" has no pickup
     assert gd.container_protos == {"wooden-chest": {"size": (1, 1), "inventory_size": 16}, "steel-chest": {"size": (1, 1), "inventory_size": 48}}  # no collision box: not a footprint
     assert gd.containers == {"wooden-chest": 16, "steel-chest": 48, "no-size": 5}                                                                 # the old field is untouched
     assert gd.fuel_items == {"coal": {"categories": ("chemical",), "joules": 4e6}, "wood": {"categories": ("chemical",), "joules": 2e6},   # the singular fuel_category and no field both mean chemical
@@ -150,6 +153,9 @@ def test_real_dump_inserters_containers_fuels_and_fluid_boxes_equal_the_raw_prot
         r = d["inserter"][n]
         assert p["pickup"] == tuple(r["pickup_position"]) and p["drop"] == tuple(r["insert_position"])
         assert (p["rotation_speed"], p["extension_speed"], p["energy_source"]) == (r["rotation_speed"], r["extension_speed"], r["energy_source"]["type"])
+        assert p["allow_burner_leech"] is bool(r.get("allow_burner_leech", False))
+    box = d["character"]["character"]["collision_box"]
+    assert real.character["collision_half_width"] == max(abs(v) for pt in box for v in pt) > 0
     assert real.inserter_protos["long-handed-inserter"]["pickup"] == (0, -2) and real.inserter_protos["burner-inserter"]["energy_source"] == "burner"
     assert real.container_protos["wooden-chest"] == {"size": (1, 1), "inventory_size": 16}
     assert real.fuel_items["coal"] == {"categories": ("chemical",), "joules": 4e6} and real.fuel_items["rocket-fuel"]["joules"] == 1e8

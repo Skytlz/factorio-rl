@@ -46,10 +46,10 @@ sys.path.insert(0, str(ROOT))
 from factorio_rl.flow import free_supply, hand_flows, ideal_rates, lab_bonus_of, rocket_part_rate, research_rate  # noqa: E402
 from factorio_rl.spec import LOGISTICS_SELECTABLE, MINE_TARGETS, MacroSpec  # noqa: E402
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
-from factorio_rl.trace import (ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
+from factorio_rl.trace import (rules_version, ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
                                UnknownFingerprint, audit_counters, check_pieces, check_step, counters_state, describe_variant, executor_info,
-                               forced_flag, load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, scope_groups, sidecar_path,
-                               spec_for_trace)
+                               SIDECAR_SUFFIXES, load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, resolve_forced,
+                               scope_groups, sidecar_path, spec_for_trace)
 
 STANDARD_SEEDS = tuple(range(100, 900, 100))  # the eight maps of DESIGN.md section 7.2
 CAP_HOURS = 20.0  # owner decision of 2026-12-01
@@ -65,7 +65,7 @@ LOCK_NAME = ".factorio_game.lock"
 LOCK_STALE_MIN = 45
 WALL_LIMIT_MIN = 40.0  # below the lock's staleness limit
 KILL_GRACE_S = 10.0  # POSIX: how long play.py gets to close its instance after SIGTERM before everything left is SIGKILLed
-SIDECARS = (".logi.json", ".audit.txt", ".counters.jsonl", ".jobs.jsonl", ".counts.json", ".final_report_missing.json")  # next to a trace X.jsonl; deleted before a game
+SIDECARS = SIDECAR_SUFFIXES  # next to a trace X.jsonl; deleted before a game (here and in scripts/play.py)
 
 
 # ------------------------------------------------------------------------------------------------ one trace
@@ -376,7 +376,7 @@ def audit_status(spec: MacroSpec, tr: Trace, counters: list[dict] | None, counte
     ``problems``, the same verdict as ``audit_trace.py`` (exit 3)."""
     note = [marker_text(marker)] if marker else []
     if counters:
-        problems = audit_counters(spec, tr, counters, step, jobs=jobs, final_forced=final_forced, **kw)
+        problems = audit_counters(spec, tr, counters, step, jobs=jobs, final_forced=final_forced, final_marked=bool(marker), **kw)
         if problems:
             return {"status": "failed", "problems": problems + note}
         return {"status": "unaudited", "problems": note} if marker else {"status": "audited", "problems": []}
@@ -447,7 +447,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         enemies, enemies_src = "unknown", "not recorded: neither X.logi.json nor the trace says"
     ex = executor_info({**tr.meta, **settings})
     if final_forced is None:
-        final_forced = forced_flag({**tr.meta, **settings})  # a non-boolean is a ValueError (REFUSED), as in audit_trace.py
+        final_forced = resolve_forced(tr.meta, settings)  # a non-boolean, or a settings file that contradicts the trace's own stamp, is a ValueError (REFUSED), as in audit_trace.py
     caps_off = bool(getattr(spec, "caps_off", False))  # the setting is the SPEC's (slice N); no operator flag can say it
     step_note = (STEP_NOT_RECORDED if counters and spec.logistics and ex["executor_step"] is None else None)
     if counters:
@@ -466,6 +466,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
                                if any(a.get("logistics") for a in full) else
                                "the trace has no logistics block: its features were not measured (the executor fills them when RealConfig.measure_logistics is on)"),
         "point_result": "one game; not a rate",
+        "rules_version": rules_version(tr),
         "audit": audit_status(spec, tr, counters, counters_file, ex["executor_step"], jobs=jobs, final_forced=final_forced, marker=marker,
                               caps_off=ex["caps_off"], no_repairs=ex["no_repairs"], skill_checkpoint=ex["skill_checkpoint"]),
         "final_report_missing": marker_text(marker) if marker else None, "jobs_incomplete": marker_hides_jobs(marker),
@@ -695,7 +696,7 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
     for r in results:
         h = r["header"]
         groups.setdefault((h["variant"], h["fingerprint"], str(h["enemies"]), h["backend"], tuple(h["virtual_scope"]),
-                           h["caps"]["hours"], h["caps"]["decisions"], h["audit"]["status"], h["executor_step"],
+                           h["caps"]["hours"], h["caps"]["decisions"], h["audit"]["status"], h["rules_version"], h["executor_step"],
                            json.dumps(h["pieces"], sort_keys=True), h["executor_label"], h["step_note"]), []).append(r)
     for key, rows in groups.items():
         h0 = rows[0]["header"]
@@ -704,7 +705,7 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
                      f"policy {h0['policy']}, skill checkpoint {h0['skill_checkpoint']}, "
                      + (f"EXECUTOR {h0['executor_label']}; {piece_line(h0['pieces'])}, " if h0["executor_label"] else "")
                      + (f"{h0['step_note']}, " if h0["step_note"] else "")
-                     + f"AUDIT {h0['audit']['status'].upper()}"
+                     + f"AUDIT {h0['audit']['status'].upper()} (rules v{h0['rules_version']}{', the recipe floor: fuel and fluids unbounded' if h0['rules_version'] < 2 else ''})"
                      + (f" ({'; '.join(h0['audit']['problems'])})" if h0["audit"]["problems"] else ""))
         lines.append(f"{'seed':>5} {'launch':>6} {'h end':>6} {'ended by':<26} {'@14h tech/mach/parts':>21} {'end tech/mach':>14} {'surv h':>7} "
                      f"{'lost':>5} {'sci/h pk':>8} {'evol':>5} {'f_eta 10min':>12} {'f_eta 1h':>12} {'virt share':>12} {'builds refused':>14} {'return':>8}")
@@ -740,7 +741,7 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
         h = r["header"]
         lines.append(f"\n[{Path(r['trace']).name}] seed {h['seed']} {h['variant']} (spec {h['fingerprint']}) enemies={h['enemies']} ({h['enemies_source']}) "
                      f"backend={h['backend']} policy={h['policy']}  caps {_caps_text(h)}  decisions {h['decisions']}  game {h['game_hours']} h  ended by: {h['ended_by']}")
-        lines.append(f"  abstraction: virtual_scope {len(h['virtual_scope'])}/{len(VIRTUAL_SCOPE_ALL)} classes [{h['virtual_scope_source']}]; audit {h['audit']['status']}; "
+        lines.append(f"  abstraction: virtual_scope {len(h['virtual_scope'])}/{len(VIRTUAL_SCOPE_ALL)} classes [{h['virtual_scope_source']}]; audit {h['audit']['status']} (rules v{h['rules_version']}); "
                      + (f"a launch here is a result of the {h['executor_label']}, with the classes below still virtual"
                         if h["executor_label"] else "a launch here is NOT an unassisted win")
                      + ("" if h["logistics"] is None else f"; variant logistics={h['logistics']}, {h['logistics_features']}"))
@@ -929,7 +930,97 @@ def _kill_posix(proc: subprocess.Popen, grace_s: float) -> str:
     return "SIGTERM to play.py's session, then SIGKILL (killpg) of what was left: play.py's session and the groups of its descendants (the server's own session)"
 
 
-def kill_tree(proc: subprocess.Popen, grace_s: float = KILL_GRACE_S) -> str:
+def _process_table() -> str:
+    """One line per running process, tab separated: ``pid, parent pid, start (epoch seconds), executable path, command line``.  A field that cannot be read is
+    left empty (Windows: the CIM process table, which keeps ``ParentProcessId`` after the parent has died; POSIX: ``ps`` and ``/proc/<pid>/exe``)."""
+    if os.name == "nt":
+        return subprocess.run(["powershell", "-NoProfile", "-Command",
+                               "Get-CimInstance Win32_Process | ForEach-Object { $s = ''; if ($_.CreationDate) { $s = ([DateTimeOffset]$_.CreationDate).ToUnixTimeSeconds() }; "
+                               "\"$($_.ProcessId)`t$($_.ParentProcessId)`t$s`t$($_.ExecutablePath)`t$($_.CommandLine)\" }"],
+                              capture_output=True, text=True, timeout=90).stdout
+    now = time.time()
+    out = subprocess.run(["ps", "-e", "-o", "pid=,ppid=,etimes=,args="], capture_output=True, text=True, timeout=20).stdout
+    lines = []
+    for line in out.splitlines():
+        f = line.strip().split(None, 3)
+        if len(f) == 4 and f[0].isdigit() and f[1].isdigit() and f[2].isdigit():
+            try:
+                exe = os.readlink(f"/proc/{f[0]}/exe")
+            except OSError:
+                exe = ""
+            lines.append(f"{f[0]}\t{f[1]}\t{now - int(f[2]):.0f}\t{exe}\t{f[3]}")
+    return "\n".join(lines)
+
+
+START_TOLERANCE_S = 1.0  # the process table's start times are whole seconds: a process that started in the same second as ``since`` may read up to a second early
+
+
+def server_pids(instance_id: int, play_pid: int, since: float, table: str | None = None, write_dir: Path | str | None = None,
+                binary: Path | str | None = None) -> list[int]:
+    """The pids of the Factorio server that THIS run's ``play.py`` (pid ``play_pid``, started at or after ``since``, epoch seconds) left behind for instance
+    ``instance_id``.  A process is one only if ALL of these hold, and a process whose field cannot be read is NOT touched:
+    (1) its parent process id is ``play_pid`` (Windows keeps it after the parent has died; on POSIX an orphan is re-parented, so there a server whose parent is no
+    longer ``play_pid`` is not proven ours and is left alone); (2) its executable image is the Factorio binary this checkout launches (``paths.factorio_binary()``,
+    ``FACTORIO_HOME``; resolved paths compared, never a name alone); (3) its command line has ``--start-server`` and this checkout's absolute
+    ``<INSTANCES_DIR>/instNN`` write-data path (with a separator after it: inst09 is not inst094); (4) it was created at or after ``since``; and, against the reuse of
+    ``play_pid``, (5) when the table still has a process of that pid, it started at or after ``since`` and not after the candidate.  The ports never match.
+    ``table``: the lines of ``_process_table`` (the tests)."""
+    from factorio_rl import paths as _paths
+
+    wd = Path(write_dir) if write_dir is not None else Path(_paths.INSTANCES_DIR) / f"inst{int(instance_id):02d}"
+    try:
+        exe_ref = os.path.normcase(os.path.realpath(binary if binary is not None else _paths.factorio_binary()))
+    except (FileNotFoundError, OSError):
+        return []  # the binary this checkout launches cannot be resolved: nothing is provably ours
+    norm = lambda s: os.path.normcase(str(s)).replace("/", os.sep)
+    mine = norm(os.path.abspath(wd)) + os.sep
+    if table is None:
+        table = _process_table()
+    rows: dict[int, tuple] = {}
+    for line in table.splitlines():
+        f = line.split("\t", 4)
+        if len(f) != 5 or not f[0].strip().isdigit():
+            continue
+        try:
+            start = float(f[2]) if f[2].strip() else None
+            ppid = int(f[1]) if f[1].strip() else None
+        except ValueError:
+            continue
+        rows[int(f[0])] = (ppid, start, f[3].strip(), f[4])
+    play = rows.get(int(play_pid))
+    out = []
+    for pid, (ppid, start, exe, cmd) in rows.items():
+        if ppid is None or start is None or not exe or not cmd:
+            continue  # a field that cannot be read: not touched
+        if ppid != int(play_pid) or start < since - START_TOLERANCE_S:
+            continue
+        if os.path.normcase(os.path.realpath(exe)) != exe_ref:
+            continue
+        if "--start-server" not in cmd or mine not in norm(cmd):
+            continue
+        if play is not None and (play[1] is None or play[1] < since - START_TOLERANCE_S or play[1] > start + START_TOLERANCE_S):
+            continue  # the pid of play.py was reused by another process: its children are not ours
+        out.append(pid)
+    return out
+
+
+def kill_leftover_servers(instance_id: int, play_pid: int, since: float, table: str | None = None) -> list[int]:
+    """Stop the server of ``instance_id`` that this run's ``play.py`` (``play_pid``) started and left running (``server_pids``: only what can be proven ours).
+    Returns the pids it signalled."""
+    import signal
+
+    pids = server_pids(instance_id, play_pid, since, table)
+    for pid in pids:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=60)
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    return pids
+
+def kill_tree(proc: subprocess.Popen, grace_s: float = KILL_GRACE_S, instance_id: int | None = None, since: float | None = None) -> str:
     """Stop the process ``proc`` (the Popen handle of ``play.py``) and everything below it, so that no ``factorio.exe`` it started
     outlives the game lock.  Returns the method used ("already exited" when there was nothing to do).
 
@@ -944,17 +1035,23 @@ def kill_tree(proc: subprocess.Popen, grace_s: float = KILL_GRACE_S) -> str:
     the server running.  So the descendants are listed through the parent links first, ``play.py`` gets SIGTERM and ``grace_s`` seconds
     (unused today: play.py has no SIGTERM handler, so the server is SIGKILLed), and what is still alive is then killed, each
     descendant's own process group included."""
+    clean = proc.poll() == 0  # a clean exit closed its own server: any match would be someone else's
     if proc.poll() is not None:
-        return "already exited"
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=60)
-        method = "taskkill /PID <play.py pid> /T /F (the live parent's tree)"
+        method = "already exited"
     else:
-        method = _kill_posix(proc, grace_s)
-    try:
-        proc.wait(timeout=15)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=60)
+            method = "taskkill /PID <play.py pid> /T /F (the live parent's tree)"
+        else:
+            method = _kill_posix(proc, grace_s)
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    if instance_id is not None and since is not None and not clean:  # play.py did not exit cleanly (wall limit, error, nonzero exit) and may have left its server behind (its parent is gone: nothing to walk)
+        left = kill_leftover_servers(instance_id, proc.pid, since)
+        if left:
+            method += f"; stopped {len(left)} leftover server(s) of instance {instance_id} (pid {', '.join(map(str, left))}) that play.py left running"
     return method
 
 
@@ -1030,7 +1127,7 @@ def run_set(a: argparse.Namespace, missing: list[str] | None = None) -> list[Pat
                     code = "wall limit"
                 finally:
                     # whatever ended the wait (the wall limit, Ctrl-C, an error): the whole tree of play.py goes before the lock is released
-                    killed = kill_tree(proc)
+                    killed = kill_tree(proc, instance_id=a.instance, since=t0)
             wall = time.time() - t0
         finally:
             if keeper:

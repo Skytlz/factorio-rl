@@ -147,7 +147,7 @@ Real-dump tests (skipped without the cache): every solid kind of three specs (12
 * Moving a machine on ore costs `ore_penalty` in the router's model; a machine on ore blocks future drills.  Ore amounts are not on the grid, only the class.
 * Several cells sharing one chest (a bus) or one inserter feeding two machines are not planned.
 
-**Known limits (listed by the second review's reviewers, not fixed in slice J2).**  Fluid ports are read for the machine's north orientation only (no rotation of the port tiles with a machine's direction);
+**Known limits (listed by the second review's reviewers, not fixed in slice J2).**  The planner places machines in the north orientation only (direction 0) and reads the fluid ports for it; `validate_cell` turns the ports with the machine's direction (issue 15: a plan with the plant turned east used to validate with its four ports under its own inserters, now it is refused with "built over");
 a big pole or substation standing at the edge of the grid is read from the tiles inside the grid only; the router's pole line
 measures wires and coverage from the tile of an existing pole, not from its footprint centre (`find_pole_line` in `router.py` is another slice's), so a site next to a big pole can be refused as `no_power` (never planned wrongly,
 because the wires are checked again between centres).
@@ -159,7 +159,7 @@ machine's fuel) and per output side: for every set of items, the inserters that 
 *Fluid ports:* recomputed from `GameData.fluid_boxes` and the machine's footprint, checked for the grid, the terrain, own entities, uncleared trees and `rect`.  *Poles:* supply and wire from the data's footprints, not
 the planner's `_supply`.  *Burner inserters:* each must be able to refuel itself.  Rule (the game prototype API 2.1.25, `InserterPrototype.allow_burner_leech`: "whether this burner inserter can fuel itself from the fuel
 inventory of the entity it is picking up items from", default false): a burner inserter is fuelled if (1) it carries an item that burns in its own fuel categories (it refuels from what it moves: engine behaviour, no flag),
-or (2) its prototype has `allow_burner_leech` (read from the data by `CellProtos.leech`; the dump's burner inserter has none) and it picks up from a burner machine (an output inserter of a furnace or other burner crafter,
+or (2) its prototype has `allow_burner_leech` (read from the data through `GameData.inserter_protos[...]["allow_burner_leech"]`, shown as `CellProtos.leech`; the dump's burner inserter has none) and it picks up from a burner machine (an output inserter of a furnace or other burner crafter,
 which has a fuel inventory).  Anything else is refused: an ore or plate inserter that picks from a chest, an output inserter without the flag, an output inserter of an electric machine.  The planner (`_fuel_ok`) and
 the validator (own code, from the data's fuel items and burner prototypes) apply it to the plan's inserters: with the data as it stands a furnace cell of burner inserters only is `NoCell('unsupported')` ("no fuel source"),
 because the plate inserter carries plates and the flag is absent; with the flag and `fuel="mixed"` (ore and coal on one inserter) it plans and needs no pole.  **[unverified]:** the wiki's claim that a burner inserter
@@ -167,7 +167,7 @@ pulls fuel from a chest or belt it picks from when its own is empty; there is no
 modelled (open question: a `hand_fuel` option that books the refuel jobs).
 
 `validate_cell` reads the fuel need from the machine (burner energy source and fuel categories of the dump), never from `plan.rates`: a burner plan made with `fuel="free"` is refused
-unless the caller passes `fuel="free"` too (arenas that give fuel for free).  It turns inserter and drill vectors with its own routine (`_vtile_check`, a complex-number turn) and not the planner's
+unless the caller passes `fuel="free"` too (arenas that give fuel for free).  `fuel="free"` also exempts the plan's burner inserters from the refuel rule above, in the planner and in the validator (issue 15: the arena gives every fuel; before, a furnace cell of burner inserters was refused as "no fuel source" even with `fuel="free"`).  It turns inserter and drill vectors with its own routine (`_vtile_check`, a complex-number turn) and not the planner's
 `_rot`; a test compares both with the arena engine's game-validated `micro_env.rotate` for every inserter of the synthetic and the real dump at all four headings, a test pins "heading 0 picks up
 north and drops south", and a test reverses the planner's turn and requires the validator to reject the resulting plan.  The validator still shares `_resolve` and `CellProtos` with the planner
 (the machine's recipe, rates and burner data); a wrong reading of the dump would pass both.  The silo's recipe is the prototype's `fixed_recipe`, and a drill is refused when its resource needs a fluid or
