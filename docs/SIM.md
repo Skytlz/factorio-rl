@@ -221,8 +221,22 @@ coordinator measured on real maps with the executor (`scripts/slot_survey.py`, 1
 | share of a slot under a burner drill | 0.30-0.36 | 0.32-0.34 on every map and resource |
 | pole line to a patch | 3-13 poles; crude oil 26-75 | nearest slot 24-89 tiles away, poles on a 7-tile lattice; nearest well 179 / 260 / 396 tiles, first pumpjack roughly 26-75 poles |
 | oil wells | 5-18 | 5 / 12 / 18 known wells |
+| oil fields (`oil_fields`, opt-in) | one field (default); surveyed mix 35 / 46 / 17 / 2 % for 1 - 4 fields, line to a further field 25-110 poles | `scripts/pole_survey.py`, 48 maps: 1 / 2 / 3 / 4 fields on 17 / 22 / 8 / 1 maps; first field 1 / 4 / 10 wells; line to the first field 6 / 27 / 70 poles, to a later one 27 / 47 / 105 (max 168); wells known 4 / 8 / 21 |
 | mean well yield | 130-170 % | 1.34 / 1.48 / 1.66 |
 | wood within reach | 3.5k-9k | 916 / 1908 / 2301 trees, 4 wood each |
+
+**Oil fields.**  By default the wells of an episode are one field: the first pumpjack takes the
+pole line, every later one a single pole.  On real maps the wells lie in one to four fields and
+the first pumpjack of each field needs a line of its own, longer than the first
+(`docs/PPO.md` section 13).  `SimConfig(oil_fields=SURVEYED_OIL_FIELDS)` (`--sim-cfg
+"oil_fields=(0.35,0.46,0.17,0.02)"`) draws the number of fields with those probabilities,
+splits the wells among them at random (at least one each, filled in order), keeps
+`pole_line["crude-oil"]` for the first field and draws the line of every further field from
+`oil_field_line` (25-110).  `pole_need` of the pumpjack is then the line of the field the next
+pumpjack opens, and 1 inside a field; a field's line stays paid when its pumpjacks are destroyed.
+Without the setting nothing else is drawn, so a seed gives the same map as before.  Not modelled:
+the well count of the survey (median 8; the default range is 5-18) and the line growing shorter
+as the factory spreads.
 
 `SimConfig.deterministic()` (= `randomize=False`) gives every env and every episode the midpoint
 of each range: iron 85 slots x 11k = 935k ore, copper 78 x 11k = 858k, coal 53 x 13k = 689k, stone
