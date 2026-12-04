@@ -170,13 +170,13 @@ def test_a_planned_job_is_really_walked_mined_and_placed_and_nothing_is_lost(gam
 def test_the_placement_charge_is_a_parameter(game, ticks):
     be = game
     b = be._builder
-    old = (b.params, b.params_avoid)
-    b.params, b.params_avoid = replace(b.params, place_ticks=ticks), replace(b.params_avoid, place_ticks=ticks)
+    old = b.params
+    b.params = replace(b.params, place_ticks=ticks)
     try:
         be.do(0, "build", KIND)
         rec = until_job_ends(be)
     finally:
-        b.params, b.params_avoid = old
+        b.params = old
     assert rec["executor"] == "e3" and rec["status"] == "connected", rec
     n = rec["counts"]["place"]
     assert n >= 5 and rec["actual"].get("place", 0) == ticks * n and rec["planned"]["phases"].get("place", 0) == ticks * n, (ticks, n, rec["actual"], rec["planned"])

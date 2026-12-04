@@ -1280,7 +1280,7 @@ def test_t7_a_walk_never_ends_on_a_tree_tile(gd):
     assert ends >= 100 and on_tree == 0                  # 377 of 2 994 before (the review's forest fuzz)
 
 
-def test_t7_a_band_of_trees_between_the_builder_and_its_target_is_crossed_but_never_stood_on(gd, P):
+def test_t7_a_band_of_trees_between_the_builder_and_its_target_is_crossed_by_mining_and_never_stood_in(gd, P):
     g = _world(30, 10)
     for x in range(17, 20):
         for y in range(10):
@@ -1288,7 +1288,9 @@ def test_t7_a_band_of_trees_between_the_builder_and_its_target_is_crossed_but_ne
     tl = Timeline(P, GridMetric(g, P), (5.5, 4.5))
     tl.walk_to((20.5, 4.5), 3.0)
     x, y = tl.pos
-    assert g.terrain[int(y), int(x)] == 0 and math.hypot(20.5 - x, 4.5 - y) <= 3.0     # it used to stop at the first point within 2.95: on a tree tile (18, 4)
+    mined = [s for s in tl.steps if s.kind == "mine"]
+    assert math.hypot(20.5 - x, 4.5 - y) <= 3.0 and mined         # the way is made by mining, not walked through
+    assert all(s.note == "a tree in the way" and s.ticks == 66 for s in mined)
 
 
 # ---------------------------------------------------------------------------------------------------------------- T9
@@ -1461,3 +1463,150 @@ def test_the_first_walk_exemption_applies_only_where_the_start_box_overlaps_bloc
     near = _replace(job, start=(4.9, 10.5))                  # a start whose own box (4.7..5.1) overlaps the pond: the first step in is not blamed
     p2 = plan_job(near, gd, grid=g)
     assert validate_plan(p2) == []
+
+
+# ---------------------------------------------------------------------------------------------------------------- trees as obstacles (T7, the tree slice)
+def _forest(w, h, trees):
+    """A grid whose trees are boxes at the given true positions: ``trees`` is [(prototype, x, y)]; every tile a box overlaps is a tree tile."""
+    from factorio_rl.solvers.trees import overlapped_tiles
+    g = WorldGrid(np.zeros((h, w), np.uint8), names=tuple(sorted({n for n, _, _ in trees})) or ("tree-01",))
+    rows = []
+    for k, (n, x, y) in enumerate(trees, 1):
+        rows.append((k, n, float(x), float(y)))
+        for tx, ty in overlapped_tiles(x, y, n):
+            g.terrain[ty, tx] = int(Terrain.TREE)
+            if g.entity_id[ty, tx] == 0:
+                g.entity_id[ty, tx], g.proto[ty, tx] = k, g.names.index(n)
+    g.trees = tuple(rows)
+    return g
+
+
+def _hits_standing_tree(plan, g, gd, upto=None):
+    """Worked in the test from the dump's boxes: does any walk of the plan pass through a tree that no earlier mine step has taken away?  -> [(step, tree)]."""
+    import json
+    raw = json.load(open(paths.GAMEDATA_CACHE / "data-raw-dump.json", encoding="utf-8"))
+    hw = float(gd.character["collision_half_width"])
+    standing = {k: (n, x, y) for k, n, x, y in g.trees}
+    bad = []
+    for i, s in enumerate(plan.steps):
+        if s.kind == "mine":
+            for k, (n, x, y) in list(standing.items()):
+                if abs(x - s.to[0]) < 1e-6 and abs(y - s.to[1]) < 1e-6:
+                    del standing[k]
+        if s.kind != "walk":
+            continue
+        pts = list(s.via) if s.via else [s.at, s.to]
+        for p, q in zip(pts, pts[1:]):
+            for k, (n, x, y) in standing.items():
+                (bx0, by0), (bx1, by1) = (raw["tree"].get(n) or raw["simple-entity"][n])["collision_box"][:2]
+                X0, Y0, X1, Y1 = x + bx0 - hw, y + by0 - hw, x + bx1 + hw, y + by1 + hw
+                for f in np.linspace(0, 1, max(2, int(math.hypot(q[0] - p[0], q[1] - p[1]) / 0.02))):
+                    px, py = p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1])
+                    if X0 + 1e-6 < px < X1 - 1e-6 and Y0 + 1e-6 < py < Y1 - 1e-6:
+                        bad.append((i, k))
+                        break
+    return bad
+
+
+def test_trees_a_walk_never_passes_through_a_standing_tree(gd):
+    """One tree at a true position off the tile grid on the straight line: the old walk went through its tile at weight 1.3."""
+    g = _forest(50, 21, [("tree-01", 25.37, 10.62)])
+    job = JobSpec.build((40.5, 10.5), [Placement(FURN, 40.5, 10.5)], home=(5.0, 10.5), start=(5.5, 10.5))
+    plan = plan_job(job, gd, grid=g)
+    assert validate_plan(plan) == [] and _hits_standing_tree(plan, g, gd) == []
+    assert not kinds(plan, "mine")                       # the detour round one tree is cheaper than mining it (66 ticks)
+    assert any(abs(y - 10.62) > 0.5 for s in kinds(plan, "walk") for (x, y) in s.via if 24 < x < 27)
+
+
+def test_trees_a_tree_that_is_crossed_has_an_earlier_mine_step(gd):
+    g = _forest(40, 21, [("tree-01", 20.5, y + 0.5) for y in range(21)])        # a wall of trees from edge to edge
+    job = JobSpec.build((30.5, 10.5), [Placement(FURN, 30.5, 10.5)], home=(5.0, 10.5), start=(5.5, 10.5))
+    plan = plan_job(job, gd, grid=g)
+    assert validate_plan(plan) == []
+    mines = kinds(plan, "mine")
+    assert len(mines) == 1 and mines[0].note == "a tree in the way" and mines[0].ticks == 66 and mines[0].entity == "tree-01"      # once: the way home goes through the gap
+    assert _hits_standing_tree(plan, g, gd) == []
+    # a forged plan that keeps the walk and drops the mine step is refused
+    i = next(k for k, s in enumerate(plan.steps) if s.kind == "mine")
+    forged = _replace(plan, steps=tuple(_replace(s, kind="wait", note="forged") if k == i else s for k, s in enumerate(plan.steps)))
+    assert any("passes through the standing tree" in e for e in validate_plan(forged))
+
+
+def test_trees_a_site_sealed_in_by_trees_is_planned_by_mining_a_way_in(gd):
+    """The 2 of 60 at 30 % trees that were Unreachable when trees were blocked: a ring of trees round the site plans, one tree is mined."""
+    trees = [("tree-01", x + 0.5, y + 0.5) for x in range(26, 35) for y in range(6, 15) if x in (26, 34) or y in (6, 14)]
+    g = _forest(50, 21, trees)
+    job = JobSpec.build((30.5, 10.5), [Placement(FURN, 30.5, 10.5)], home=(5.0, 10.5), start=(5.5, 10.5))
+    plan = plan_job(job, gd, grid=g)
+    assert validate_plan(plan) == [] and _hits_standing_tree(plan, g, gd) == []
+    # the furnace is placed from within the build reach (10), so only the walk to within 10 of the site is needed: seal the START instead
+    sealed = [("tree-01", x + 0.5, y + 0.5) for x in range(2, 10) for y in range(7, 15) if x in (2, 9) or y in (7, 14)]
+    g2 = _forest(50, 21, sealed)
+    job2 = JobSpec.build((40.5, 10.5), [Placement(FURN, 40.5, 10.5)], home=(5.0, 10.5), start=(5.5, 10.5))
+    plan2 = plan_job(job2, gd, grid=g2)
+    assert validate_plan(plan2) == [] and _hits_standing_tree(plan2, g2, gd) == []
+    assert 1 <= len(kinds(plan2, "mine")) <= 3
+
+
+def test_trees_a_mined_tree_no_longer_stops_the_walks_that_follow(gd, P):
+    g = _forest(40, 21, [("tree-01", 20.5, y + 0.5) for y in range(21)])
+    m = GridMetric(g, P)
+    tl = Timeline(P, m, (5.5, 10.5))
+    tl.walk_to((30.5, 10.5), 3.0)
+    assert len(kinds_of(tl, "mine")) == 1
+    n = len(tl.steps)
+    tl.walk_to((5.5, 10.5), 3.0)                                # back: through the place the mined tree stood
+    assert not [s for s in tl.steps[n:] if s.kind == "mine"]
+    m.reset()
+    tl2 = Timeline(P, m, (5.5, 10.5))
+    tl2.walk_to((30.5, 10.5), 3.0)
+    assert len(kinds_of(tl2, "mine")) == 1                      # reset puts the tree back: the next plan mines it again
+
+
+def kinds_of(tl, kind):
+    return [s for s in tl.steps if s.kind == kind]
+
+
+def test_trees_reach_to_a_tree_is_to_its_true_centre_and_its_box(gd, P):
+    """A dry-tree (box 0.8 x 1.0 about a point that is not its tile's centre) at (20.3, 10.8): the builder stands within the reach of the true centre (2.8), the mine step
+    is at the true centre, and the validator refuses a mine from 3.4."""
+    g = _forest(40, 21, [("dry-tree", 20.3, 10.8)])
+    c = Clearing(entity_id=1, x=20, y=10, proto="dry-tree", seconds=1.1, yields=())
+    job = JobSpec.build((20.5, 10.5), [Placement(FURN, 20.5, 10.5)], home=(3.0, 10.5), start=(3.5, 10.5), clearings=(c,))
+    plan = plan_job(job, gd, grid=g)
+    (m,) = kinds(plan, "mine")
+    assert m.to == (20.3, 10.8) and math.hypot(m.at[0] - 20.3, m.at[1] - 10.8) <= P.reach_of("dry-tree", "tree") + 1e-9
+    assert validate_plan(plan) == []
+    i = max(k for k in range(plan.steps.index(m)) if plan.steps[k].kind == "walk")
+    w = plan.steps[i]
+    far = (20.3 - 3.4, 10.8)
+    forged = _with(_with(plan, i, to=far, via=(w.at, far), tiles=far[0] - w.at[0]), plan.steps.index(m), at=far)
+    assert any("mined from" in e for e in validate_plan(forged))
+
+
+def test_trees_clearings_in_gives_every_tree_that_overlaps_a_tile_at_its_true_position(gd, P):
+    from factorio_rl.solvers.clearing import clearings_in
+    g = _forest(30, 20, [("tree-01", 10.9, 10.5), ("tree-02", 11.3, 10.6), ("tree-03", 14.5, 14.5)])      # two boxes overlapping the tiles (10, 10) and (11, 10)
+    cl = clearings_in(g, [(10, 10), (11, 10), (12, 10)], gd, P)
+    assert sorted((c.proto, c.x, c.y) for c in cl) == [("tree-01", 10.9, 10.5), ("tree-02", 11.3, 10.6)]
+    assert all(c.tiles and all(g.terrain[y, x] == int(Terrain.TREE) for x, y in c.tiles) for c in cl)
+
+
+def test_trees_the_grid_read_from_the_game_keeps_the_true_positions_and_marks_every_tile_a_box_overlaps():
+    from factorio_rl.exec_world import grid_from_reply
+    rows = ["." * 6 for _ in range(5)]
+    rows[2] = "..T..."
+    g = grid_from_reply({"x0": 100, "y0": 200, "w": 6, "h": 5, "rows": rows, "trees": [["tree-01", 102.9, 202.5]], "rocks": [], "own": []})
+    assert [(k, n, round(x, 6), round(y, 6)) for k, n, x, y in g.trees] == [(1, "tree-01", 2.9, 2.5)]
+    tiles = {(x, y) for y in range(5) for x in range(6) if g.terrain[y, x] == int(Terrain.TREE)}
+    assert tiles == {(2, 2), (3, 2)}                                   # the box 0.8 wide about x = 2.9 reaches over the line between tiles 2 and 3
+    assert g.entity_id[2, 2] == g.entity_id[2, 3] == 1
+
+
+def test_trees_without_trees_nothing_changes(gd, P):
+    """No tree on the grid: the metric has none, the old tile search answers, and the plan has no mine step."""
+    g = _world(50, 21)
+    m = GridMetric(g, P)
+    assert m.trees.n == 0 and not m.cnt.any()
+    plan = plan_job(JobSpec.build((40.5, 10.5), [Placement(FURN, 40.5, 10.5)], home=(5.0, 10.5)), gd, grid=g)
+    assert not kinds(plan, "mine") and validate_plan(plan) == []

@@ -15,6 +15,7 @@ from .grid import Terrain, WorldGrid
 import numpy as np
 
 from .steps import Infeasible, Params, Timeline, mine_ticks
+from .trees import overlapped_tiles
 
 
 @dataclass(frozen=True)
@@ -56,15 +57,29 @@ def centre_of(grid, entity_id: int, x: int, y: int) -> tuple:
     A one-tile entity: the tile's centre; a multi-tile rock (the grid gives its tiles one id): the centre of the box of those tiles.  Without a
     grid a rock's size is unknown and the tile's centre is the best point (up to about a tile off the centre of a big rock)."""
     if grid is not None and entity_id > 0:
+        t = _tree_row(grid, entity_id)
+        if t is not None:
+            return (t[2], t[3])                      # a tree stands at its true position, not at the centre of its tiles (issue 21, T7)
         ys, xs = np.nonzero(grid.entity_id == entity_id)
         if len(xs):
             return (float(xs.min() + xs.max() + 1) / 2.0, float(ys.min() + ys.max() + 1) / 2.0)
     return (float(x) + 0.5, float(y) + 0.5)
 
 
+def _tree_row(grid, entity_id: int):
+    """The (id, prototype, x, y) row of the grid's tree table for ``entity_id``, or None (no table, or a rock)."""
+    for t in getattr(grid, "trees", ()) or ():
+        if int(t[0]) == int(entity_id):
+            return t
+    return None
+
+
 def tiles_of(grid, entity_id: int, x: int, y: int) -> tuple:
     """The tiles of the tree or rock whose tile is (x, y): all tiles of the grid's entity id, else the tile itself."""
     if grid is not None and entity_id > 0:
+        t = _tree_row(grid, entity_id)
+        if t is not None:
+            return tuple(sorted(p for p in overlapped_tiles(t[2], t[3], t[1]) if grid.in_bounds(*p)))
         ys, xs = np.nonzero(grid.entity_id == entity_id)
         if len(xs):
             return tuple(sorted((int(a), int(b)) for a, b in zip(xs, ys)))
@@ -92,8 +107,23 @@ def as_clear(c, gd, params: Params, grid=None) -> Clear:
 def clearings_in(grid: WorldGrid, tiles: Iterable, gd, params: Params) -> tuple:
     """The trees and rocks that stand on ``tiles`` (an iterable of (x, y)), one per entity (a multi-tile rock once), in scan order."""
     seen, out = set(), []
+    table = getattr(grid, "trees", ()) or ()
+    on_tile: dict = {}
+    if table:                                       # trees overlap several tiles and a tile can hold several trees: the table says which
+        for t in table:
+            for p in overlapped_tiles(t[2], t[3], t[1]):
+                on_tile.setdefault(p, []).append(t)
     for x, y in tiles:
         if not grid.in_bounds(x, y) or grid.terrain[y, x] not in (int(Terrain.TREE), int(Terrain.ROCK)):
+            continue
+        if table and grid.terrain[y, x] == int(Terrain.TREE):
+            for t in on_tile.get((x, y), ()):
+                if t[0] in seen:
+                    continue
+                seen.add(t[0])
+                if t[1] not in gd.clearables:
+                    raise Infeasible("clearing", f"{t[1]!r} on tile {(x, y)} cannot be mined")
+                out.append(replace(as_clear(_At(t[2], t[3], t[1], int(t[0])), gd, params, grid), tiles=tiles_of(grid, int(t[0]), x, y)))
             continue
         eid = int(grid.entity_id[y, x])
         key = eid if eid > 0 else -(y * grid.W + x + 1)
@@ -130,8 +160,11 @@ def clearing_steps(tl: Timeline, clears: Iterable, gd, params: Params, grid=None
         tl.walk_to((c.x, c.y), c.reach, note="to " + c.proto)
         tl.add("mine", c.ticks, to=(c.x, c.y), entity=c.proto, count=1, gain=c.yields, reach=c.reach)
         free = getattr(tl.metric, "clear", None)
-        if free is not None and c.tiles:
-            free(c.tiles)              # a mined tree or rock no longer stops the walks that follow (issue 21, T6)
+        if free is not None and (c.tiles or c.kind == "tree"):
+            if c.kind == "tree" and getattr(tl.metric, "clear_trees", None) is not None:
+                free(c.tiles, trees=(c.entity_id,), at=(c.x, c.y))      # the tree no longer stands: the walks that follow may cross its place (issue 21, T7)
+            else:
+                free(c.tiles)          # a mined tree or rock no longer stops the walks that follow (issue 21, T6)
     return tl.t - t0
 
 
