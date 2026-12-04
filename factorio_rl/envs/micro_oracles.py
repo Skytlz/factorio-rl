@@ -139,10 +139,10 @@ class Oracle:
 
     def _solve(self, pl: np.ndarray, m: np.ndarray):
         spec = self.spec
+        self._note = ""                    # reset BEFORE any early return: an arena that makes no plan must not report the last arena's note or optimality (issue 21, T8)
+        self._plan_optimal = True
         if self._agent_built(pl, m):
             return None, "prefix-assisted arena: entities of the agent already stand, and the oracle plans only from an empty arena"
-        self._note = ""
-        self._plan_optimal = True
         try:
             plan = self.plan(View(spec, pl, m))
         except NoPlan as e:

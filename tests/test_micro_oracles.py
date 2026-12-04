@@ -545,3 +545,28 @@ def test_level_6_optimal_flag_follows_the_plans_of_the_last_call_and_is_not_stuc
     other = MO.make_oracle(spec)
     other.act(obs, m)
     assert not other.optimal and MO.make_oracle(spec).optimal
+
+
+def test_t8_an_arena_that_makes_no_plan_does_not_inherit_the_last_arenas_optimality_or_note(no_game):
+    """Issue 21, T8: the early return for a prefix-assisted arena came before the reset of ``_plan_optimal`` and ``_note``, so it reported what the
+    arena planned just before it (here arena 0 falls back to a plan that is not optimal)."""
+    level = make_level("level-6")
+    spec, b, obs, mask, pl = synthetic(level, 8, 5)
+    m = mask.clone()
+    boiler = set(MO.View(spec, pl[0], mask[0].numpy()).goal(2))
+    oracle = MO.make_oracle(spec)
+    kind = oracle.kind("inserter")
+    for d in range(4):                                     # arena 0 only: no inserter may drop into the boiler, so it falls back
+        c = spec.channel_index(kind, d)
+        for y in range(spec.H):
+            for x in range(spec.W):
+                if spec.drop_tile(kind, x, y, d) in boiler:
+                    m[0, c * spec.cells + y * spec.W + x] = False
+    p = pl.copy()
+    p[1, spec.plane(f"occ:{kind}"), 4, 4] = 1.0            # arena 1 already holds something the agent built: it is not planned
+    p[1, spec.plane("fixed"), 4, 4] = 0.0
+    oracle.act(torch.from_numpy(p.reshape(8, -1)), m)
+    assert oracle.notes[0] and oracle._arena_optimal[0] is False          # arena 0 fell back ...
+    assert "prefix" in oracle.reasons[1]                                   # ... arena 1 made no plan ...
+    assert oracle._arena_optimal[1] is True and oracle.notes[1] == ""      # ... and says nothing about the plan of arena 0 (False and its note before)
+    assert oracle._arena_optimal[2] is True and not oracle.optimal         # the others are as before; the oracle as a whole is not optimal this call
