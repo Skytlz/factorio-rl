@@ -246,7 +246,11 @@ around a node form a block; node tiles are never used for machines.
 plan of a placement is the cheapest path over usable nodes (A* over the lattice, around
 water) from the existing poles to a node whose supply square touches the new entity; if
 the only such node is unusable (under the entity itself, or water) one pole goes on a free
-tile next to the entity.  `pole_need[kind]` is the length of that plan and exactly what the
+tile next to the entity.  No pole, on the lattice or off it, goes on a tile of the 3×3
+footprint of a known well: the game would accept it (a pole does not collide with a
+resource), and no pumpjack fits on that well afterwards.  Before this rule (issue 30) 30 of
+812 known wells on 48 surveyed maps were lost that way, on 23 of the maps
+(`min_wells` 8; one game per map).  `pole_need[kind]` is the length of that plan and exactly what the
 BUILD consumes (checked on every build in the tests).  With no pole anywhere, the first
 electric consumer starts the network with a single pole wherever it is placed.
 
@@ -443,6 +447,7 @@ on the first command of a decision (RCON round trip 0.16 ms instead of 0.06 ms).
 | `test_a_burner_drill_gets_at_the_whole_slot` | a burner drill mines its whole slot; the ore is conserved exactly |
 | `test_power_research_and_brownout` | pending engine, pole plan, 0.9 MW per engine, research at 0.1 unit/s per lab, medium poles, brown-out numbers, fuel = electricity |
 | `test_pumpjacks_on_every_well_with_a_pole_line` | the pole line to the oil field (354 tiles), a pole off the lattice, 10 crude/s per 100 % yield, the "mine crude oil" trigger technology |
+| `test_no_pole_is_planned_inside_the_footprint_of_a_well` | seed 3002, 24 wells a few tiles apart: no pole on a well's footprint, a pumpjack on every well (issue 30) |
 | `test_stock_caps_stall_machines` | caps, stalling, resuming, multi-product blocking |
 | `test_every_kind_can_be_built_and_works` | all 116 kinds (section 5) |
 | `test_silo_rocket_and_launch_end_the_episode` | 100 parts from exactly 1000 of each ingredient, LAUNCH only when ready, the game's victory state, termination and auto-reset of `MacroVecEnv` |
