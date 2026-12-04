@@ -44,6 +44,11 @@ DUR_LAUNCH = 60  # sim only; the real env runs until the rocket has left
 CRAFT_QUEUE_MAX = 8  # pending (non-intermediate) hand crafts
 CAP_SECONDS = 120.0  # dynamic stock cap = this many seconds of full-speed consumption
 CAP_SOLID, CAP_RAW, CAP_PLACEABLE, CAP_FLUID = 200.0, 1000.0, 50.0, 10000.0
+# Electric poles are placeable items, but ONE build can take a whole pole line of them: 6 to 84 for the first pumpjack of a map and up to
+# 168 for the first of a further oil field (scripts/pole_survey.py, 48 real maps).  With the cap of a placeable item (50) the machines
+# that make poles stop below what such a build needs, and the build stays masked until the strategist hand-crafts past the cap, which
+# trained policies do for the first line and often not for a later one (docs/PPO.md section 13).
+CAP_POLE = 200.0
 
 MINE_TARGETS = ("iron-ore", "copper-ore", "coal", "stone", "wood")
 RESOURCES = ("iron-ore", "copper-ore", "coal", "stone", "crude-oil")
@@ -737,7 +742,8 @@ class MacroSpec:
         # stock caps
         placeable = np.array([gd.items[n].place_result is not None for n in self.items])
         raw = np.array([(n in MINE_TARGETS) or (n in RESOURCES) for n in self.items])
-        base = np.where(self.is_fluid, CAP_FLUID, np.where(raw, CAP_RAW, np.where(placeable, CAP_PLACEABLE, CAP_SOLID)))
+        pole = np.array([n in POLE_PRIORITY for n in self.items])
+        base = np.where(self.is_fluid, CAP_FLUID, np.where(raw, CAP_RAW, np.where(pole, CAP_POLE, np.where(placeable, CAP_PLACEABLE, CAP_SOLID))))
         static = 2.0 * np.maximum(self.kind_in.max(0), self.hand_in.max(0) if H else 0)
         self.cap_base = np.maximum(base, static).astype(f32)
         self.kind_cons_rate = (self.kind_rate[:, None] * self.kind_in).astype(f32)  # [K, I] per machine per second
