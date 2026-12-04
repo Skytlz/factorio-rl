@@ -138,7 +138,8 @@ Real-dump tests (skipped without the cache): every solid kind of three specs (12
 
 ## 5. What a real map needs that this does not cover
 
-* Fluid machines and fluid ports (slice Q); the pipe connections of crafting machines are only kept free.
+* Fluid machines and fluid ports (slice Q); the pipe connections of crafting machines are only kept free.  A square machine with fluid ports (chemical plant 3 x 3, refinery 5 x 5) is turned when heading 0 fails (issue 21, T10): the planner tries headings 1 to 3 at an anchor only where heading 0 is refused, so every plan that was
+  found before is the same plan; the connections turn with the machine (`CellEntity.direction`), the tiles in front of them are kept free and reserved in the rectangle as before, `validate_cell` is unchanged (it already turned the ports by the entity's direction) and `kind_bill` does not change.
 * The pole network is assumed connected and powered (`power_sources`); real map poles come from `macro_world` (slice E3) with their network.  Big poles and substations are refused by the router as NEW poles; existing ones on the grid are read with their real size.
 * Belt ports: `mode="belt"` leaves the far tile empty; the belt, its lane and merge rules are slice R.  A belt tile as `Port` is accepted; its flow is not modelled.
 * The direction convention of the inserter in the game and `can_place_entity` on every tile are asked at execution (E3, E4); the cell is a plan.

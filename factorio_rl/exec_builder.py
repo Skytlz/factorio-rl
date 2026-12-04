@@ -156,7 +156,8 @@ class RealBuilder:
         placements = tuple(Placement(item=e, x=x, y=y, entity=e) for e, x, y, _d, _r in pieces)
         hm = (float(home[0]) - x0, float(home[1]) - y0)
         st = (float(char[0]) - x0, float(char[1]) - y0)
-        job = JobSpec(kind="build", stops=(Stop(tile=centre, placements=placements, clearings=tuple(clears)),), home=hm, start=st)
+        home_tile = (math.floor(hm[0]), math.floor(hm[1]))   # ``home`` of a JobSpec is a TILE NUMBER (the reach is to the tile's centre, issue 21); the mod's home is a position
+        job = JobSpec(kind="build", stops=(Stop(tile=centre, placements=placements, clearings=tuple(clears)),), home=home_tile, start=st)
         attempts = ([("avoid", self.params_avoid)] if cfg.tree_walk == "avoid" else []) + [("weighted", self.params)]
         jp, last = None, None
         for how, pw in attempts:
