@@ -45,7 +45,7 @@ from .. import paths
 from .cells import CellKit, CellPlan, PortSlot
 from .costs import INF, Mover, Stock
 from .grid import DIRV, Own, Terrain, WorldGrid
-from .router import Clearing, NoRoute, Piece, Route, default_search_cap, fair_first_share, fair_later_count, find_pole_line, find_route, validate_route
+from .router import Clearing, NoRoute, Piece, Route, default_search_cap, fair_first_share, fair_later_set, find_pole_line, find_route, validate_route
 
 Tile = tuple  # (x, y) in grid coordinates
 DATA_DIR = Path(__file__).with_name("data")
@@ -536,8 +536,10 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
     # bound is ``_MAX_ROUTES`` candidates that share ONE router work budget (``default_search_cap``, or ``MASK_BUDGET`` at mask time): a plan costs the time of one search at most.
     # The budget is shared FAIRLY (issue 11) without a restart in the common case: the first pass goes through the candidates in order of the lower bound and gives
     # each search about a quarter of what is left, but never less than the guarantee ``budget / (2 x candidates)`` (and the guarantee of every candidate still to come is set
-    # aside first), so an easy candidate behind any number of hard ones still gets its guarantee; a search that finds its run does not run again.  Only the searches that ran out of their share wait for a
-    # later round, which gives each at least twice its last share.  A plan that finds a run while other candidates could still be cheaper but were cut says so
+    # aside first), so an easy candidate behind any number of hard ones still gets its guarantee; the LAST candidate takes what the waiting ones cannot use (twice their last
+    # share each: ``router.fair_first_share``); a search that finds its run does not run again.  Only the searches that ran out of their share wait for a
+    # later round (``router.fair_later_set``): each whose last share is at most half of an equal share of what is left runs with an equal share of it; if there is none, the most
+    # that can each get twice their last one; if still none, the first that can get more than it had takes all that is left.  A plan that finds a run while other candidates could still be cheaper but were cut says so
     # (``ConnectPlan.proven`` False).
     banned_all = idx.slot_tiles
     budget = [default_search_cap(g.W, g.H) if budget is None else int(budget)]       # ONE work budget for every route search of this plan (the router counts its work in it)
@@ -553,7 +555,7 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
         run_set = None
         if rnd > 0:       # later rounds: the waiting candidates that can usefully run get the rest, in order of the lower bound (a lone one gets all of it)
             live = [e for e in queue if _alive(e)]
-            run_set = {e[2] for e in live[:fair_later_count(budget[0], [gave.get(e[2], 0) for e in live])]}
+            run_set = {live[p][2] for p in fair_later_set(budget[0], [gave.get(e[2], 0) for e in live])}
         for pos, entry in enumerate(queue):
             lb, key, ci = entry
             if best is not None and lb > best[0][0] + 1e-9:
@@ -768,6 +770,12 @@ def _stock_key(stock: Mapping | None) -> tuple:
     return () if stock is None else tuple(sorted((str(k), v) for k, v in dict(stock).items()))
 
 
+def _needs_no_more(new: ConnectPlan, old: ConnectPlan) -> bool:
+    """Does ``new`` need no more of every item than ``old`` (its bill, belts and undergrounds included) and no more mover pieces?  The mask reported
+    ``old.mover_count`` as ``connect_need`` and the codec checks and bills that number, so the plan that is built must not need more."""
+    return new.mover_count <= old.mover_count and all(n <= old.bill.get(k, 0) for k, n in new.bill.items())
+
+
 def plan_connect(world: ConnectWorld, target: str, *, stock: Mapping | None = None, fluid_solver: Callable | None = None, budget: int | None = None,
                  masks: "ConnectMasks | None" = None) -> ConnectPlan:
     """The cheapest connection for ``target`` (see the module docstring).  ``stock``: item -> count, items not listed unlimited (as the router).  The
@@ -777,7 +785,10 @@ def plan_connect(world: ConnectWorld, target: str, *, stock: Mapping | None = No
     mask and the execution then agree by construction, not by a second search that happens to find the same) when that plan is ``proven``.  A mask plan
     that is NOT proven (a cheaper candidate was cut by the small mask budget: ``ConnectPlan.proven`` False) is planned again here with this call's budget (the
     execution-time one: ``budget``, default the router's 1 000 000) and the cheaper of the two is returned (the mask plan on a tie, and when the new search finds nothing or
-    is cut), so with ``masks=`` the execution is never worse than the mask's plan, and a mask that said ok always gets a plan."""
+    is cut), so with ``masks=`` the execution is never worse than the mask's plan, and a mask that said ok always gets a plan.  **What is built never needs more
+    than the mask reported (fifth review R2):** the new plan replaces the mask plan only if it is cheaper AND needs no more of every item of its bill (belts,
+    undergrounds, anything) and no more mover pieces (``connect_need``) than the mask plan; otherwise the mask plan is kept, so the codec's check and bill of
+    ``connect_need`` hold for the plan that is executed."""
     gd = world.kit.gd
     if masks is not None:
         reused = masks.plan_for(world, target, stock)
@@ -788,7 +799,7 @@ def plan_connect(world: ConnectWorld, target: str, *, stock: Mapping | None = No
                 better = plan_connect(world, target, stock=stock, fluid_solver=fluid_solver, budget=budget)
             except NoConnect:
                 return reused
-            return better if better.cost < reused.cost - 1e-9 else reused
+            return better if better.cost < reused.cost - 1e-9 and _needs_no_more(better, reused) else reused
     try:
         if target == POWER:
             return _plan_power(world, stock)
@@ -832,7 +843,7 @@ def connect_masks(world: ConnectWorld, targets: Sequence[str], *, stock: Mapping
     search runs out is masked out (``codes[t] == "search_cap"``): conservative, the policy cannot choose what only a longer search finds.  Planning the chosen
     target again with ``plan_connect(world, t)`` (default budget) usually finds the same plan or a cheaper one, but nothing forces it; the executor should call
     ``plan_connect(world, t, masks=m)``: a PROVEN mask plan is reused as it is, an UNPROVEN one (a cheaper candidate was cut) is planned again with the larger budget and
-    the cheaper of the two is used, the mask plan being the fallback, so "mask ok" implies "execution ok" and the execution is never dearer than the mask's plan.  The plans are kept (``plans``) so the chosen target is not planned twice: ``ConnectMasks.plan_for(world, target, stock)`` returns the stored plan when the world and the stock are
+    the cheaper of the two is used when it needs no more of every item than the mask plan (otherwise the mask plan stays), the mask plan being the fallback, so "mask ok" implies "execution ok" and the execution is never dearer than the mask's plan.  The plans are kept (``plans``) so the chosen target is not planned twice: ``ConnectMasks.plan_for(world, target, stock)`` returns the stored plan when the world and the stock are
     the ones of the mask call (``world_key`` / ``stock_key``), and the executor should call ``plan_connect(..., masks=m)`` so that "mask ok" implies
     "execution ok" holds by construction, not by two searches agreeing."""
     t0 = time.perf_counter()

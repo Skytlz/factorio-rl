@@ -33,7 +33,7 @@ from .. import paths
 from .costs import CostModel, Mover, raw_values
 from ..gamedata.model import GameData
 from .grid import DIRV, Own, Terrain, WorldGrid
-from .router import SEARCH_BUDGET, Clearing, NoRoute, Piece, Route, _clearings, fair_first_share, fair_later_count, find_route, validate_route
+from .router import SEARCH_BUDGET, Clearing, NoRoute, Piece, Route, _clearings, fair_first_share, fair_later_set, find_route, validate_route
 
 Tile = tuple
 
@@ -394,8 +394,8 @@ def _fair(params, items, run, cost_of=None, lb_of=None, first: bool = False) -> 
     in the fluid planners).  The first pass gives each candidate about a quarter of the budget left, but at least ``budget / (2 x candidates)`` (the guarantee of every later candidate is set aside
     first), so no number of hard candidates can starve an easy one, and the LAST candidate takes what the waiting ones could not use (``router.fair_first_share``: a lone
     candidate gets the whole budget, not half of it); the candidates that ran out wait for later rounds, which share what is left among those that can use it
-    (``router.fair_later_count``: an equal share of at least twice the last one, or, when that is not possible, the first of them alone takes it all while it is more than it had), so
-    no budget stays unspent while a candidate waits that could use it.  A nested plan receives the share that is left of its candidate, not a further fixed fraction.  ``params2`` carries the candidate's own budget list.
+    (``router.fair_later_set``: the candidates whose last share is at most half of an equal share run, as before the fifth review; if there are none, the most that can each get twice their last
+    share; if still none, the first that can get more than it had takes all that is left), so no budget stays unspent while a waiting candidate has had less than is left (a candidate that needs more than that was never going to be solved by a restart).  A nested plan receives the share that is left of its candidate, not a further fixed fraction.  ``params2`` carries the candidate's own budget list.
     ``cost_of(item, result)`` and ``lb_of(item)`` (a lower bound of the cost) let a candidate that surely cannot beat the best result be skipped; ``first`` means that
     the first candidate in the order that works is the answer (later ones are not needed).  Returns ``(results, errors, cut)``: dicts by index; ``cut`` has a
     ``search_cap`` for every candidate that ran out of budget or was never searched.  When a result exists but a candidate that could still beat it (or, with
@@ -417,7 +417,7 @@ def _fair(params, items, run, cost_of=None, lb_of=None, first: bool = False) -> 
         run_set = None
         if rnd > 0:      # later rounds: what is left goes to the waiting candidates that can use it, in their order (a lone one gets all of it)
             lv = [j for j in queue if live(j)]
-            run_set = set(lv[:fair_later_count(total[0], [gave[j] for j in lv])])
+            run_set = {lv[p] for p in fair_later_set(total[0], [gave[j] for j in lv])}
         for pos, i in enumerate(queue):
             if total[0] <= 0:
                 wait.extend(queue[pos:])
@@ -1672,16 +1672,15 @@ def plan_oil_field(grid: WorldGrid, data: FluidProtos, gd, wells, entity: str, r
             raise FluidError("no_site", f"no free site for {entity} with its port tiles")
     res, errs, cut = _fair(params, sites, lambda st, p2: _oil_field_at(grid, data, gd, wells, entity, recipe, st, feeds, sinks, count, costs, stock, banned, p2, fluid_ids, pumpjack),
                            first=True)
-    first, capped = None, None
+    first = None
     for i in range(len(sites)):
         if i in res:
             return res[i]
         e = errs.get(i) or cut.get(i)
         first = first or e
-        if i in cut and capped is None:
-            capped = cut[i]
         if i in errs and errs[i].code in ("missing_endpoint", "recipe", "stock"):
             break
+    capped = cut[min(cut)] if cut else None      # any cut site, also one after the site that ended the scan above (fifth review R4: a first ``stock`` hid it)
     if capped is not None:       # a site that ran out of budget leaves the verdict open, whatever the others said (a cut is no ``no_path``, issue 11)
         raise FluidError("search_cap", f"no site worked and at least one was cut by the work budget (no verdict): {capped.reason}", capped.needs)
     raise FluidError(first.code, f"no site worked, first failure: {first.reason}", first.needs)
