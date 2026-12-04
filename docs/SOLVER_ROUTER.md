@@ -101,7 +101,7 @@ than the stock raises `NoRoute("stock")` when a valid one exists with more stock
 
 ## 3. Tests and measurements
 
-`tests/test_solvers_router.py` (129 pure tests after the fourth review, 124 after the review fixes of slice H4; 107 after slice H3 and its round 2) on synthetic maps (text maps, random maps of 8x8 to 45x45, seeds named in the tests).  Adversarial cases:
+`tests/test_solvers_router.py` (130 pure tests after the fourth review, 124 after the review fixes of slice H4; 107 after slice H3 and its round 2) on synthetic maps (text maps, random maps of 8x8 to 45x45, seeds named in the tests).  Adversarial cases:
 water wider than the reach (no route), no undergrounds in stock, a full-height own belt (must be crossed under), cliff with stock 0 (detour or no route), with
 stock and a dear detour (crosses, capsules listed), with stock and a cheap detour (detours), the same map flipped by the stock alone, a cliff band thicker than one
 blast (two capsules; stock 1 fails), an underground under a cliff with no explosives, dear against cheap clearing flipping the route, a multi-tile rock charged once,
@@ -200,21 +200,25 @@ With UNIT prices on an empty grid the cost of a run is its length and the heuris
 
 Before, the sweep found 8 violations in all (the log of the scratch sweep lists the first 6 of the grid above); after, 0.
 
-*R3, the dead-end room limit.*  Not fixed; the true limit, measured on the same shape and the same code before and after (a 1-wide corridor of c tiles that the source faces, then a k x k room, on a grid 9 tiles high, default budget; real prices / unit prices):
+*R3, the dead-end room limit.*  Not fixed; the true limit, measured by `r3shapes.py` on the final commit of this slice (a 1-wide corridor of c tiles that the source faces, then a k x k room, on a grid 9 tiles high, default budget of 1 000 000 units; real prices / unit prices; "tiles" is the corridor plus the room, c + k x k, without the 18 start tiles of the two first columns that the grid also has):
 
-| corridor c, room k | free tiles | units (real / unit) |
+| corridor c, room k | tiles (c + k x k) | units, real / unit |
 |---|---|---|
-| 6, 4 | 42 | 39 719 / 73 797 |
-| 10, 4 | 46 | 307 696 / 493 173 |
-| 6, 5 | 51 | 269 952 / 460 179 |
-| 3, 8 | 87 | 271 206 / 296 127 |
-| 4, 7 | 73 | 331 923 / 402 775 |
-| 6, 6 | 62 | 502 675 / 949 579 |
-| 14, 5 | 59 | `search_cap` / `search_cap` |
-| 14, 6 / 20, 7 / 30, 8 / 14, 8 | 70 / 89 / 114 / 98 | `search_cap` / `search_cap` |
-| 2, 9 and 0, 10 (the room is the start) | 103, 110 | 256 and 387 units (a route) |
+| 6, 4 | 22 | 39 724 / 73 803 |
+| 10, 4 | 26 | 182 709 / 368 172 |
+| 6, 5 | 31 | 144 950 / 335 178 |
+| 3, 8 | 67 | 146 255 / 171 126 |
+| 4, 7 | 53 | 206 921 / 277 774 |
+| 6, 6 | 42 | 377 673 / 824 578 |
+| 14, 5 | 39 | `search_cap` / `search_cap` |
+| 14, 6 / 20, 7 / 30, 8 / 14, 8 | 50 / 69 / 94 / 78 | `search_cap` / `search_cap` |
+| 2, 9 and 0, 10 (the room is the start) | 83, 100 | 256 and 387 units (a route) |
 
-So with a corridor of up to 6 tiles the limit is about 60 free tiles in the room (up to 950 000 of the 1 000 000 units), with a longer corridor (14 or more) a 5 x 5 room is already over it, and the reviewer's 35 to 40 tiles is the same shape with a long corridor.  A depth-first search of the hop-exit states tried as a fallback did not move the limit (it was dropped, not committed).  Everything above the limit is an honest `search_cap` and the time is bounded by the budget (about 4 to 5 s per call on this PC); a game position needs a hand-made corridor with a forced feed heading to get there.
+Counted as room plus corridor, the limit is **about 40 tiles**: corridor 6 with a 6 x 6 room (6 + 36 = 42) still gets its `no_path` proof in 377 673 units (real) or 824 578 (unit), corridor 14 with a 5 x 5 room (14 + 25 = 39) is `search_cap`; that matches the co-owner's 35 to 40 tiles.  (An earlier version of this table gave master's unit counts, 307 696, 502 675 and 949 579, and "about 60 free tiles", which counted the 18 start tiles and the corridor too.)  A depth-first search of the hop-exit states tried as a fallback did not move the limit (it was dropped, not committed).  Everything above the limit is an honest `search_cap` and the time is bounded by the budget (about 3 s per call on this PC); a game position needs a hand-made corridor with a forced feed heading to get there.
+
+*Two more known limits (found by the reviewer).*  (a) Costs that differ by more than the tie tolerance (2e-10) but by less than the bucket of the heap key (1e-6) still flood long runs: with artificial tree types whose mining times differ by 1e-7, 3 of 76 corner-to-corner runs on grids of 430 to 650 tiles a side end in `search_cap` by the entries bound (master caps the same 3); the trees of the real dump differ by far more.  (b) Executing a target whose mask plan was unproven now costs up to a full 1 000 000-unit plan (R4: the plan is searched again and the cheaper one kept) where it used to reuse the mask plan at once: on the 100-decision world that was 1 to 3 targets per snapshot at 13 of 20 snapshots, each re-plan finding the same cost; and the mask CPU is 23 % higher in total (12.1 s to 14.9 s) because of the share rule of R2 (the last candidate of a target uses what is left of its budget).
+
+*Test of the tie rule.*  `test_near_tied_real_prices_still_give_the_exact_cheapest_run_exhaustive_integer_oracle`: grids of 6 to 12 tiles a side with three tree types whose mining times differ by 1e-7 and 3e-8, compared with an exact integer Dijkstra over the relaxed state graph (the optimum wherever its path is a valid run); a router that stops at the first goal it pops, or that widens the tie tolerance to 1e-3, returns a dearer run on 104 of the grids that are checked and fails it.
 
 *R10, memory at 256, 512 and 1024* (default budget of 1 000 000 units, real prices, one call per process, Windows peak working set minus the working set at the start of the call (43 to 54 MB, the imports), and in a second run the `tracemalloc` peak):
 
