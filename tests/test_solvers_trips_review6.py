@@ -453,3 +453,19 @@ def test_a_non_square_machine_is_cleared_and_validated_by_the_same_box(gd, P, en
         assert validate_plan(plan, job=job, grid=g, gd=gd, slots=P.slots, charges=None) == []
         n += 1
     assert n == 25
+
+
+@pytest.mark.parametrize("entity, centre, corner", [("stone-furnace", (30.0, 10.0), (29, 9)), ("lab", (30.5, 10.5), (31, 11)), ("assembling-machine-1", (30.5, 10.5), (29, 11))])
+def test_a_place_with_a_blocked_corner_tile_of_a_machine_is_refused(gd, P, entity, centre, corner):
+    """The blocked-ground check at a place reads the machine's own size: water under a corner tile of a 3x3 machine is refused (with a 1x1 footprint it was not
+    looked at); water elsewhere leaves the honest plan accepted.  (A 2x2 furnace at an integer centre cannot tell the two apart: its 1x1 footprint covers the same four tiles.)"""
+    g = open_grid(60, 20)
+    job = JobSpec.build(centre, [Placement(entity, *centre)], home=(5, 10))
+    plan = plan_job(job, gd, grid=g)
+    far = g.copy()
+    far.terrain[15, 45] = int(Terrain.WATER)
+    assert validate_plan(plan, job=job, grid=far, gd=gd, slots=P.slots, charges=None) == []
+    pond = g.copy()
+    pond.terrain[corner[1], corner[0]] = int(Terrain.WATER)
+    errs = validate_plan(plan, job=job, grid=pond, gd=gd, slots=P.slots, charges=None)
+    assert any("stands on tile" in e for e in errs), errs
