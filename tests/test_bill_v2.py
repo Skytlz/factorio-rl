@@ -473,3 +473,54 @@ def test_what_a_build_takes_of_the_waivable_parts_plus_what_it_waives_is_the_bil
         assert (consume[ok, wch] + consume[ok, ich] + waived[ok, wch] == full[k, wch]).all(), bspec.kinds[k].name
         n_waived += int((waived[ok] > 0).any(1).sum())
     assert n_waived > 50  # the waiver is active in many of the samples
+
+
+def test_the_invariant_also_holds_where_the_parts_are_crafted_and_for_the_bootstrap_cells(bspec, codec):
+    """The test above has every recipe locked, so the BUILD takes the parts from the stock and nothing is crafted.  Here the technologies are done in a
+    random half of the samples and the stocks hold plates, wood and a few parts: what the planner is asked for (``bill_need``, the parts the mask and
+    ``build_execute`` plan, crafted or not) plus what the BUILD waives (``bill_waived``) is the bill, whatever the rule did (the part's own count, the
+    bootstrap choice, the container role), for every kind; and the part of a plate furnace that is waived shows up in a sample of every kind of rule."""
+    g = torch.Generator().manual_seed(11)
+    B, K = 192, bspec.n_kinds
+    ix = bspec.item_index
+    ins, wch, ich = ix["inserter"], ix["wooden-chest"], ix["iron-chest"]
+    raw = codec.blank_raw(B)
+    raw.stock[:] = 0
+    raw.tech_done[:] = False
+    raw.tech_done[torch.rand(B, generator=g) < 0.5] = True
+    for name, hi in (("iron-plate", 60), ("copper-plate", 30), ("wood", 8), ("inserter", 3), ("wooden-chest", 3), ("iron-chest", 3), ("stone", 60)):
+        raw.stock[:, ix[name]] = torch.randint(0, hi + 1, (B,), generator=g).float()
+    full = codec.kind_bill
+    zero_poles = torch.zeros(B, K)
+    boot_waived = other_waived = 0
+    for k in range(K):
+        kk = torch.full((B,), k)
+        need = codec.bill_need(raw.stock, raw.tech_done, zero_poles)[:, k]
+        waived = codec.bill_waived(raw.stock, raw.tech_done, kk)
+        assert (need[:, ins] + waived[:, ins] == full[k, ins]).all(), bspec.kinds[k].name
+        assert (need[:, wch] + need[:, ich] + waived[:, wch] == full[k, wch]).all(), bspec.kinds[k].name
+        assert (waived >= 0).all() and (waived[:, [i for i in range(codec.spec.n_items) if i not in (ins, wch)]] == 0).all()
+        got = int((waived.sum(1) > 0).sum())
+        if bool(bspec.bill_bootstrap[k].any()):
+            boot_waived += got
+        else:
+            other_waived += got
+    assert boot_waived > 20 and other_waived > 20
+
+
+def test_the_strategists_bill_claim_fills_the_chest_role_with_any_container_not_only_with_wood(bspec):
+    """The stall of the scripted strategist (seed 1 env 7 of the 16 games, 20 h): no wood, no container, 840 iron plates, and its claim for the
+    wooden chests of a cell's bill waited for wood that nothing mined, while ``craft(iron-chest)`` was legal.  Under v3 the chest role is filled by any
+    container (``MacroSpec.bill_containers``), and the claim crafts the cheapest one the mask allows now: with 200 iron plates, no wood and a furnace
+    in stock, every env crafts an iron chest in 60 decisions (the claim of the first v3 crafted none)."""
+    codec, sim, env, mask = make_game(bspec, 4, 3, None, {"wood": 0.0})
+    sim.set_state(stock={"iron-plate": 200.0, "wood": 0.0, "stone-furnace": 2.0})
+    env._raw = sim.raw()
+    env._state = codec.init_state(env._raw)
+    _, mask = env._observe()
+    agent = ScriptedStrategist(bspec)
+    agent.reset()
+    for _ in range(60):
+        _, mask, _, _, _ = env.step(agent.act(env.raw, mask))
+    made = sim.produced[:, bspec.item_index["iron-chest"]]
+    assert (made >= 1).all(), made.tolist()

@@ -182,7 +182,7 @@ full machine speed with an unevenly refilled mixed chest; (iii) burner drill fue
 
 ## 7. For other slices (proposals, not built here)
 
-* **Bill v3** (the name `bill: v2` is now taken by the waiver of what cannot be obtained yet, MACRO_SPEC 10.3).  A site-independent table from `kind_bill(kind, kit, power="free")` on the empty grid with the defaults: machine 1, inserters n_k, chests c_k, plus `kind_util[K]` that the simulator multiplies into
+* **Bill v4** (the names `bill: v2` and `bill: v3` are taken by the waiver of what cannot be obtained yet and by the bootstrap and container rule, MACRO_SPEC 10.3).  A site-independent table from `kind_bill(kind, kit, power="free")` on the empty grid with the defaults: machine 1, inserters n_k, chests c_k, plus `kind_util[K]` that the simulator multiplies into
   `kind_rate`.  Twelve of the 130 kinds plan below full speed (section 3) and the simulator assumes full speed.  Poles stay per site.
 * **Poles per cell.**  The layout's pole count was 3.10 per cell on the reviewer's 200-cell run (85 pure relays).  Remedy: one reserved pole tile beside the machine per cell, consecutive cells within wire reach, goal 1 to 1.5 poles per cell.
 * **Chest reach.**  A chest is reachable by the character's reach, not by adjacency: 33 of 1140 chests on that run touched no walkable tile, all within 2 tiles of one.

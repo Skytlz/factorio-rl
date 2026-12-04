@@ -976,8 +976,8 @@ as invalid if they are forced, rather than playing them as no-ops.
   (whole items, floored; machine, inserters, chests; poles stay in the world), and a drill's reach loses its share of what is left in it: 1 / the drills of the kind
   (the reach is pooled per kind, so two drills with 100 ore left in reach leave 50 after one is removed, the same rule as `threat.py`'s
   destroyed drill; it took one whole slot's worth capped by what was left, so a pair that had mined its patch down lost all of it).  **Without `bill`** a BUILD takes the machine's item (and a chest, poles) and no inserters, so the refund is the share of
-  the machine's item alone: the bill is returned only where it was taken (an inserter would otherwise be minted by a build and a remove).  **Under `bill: v2`** a BUILD is not charged a part that
-  cannot be obtained yet (an inserter or a chest while no unlocked hand recipe makes it, `MacroCodec.bill_waived`), and the REMOVE returns its share of what
+  the machine's item alone: the bill is returned only where it was taken (an inserter would otherwise be minted by a build and a remove).  **Under `bill` (v3)** a BUILD is not charged a part that
+  cannot be obtained yet or that a bootstrap cell is not charged (`MacroCodec.bill_counts`, MACRO_SPEC 10.3; `MacroCodec.bill_waived` is what it leaves out), and the REMOVE returns its share of what
   was charged: `unpaid [B, K, W]` holds, for the W items a bill can waive, the parts the standing cells of each kind were not charged (added when a build
   succeeds, `pend_waived`), and a REMOVE leaves `min(bill, unpaid)` of them out of its refund and takes them off the record when it succeeds, so the
   uncharged cells of a kind go first.  The technologies at the time of the REMOVE play no part.  The record is clamped to what the standing cells can hold

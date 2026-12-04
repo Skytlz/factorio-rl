@@ -1104,6 +1104,11 @@ class ScriptedStrategist:
         first_short = None
         poles_claimed = 0.0
         pole_items, chest_items = [int(i) for i in s.pole_idx], [int(i) for i in s.chest_idx]
+        # bill v3: the chest role of a bill is filled by any container item (MacroSpec.bill_containers, cheapest first), so its claim reads the containers
+        # together (the stock of every one of them, and the cheapest one that can be hand-made when none is in stock): with the wood gone the strategist
+        # then crafts iron chests instead of waiting for wood for ever
+        chest_roles = {int(i) for i in s.bill_wcols[s.bill_w_chest]} if s.bill else set()
+        containers = [int(i) for i in s.bill_containers] if s.bill else []
         pole_queue_ok = int(v.queue_len) < CRAFT_QUEUE_MAX
 
         def blocked(short) -> None:
@@ -1141,7 +1146,10 @@ class ScriptedStrategist:
                 bill = [(it, n) for it, n in bill if n > 0]
             waiting = False
             claimed: list[tuple[int, float]] = []
-            if any(avail[it] < n - 1e-9 for it, n in bill):
+            def held(it: int) -> float:
+                return float(sum(math.floor(avail[c] + 1e-9) for c in containers)) if it in chest_roles and containers else float(avail[it])
+
+            if any(held(it) < n - 1e-9 for it, n in bill):
                 if float(v.t) - mem.bill_t0.setdefault(kind, float(v.t)) > cfg.bill_patience:
                     if not s.bill:  # the real backend never refuses a BUILD for a bill: it waits a while, then builds flat
                         return "flat", None
@@ -1152,6 +1160,34 @@ class ScriptedStrategist:
             else:
                 mem.bill_t0.pop(kind, None)
             for it, n in bill:
+                if it in chest_roles and containers:  # the chest role: the containers in stock first (cheapest first), the rest from the crafts in flight, then craft
+                    left = n
+                    for c in containers:
+                        take = min(left, float(math.floor(avail[c] + 1e-9)))
+                        avail[c] -= take
+                        left -= take
+                    for c in containers:
+                        take = min(left, pend.get(c, 0.0))
+                        pend[c] = pend.get(c, 0.0) - take
+                        left -= take
+                        waiting = waiting or take > 0
+                    if left > 1e-9:  # craft the cheapest container that the mask allows NOW; waiting for the wood of the wooden chest alone is the stall of the
+                        # first v3 (nothing mines wood unless a blocked candidate asks for it, and an iron chest is legal)
+                        first = None
+                        for c in containers:
+                            h = int(s.item_hand[c])
+                            if h < 0 or not ts.hand_ok[h]:
+                                continue
+                            a, short = self._craft(v, ts, mask, c, reserved, queue_ok, keep=False)
+                            if a is not None:
+                                return "wait", a
+                            if first is None and short is not None:
+                                first = short
+                        blocked(first)
+                        waiting = True
+                    else:
+                        claimed.append((it, n))
+                    continue
                 have = float(avail[it])
                 if have >= n - 1e-9:
                     avail[it] -= n
