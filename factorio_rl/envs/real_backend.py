@@ -195,7 +195,7 @@ class RealBackend:
         """State of every env after its last step / reset (envs never reset before are reset now), with what the machines hold, measured (``evidence``: the mod's
         ``macro_evidence``, snapshot version 3; ``trace.snapshot`` writes it into the snapshot).  Read-only in the game; ``None`` for an env whose mod has no such call."""
         r = self._raw_obs()
-        if self.cfg.record_log:
+        if getattr(self, "cfg", None) is not None and self.cfg.record_log:  # (a backend built without __init__, as some tests do, keeps no log)
             r.evidence = [self._evidence(i) for i in range(len(self.instances))]
         return r
 
@@ -465,7 +465,8 @@ class RealBackend:
             self.counter_archive[i].append(self._counters[i])
             self.job_archive[i].append(self.job_records[i])
             self.final_report_archive[i].append(marker)
-            self.modlog_archive[i].append(self._read_modlog(i))
+            if hasattr(self, "modlog_archive"):
+                self.modlog_archive[i].append(self._read_modlog(i))
         self._counters[i], self.job_records[i] = [], []
         self._jobs_seen[i], self._builder_busy[i], self._job_running[i] = 0, 0.0, False
         if self._drivers[i] is not None:
@@ -603,7 +604,7 @@ class RealBackend:
 
     def _read_modlog(self, i: int) -> str | None:
         """The mod's chained log of the game in progress (``macro_log.jsonl`` in the instance's script-output, inside the repo's instance folder), when one is kept."""
-        if not self.cfg.record_log:
+        if not getattr(getattr(self, "cfg", None), "record_log", False):
             return None
         try:
             self.instances[i].call("macro_log_flush")  # the mod writes its log in blocks: the lines that wait go to the file first
@@ -614,9 +615,12 @@ class RealBackend:
 
     def episode_modlog(self, env: int = 0, episode: int = 0) -> str | None:
         """The mod's log of game number ``episode`` of the env (a finished game's, or what the game in progress has written so far)."""
-        if episode < len(self.modlog_archive[env]):
-            return self.modlog_archive[env][episode]
-        return self._read_modlog(env) if episode == len(self.modlog_archive[env]) else None
+        arch = getattr(self, "modlog_archive", None)
+        if arch is None:  # (a backend built without __init__, as some tests do, has archived no log)
+            return None
+        if episode < len(arch[env]):
+            return arch[env][episode]
+        return self._read_modlog(env) if episode == len(arch[env]) else None
 
     def episode_final_report(self, env: int = 0, episode: int = 0) -> dict | None:
         """The marker of game ``episode`` of the env if its final counters report (or job abort) failed (``_close_game_records``), else None.
