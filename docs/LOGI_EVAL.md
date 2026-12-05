@@ -838,15 +838,7 @@ job #1 but not its start").  `macro_skill.lua`'s `finish` (the one place every j
 `macro_builder.lua` is untouched.  The line's time is the end's (the file's `t_start` is in the job line, which the audit compares).  Game test: `tests/test_job_log_game.py` (a real-builder job has one
 start, one end and one skill line, in that order, and the job log is witnessed).
 
-**A consumer lost and rebuilt.**  `products_finished` starts again on a new machine, so the running maximum of `direct` understated what the joined consumers could have taken and an honest game
-could be refused ("consumed 9000, the daemon put in only 3600, could have passed at most 4410").  Two measures.  In the mod, `lose_machine` calls `bank_direct` before the machine goes: for every
-input fluid box of the lost crafting machine that meets the output box of the same fluid of another crafting machine, `(products_finished + 1) x` the recipe's amount of the fluid is added to
-`S.direct_banked` (the way `real_banked` keeps the moves of lost cells); `macro_evidence` reports banked + standing.  In the audit (`fluid_direct_cum`), a `direct` that falls from one snapshot to the next
-is a restart: what it had reached is kept and added to what follows (the mod's banked number never falls except when a maker is lost, which only credits the honest game more).  Tests: synthetic counters
-for both forms (the count restarts / the mod banked), honest passes and the forger that hides 95 % is refused each time; and a scripted live game where the joined pair REALLY crafts
-(`products_finished > 0` is asserted before and after the rebuild; `tests/test_direct_scan_real.py`).  What the live test does not cover: the registry path (`lose_machine` of a registered chemical plant)
-is exercised by a test op that calls the same `bank_direct` and destroys the machine, because script-made plants are not in the registry; a consumer destroyed while invalid (its entity already gone) cannot be
-banked, and the audit's restart rule is the guard for that.
+**A consumer lost and rebuilt.**  Superseded by 5.10 (the first fix, `bank_direct` and an audit rule that added up restarts, was refused by the second confirmation: the mod's number now never falls).
 
 **The job record hash (log format 4).**  The hash input gains `machine_status` (sorted `name:%.14g`, or `-`).  `window` and `level` are not the mod's to know (the executor assigns them from the job task, like
 `skill_hash`), so the executor reports them in the `job_skill` line and the audit compares the record with it.  A log of format 3 stays readable with its weaker label ("format 3: the hash covers the record's
@@ -859,6 +851,44 @@ them.  The audit prints "job log: witnessed by the mod's own log: ...; the skill
 
 **The note for the co-owner: what `real_backend.py` changed.**  `_poll_jobs` now collects `{job, hash, window, level}` for the jobs it takes and calls `inst.call("macro_job_skills", skills=told)` once (4 lines
 in `_poll_jobs`); nothing else of `real_backend.py` changed, the default game's decisions are identical (300 of 300 steps).
+
+### 5.10 The second confirmation review of the fixes (issue 40)
+
+**The measured direct passing needs a log that agrees with the trace.**  `direct` of the evidence loosens the fluid floors ONLY when the evidence is log-consistent (`audit_counters` takes the
+mod's log: it exists, its chain is intact and `audit_modlog` finds nothing).  Otherwise the flat floor of 0.25 holds and the audit's output says so ("the evidence is NOT log-consistent ... up to 75 % of
+each oil-chain fluid ... can be hidden", `fluid_hiding_note`).  The number used is never more than the fluid's consumption (and, for the removals, never more than what was produced).  The reviewer's
+forger (`direct` raised to the consumption, the mod log deleted) hid 90 to 99.9 % of every fluid except crude oil with exit 0; it now meets the flat floor and is refused.
+
+**`direct` is monotone in the mod (evidence `lua_version` 5, mod log format 5).**  Each consumer's highest value, `(products_finished + 1) x` the recipe's amount of the fluid, is kept in `S.direct_peak`
+(bookkeeping that nothing in the game reads: `peak` while a scan sees the join, and `note_direct` from `lose_machine` just before ANY crafting machine is lost, which brings up to date the peaks of its
+own and of every consumer on its output boxes).  `macro_evidence` reports the sum over every consumer that was ever joined, so the number never falls through the loss of a consumer, the loss of its
+maker, or a rebuild (a machine built in a lost one's place is another consumer with a count of its own).  The reviewer's live sequence 220, 220, 220, 440, 220, 640 is now monotone and ends at the
+same bound, 640 (`tests/test_direct_scan_real.py`, a pair registered in the mod's state and killed with `die()`, so the mod's own `lose_machine` runs for the consumer and for the maker).  The audit's
+restart-accumulation rule is gone: the audit takes the running maximum and REFUSES a fall (`fluid_direct_falls`, with or without a log), which also closes the sawtooth that piled up to about 350 times the
+consumption.  Evidence of `lua_version` 4 (and 2, 3) keeps the flat floor.  What is not covered: a consumer or maker destroyed so that its entity is invalid when `lose_machine` runs (no scan can see
+it), and machines outside the mod's registry (script-made test plants): the peaks of those are kept only while a scan sees them.
+
+**A log cannot be relabelled to an older format.**  A job line with `rh` under a log format below 3 is refused, and evidence of `lua_version` L needs a log format of at least `MODLOG_MIN_FORMAT[L]`
+(4 for 4, 5 for 5).  The reviewer's forgery (a format 4 log labelled 2, the `job_skill` lines dropped, re-chained, `items_spent` and `placements` edited) is refused.
+
+**The start line.**  For a skill job the start must be of the job's kind and written at or before the job's start (and the end).  The real builder starts its jobs in `macro_builder.lua`, which writes no
+start; `macro_skill.lua`'s `finish` writes one with the end, marked `late`, and the audit accepts a `late` start only for a record whose `executor` is the real builder's (`e3`) and says so in its output:
+"N job starts were logged at the end of the job (the real builder's): not evidence of when it started".  A start written when the job begins needs one line in `macro_builder.lua`, right after
+`S.job = J` (line 585): `skill.log_start(S, J)` (`macro_skill.lua` provides it and writes the same line `start_job` writes); it is not applied here because the file belongs to the real-builder branch.  With it,
+the real builder's starts are timely and the `late` allowance is unused.
+
+**Measured.**  Fresh games with the final mod (log format 5, evidence 5): the 8 h oil game (`f5_oil`, seed 0) audits exit 0 with no joined machine (`direct` 0, the forger at the measured floors hides
+2 %); the reviewer's forger (`direct7.py`: `direct` forged up to the consumption) is refused with the log intact and with no log (flat floor), passes only with the log re-chained to match (the limit
+below), and the sawtooth is refused in all three cases.  A fresh `--real-builder` 1 h game (`f5_rb`, seed 17) audits exit 0 and says "14 job starts were logged at the end of the job".  The default game's 300
+decisions are identical to the earlier ones (`f5_idd` against `a5_idd`: 300 of 300 steps).  Corpus: of the 101 traces, the 96 that were audited before keep their exit codes; five of this branch's own
+games moved from 0 to 1 and say why: `f3_oil`, `f3_oil2`, `f2_idj` and `f_idd` were recorded by an intermediate mod (log format 3 or 4 holding evidence of `lua_version` 4: the new format rule), and `f4_rb`
+holds a real-builder start written at the end by the mod before the `late` mark (the new start rule).  Mutants: ten of the audit's new rules (trust, fall, lua 4, rh format, evidence format, start kind, start
+time, late flag, note, restart sum) and two of the mod's (no `note_direct` in `lose_machine`; no maker side in `note_direct`) are each caught by a test; "peaks overwritten" is an equivalent mutant (an entity's
+`products_finished` never falls).  The cap at the consumption (`pass_lo = min(direct, consumed)`) changes the printed bound only: the floors are monotone in it.
+
+**A known limit, stated plainly.**  The mod's log is unsigned and read by the recorder's own process.  A forger who rewrites the whole log (the evidence lines, the actions, the job lines), re-chains it
+consistently with the forged trace and the forged job log still passes every rule above: the log witnesses an executor that misreports, not someone who edits both files.  Closing that needs the log
+collected out of process (a later slice).  Measured: `_builds/a5review/direct7.py` with the log "re-chained to match" still exits 0; with the log intact or deleted it is refused.
 
 ## 6. The minimum `virtual_scope` per variant
 

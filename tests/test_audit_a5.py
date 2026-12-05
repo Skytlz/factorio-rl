@@ -19,8 +19,14 @@ from test_trace import _honest  # noqa: E402
 @pytest.fixture(autouse=True)
 def _fluid_tests_edit_machine_counts(request, monkeypatch):
     """The A1 tests put machines into a trace without BUILD decisions (``_with_pair``): the per-snapshot rule of A2 is off for them, on for every other test of this file."""
-    if request.node.name.startswith(("test_a1", "test_fix3", "test_fix5", "test_c2")):
+    if request.node.name.startswith(("test_a1", "test_fix3", "test_fix5", "test_c2", "test_d1", "test_d2", "test_d5")):
         monkeypatch.setattr(T, "audit_snapshot_counts", lambda *a, **k: [])
+
+
+def _audit(spec, tr, counters, **kw):
+    """``audit_counters`` with the mod's log of the trace beside it: the evidence is then log-consistent, which is what lets the measured direct passing loosen the fluid floors."""
+    from test_audit_m3 import _chain, _modlog_records
+    return audit_counters(spec, tr, counters, modlog=_chain(_modlog_records(spec, tr)), **kw)
 
 
 def _as(tr, backend):
@@ -142,7 +148,7 @@ def _fluid_trace(dflt, *, v3=False, links=None, v4=False, direct=None, unmeasure
     spec, tr = dflt
     tr = _with_pair(tr, spec)
     if v4:
-        return spec, _v3(tr, lua_version=4, direct=direct, unmeasured=unmeasured)
+        return spec, _v3(tr, lua_version=5, direct=direct, unmeasured=unmeasured)
     return spec, (_v3(tr, links=links) if v3 else tr)
 
 
@@ -340,11 +346,11 @@ def _consumed_last(tr, item="water"):
 def test_fix3_with_no_machine_joined_the_full_floor_holds_and_the_forger_hides_almost_nothing(dflt):
     spec, tr = _fluid_trace(dflt, v4=True, direct={}, unmeasured=[])  # the mod found no consumer joined to a maker: direct_max 0
     honest = _honest(tr, spec)
-    assert audit_counters(spec, tr, honest) == []  # an honest game with no joined machines has share 1.000
+    assert _audit(spec, tr, honest) == []  # an honest game with no joined machines has share 1.000
     hidden = forge(spec, tr, honest, None, rules="new", new_floors=False)
-    assert any("water" in p and "hidden" in p for p in audit_counters(spec, tr, hidden))
+    assert any("water" in p and "hidden" in p for p in _audit(spec, tr, hidden))
     at_floor = forge(spec, tr, honest, None, rules="new")  # the forger at the measured floors
-    assert audit_counters(spec, tr, at_floor) == [] and _share(at_floor) > 0.9, _share(at_floor)  # it hides about 2 %, not 75 %
+    assert _audit(spec, tr, at_floor) == [] and _share(at_floor) > 0.9, _share(at_floor)  # it hides about 2 %, not 75 %
     _, v2 = _fluid_trace(dflt)
     assert _share(forge(spec, v2, _honest(v2, spec), None, rules="new")) < 0.60  # without the measurement: the 0.25 floor
 
@@ -354,15 +360,15 @@ def test_fix3_a_joined_pair_lets_the_honest_game_pass_with_a_share_below_one(dfl
     spec, tr = _fluid_trace(dflt, v4=True, direct={}, unmeasured=[])
     honest = _honest(tr, spec)
     part = _acid_like(honest, 0.40)  # 0.60 of what was consumed passed on directly between joined machines
-    assert audit_counters(spec, tr, part), "no consumer joined: passing 0.60 of the flow directly is refused"
+    assert _audit(spec, tr, part), "no consumer joined: passing 0.60 of the flow directly is refused"
     _, joined = _fluid_trace(dflt, v4=True, direct={"water": 0.70 * _consumed_last(tr)}, unmeasured=[])  # the mod measured the joined consumers took 70 % of the consumption
-    assert audit_counters(spec, joined, _acid_like(_honest(joined, spec), 0.40)) == []
+    assert _audit(spec, joined, _acid_like(_honest(joined, spec), 0.40)) == []
     # ... but not more than they took: a forger who hides 95 % of the flow has only 70 % to explain it with
-    assert audit_counters(spec, joined, _acid_like(_honest(joined, spec), 0.05))
+    assert _audit(spec, joined, _acid_like(_honest(joined, spec), 0.05))
     # a fluid the mod could not measure (a pipe in the way) is held to the unmeasured floor of the old rules
     _, pipe = _fluid_trace(dflt, v4=True, direct={}, unmeasured=["water"])
-    assert audit_counters(spec, pipe, _acid_like(_honest(pipe, spec), 0.40)) == []
-    assert audit_counters(spec, pipe, _acid_like(_honest(pipe, spec), 0.05))
+    assert _audit(spec, pipe, _acid_like(_honest(pipe, spec), 0.40)) == []
+    assert _audit(spec, pipe, _acid_like(_honest(pipe, spec), 0.05))
 
 
 def test_fix3_the_audit_says_what_is_left_open_when_the_fluids_are_not_measured(dflt):
@@ -531,29 +537,146 @@ def test_c3_machine_status_window_and_level_are_covered_from_format_4_and_a_form
     assert "NOT machine_status" in T.jobs_witness(v3, jobs, log3, spec)[1]
 
 
-def _direct_rebuilt(joined, spec, frac=0.7, banked=False):
-    """``joined`` with the water ``direct`` of its snapshots as a consumer lost and rebuilt at the half would report: its count starts again (``banked``: the mod adds what the lost consumer could have taken)."""
+def _direct_rebuilt(joined, spec, frac=0.7):
+    """``joined`` with the water ``direct`` of its snapshots as the mod (lua_version 5) reports it after a consumer was lost and rebuilt at the half: the lost one's peak stays and the new one's count adds to it (monotone)."""
     snaps = [joined.start] + [x["after"] for x in joined.steps]
     cons = [float(s["consumed"].get("water", 0.0)) for s in snaps]
-    half = next(n for n, c in enumerate(cons) if c >= 0.3 * cons[-1])
     t = copy.deepcopy(joined)
-    ss = [t.start] + [x["after"] for x in t.steps]
-    for n, s in enumerate(ss):
-        if isinstance(s.get("evidence"), dict):
-            s["evidence"]["direct"] = {"water": round(frac * cons[n] if (n < half or banked) else frac * (cons[n] - cons[half]), 1)}
+    for n, sn in enumerate([t.start] + [x["after"] for x in t.steps]):
+        if isinstance(sn.get("evidence"), dict):
+            sn["evidence"]["direct"] = {"water": v} if (v := round(frac * cons[n], 1)) else {}
     return t
 
 
-def test_c2_a_consumer_destroyed_and_rebuilt_does_not_refuse_the_honest_game_and_does_not_free_the_forger(dflt):
+def test_c2_a_consumer_destroyed_and_rebuilt_passes_when_the_mods_number_keeps_its_peak_and_a_fall_is_refused(dflt):
     from test_audit_a4 import _acid_like
     _, joined = _fluid_trace(dflt, v4=True, direct={"water": 1.0}, unmeasured=[])
     spec = dflt[0]
-    for banked in (False, True):  # the count restarts (an old mod, or a guard) / the mod banked the lost consumer's amount
-        t = _direct_rebuilt(joined, spec, banked=banked)
-        assert audit_counters(spec, t, _acid_like(_honest(t, spec), 0.40)) == [], banked  # honest: 70 % passed directly before AND after the rebuild
-        assert audit_counters(spec, t, _acid_like(_honest(t, spec), 0.05)), banked  # a forger hiding 95 % is refused whether the rebuild happened or not
-    # the restart guard alone (fluid_direct_cum): a falling number adds what it had reached
-    snaps = [joined.start] + [x["after"] for x in joined.steps]
-    vals = ([0, 10, 25, 4, 9, 30] + [30] * len(snaps))[:len(snaps)]
-    cum = T.fluid_direct_cum(spec, [{**s, "evidence": {**s["evidence"], "direct": {"water": v}}} for s, v in zip(snaps, vals)])
-    assert cum["water"][3] == 29 and cum["water"][4] == 34, cum["water"]  # 25 + 4, then 25 + 9
+    t = _direct_rebuilt(joined, spec)  # monotone: what the mod now reports through a rebuild
+    assert _audit(spec, t, _acid_like(_honest(t, spec), 0.40)) == []  # honest: 70 % passed directly before AND after the rebuild
+    assert _audit(spec, t, _acid_like(_honest(t, spec), 0.05))  # a forger hiding 95 % is refused
+    # the same with a FALL (the old restart): refused, not added up
+    snaps = [t.start] + [x["after"] for x in t.steps]
+    k = len(snaps) // 2
+    fall = copy.deepcopy(t)
+    for n, sn in enumerate([fall.start] + [x["after"] for x in fall.steps]):
+        if n >= k:
+            sn["evidence"]["direct"] = {"water": round(0.7 * (float(sn["consumed"].get("water", 0.0)) - float(snaps[k]["consumed"].get("water", 0.0))), 1)}
+    assert any("falls from" in p for p in _audit(spec, fall, _acid_like(_honest(fall, spec), 0.40)))
+    seq = ([0, 10, 25, 4, 9, 30] + [30] * len(snaps))[:len(snaps)]
+    fake = [{**sn, "evidence": {**sn["evidence"], "direct": {"water": v}}} for sn, v in zip(snaps, seq)]
+    assert T.fluid_direct_falls(spec, fake)
+    assert T.fluid_direct_cum(spec, fake)["water"][:6] == [0, 10, 25, 25, 25, 30]  # the running maximum
+
+
+# ------------------------------------------------------------------------------------------------ confirmation review 2 of issue 40
+def _forged_direct_trace(dflt, kind="mono"):
+    spec, tr0 = _fluid_trace(dflt, v4=True, direct={}, unmeasured=[])
+    t = copy.deepcopy(tr0)
+    for n, sn in enumerate(_snaps(t)):
+        c = float(sn["consumed"].get("water", 0.0))
+        sn["evidence"]["direct"] = {"water": v} if (v := round(c if kind == "mono" else (0.5 * c if n % 2 == 0 else 0.0), 1)) else {}
+    return spec, tr0, t
+
+
+def test_d1_a_forged_direct_loosens_the_floor_only_beside_a_log_that_agrees_with_it(dflt):
+    from test_audit_m3 import _chain, _modlog_records
+    spec, tr0, t = _forged_direct_trace(dflt)
+    hid = forge(spec, t, _honest(t, spec), None, rules="new")  # the forger takes the forged direct for the floor: hides almost every move of the fluid
+    assert _share(hid) < 0.2, _share(hid)
+    assert audit_counters(spec, t, hid), "no mod log: the flat floor (0.25) holds"
+    genuine_log = _chain(_modlog_records(spec, tr0))
+    probs = audit_counters(spec, t, hid, modlog=genuine_log)
+    assert any("water" in p and "hidden" in p for p in probs) and any("not what the mod logged" in p for p in probs), probs
+    assert _audit(spec, t, hid) == []  # a log rewritten, re-chained and consistent with the forged trace passes: the log is unsigned (docs/LOGI_EVAL.md 5.9)
+
+
+def test_d1_the_cap_at_the_consumption_holds_whatever_direct_says(dflt):
+    spec, _, t = _forged_direct_trace(dflt)
+    for sn in _snaps(t):
+        sn["evidence"]["direct"] = {"water": 1e12}  # a number far above everything consumed
+    honest = _honest(t, spec)
+    assert audit_counters(spec, t, honest, direct_trusted=True) == []  # capped at the consumption: the floor is 0 at most, never negative (and a huge number is not an error)
+    assert T.fluid_direct_cum(spec, _snaps(t))["water"][-1] == 1e12  # (the number itself is not clipped: the audit caps what it uses)
+
+
+def test_d2_a_saw_tooth_direct_is_refused_with_or_without_the_log(dflt):
+    spec, _, t = _forged_direct_trace(dflt, "saw")
+    hid = forge(spec, t, _honest(t, spec), None, rules="new")
+    assert any("falls from" in p for p in audit_counters(spec, t, hid))
+    assert any("falls from" in p for p in _audit(spec, t, hid))
+
+
+def test_d3_a_log_relabelled_to_an_older_format_is_refused(logi):
+    spec, tr = logi
+    jobs = _full_jobs(spec)
+    v4, log4 = _log3(spec, tr, jobs, v=4)
+    recs = [dict(r) for r in T.parse_modlog(log4)[0]]
+    recs[0]["v"] = 2
+    recs = [r for r in recs if r.get("k") != "job_skill"]  # relabelled 2, the skill lines dropped, re-chained
+    forged = [{**jobs[0], "items_spent": {"iron-plate": 400.0}, "placements": 40}] + jobs[1:]
+    log2 = _chain(recs)
+    assert any("relabelled" in p for p in T.modlog_jobs_problems(T.parse_modlog(log2)[0], forged, spec))
+    assert not T.jobs_witness(v4, forged, log2, spec)[0]
+    assert not T.jobs_witness(v4, jobs, log2, spec)[0]  # even the genuine records: a format 2 log has no hash
+    # evidence of a newer lua_version than the log's format allows
+    recs3 = [dict(r) for r in _modlog_records(spec, _v3(_as(tr, "real"), lua_version=5, direct={}, unmeasured=[]))]
+    recs3[0]["v"] = 3
+    assert any("relabelled" in p for p in T.modlog_format_problems(recs3))
+    recs3[0]["v"] = 5
+    assert T.modlog_format_problems(recs3) == []
+
+
+def test_d4_the_start_line_must_match_the_job_and_come_first_for_a_skill_job(logi):
+    spec, tr = logi
+    jobs = _full_jobs(spec)
+    v4, log = _log3(spec, tr, jobs, v=4)
+    recs = [dict(r) for r in T.parse_modlog(log)[0]]
+    assert T.modlog_jobs_problems(recs, jobs, spec) == []
+    wrong = [dict(r, kind="lab") if (r["k"] == "job_start" and r["job"] == 1) else r for r in recs]
+    assert any("starts job #1 as" in p for p in T.modlog_jobs_problems(wrong, jobs, spec))
+    after = [dict(r, t=r["t"] + 100.0) if (r["k"] == "job_start" and r["job"] == 1) else r for r in recs]  # written after the job's own start
+    assert any("after the job's start" in p for p in T.modlog_jobs_problems(after, jobs, spec))
+    late = [dict(r, t=jobs[0]["t_end"], late=True) if (r["k"] == "job_start" and r["job"] == 1) else r for r in recs]
+    assert T.modlog_jobs_problems(late, jobs, spec), "a late start of a skill job (no real builder) is refused"
+    eb = [{**j, "executor": "e3"} for j in jobs]  # the real builder's: written at the end, said so
+    assert T.modlog_jobs_problems(late, eb, spec) == [] and T.modlog_late_starts(late) == 1
+    v4b, logb = _log3(spec, tr, eb, v=4)
+    recsb = [dict(r, t=eb[0]["t_end"], late=True) if (r["k"] == "job_start" and r["job"] == 1) else r for r in T.parse_modlog(logb)[0]]
+    ok2, why = T.jobs_witness(v4b, eb, _chain(recsb), spec)
+    assert ok2 and "logged at the end of the job" in why and "not evidence of when it started" in why, why
+
+
+def test_d5_evidence_of_lua_version_4_keeps_the_flat_floor_and_the_note_says_when_the_log_is_missing(dflt):
+    from test_audit_a4 import _acid_like
+    spec, v5 = _fluid_trace(dflt, v4=True, direct={}, unmeasured=[])
+    for sn in _snaps(v5):
+        sn["evidence"]["direct"] = {"water": v} if (v := round(0.95 * float(sn["consumed"].get("water", 0.0)), 1)) else {}
+    hid = _acid_like(_honest(v5, spec), 0.10)  # the daemon moved 10 %: 95 % could have passed directly, the mod measured it (lua_version 5)
+    assert _audit(spec, v5, hid) == []
+    v4 = copy.deepcopy(v5)
+    for sn in _snaps(v4):
+        sn["evidence"]["lua_version"] = 4  # the same numbers from an older mod (its count restarted with a rebuilt consumer): not used, the flat floor of 0.25 holds
+    assert _audit(spec, v4, hid), "lua_version 4 evidence does not loosen the floor"
+    assert "up to 75 %" in (T.fluid_hiding_note(spec, v4) or "")
+    note = T.fluid_hiding_note(spec, v5, False)  # the same trace of lua_version 5 without a log that agrees with it
+    assert note and "NOT log-consistent" in note and "up to 75 %" in note, note
+    assert T.fluid_hiding_note(spec, v5, True) is None
+
+
+def test_d1_audit_trace_prints_the_log_consistency_of_the_fluid_evidence(dflt, tmp_path, capsys):
+    """The script's own path (it called ``audit_modlog`` without importing it: a NameError the unit tests did not reach)."""
+    from test_audit_m3 import _chain, _modlog_records
+    from test_audit_p2 import _game
+    from test_trace import _audit_main
+    from factorio_rl.trace import sidecar_path
+    spec, tr = _fluid_trace(dflt, v4=True, direct={}, unmeasured=[])
+    _, path = _game(tmp_path, tr, _honest(tr, spec))
+    sidecar_path(path, ".modlog.jsonl").write_text(_chain(_modlog_records(spec, tr)), encoding="utf-8")
+    _audit_main(path)
+    out = capsys.readouterr().out
+    assert "consistent with the mod's unsigned log" in out and "up to 75 %" not in out, out
+    sidecar_path(path, ".modlog.jsonl").unlink()
+    _audit_main(path)
+    out = capsys.readouterr().out
+    assert "NOT LOG-CONSISTENT" in out and "up to 75 %" in out and "NOT log-consistent" in out, out

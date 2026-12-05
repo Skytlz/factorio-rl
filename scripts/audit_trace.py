@@ -71,7 +71,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.spec import START_ITEMS  # noqa: E402
 from factorio_rl.envs.micro_levels import SCENERY_CHEST  # noqa: E402
-from factorio_rl.trace import (fluid_hiding_note, jobs_witness, Trace, UnknownFingerprint, audit_counters, check_trace_numbers, jobs_evidence_missing, rules_version, evidence_log_consistent, counters_state, describe_variant, final_report_is_forced,  # noqa: E402
+from factorio_rl.trace import (audit_modlog, fluid_hiding_note, jobs_witness, Trace, UnknownFingerprint, audit_counters, check_trace_numbers, jobs_evidence_missing, rules_version, evidence_log_consistent, counters_state, describe_variant, final_report_is_forced,  # noqa: E402
                                load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, run_settings, sidecar_path,
                                spec_for_trace, spec_variants, terminal_is_stale, AUDIT_REVISION)
 
@@ -218,7 +218,7 @@ def main() -> int:
             _stamp = (tr.meta or {}).get("snapshot_version")
             _stamped = f"{_stamp} (stamped; the content is of version {rv}: a finding)" if isinstance(_stamp, int) and not isinstance(_stamp, bool) and _stamp != rv else str(rv)  # fix 4: a stamp finding names the STAMP
             print(f"  audit rule set: snapshot version {_stamped}, revision {AUDIT_REVISION} (" + ("the game's own consumption statistic bounds consumption, fuel and fluids included" + ("; the mod's measured output-slot and fluid-box contents bound the removals and the fluid balance" if rv >= 3 else "") if rv >= 2 else "the recipe floor; fuel and fluids unbounded: a game recorded before `consumed`, weaker evidence") + ")")
-            _fn = fluid_hiding_note(spec, tr)
+            _fn = fluid_hiding_note(spec, tr, bool(modlog is not None and rv >= 3 and not audit_modlog(spec, tr, modlog, jobs)))
             if _fn:  # review of issue 40, fix 3: say what the fluid rules leave open
                 print("  fluids: " + _fn)
             if jobs is not None:  # fifth review, A3: what the job log can be trusted for
