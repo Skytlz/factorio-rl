@@ -44,7 +44,7 @@ def test_a_genuine_version_3_game_passes_and_says_version_3(dflt):
     spec, tr = dflt
     v3 = _v3(tr)
     assert rules_version(v3) == 3 and rules_version(tr) == 2  # the evidence without the stamp, or the stamp without the evidence, is not version 3
-    assert audit_counters(spec, v3, _honest(v3, spec)) == []
+    assert audit_counters(spec, v3, _honest(v3, spec), direct_trusted=False) == []
     stamp_only = copy.deepcopy(v3)
     for s in _snaps(stamp_only):
         s.pop("evidence")
@@ -58,12 +58,12 @@ def test_the_measured_output_slots_replace_the_stack_bound_in_the_removal_floor(
     spec, tr = dflt
     honest = _honest(tr, spec)
     forged = forge(spec, tr, honest, None, rules="new")  # the cheapest removals the version 2 rules accept: all but the stack bound stays hidden
-    assert audit_counters(spec, tr, forged) == []  # version 2 passes it
+    assert audit_counters(spec, tr, forged, direct_trusted=False) == []  # version 2 passes it
     v3 = _v3(tr)  # but the mod measured empty output slots all game long
-    probs = audit_counters(spec, v3, forged)
+    probs = audit_counters(spec, v3, forged, direct_trusted=False)
     assert any("daemon removed only" in p for p in probs), probs
     # a game whose slots really held that much cannot exist beyond the stack bound; the honest version 3 forger (the cheapest removals the version 3 rules accept) passes its own rules
-    assert audit_counters(spec, v3, forge(spec, v3, honest, None, rules="new")) == []
+    assert audit_counters(spec, v3, forge(spec, v3, honest, None, rules="new"), direct_trusted=False) == []
 
 
 def test_the_measured_fluid_boxes_replace_the_volume_bound_in_the_balance(dflt):
@@ -75,7 +75,8 @@ def test_the_measured_fluid_boxes_replace_the_volume_bound_in_the_balance(dflt):
         d = r["path"]["water"]
         d["daemon_inserted"], d["daemon_removed"] = 0.0, 0.5 * d["produced"]  # made-minus-removed and consumed-minus-inserted do not agree
     assert not any("fluid boxes hold" in p for p in audit_counters(spec, tr, lie))  # version 2: inside the volume bound
-    probs = audit_counters(spec, _v3(tr), lie)  # the mod measured empty fluid boxes
+    assert not any("fluid boxes hold" in p for p in audit_counters(spec, _v3(tr), lie)), "no log that agrees: master's bound, the game data's volume (seventh review, 7-A2)"
+    probs = audit_counters(spec, _v3(tr), lie, direct_trusted=True)  # the mod measured empty fluid boxes, and a log agrees with it
     assert any("water" in p and "fluid boxes hold" in p for p in probs), probs
 
 
@@ -234,7 +235,7 @@ def test_forged_evidence_passes_the_counters_audit_alone_but_not_the_mod_log(dfl
     honest = _honest(v3, spec)
     fev = inflate_evidence(spec, v3)
     forged = forge(spec, fev, honest, None, rules="new")
-    assert audit_counters(spec, fev, forged) == []  # passes today without the log
+    assert audit_counters(spec, fev, forged, direct_trusted=False) == []  # passes today without the log
     assert not T.evidence_log_consistent(spec, fev, None)  # ... and is not log-consistent: the version 2 thresholds apply to it
     assert any("evidence in the trace" in p for p in T.audit_modlog(spec, fev, log))  # with the log: refused
     assert any("evidence in the trace" in p for p in audit_counters(spec, fev, forged, modlog=log))
@@ -279,14 +280,14 @@ def test_the_rules_use_the_evidence_of_the_snapshots_around_the_report(dflt):
     held = {it: 1e6 for it in spec.items if not spec.is_fluid[spec.item_index[it]]}
     full = _v3(tr, held=held)  # the mod measured full slots all game long: the forged removals at the version 3 minimum for it
     forged = forge(spec, full, honest, None, rules="new")
-    assert audit_counters(spec, full, forged) == []
+    assert audit_counters(spec, full, forged, direct_trusted=False) == []
     no_start = copy.deepcopy(full)
     no_start.start["evidence"]["held"] = {}  # the start snapshot says empty: the reports are later, the rule does not read it
-    assert audit_counters(spec, no_start, forged) == []
+    assert audit_counters(spec, no_start, forged, direct_trusted=False) == []
     only_start = copy.deepcopy(full)
     for s in _snaps(only_start)[1:]:
         s["evidence"]["held"] = {}  # empty slots around every report: the forged removals are refused, whatever the start snapshot says
-    assert any("daemon removed only" in p for p in audit_counters(spec, only_start, forged))
+    assert any("daemon removed only" in p for p in audit_counters(spec, only_start, forged, direct_trusted=False))
 
 
 def test_an_untraced_backend_makes_no_evidence_call_and_a_recording_one_makes_one_per_env():

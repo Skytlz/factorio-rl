@@ -46,7 +46,7 @@ sys.path.insert(0, str(ROOT))
 from factorio_rl.flow import free_supply, hand_flows, ideal_rates, lab_bonus_of, rocket_part_rate, research_rate  # noqa: E402
 from factorio_rl.spec import LOGISTICS_SELECTABLE, MINE_TARGETS, MacroSpec  # noqa: E402
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
-from factorio_rl.trace import (jobs_witness, is_scripted_skill, AUDIT_REVISION, check_stamp, check_trace_numbers, rules_version, evidence_log_consistent, ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
+from factorio_rl.trace import (fluid_hiding_note, jobs_witness, is_scripted_skill, AUDIT_REVISION, check_stamp, check_trace_numbers, rules_version, evidence_log_consistent, ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
                                UnknownFingerprint, audit_counters, builder_label, jobs_evidence_missing, move_aside, trace_audit_revision, check_pieces, real_builder_setting, check_step, counters_state, describe_variant, executor_info,
                                SIDECAR_SUFFIXES, load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, resolve_forced,
                                scope_groups, sidecar_path, spec_for_trace)
@@ -499,6 +499,7 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         "jobs_witnessed": _jobs_state(spec, tr, counters, counters_file, ex, jobs, final_forced, marker, modlog, caps_off, audit_status)[0],  # A3: the job log is the mod's own record (log format 2)
         "job_credit_unwitnessed": _jobs_state(spec, tr, counters, counters_file, ex, jobs, final_forced, marker, modlog, caps_off, audit_status)[1],  # A3: the audit passes only because of cells an unwitnessed job log lists
         "evidence_log_consistent": evidence_log_consistent(spec, tr, modlog),  # version 3: the mod's unsigned log of the game exists and agrees with the trace
+        "fluid_note": (fluid_hiding_note(spec, tr, bool(evidence_log_consistent(spec, tr, modlog))) if counters else None),  # seventh review, 7-A2/7-A3: what the fluid rules leave open; a game with it is never reported as plainly audited
         "modlog_out_of_process": bool(modlog_out_of_process),  # the log was collected by a process other than the recorder's: nothing sets it today (docs/LOGI_EVAL.md 5.6); without it the version 2 residual thresholds apply
         "audit_revision": trace_audit_revision(tr),  # the revision the trace was RECORDED under (absent: 1), not the reader's constant
         "audit": audit_status(spec, tr, counters, counters_file, ex["executor_step"], jobs=jobs, final_forced=final_forced, marker=marker, modlog=modlog,
@@ -739,7 +740,7 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
         h = r["header"]
         groups.setdefault((h["variant"], h["fingerprint"], str(h["enemies"]), h["backend"], tuple(h["virtual_scope"]),
                            h["caps"]["hours"], h["caps"]["decisions"], h["audit"]["status"], h["rules_version"], h["executor_step"],
-                           json.dumps(h["pieces"], sort_keys=True), h["executor_label"], h["step_note"], json.dumps(h["real_builder"], sort_keys=True)), []).append(r)
+                           json.dumps(h["pieces"], sort_keys=True), h["executor_label"], h["step_note"], json.dumps(h["real_builder"], sort_keys=True), bool(h.get("fluid_note"))), []).append(r)
     for key, rows in groups.items():
         h0 = rows[0]["header"]
         lines.append(f"== variant {h0['variant']} (spec {h0['fingerprint']}), enemies {h0['enemies']}, backend {h0['backend']}, caps {_caps_text(h0)}, "
@@ -748,6 +749,7 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
                      + (f"EXECUTOR {h0['executor_label']}; {piece_line(h0['pieces'])}, " if h0["executor_label"] else "")
                      + (f"{h0['step_note']}, " if h0["step_note"] else "")
                      + f"AUDIT {audit_word(h0)} (rules v{h0['rules_version']}, audit revision {h0.get('audit_revision')}{', the recipe floor: fuel and fluids unbounded' if h0['rules_version'] < 2 else ''}{(', evidence consistent with the mod\'s unsigned log' + ('' if h0.get('modlog_out_of_process') else ' (collected in the recorder\'s process): version 2 residual thresholds')) if h0.get('evidence_log_consistent') else (', evidence NOT log-consistent (no agreeing mod log): version 2 residual thresholds' if h0['rules_version'] >= 3 else '')})"
+                     + (" FLUIDS UNMEASURED (the fluid rules of master only, no floor on the daemon's moves: see the per-game note)" if h0.get("fluid_note") else "")
                      + (f" ({'; '.join(h0['audit']['problems'])})" if h0["audit"]["problems"] else ""))
         lines.append(f"{'seed':>5} {'launch':>6} {'h end':>6} {'ended by':<26} {'@14h tech/mach/parts':>21} {'end tech/mach':>14} {'surv h':>7} "
                      f"{'lost':>5} {'sci/h pk':>8} {'evol':>5} {'f_eta 10min':>12} {'f_eta 1h':>12} {'virt share':>12} {'builds refused':>14} {'return':>8}")
@@ -787,6 +789,8 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
                      + (f"a launch here is a result of the {h['executor_label']}, with the classes below still virtual"
                         if h["executor_label"] else "a launch here is NOT an unassisted win")
                      + ("" if h["logistics"] is None else f"; variant logistics={h['logistics']}, {h['logistics_features']}"))
+        if h.get("fluid_note"):
+            lines.append("  fluids: " + h["fluid_note"])
         if h["executor_label"]:
             lines.append(f"  executor: {h['executor_label']}; {piece_line(h['pieces'])}")
         if h["show_groups"]:

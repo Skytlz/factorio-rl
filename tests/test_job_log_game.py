@@ -1,6 +1,6 @@
 """The mod's log of a REAL-BUILDER game, format 4 (confirmation review of issue 40, fix 1): every job the real builder runs has a job_start, a job (with the hash of the record) and a
 job_skill line, and the whole job log is witnessed.  The real builder starts its jobs in macro_builder.lua, which writes no job_start; macro_skill.lua's ``finish`` writes the start with the
-end for a job whose start was not logged.  Game test: hold the game lock (``.factorio_game.lock`` beside the repository), instance 30:  ``pytest tests/test_job_log_game.py -m factorio -s``."""
+end for a job whose start was not logged.  Game test: hold the game lock (``.factorio_game.lock`` beside the repository), instance 23:  ``pytest tests/test_job_log_game.py -m factorio -s``."""
 from __future__ import annotations
 
 import types
@@ -23,7 +23,7 @@ POWER_TECHS = ["electronics", "steam-power", "automation-science-pack"]
 
 def test_a_real_builder_game_logs_the_start_the_end_and_the_skill_of_every_job_and_is_witnessed():
     spec = MacroSpec(logistics="inserters")
-    be = RealBackend(spec, 1, instance_ids=[30], seed=SEED,
+    be = RealBackend(spec, 1, instance_ids=[23], seed=SEED,
                      cfg=RealConfig(reseed=False, measure_logistics=True, builder=BuilderConfig(), record_log=True))
     try:
         be.reset()

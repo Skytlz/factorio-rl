@@ -3,7 +3,7 @@
 Two chemical plants are placed by script with the fluid boxes of one meeting the other's (a sulfuric-acid maker directly north of a battery maker): the mod's ``macro_direct_scan`` (the
 same function ``macro_evidence`` uses, over the machines near the given positions; read-only) must report the acid the battery plant could take from its neighbour
 (``(products_finished + 1) x 20``); a lone maker reports nothing; a maker with a pipe on its output box reports the fluid as ``direct_unmeasured``.  Run with the game lock held
-(``scripts/logi_eval.py`` protocol), instance 30 or 31:  ``pytest tests/test_direct_scan_real.py -m factorio -s``."""
+(``scripts/logi_eval.py`` protocol), instance 21:  ``pytest tests/test_direct_scan_real.py -m factorio -s``."""
 from __future__ import annotations
 
 import json
@@ -35,7 +35,7 @@ rcon.print("{}")
 
 def test_the_mod_measures_what_joined_machines_could_pass_and_flags_a_pipe():
     spec = MacroSpec()
-    be = RealBackend(spec, 1, instance_ids=[30], seed=1234, cfg=RealConfig(reseed=False, record_log=True))
+    be = RealBackend(spec, 1, instance_ids=[21], seed=1234, cfg=RealConfig(reseed=False, record_log=True))
     try:
         be.reset()
         inst = be.instances[0]
@@ -104,7 +104,7 @@ def test_the_direct_fluid_of_a_consumer_that_crafts_is_kept_when_it_is_destroyed
     The consumer is destroyed (the test op banks what it could have taken, as ``lose_machine`` does for a registered one) and a new one is built in its place: ``direct`` must keep the old
     amount and add the new machine's own, never fall back to the new machine's alone (the evidence's ``direct`` includes the banked amount)."""
     spec = MacroSpec()
-    be = RealBackend(spec, 1, instance_ids=[30], seed=1234, cfg=RealConfig(reseed=False, record_log=True, test_ops=True))
+    be = RealBackend(spec, 1, instance_ids=[21], seed=1234, cfg=RealConfig(reseed=False, record_log=True, test_ops=True))
     try:
         be.reset()
         inst = be.instances[0]
@@ -169,7 +169,7 @@ def test_direct_never_falls_through_the_mods_own_lose_machine_for_a_consumer_and
     path (on_entity_died -> on_removed -> lose_machine -> note_direct).  The consumer dies, a new one is built, then the MAKER dies and is rebuilt: the evidence's ``direct`` of the acid
     never falls and ends at the sum of the highest values the two consumers had (the reviewer's sequence 220, 220, 220, 440, 220, 640 is now monotone with the same final bound)."""
     spec = MacroSpec()
-    be = RealBackend(spec, 1, instance_ids=[30], seed=1234, cfg=RealConfig(reseed=False, record_log=True, test_ops=True))
+    be = RealBackend(spec, 1, instance_ids=[21], seed=1234, cfg=RealConfig(reseed=False, record_log=True, test_ops=True))
     seq = []
 
     def pf(y):

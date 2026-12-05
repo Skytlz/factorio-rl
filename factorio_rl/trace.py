@@ -1337,11 +1337,18 @@ def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str
     declared_plus = [{**r, "virtual_scope": list(r["virtual_scope"]) + sorted(bad)} for r in counters]
     ml = audit_modlog(spec, tr, modlog, jobs) if modlog is not None and rules_version(tr) >= 3 else None
     trusted = (ml == []) if direct_trusted is None else direct_trusted  # the measured direct passing is used only when the evidence is log-consistent
+    nolog: list[str] = []
+    if direct_trusted is None and rules_version(tr) >= 3:  # seventh review, decision 4: a version 3 trace was recorded by a mod that writes the log (the evidence is in it)
+        if modlog is None:
+            nolog.append("the trace is of snapshot version 3 (the mod's evidence is in it, so the game was recorded with the mod's log on) but the log of the game (X.modlog.jsonl) is missing: a deleted log is a finding, "
+                         "not a way to the fluid rules of master (a trace recorded with the log off carries no evidence and is of version 2)")
+        if (tr.meta or {}).get("record_log") is False:
+            nolog.append("the header says record_log was off, but the snapshots carry the mod's evidence, which the mod writes only with the log on: the header was edited")
     return (audit_scopes(declared_plus) + audit_cannot_occur(spec, counters) + audit_abstractions(counters)
             + audit_virtual_scope(spec, counters[-1]["virtual_scope"], step, **kw) + audit_skill_stub(counters, jobs) + audit_real_moves(spec, counters, cells)
             + audit_jobs_vs_trace(spec, tr, jobs) + audit_snapshot_counts(spec, tr)
             + audit_coverage(spec, tr, counters, jobs=cells, final_forced=final_forced, final_marked=final_marked, direct_trusted=trusted)
-            + (ml or [])
+            + (ml or []) + nolog
             + (modlog_downgrade(tr, modlog) if modlog is not None and rules_version(tr) < 3 else []))
 
 
@@ -1635,12 +1642,17 @@ def fluid_hiding_note(spec: MacroSpec, tr: "Trace", trusted: bool = True) -> str
     """What the audit's output says about the fluids whose direct passing is NOT measured in this trace (review of issue 40, fix 3): the oil-chain fluids that machines other than
     pumpjacks make, when the evidence is not of lua_version 5 (or the mod listed the fluid as unmeasured, or the evidence is not log-consistent: ``trusted`` False).  None when every such fluid is measured or the game has none."""
     snaps = [tr.start] + [s["after"] for s in tr.steps if isinstance(s.get("after"), dict)]
-    meas = fluid_direct_cum(spec, snaps) if rules_version(tr) >= 3 and trusted else None
+    floors = bool(trusted and rules_version(tr) >= 3)  # the fluid rules this pull request added apply only beside log-consistent evidence (``audit_coverage``, ``fl_ev``)
+    meas = fluid_direct_cum(spec, snaps) if floors else None
     pj = pumpjack_only_fluids(spec)
-    names = [it for it in spec.items if spec.is_fluid[spec.item_index[it]] and not pj.get(it) and (meas is None or it not in meas)
+    names = [it for it in spec.items if spec.is_fluid[spec.item_index[it]] and (not floors or (not pj.get(it) and (meas is None or it not in meas)))
              and any(float(spec.kind_out[k, spec.item_index[it]]) > 0 or float(spec.kind_in[k, spec.item_index[it]]) > 0 for k in range(len(spec.kinds)))]
     if not names:
         return None
+    if not floors:  # seventh review, 7-A2: master's fluid rules, no floor: said plainly, and the verdict line of logi_eval carries it
+        return (f"the fluids ({', '.join(names)}) are UNMEASURED in this trace ({'no mod log that agrees with the trace' if rules_version(tr) >= 3 else 'recorded without the mod evidence that measures them'}): they are held to the "
+                "rules of master only (the balance of what machines made and consumed, and the machine-pair cap), with no floor on what the daemon moved, so a trace that hid all their daemon moves "
+                f"would pass; a genuine game that passed a fluid on directly passes too.  Evidence of lua_version {DIRECT_MEASURED_LUA} beside a mod log that agrees with the trace measures them")
     why = (f"the direct passing between machines is not measured in this trace (evidence of lua_version {DIRECT_MEASURED_LUA} measures it)" if not trusted_measured(spec, snaps) else
            "the evidence is NOT log-consistent (no mod log, or the log disagrees with the trace), so the measured direct passing is not used")
     return (f"up to 75 % of each oil-chain fluid ({', '.join(names)}) can be hidden under these rules: {why}, so the fluids are held to the unmeasured floor of {FLUID_FLOOR_UNMEASURED:.0%}")
@@ -1657,9 +1669,49 @@ def _link_rate(spec: MacroSpec, segments: list[dict], ii: int) -> float:
     return tot
 
 
-SNAPSHOT_PLACED_SLACK = 1.001  # items: ONE unit.  A genuine game has, in 14 to 103 snapshots, an item that stands as a machine or lies in stock one unit before the production statistic counts it: the
+SNAPSHOT_PLACED_SLACK = 1.001  # items: the least allowance.  A genuine game has, in 14 to 103 snapshots, an item that stands as a machine or lies in stock one unit before the production statistic counts it: the
 #   statistic is sampled at a step boundary and the craft that made the unit has ended in the game but is not yet in the sampled flow (measured over p3rev_def_8h, p3rev_ins_8h, mf8_8h_A1:
-#   stock + placed + consumed - (start + produced) is exactly 1.0 at most, for every item and snapshot; the cause is one craft in flight, not a rounding or a hand craft)
+#   stock + placed + consumed - (start + produced) is exactly 1.0 at most, for every item and snapshot; the cause is one craft in flight, not a rounding or a hand craft).
+#   Seventh review, 7-A1: the unit is not always ONE unit.  The craft in flight yields what its recipe yields (copper cable, belt, small pole, rail, iron stick: 2; a science pack: up to 3), and a
+#   sampled policy orders such crafts one or two decisions before a snapshot (131 of the co-owner's 293 traces were refused).  ``snapshot_lag_allowance`` is the yield of the recipe, from the game data.
+
+
+def item_max_yield(spec: MacroSpec, it: str) -> float:
+    """The most units of ``it`` ONE craft of any recipe of the game data yields (whole units, rounded up; 1 for an item no recipe makes: ore, wood, fuel from the ground)."""
+    ys = [float(r.products[it]) for r in spec.gd.recipes_producing(it) if it in r.products]
+    return float(max(1.0, math.ceil(max(ys)))) if ys else 1.0
+
+
+HAND_CRAFT_MIN_TICKS = 30  # the fastest recipe the character crafts by hand takes 30 ticks (0.5 s: copper cable, iron stick, ...)
+DAEMON_PERIOD_MAX = 300  # a daemon that runs less often than every 5 s is refused by the per-snapshot rule (it would widen the allowance without a bound)
+
+
+def daemon_crafts(tr: "Trace") -> tuple[int, str | None]:
+    """How many crafts of one producer can be uncounted by the statistic at a snapshot, and a finding when the header's ``daemon_period`` cannot be used (seventh review, item 3).
+    The hand-craft products reach the production statistic when the logistics daemon runs (``macro.lua``, ``period``, 30 ticks by default) and the fastest hand recipe takes
+    ``HAND_CRAFT_MIN_TICKS`` = 30 ticks, so at most ONE craft ends between two daemon runs: ``ceil(period / 30)`` crafts for a longer period.  A trace without the field keeps one."""
+    p = (tr.meta or {}).get("daemon_period")
+    if p is None:
+        return 1, None
+    if isinstance(p, bool) or not isinstance(p, (int, float)) or not math.isfinite(float(p)) or float(p) <= 0:
+        return 1, f"meta.daemon_period {p!r} is not a positive number of ticks: the header was edited"
+    if float(p) > DAEMON_PERIOD_MAX:
+        return 1, f"meta.daemon_period {p:g} ticks is longer than {DAEMON_PERIOD_MAX}: the per-snapshot rule does not widen its allowance that far (a game whose daemon runs so rarely is not audited by it)"
+    return max(1, math.ceil(float(p) / HAND_CRAFT_MIN_TICKS)), None
+
+
+def snapshot_lag_allowance(spec: MacroSpec, it: str, fly: float = 0.0, crafts: int = 1) -> float:
+    """What a snapshot's stock + standing + consumed of an item may exceed the game's production statistic by, in a genuine game (seventh review, 7-A1): ONE craft in flight, whatever its yield,
+    ``item_max_yield`` (the largest yield of any recipe of the item; times ``crafts``, ``daemon_crafts``: the daemon period over the fastest hand recipe).  The statistic lags the stock by the craft that ended in the game after the sample's tick: a hand craft ordered one or two
+    decisions earlier (the character crafts one recipe at a time, queued crafts end one after the other) or a machine's.  Measured: the excess is exactly the yield of one craft, 1.0 in
+    every scripted game of the corpus, and 2.0 or 3.0 (never more than the item's largest yield) in the co-owner's trained-policy games and in ours (docs/LOGI_EVAL.md 5.11).  Never less than
+    ``SNAPSHOT_PLACED_SLACK`` or the last decision's own hand craft (``fly``: what it yields of the item, intermediates included).  What a forger can hide per snapshot: that one allowance per
+    item, a constant that does not grow with the game (cumulative counts keep the 100-item slack of ``COUNT_ABS``).
+    Why ONE: the production statistic of a hand craft is fed when the logistics daemon runs (every ``period`` ticks, 30 by default, recorded as ``meta.daemon_period`` when the recorder writes it) and
+    the fastest hand recipe takes 30 ticks, so at most one craft ends between two daemon runs; a longer recorded period widens it to ``crafts`` = ``ceil(period / 30)`` (``daemon_crafts``)."""
+    if it not in spec.item_index or spec.gd.items[it].is_fluid:
+        return SNAPSHOT_PLACED_SLACK
+    return max(SNAPSHOT_PLACED_SLACK, item_max_yield(spec, it) * crafts + 0.001, fly + 0.001)
 
 
 def audit_snapshot_counts(spec: MacroSpec, tr: "Trace") -> list[str]:
@@ -1667,13 +1719,16 @@ def audit_snapshot_counts(spec: MacroSpec, tr: "Trace") -> list[str]:
     take the largest count over the snapshots and only the last one was checked, by ``scripts/audit_trace.py``).  Two rules, applied to each snapshot:
 
     * a machine kind stands at most as often as the trace has valid BUILD decisions of it up to that snapshot (a machine needs a decision; one lost and rebuilt stands once);
-    * what stands and what is in the stockpile was produced: ``stock + machines placed`` of an item (+ what the game's statistic says was consumed, from snapshot version 2) is at most its start stock + ``produced`` (+ the craft in flight: the yield of the last decision's hand craft of that item, at least one unit, ``SNAPSHOT_PLACED_SLACK``).
+    * what stands and what is in the stockpile was produced: ``stock + machines placed`` of an item (+ what the game's statistic says was consumed, from snapshot version 2) is at most its start stock + ``produced`` (+ the craft in flight: ``snapshot_lag_allowance``, the largest yield of any recipe of the item, at least one unit, ``SNAPSHOT_PLACED_SLACK``).
 
     With the mod's log (version 3) the decisions themselves are the mod's own record (``audit_modlog``), so the first rule is then tied to what the mod ran.  Returns the
     first finding of each rule."""
     from .spec import START_ITEMS
     from .flow import _craft_totals
     out: list[str] = []
+    crafts, bad_period = daemon_crafts(tr)
+    if bad_period:
+        out.append(bad_period)
     builds: dict[str, int] = {}
     over_b = over_p = False
     snaps = [(tr.start, None)] + [(x["after"], x) for x in tr.steps]
@@ -1704,7 +1759,7 @@ def audit_snapshot_counts(spec: MacroSpec, tr: "Trace") -> list[str]:
                     continue
                 got = float(START_ITEMS.get(it, 0)) + float(snap["produced"].get(it, 0.0))
                 used = float(snap["stock"].get(it, 0.0)) + placed.get(it, 0.0) + (float(snap["consumed"].get(it, 0.0)) if isinstance(snap.get("consumed"), dict) else 0.0)
-                if used > got + max(SNAPSHOT_PLACED_SLACK, float(fly.get(it, 0.0)) + 0.001):
+                if used > got + snapshot_lag_allowance(spec, it, float(fly.get(it, 0.0)), crafts):
                     over_p = True
                     out.append(f"{where} (t={float(snap['t']):g}s) has {used:g} {it} in stock, standing as machines and consumed (the statistic) but the game's production statistic and the start stock give {got:g}")
                     break
@@ -1787,6 +1842,11 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
     # lua_version 5: the fluid the machines joined to a maker could have consumed, measured per fluid.  It loosens the floors ONLY when the evidence is log-consistent (``direct_trusted``: the
     # mod's log exists and agrees with the trace): a forger who raises ``direct`` and deletes the log gets the flat floor.  A fall of the number is refused whether trusted or not.
     direct_cum = fluid_direct_cum(spec, snaps) if (use_ev and direct_trusted) else None
+    # Seventh review, 7-A2: the fluid rules this pull request ADDED (the floors, the pumpjack-only refusal, the mod's held_fluid as the boxes' volume) apply ONLY beside log-consistent
+    # evidence (``fl_ev``).  Any other trace (every trace recorded before the pull request, and one whose log is missing or disagrees) is held to the fluid rules of master: the balance and
+    # the machine-pair cap, with the boxes' volume from the game data.  A genuine game that passed a fluid on directly must keep master's exit code; the audit says the fluids are unmeasured
+    # (``fluid_hiding_note``), and ``logi_eval`` carries that in its verdict line.
+    fl_ev = use_ev and direct_trusted
     if use_ev:
         problems += fluid_direct_falls(spec, snaps)
     use_links = link_cum is not None and FLUID_LINKS_TRUSTED
@@ -1928,7 +1988,7 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
                     di, dr = float(d.get("daemon_inserted", 0.0)), float(d.get("daemon_removed", 0.0))
                     if have_machines:  # what machines made and the daemon did not take out is what machines consumed without the daemon (adjacent machines whose fluid connections join pass a fluid on directly), up to what the fluid boxes hold
                         vol = sum(mach_max.get(kind_names[k], 0.0) * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names)))
-                        if use_ev:  # version 3: the fluid the mod measured in the machines' boxes (the balance's residual IS what the boxes hold)
+                        if fl_ev:  # version 3, log-consistent: the fluid the mod measured in the machines' boxes (the balance's residual IS what the boxes hold)
                             vol = min(vol, max(float(s["evidence"]["held_fluid"].get(it, 0.0)) for s in (lo_s, hi_s)))
                         if abs((pp - dr) - (pc - di)) > vol + COUNT_ABS:
                             cons_bad.append(f"{it}: path.produced - daemon_removed = {pp - dr:g} but path.consumed - daemon_inserted = {pc - di:g}: the two should agree (the fluid that machines pass on directly) within the "
@@ -1938,7 +1998,7 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
                             if pp - dr > pair * (1 + PRODUCED_UPPER) + vol + COUNT_ABS:
                                 cons_bad.append(f"{it}: {pp - dr:g} passed on directly between machines (path.produced - daemon_removed) but the mod measured that the fluid segments joining the machines that make it "
                                                 f"to those that use it could pass at most {pair:g} by t={t:.0f}s")
-                        elif pumpjack_only.get(it):
+                        elif fl_ev and pumpjack_only.get(it):
                             if pp - dr > vol + COUNT_ABS:
                                 cons_bad.append(f"{it}: {pp - dr:g} passed on directly between machines (path.produced - daemon_removed) but only pumpjacks make it: they stand at the wells and nothing there uses it")
                         else:
@@ -1960,9 +2020,9 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
                         floor_share = FLUID_FLOOR if pumpjack_only.get(it) else FLUID_FLOOR_UNMEASURED
                     if use_links and not (direct_cum is not None and it in direct_cum):
                         floor_share = FLUID_FLOOR
-                    if di < floor_share * (clo_f - pass_lo) - COUNT_ABS:
+                    if fl_ev and di < floor_share * (clo_f - pass_lo) - COUNT_ABS:
                         cons_bad.append(f"{it}: the machines consumed {clo_f:g} by t={float(lo_s['t']):.0f}s (the game's statistic) but the daemon put in only {di:g}, and the machines could have passed at most {pass_lo:g} of it directly: the daemon's moves of it are hidden")
-                    if have_machines and it in made_by_machines:
+                    if fl_ev and have_machines and it in made_by_machines:
                         plo_f = float(lo_s["produced"].get(it, 0.0))
                         vol_b = sum(mach_max.get(kind_names[k], 0.0) * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names)))
                         if use_ev:

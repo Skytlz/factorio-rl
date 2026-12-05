@@ -125,15 +125,18 @@ def test_a1_the_balance_still_binds_and_the_machine_pairs_cap_the_direct_flow(df
 
 def test_a1_with_the_balance_alone_a_forger_hides_a_fluids_inserts_and_removals_together(dflt, monkeypatch):
     """What the fourth review's rule left (docs/LOGI_EVAL.md 5.1): nothing but the balance and the pair cap bound a fluid, so a forger passes it 'directly' and hides both sides.
-    The fifth review's floors (``FLUID_FLOOR_UNMEASURED``) close it; with them off (master) the forgery passes again."""
+    The fifth review's floors (``FLUID_FLOOR_UNMEASURED``) close it beside evidence that a log agrees with (seventh review, 7-A2: without one the fluid rules are master's, and the forgery passes
+    again, with the note that the fluids are unmeasured); with them off (master) the forgery passes again."""
+    from test_audit_m3 import _v3
     spec, tr = dflt
-    tr = _with_pair(tr, spec)
+    tr = _v3(_with_pair(tr, spec))
     honest = _honest(tr, spec)
     forged = forge(spec, tr, honest, None, rules="new", new_floors=False)
+    assert audit_counters(spec, tr, forged, direct_trusted=False) == [], "no log that agrees: master's fluid rules"
     monkeypatch.setattr(T, "FLUID_FLOOR_UNMEASURED", 0.0)
-    assert audit_counters(spec, tr, forged) == []
+    assert audit_counters(spec, tr, forged, direct_trusted=True) == []
     monkeypatch.undo()
-    assert any("water" in p and "hidden" in p for p in audit_counters(spec, tr, forged))
+    assert any("water" in p and "hidden" in p for p in audit_counters(spec, tr, forged, direct_trusted=True))
     w = forged[-1]["path"]["water"]
     assert w["daemon_inserted"] + w["daemon_removed"] < 0.10 * (w["consumed"] + w["produced"])  # both sides hidden: (water has no raw-material value, so hidden_share cannot weigh it)
 

@@ -164,9 +164,11 @@ def main() -> int:
         g = tr.meta.get("ground_ore") or {}
         bad_ground = False
         import math as _math
-        _ground_vals = [v for k in ("start", "end") for v in (g.get(k) or {}).values()] if isinstance(g, dict) else []
-        if any(not isinstance(v, (int, float)) or isinstance(v, bool) or not _math.isfinite(v) for v in _ground_vals) or (isinstance(g, dict) and any(k in g and not isinstance(g[k], dict) for k in ("start", "end"))):
-            print("  ground truth: REFUSED: meta.ground_ore holds a value that is not a finite number (NaN, infinity or text): the header was edited")  # fifth review, A7: a NaN used to end in a traceback
+        _ground_vals = [v for k in ("start", "end") for v in (g.get(k) if isinstance(g.get(k), dict) else {}).values()] if isinstance(g, dict) else []
+        _ground_keys = [r for r in ("iron-ore", "copper-ore", "coal", "stone")]
+        _ground_short = isinstance(g, dict) and "start" in g and "end" in g and isinstance(g["start"], dict) and isinstance(g["end"], dict) and any(r not in g[k] for k in ("start", "end") for r in _ground_keys)  # seventh review, 7-A7: a missing key was a KeyError
+        if not isinstance(g, dict) or _ground_short or any(not isinstance(v, (int, float)) or isinstance(v, bool) or not _math.isfinite(v) for v in _ground_vals) or any(k in g and not isinstance(g[k], dict) for k in ("start", "end")):
+            print("  ground truth: REFUSED: meta.ground_ore is not a table of finite numbers for iron-ore, copper-ore, coal and stone, start and end (NaN, infinity, text or a missing key): the header was edited")  # fifth review, A7: a NaN used to end in a traceback; seventh review, 7-A7: so did a string or a missing key
             worst = bump(worst, 2)
             g = {}
         if "start" in g and "end" in g:
