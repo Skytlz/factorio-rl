@@ -229,6 +229,21 @@ def test_a7_a_non_finite_ground_ore_in_the_header_is_refused_not_a_traceback(dfl
         assert "REFUSED" in capsys.readouterr().out
 
 
+def test_a7_a_string_or_a_missing_key_in_ground_ore_is_refused_not_a_traceback(dflt, tmp_path, capsys):
+    """Seventh review, 7-A7: ``ground_ore`` as text, ``start`` as text, an ore missing from one of the two tables."""
+    from test_audit_p2 import _game
+    from test_trace import _audit_main
+    spec, tr = dflt
+    honest = _honest(tr, spec)
+    ores = ("iron-ore", "copper-ore", "coal", "stone")
+    ok = {r: 900.0 for r in ores}
+    for n, bad in enumerate(("lots of it", {"start": "lots", "end": ok}, {"start": ok, "end": {r: 1.0 for r in ores[:3]}}, {"start": {r: 1.0 for r in ores[1:]}, "end": ok}, ["start", "end"])):
+        t = copy.deepcopy(tr)
+        t.meta["ground_ore"] = bad
+        _, path = _game(tmp_path, t, honest, name=f"shape_{n}.jsonl")
+        assert _audit_main(path) == 2, bad
+        assert "REFUSED" in capsys.readouterr().out
+
 def test_a7_move_aside_carries_the_picture_and_the_games_log(tmp_path):
     runs = tmp_path / "runs" / "play"
     runs.mkdir(parents=True)
