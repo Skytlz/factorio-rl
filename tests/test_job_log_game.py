@@ -1,6 +1,6 @@
 """The mod's log of a REAL-BUILDER game, format 4 (confirmation review of issue 40, fix 1): every job the real builder runs has a job_start, a job (with the hash of the record) and a
-job_skill line, and the whole job log is witnessed.  The real builder starts its jobs in macro_builder.lua, which writes no job_start; macro_skill.lua's ``finish`` writes the start with the
-end for a job whose start was not logged.  Game test: hold the game lock (``.factorio_game.lock`` beside the repository), instance 23:  ``pytest tests/test_job_log_game.py -m factorio -s``."""
+job_skill line, and the whole job log is witnessed.  The real builder starts its jobs in macro_builder.lua, which calls ``skill.log_start`` when the job begins (fix-executor-walks; before it
+wrote none and macro_skill.lua's ``finish`` wrote the start with the end, marked ``late``).  Game test: hold the game lock (``.factorio_game.lock`` beside the repository), instance 23:  ``pytest tests/test_job_log_game.py -m factorio -s``."""
 from __future__ import annotations
 
 import types
@@ -45,6 +45,8 @@ def test_a_real_builder_game_logs_the_start_the_end_and_the_skill_of_every_job_a
             kinds = [r["k"] for r in recs if r.get("job") == j["job"]]
             assert kinds.count("job_start") == 1 and kinds.count("job") == 1 and kinds.count("job_skill") == 1, (j["job"], kinds)
             assert kinds.index("job_start") < kinds.index("job")
+            start = [r for r in recs if r.get("job") == j["job"] and r["k"] == "job_start"][0]
+            assert not start.get("late"), (j["job"], start)   # written when the job began (builder.begin calls skill.log_start), not at its end
         assert T.modlog_jobs_problems(recs, jobs, spec) == []
         tr = types.SimpleNamespace(backend="real")
         ok, why = T.jobs_witness(tr, jobs, be._read_modlog(0), spec)
