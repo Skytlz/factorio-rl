@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import factorio_rl.trace as T
 
 from factorio_rl.spec import MacroSpec
 from factorio_rl.trace import (EXECUTOR_PIECES, UnknownFingerprint, audit_abstractions, audit_cannot_occur, audit_counters, audit_coverage, audit_real_moves,
@@ -31,6 +32,13 @@ def _logi():
     return MacroSpec(MacroSpec().gd, logistics="inserters")
 
 
+@pytest.fixture(autouse=True)
+def _synthetic_machine_counts(monkeypatch):
+    """These tests edit ``machines`` of the snapshots freely (a cell kind standing from the start, a machine count without BUILD decisions): the per-snapshot machine rule of
+    the fifth review (A2, ``audit_snapshot_counts``; tested in ``test_audit_a5.py``) is switched off here so that each test still checks the rule it is about."""
+    monkeypatch.setattr(T, "audit_snapshot_counts", lambda *a, **k: [])
+
+
 @pytest.fixture(scope="module")
 def dflt():
     import tempfile
@@ -44,6 +52,7 @@ def logi():
     import tempfile
     spec = _logi()
     tr, _ = _short_trace(Path(tempfile.mkdtemp()), spec, hours=0.6)
+    tr.backend = "real"  # a cell-credit test needs a game whose job log can count (fifth review, A3: a simulator trace's job log is no witness of a cell; test_audit_a5.py)
     return spec, tr
 
 

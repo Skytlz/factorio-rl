@@ -25,6 +25,7 @@ local logistics = require("scripts.macro_logistics")
 local defence = require("scripts.macro_defence")
 local skill = require("scripts.macro_skill")
 local builder = require("scripts.macro_builder")
+local mlog = require("scripts.macro_log")
 
 local macro = {}
 
@@ -216,6 +217,8 @@ local function reset(req)
     job_kinds = {}, depot_service = spec.logistics ~= nil and spec.logistics ~= false, depot_hub = false, couriers = 1,
     stock_is_character = true,
   }
+  S.mlog = req.record and mlog.start(S) or nil -- the mod's own chained log of the game (play.py asks for it when it records a trace)
+  S.test_ops = req.test_ops and true or false -- tests that destroy cells ask for it; play.py never does (macro_test_kill_cell refuses without it)
   for i, it in ipairs(spec.items) do
     S.items[i] = it.name
     S.is_fluid[it.name] = it.fluid
@@ -903,6 +906,8 @@ local function relocate_drill(S, m)
 end
 logistics.relocate = relocate_drill
 
+local note_direct -- (defined with the evidence report below: brings the direct-fluid peaks of the machines joined to one that is about to be lost up to date)
+
 --- A machine (or a drill's chest) has been destroyed or has vanished.  The machine is taken
 --- out of every list, its site becomes free again, and the loss is counted.  A drill and its
 --- chest are one machine: when one of them dies the other one goes too.  Whatever was inside
@@ -916,6 +921,7 @@ local function lose_machine(S, m, gone, cause)
     T.lost[#T.lost + 1] = { tick = game.tick - S.tick0, kind = K.name, by = cause and cause.valid and cause.name or nil,
                             x = floor(p.x), y = floor(p.y) }
   end
+  if note_direct then pcall(note_direct, S, m.e) end -- before the machine goes: the peaks of the consumers joined to it, and its own, stay in the evidence's `direct` (confirmation fix 2)
   unregister(S, m, true)
   for _, part in ipairs({ m.e, m.chest_entity }) do
     if part and part.valid and part ~= gone then part.destroy() end
@@ -1401,8 +1407,30 @@ skill.hooks.register = register_machine
 skill.hooks.unregister = unregister
 builder.hooks.refresh_plans = refresh_plans
 
+-- ------------------------------------------------------------------ the log's lines about what is not the executor's protocol
+--- A state-changing op that is not an action of the MDP (macro_cheat, macro_test_kill_cell, macro_profile) writes a line of kind "op" to the mod's log
+--- BEFORE it acts; `audit_modlog` refuses the evidence of a game whose log has one.  Executor protocol (macro_step, macro_reset, macro_jobs,
+--- macro_job_step, macro_builder_prepare, macro_builder_plan) is not a cheat and is not logged here: macro_step has its own "action" line, the others are
+--- audited by their own files (X.jobs.jsonl).  The read-only ops (ping, info, macro_obs, macro_info, macro_counters, macro_evidence, macro_log_flush,
+--- macro_logi, macro_threat, macro_world, macro_world_dump, macro_job_obs, macro_direct_scan) write nothing.
+local function note_op(S, name, extra)
+  if not S.mlog then return end
+  local rec = { k = "op", op = name }
+  for key, v in pairs(extra or {}) do rec[key] = v end
+  mlog.write(S, S.mlog, rec)
+end
+
 -- ------------------------------------------------------------------ events
 macro.events = {
+  --- A console command typed or sent that is not the bridge's own /rl is a line of kind "console" (the command and its first 200 characters): something
+  --- outside the protocol ran in this game (a /c or /sc can change anything).  Only while a log is kept.
+  [defines.events.on_console_command] = function(ev)
+    local S = storage.macro
+    if not (S and S.mlog) or ev.command == "rl" then return end
+    local par = ev.parameters or ""
+    if #par > 200 then par = par:sub(1, 200) .. "..." end
+    mlog.write(S, S.mlog, { k = "console", command = ev.command, parameters = par, player = ev.player_index })
+  end,
   [defines.events.on_entity_died] = on_removed,
   [defines.events.script_raised_destroy] = on_removed,
   [defines.events.on_unit_group_finished_gathering] = on_group_set_off,
@@ -1432,6 +1460,7 @@ bridge.register("macro_step", function(req)
   local S = state()
   if game.ticks_to_run > 0 then error("macro_step: the previous step is still running") end
   local ok, err = apply(S, req.v, req.arg)
+  if S.mlog then mlog.write(S, S.mlog, { k = "action", v = req.v, arg = req.arg, ok = ok and true or false }) end
   local ticks = tonumber(req.ticks) or 0
   if not ok and req.fail_ticks then ticks = tonumber(req.fail_ticks) or ticks end
   if ticks > 0 then
@@ -1554,6 +1583,215 @@ bridge.register("macro_counters", function(req)
   return { t = (game.tick - S.tick0) / 60, virtual_scope = derive_virtual(S), moved = S.mv, produced = produced, consumed = consumed,
            lost = lost, rebuilt = rebuilt, other = S.other, placed = S.placed, cleared = S.P.cleared,
            real = (S.real_cells or 0) > 0 and skill.real_moves(S) or nil }
+end)
+
+--- What the machines HOLD right now, measured (docs/LOGI_EVAL.md section 5.5, snapshot version 3): the contents of every crafter's output inventory and of every
+--- miner's output chest per item (the output slots: made but not yet taken out by anything), and the fluid in the fluid boxes of the machines that make or use a fluid
+--- per fluid.  The audit's removal floor and fluid balance used bounds (stack size x machines, the boxes' volume); this is the measurement.  `lua_version` is the
+--- tag of THIS report's format, written by the Lua itself (Python stamps snapshot_version and audit_revision; the mod did not tag anything).  Read-only: it changes no
+--- game state and no bookkeeping, so the default game's actions, masks, observations and rewards cannot differ.
+-- The evidence report (docs/LOGI_EVAL.md 5.6): what the machines hold and what the cells moved, MEASURED.  Bump EVIDENCE_VERSION whenever the table's
+-- format changes: the trace reader refuses a version it does not know.  Read-only: nothing here assigns to the game state or to `storage`
+-- (whether it is called must not change what the counters say).  While a log is kept (`S.mlog`, macro_reset's `record`) the report is also
+-- written to the mod's own chained log, beside the actions.
+-- Fluid that machines pass on to each other without any mover (review of issue 40, fix 3).  A machine's OUTPUT box of fluid F whose connection meets the INPUT box of F of a crafting
+-- machine C (LuaEntity.get_fluid_box_neighbours(i): the entity and its box index; get_fluid_filter and get_fluid_box_prototype(i).production_type give the fluid and the side): C can
+-- take F from that maker with no daemon move.  direct[F] is then the most such consumers consumed of F: for each joined consumer C (once), (products_finished + 1) x the amount of F in the
+-- ingredients of C's recipe (the +1: a craft in progress has taken its ingredients).  A neighbour that is not a crafting machine (a pipe, a tank, a pump, a boiler), or whose box is
+-- input-output, could carry F anywhere, so F is listed in direct_unmeasured and the audit holds it to the unmeasured floor.  The registry holds the machines the daemon knows; a consumer
+-- lost and rebuilt is a consumer of its own: each consumer's highest value is kept (peak, note_direct from lose_machine), so `direct` never falls.
+--- The side of fluid box `i` of entity `e`: "input" or "output" (or "input-output", "none").  LuaEntity.get_fluid_box_prototype gives an ARRAY of prototypes for a crafting machine
+--- (a live probe found `production_type` absent from it), so the first element is read then.
+local function box_side(e, i)
+  local proto = e.get_fluid_box_prototype(i)
+  if type(proto) == "table" then proto = proto[1] end
+  return proto and proto.production_type
+end
+
+local function amount_of(rec, f)
+  local a = 0
+  for _, ing in ipairs(rec.ingredients) do
+    if ing.type == "fluid" and ing.name == f then a = a + ing.amount end
+  end
+  return a
+end
+
+--- The highest value consumer `c` has had for fluid `f` while joined to a maker: (products_finished + 1) x the recipe's amount.  Kept per consumer in S.direct_peak (bookkeeping the evidence
+--- reads; nothing in the game reads it), so the sum below never falls: a consumer that is lost keeps its peak, one whose maker is lost or rebuilt keeps it, a machine built in its place is
+--- another consumer with a count of its own (the confirmation review of issue 40, fix 2).
+local function peak(S, c, f, rec)
+  local cur = ((c.products_finished or 0) + 1) * amount_of(rec, f)
+  local key = f .. ":" .. tostring(c.unit_number)
+  local p = S.direct_peak[key]
+  if not p then S.direct_peak[key] = { f = f, v = cur } elseif cur > p.v then p.v = cur end
+end
+
+local function direct_scan(ents, S0)
+  local S = S0 or { direct_peak = {}, direct_un = {} }
+  for _, e in ipairs(ents) do
+    if e.valid and e.fluids_count and e.fluids_count > 0 then
+      for i = 1, e.fluids_count do
+        local ok, f, pt = pcall(function()
+          local flt = e.get_fluid_filter(i)
+          if not flt then return nil end
+          return flt.name, box_side(e, i)
+        end)
+        if ok and f and pt == "output" then
+          local okn, nbs = pcall(function() return e.get_fluid_box_neighbours(i) end)
+          for _, nb in ipairs(okn and nbs or {}) do
+            local c, j = nb.entity, nb.index
+            if c and c.valid then
+              local okc, cf, cpt, rec = pcall(function()
+                local flt2 = c.get_fluid_filter(j)
+                return flt2 and flt2.name, box_side(c, j), c.get_recipe()
+              end)
+              if not okc or cf == nil then
+                if okc == false or c.type == "pipe" or c.type == "pipe-to-ground" or c.type == "storage-tank" or c.type == "pump" then S.direct_un[f] = true end
+              elseif cf == f then
+                if cpt == "input" and rec then
+                  peak(S, c, f, rec)
+                elseif cpt ~= "output" then
+                  S.direct_un[f] = true -- a consumer without a recipe (boiler, engine) or an input-output box: nothing says how much it took
+                end
+              end
+            else
+              S.direct_un[f] = true
+            end
+          end
+        end
+      end
+    end
+  end
+  local direct, l = {}, {}
+  for _, p in pairs(S.direct_peak) do direct[p.f] = (direct[p.f] or 0) + p.v end
+  for f in pairs(S.direct_un) do l[#l + 1] = f end
+  table.sort(l)
+  return direct, l
+end
+
+--- A crafting machine is about to be lost (lose_machine; the test op does the same): the peaks of every consumer joined to it are brought up to date NOW (it as a consumer: its own;
+--- it as a maker: the consumers on its output boxes), because after the loss no scan sees the join.  A neighbour that is a pipe, tank or pump makes the fluid unmeasured, as in the scan.
+note_direct = function(S, e)
+  if not (e and e.valid and e.type == "assembling-machine" and e.fluids_count and e.fluids_count > 0) then return end
+  for i = 1, e.fluids_count do
+    local ok, f, side = pcall(function()
+      local flt = e.get_fluid_filter(i)
+      if not flt then return nil end
+      return flt.name, box_side(e, i)
+    end)
+    if ok and f and (side == "input" or side == "output") then
+      local okn, nbs = pcall(function() return e.get_fluid_box_neighbours(i) end)
+      for _, nb in ipairs(okn and nbs or {}) do
+        local o, oj = nb.entity, nb.index
+        if o and o.valid then
+          local okp, of, oside, orec = pcall(function()
+            local f2 = o.get_fluid_filter(oj)
+            return f2 and f2.name, box_side(o, oj), o.get_recipe()
+          end)
+          if okp and of == f then
+            if side == "input" and oside == "output" then
+              local rec = e.get_recipe()
+              if rec then peak(S, e, f, rec) end
+            elseif side == "output" and oside == "input" and orec then
+              peak(S, o, f, orec)
+            end
+          elseif okp and of == nil and (o.type == "pipe" or o.type == "pipe-to-ground" or o.type == "storage-tank" or o.type == "pump") then
+            S.direct_un[f] = true
+          end
+        end
+      end
+    end
+  end
+end
+
+--- Test op (state-changing: it is logged as an op and the audit refuses the game, like macro_test_kill_cell; needs test_ops): note the direct fluid of the machine standing at `position`, then
+--- destroy it.  tests/test_direct_scan_real.py also kills registered machines with die(), which goes through lose_machine itself.
+bridge.register("macro_test_lose_consumer", function(req)
+  local S = state()
+  if not S.test_ops then error("macro_test_lose_consumer is a test-only op: macro_reset must be given test_ops") end
+  note_op(S, "macro_test_lose_consumer", {})
+  for _, e in ipairs(game.surfaces[1].find_entities_filtered{ position = req.position, radius = 1 }) do
+    if e.type == "assembling-machine" then
+      pcall(note_direct, S, e)
+      e.destroy()
+      return { lost = true }
+    end
+  end
+  return { lost = false }
+end)
+
+--- READ-ONLY (a test op): the same scan over the machines standing within 1 tile of these positions (tests place two machines with joined fluid boxes by script and read what the evidence would say).
+bridge.register("macro_direct_scan", function(req)
+  local ents = {}
+  for _, pos in ipairs(req.positions or {}) do
+    for _, e in ipairs(game.surfaces[1].find_entities_filtered{ position = pos, radius = 1 }) do
+      if e.type == "assembling-machine" then ents[#ents + 1] = e end
+    end
+  end
+  local direct, un = direct_scan(ents, (not req.fresh) and storage.macro or nil) -- `fresh`: a scan of its own, that neither reads nor adds to the peaks kept for the evidence
+  return { direct = direct, direct_unmeasured = un }
+end)
+
+local EVIDENCE_VERSION = 5 -- 5: `direct` never falls (the highest value of each consumer is kept, also across the loss of a consumer or of its maker); 4: `direct` / `direct_unmeasured` (the fluid that machines joined directly could pass, review of issue 40 fix 3: no `links`); 3 had `links` (fluid segment ids: unusable for machines); 2 had none
+bridge.register("macro_evidence", function(req)
+  local S = state()
+  local held, held_fluid, n_m = {}, {}, 0
+  local ents = {}
+
+  for _, K in ipairs(S.kinds) do
+    for _, m in ipairs(K.recs) do
+      local e = m.e
+      if e and e.valid then
+        n_m = n_m + 1
+        ents[#ents + 1] = e
+        local inv = m.out or m.chest
+        if inv and inv.valid then
+          for _, st in ipairs(inv.get_contents()) do held[st.name] = (held[st.name] or 0) + st.count end
+        end
+        for fname, amount in pairs(e.get_fluid_contents()) do held_fluid[fname] = (held_fluid[fname] or 0) + amount end -- every fluid box of the machine: crafters, boilers, engines, pumps
+      end
+    end
+  end
+  -- what the cells' own movers (inserters, belts, pipes of the job cells) have moved, cumulative, per item, split in what they delivered INTO their
+  -- machines and what they took OUT (`real` = the sum: the number the counters report as `real_moves`; skill.real_split assigns nothing)
+  local real, real_in, real_out = {}, {}, {}
+  if (S.real_cells or 0) > 0 then
+    real_in, real_out = skill.real_split(S)
+    for name, n in pairs(real_in) do real[name] = n end
+    for name, n in pairs(real_out) do real[name] = (real[name] or 0) + n end
+  end
+  local direct, direct_unmeasured = direct_scan(ents, S)
+  local res = { lua_version = EVIDENCE_VERSION, t = (game.tick - S.tick0) / 60, held = held, held_fluid = held_fluid, real = real, real_in = real_in, real_out = real_out, machines = n_m, direct = direct, direct_unmeasured = direct_unmeasured }
+  if S.mlog then
+    local rec = { k = "evidence" }
+    for k, v in pairs(res) do rec[k] = v end
+    mlog.write(S, S.mlog, rec)
+  end
+  return res
+end)
+--- Write the mod's waiting log lines to the file (called by the Python side before it reads the log at the end of a game; changes nothing in the game).
+bridge.register("macro_log_flush", function(req)
+  local S = state()
+  if S.mlog then mlog.flush(S.mlog) end
+  return { lines = S.mlog and S.mlog.n or 0 }
+end)
+
+--- TEST ONLY (tests and tools/ that check what happens when a real cell is lost): destroy the machine of the first standing cell.  `raise`: the engine's
+--- destroy event is raised (the mod banks the cell's real moves at once, as when enemies kill it); without it the entity is just gone and the record
+--- finds out later (a cell that is dead but not yet banked).
+bridge.register("macro_test_kill_cell", function(req)
+  local S = state()
+  if not S.test_ops then error("macro_test_kill_cell is a test-only op: macro_reset must be given test_ops (scripts/play.py never does)") end
+  note_op(S, "macro_test_kill_cell", { raise = req.raise and true or false })
+  for _, K in ipairs(S.kinds) do
+    for _, m in ipairs(K.recs) do
+      if m.cell and not m.dead and m.e and m.e.valid then
+        m.e.destroy({ raise_destroy = req.raise and true or false })
+        return { kind = K.name, tick = game.tick }
+      end
+    end
+  end
+  return { kind = nil }
 end)
 
 --- Measured features of the logistics variant that the planner and the entities know (RawObs.idle_cause, site_dist, ore_dist,
@@ -1684,6 +1922,7 @@ end)
 --- mark technologies as researched.
 bridge.register("macro_cheat", function(req)
   local S = state()
+  note_op(S, "macro_cheat", { items = req.items, techs = req.techs and #req.techs or 0, all_techs = req.all_techs and true or false })
   for name, count in pairs(req.items or {}) do
     if S.is_fluid[name] then
       S.fluid[name] = S.fluid[name] + count
@@ -1705,10 +1944,81 @@ bridge.register("macro_cheat", function(req)
   return true
 end)
 
+--- Ore really lying in the ground (the game's own resource entities), counted over the chunks that existed at the first call (`mark`): an
+--- executor-independent number for scripts/audit_trace.py (it was a /sc in play.py; a console command in the game is a line in the log).  Reads only.
+bridge.register("macro_ground_ore", function(req)
+  local s = game.surfaces.nauvis
+  if req.mark then
+    local chunks = {}
+    for c in s.get_chunks() do
+      if s.is_chunk_generated(c) then chunks[#chunks + 1] = { c.x, c.y } end
+    end
+    storage.audit_chunks = chunks
+  end
+  local out = { ["iron-ore"] = 0, ["copper-ore"] = 0, coal = 0, stone = 0 }
+  local chunks = storage.audit_chunks or {}
+  for _, c in ipairs(chunks) do
+    local x, y = c[1] * 32, c[2] * 32
+    for _, e in ipairs(s.find_entities_filtered{ area = { { x, y }, { x + 32, y + 32 } }, type = "resource" }) do
+      local p = e.position
+      if out[e.name] and p.x >= x and p.x < x + 32 and p.y >= y and p.y < y + 32 then out[e.name] = out[e.name] + e.amount end
+    end
+  end
+  out.chunks = #chunks
+  local n = 0
+  for c in s.get_chunks() do
+    if s.is_chunk_generated(c) then n = n + 1 end
+  end
+  out.chunks_now = n
+  return out
+end)
+
+--- The world picture of `play.py --render` (the /sc that used to do this is a console command, which the mod's log records and `audit_modlog` refuses).  Reads only,
+--- writes nothing to the log (fifth review: a render game must not be refused by the log).
+bridge.register("macro_world_dump", function(req)
+  local R = tonumber(req.radius) or 600
+  local s = game.surfaces.nauvis
+  local f = game.forces.player
+  local c = f.get_spawn_position(s)
+  local area = { { c.x - R, c.y - R }, { c.x + R, c.y + R } }
+  local out = { center = { c.x, c.y }, radius = R, tick = game.tick, entities = {}, res = {}, wells = {}, water = {}, trees = {} }
+  for _, e in ipairs(s.find_entities_filtered{ area = area, force = f }) do
+    if e.type ~= "character" then
+      local b = e.bounding_box
+      out.entities[#out.entities + 1] = { e.name, e.type, b.left_top.x, b.left_top.y, b.right_bottom.x, b.right_bottom.y }
+    end
+  end
+  local CELL = 4
+  for _, name in ipairs({ "iron-ore", "copper-ore", "coal", "stone" }) do
+    local cells, list = {}, {}
+    for _, e in ipairs(s.find_entities_filtered{ area = area, type = "resource", name = name }) do
+      local k = math.floor(e.position.x / CELL) .. "," .. math.floor(e.position.y / CELL)
+      if not cells[k] then cells[k] = true; list[#list + 1] = { math.floor(e.position.x / CELL) * CELL, math.floor(e.position.y / CELL) * CELL } end
+    end
+    out.res[name] = list
+  end
+  for _, e in ipairs(s.find_entities_filtered{ area = area, type = "resource", name = "crude-oil" }) do
+    out.wells[#out.wells + 1] = { e.position.x, e.position.y }
+  end
+  local seen = {}
+  for _, t in ipairs(s.find_tiles_filtered{ area = area, collision_mask = "water_tile" }) do
+    local k = math.floor(t.position.x / CELL) .. "," .. math.floor(t.position.y / CELL)
+    if not seen[k] then seen[k] = true; out.water[#out.water + 1] = { math.floor(t.position.x / CELL) * CELL, math.floor(t.position.y / CELL) * CELL } end
+  end
+  out.cell = CELL
+  out.nests = {}
+  for _, e in ipairs(s.find_entities_filtered{ area = area, force = "enemy", type = { "unit-spawner", "turret" } }) do
+    out.nests[#out.nests + 1] = { e.position.x, e.position.y }
+  end
+  out.enemy_units = s.count_entities_filtered{ area = area, force = "enemy", type = "unit" }
+  return out
+end)
+
 --- Time one run of the logistics daemon (for the benchmark script): prints the game's
 --- profiler string, e.g. "Duration: 0.123ms".
 bridge.register("macro_profile", function(req)
   local S = state()
+  note_op(S, "macro_profile", { n = req.n })
   local n = req.n or 20
   local p = helpers.create_profiler()
   for _ = 1, n do logistics.run(S) end
