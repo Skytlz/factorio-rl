@@ -1,6 +1,6 @@
 """The mod's log against what runs outside the executor's protocol, in a real game (docs/LOGI_EVAL.md 5.6, "what runs outside the protocol").
 
-Game tests: hold the game lock (``.factorio_game.lock`` beside the repository), instance id 30.  Every test drives a short recorded game (``RealConfig.record_log``)
+Game tests: hold the game lock (``.factorio_game.lock`` beside the repository), instance id 22.  Every test drives a short recorded game (``RealConfig.record_log``)
 and reads the mod's own log of it:
 
 * ``macro_test_kill_cell`` is a test-only op: without ``test_ops`` at reset (``RealConfig.test_ops``, which scripts/play.py never sets) the mod refuses it;
@@ -32,7 +32,7 @@ def spec():
 
 
 def _game(spec, **cfg):
-    be = RealBackend(spec, 1, instance_ids=[30], seed=SEED, cfg=RealConfig(reseed=False, record_log=True, **cfg))
+    be = RealBackend(spec, 1, instance_ids=[22], seed=SEED, cfg=RealConfig(reseed=False, record_log=True, **cfg))
     be.reset()
     return be
 
@@ -116,7 +116,7 @@ def test_a_console_command_is_logged_the_bridges_own_calls_and_the_audits_reads_
 
 def test_a_cheat_in_a_game_that_keeps_no_log_works_as_before_and_leaves_nothing_to_refuse(spec):
     """How the game tests that use ``macro_cheat`` stay unaffected: their backend has no ``record_log``, so the mod keeps no log, writes no line and the op does what it did."""
-    be = RealBackend(spec, 1, instance_ids=[30], seed=SEED, cfg=RealConfig(reseed=False))
+    be = RealBackend(spec, 1, instance_ids=[22], seed=SEED, cfg=RealConfig(reseed=False))
     try:
         be.reset()
         before = float(be.raw().stock[0, spec.item_index["coal"]])
