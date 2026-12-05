@@ -11,7 +11,7 @@ from factorio_rl.solvers.clearing import clearings_in
 from factorio_rl.solvers.steps import GridMetric, Params, Unreachable
 from factorio_rl.solvers.trips import JobSpec, Placement, Stop, charges_of, plan_job, step_off, validate_plan
 
-MARGIN = 0.25
+MARGIN = 0.10
 
 
 @pytest.fixture(scope="module")
@@ -80,9 +80,9 @@ def _tight_job(gd, P):
 
 
 def test_the_margin_is_a_preference_a_tight_spot_is_still_walked_to(gd):
-    P = Params.load(gd)
+    P = Params.load(gd, reach_margin=0.25)                          # a preferred margin that this spot cannot give
     g, job = _tight_job(gd, P)
-    plan = plan_job(job, gd, params=P, grid=g)                       # falls back to a smaller margin and plans
+    plan = plan_job(job, gd, params=P, grid=g)                       # falls back to the smaller margin of the data file and plans
     mine_walk = [s for s in plan.steps if s.kind == "walk" and s.target == (45.5, 5.5)]
     assert mine_walk and 2.75 < math.hypot(mine_walk[-1].to[0] - 45.5, mine_walk[-1].to[1] - 5.5) <= 3.0 - 0.05 + 1e-6
     with pytest.raises(Unreachable):                                  # without the fallback it is refused, as before
