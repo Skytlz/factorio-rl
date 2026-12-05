@@ -139,52 +139,63 @@ def _overlaps(tree_box, tree_xy, box) -> bool:
     return (tree_xy[0] + tx0 < box[2] - 1e-7 and tree_xy[0] + tx1 > box[0] + 1e-7 and tree_xy[1] + ty0 < box[3] - 1e-7 and tree_xy[1] + ty1 > box[1] + 1e-7)
 
 
-def step_off(tl, entity: str, x: float, y: float, gd) -> None:
+def step_off(tl, entity: str, x: float, y: float, gd, later=()) -> None:
     """The builder stands where the entity goes, or where it would be cut off by it: the game refuses a placement on the character, and the character may not stay
     inside what it places.  The walks start from the character's point, step to the inside of its tile (``hw`` from the edges) and go on over tile centres, so the
     character is cut off when the entity's box (enlarged by the character's half width) holds the point, that inner point or the tile's centre, or lies across
     the first two moves.  Walk before the placement to the nearest point just outside the box that is not cut off and that the character can stand on; the character
-    clear of the box already, or an entity it can walk over: nothing to do."""
+    clear of the box already, or an entity it can walk over: nothing to do.  ``later``: (entity, x, y) of the placements still to come in the job: the point is
+    chosen outside their boxes too when it can be (a stand beside the next placement only moves the same problem on), else outside this one's only."""
     box = solid_box(entity, gd)
     if box is None:
         return
     hw = float(gd.character["collision_half_width"])
     tol = 3e-6                                               # the walks treat a tangent as blocked
-    X0, Y0, X1, Y1 = x + box[0] - hw - tol, y + box[1] - hw - tol, x + box[2] + hw + tol, y + box[3] + hw + tol
 
-    def inside(q) -> bool:
-        return X0 < q[0] < X1 and Y0 < q[1] < Y1
+    def enlarged(ent, ex, ey):
+        bx = solid_box(ent, gd)
+        if bx is None:
+            return None
+        return (ex + bx[0] - hw - tol, ey + bx[1] - hw - tol, ex + bx[2] + hw + tol, ey + bx[3] + hw + tol)
 
-    def across(p, q) -> bool:                                # does the open segment p to q pass through the box?
+    def inside(q, B) -> bool:
+        return B[0] < q[0] < B[2] and B[1] < q[1] < B[3]
+
+    def across(p, q, B) -> bool:                             # does the open segment p to q pass through the box?
         lo, hi = 0.0, 1.0
-        for a, d, A, B in ((p[0], q[0] - p[0], X0, X1), (p[1], q[1] - p[1], Y0, Y1)):
+        for a, d, A, C in ((p[0], q[0] - p[0], B[0], B[2]), (p[1], q[1] - p[1], B[1], B[3])):
             if abs(d) < 1e-12:
-                if not A < a < B:
+                if not A < a < C:
                     return False
             else:
-                t0, t1 = (A - a) / d, (B - a) / d
+                t0, t1 = (A - a) / d, (C - a) / d
                 lo, hi = max(lo, min(t0, t1)), min(hi, max(t0, t1))
         return hi - lo > 1e-12
 
-    def cut_off(pt) -> bool:
+    def cut_off(pt, B) -> bool:
         tx, ty = math.floor(pt[0] + 1e-9), math.floor(pt[1] + 1e-9)
         inner = (min(max(pt[0], tx + hw), tx + 1.0 - hw), min(max(pt[1], ty + hw), ty + 1.0 - hw))
         pts = [tuple(pt), inner, (tx + 0.5, ty + 0.5)]
-        return any(inside(q) for q in pts) or any(across(a, b) for a, b in zip(pts, pts[1:]))
+        return any(inside(q, B) for q in pts) or any(across(a, b, B) for a, b in zip(pts, pts[1:]))
 
+    X0, Y0, X1, Y1 = mine = enlarged(entity, x, y)
     px, py = tl.pos
-    if not cut_off((px, py)):
+    if not cut_off((px, py), mine):
         return
+    nxt = [bb for bb in (enlarged(e, ex, ey) for e, ex, ey in later) if bb is not None]
     stand = getattr(tl.metric, "can_stand", None)
-    for extra in (0.08, 0.5, 1.0, 1.6):                      # nearest first: just outside the box, then a step further out
-        xs, ys = (X0 - extra, x, X1 + extra), (Y0 - extra, y, Y1 + extra)
-        for c in sorted(((a, b) for a in xs for b in ys if (a, b) != (x, y)), key=lambda q: math.hypot(q[0] - px, q[1] - py)):
-            if cut_off(c) or (stand is not None and not stand(c[0], c[1], hw)):
-                continue
-            try:
-                tl.walk_to(c, 0.05, note="side")
-            except Unreachable:
-                continue
+    for others in (nxt, []):                                 # outside the placements to come as well first, then this one's box only
+        for extra in (0.08, 0.5, 1.0, 1.6):                  # nearest first: just outside the box, then a step further out
+            xs, ys = (X0 - extra, x, X1 + extra), (Y0 - extra, y, Y1 + extra)
+            for c in sorted(((a, b) for a in xs for b in ys if (a, b) != (x, y)), key=lambda q: math.hypot(q[0] - px, q[1] - py)):
+                if cut_off(c, mine) or any(cut_off(c, bb) for bb in others) or (stand is not None and not stand(c[0], c[1], hw)):
+                    continue
+                try:
+                    tl.walk_to(c, 0.05, note="side")
+                except Unreachable:
+                    continue
+                return
+        if not nxt:
             return
 
 
@@ -756,14 +767,14 @@ class _Planner:
                 clearing_steps(tl, w.clears, gd, p, grid=self.grid)
             if a.throw:
                 capsule_steps(tl, w.caps, gd, p)
-            for pl in a.pl:
+            for k, pl in enumerate(a.pl):
                 tl.walk_to((pl.x, pl.y), p.chest_reach if self.remove else p.build_reach, note="to a placement")   # picking up uses the reach distance, building the build distance
                 if self.remove:
                     tl.add("pick", p.place_ticks, item=pl.item, count=1, entity=pl.entity or pl.item, to=(pl.x, pl.y), reach=p.chest_reach)
                 else:
                     use_crafted(pl.item, 1.0)
                     ent = pl.entity or pl.item
-                    step_off(tl, ent, pl.x, pl.y, gd)
+                    step_off(tl, ent, pl.x, pl.y, gd, later=[(q.entity or q.item, q.x, q.y) for q in a.pl[k + 1:]])
                     tl.add("place", p.place_ticks, item=pl.item, count=1, entity=ent, to=(pl.x, pl.y), reach=p.build_reach)
                     shut = getattr(tl.metric, "solid", None)
                     box = solid_box(ent, gd) if shut is not None else None
