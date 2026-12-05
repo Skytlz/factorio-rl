@@ -760,6 +760,9 @@ def test_n7_an_evidence_less_trace_gets_masters_verdict_on_the_pumpjack_only_flu
     lie2 = _hide_in_last_report(spec, tr2, _honest(tr2, spec), rem=0.9)
     spec, tr = _fluid_trace(dflt, v4=True, direct={}, unmeasured=[])
     lie = _hide_in_last_report(spec, tr, _honest(tr, spec), rem=0.9)
+    big = copy.deepcopy(lie)  # crude oil hidden past the boxes' volume (665 400 for the 50 pairs of the fixture): the refusal would fire if it were not gated
+    big[-1]["path"]["water"]["produced"], big[-1]["path"]["water"]["daemon_removed"] = 5e6, 0.0
+    lie = big
     plain = {"v2": audit_counters(spec, tr2, lie2), "v3": audit_counters(spec, tr, lie, direct_trusted=False)}
     monkeypatch.setattr(T, "pumpjack_only_fluids", lambda sp: {"water": True})  # the same fluid, if only pumpjacks made it (crude oil)
     assert audit_counters(spec, tr2, lie2) == plain["v2"] and audit_counters(spec, tr, lie, direct_trusted=False) == plain["v3"]
@@ -779,13 +782,11 @@ def test_item3_the_allowance_widens_with_the_recorded_daemon_period(dflt):
     assert audit_snapshot_counts(spec, with_period(3.9, None))  # no field: one craft (2 units)
     assert audit_snapshot_counts(spec, with_period(3.9, 30))
     assert audit_snapshot_counts(spec, with_period(3.9, 10)), "a faster daemon does not widen it"
-    assert audit_snapshot_counts(spec, with_period(3.9, 60)) == [], "period 60: two crafts uncounted, 4 units"
-    assert audit_snapshot_counts(spec, with_period(4.5, 60))
-    assert audit_snapshot_counts(spec, with_period(5.9, 90)) == [] and audit_snapshot_counts(spec, with_period(6.5, 90))
-    for bad in ("fast", -3, 0, True, float("nan"), 900):
+    assert audit_snapshot_counts(spec, with_period(1.5, 30)) == [] and audit_snapshot_counts(spec, with_period(1.5, None)) == []  # 30 and absent pass
+    for bad in ("fast", -3, 0, True, float("nan"), 300, 60, 10, 31):  # the recorder writes none today: anything but 30 is a finding, and never widens
         probs = audit_snapshot_counts(spec, with_period(0.0, bad))
         assert any("daemon_period" in p for p in probs), (bad, probs)
-    assert T.daemon_crafts(with_period(0.0, 61))[0] == 3
+        assert audit_snapshot_counts(spec, with_period(3.9, bad)), "no widening"
 
 
 def test_item2_logi_compare_refuses_to_mix_games_with_and_without_a_fluid_note():

@@ -1683,21 +1683,20 @@ def item_max_yield(spec: MacroSpec, it: str) -> float:
 
 
 HAND_CRAFT_MIN_TICKS = 30  # the fastest recipe the character crafts by hand takes 30 ticks (0.5 s: copper cable, iron stick, ...)
-DAEMON_PERIOD_MAX = 300  # a daemon that runs less often than every 5 s is refused by the per-snapshot rule (it would widen the allowance without a bound)
 
 
 def daemon_crafts(tr: "Trace") -> tuple[int, str | None]:
     """How many crafts of one producer can be uncounted by the statistic at a snapshot, and a finding when the header's ``daemon_period`` cannot be used (seventh review, item 3).
     The hand-craft products reach the production statistic when the logistics daemon runs (``macro.lua``, ``period``, 30 ticks by default) and the fastest hand recipe takes
-    ``HAND_CRAFT_MIN_TICKS`` = 30 ticks, so at most ONE craft ends between two daemon runs: ``ceil(period / 30)`` crafts for a longer period.  A trace without the field keeps one."""
+    ``HAND_CRAFT_MIN_TICKS`` = 30 ticks, so at most ONE craft ends between two daemon runs.  The recorder writes no ``daemon_period`` today (the field is reserved; a ``play.py`` hunk is proposed), so a trace without it keeps one craft and any value other than 30 is a finding: there is no widening for a longer period."""
     p = (tr.meta or {}).get("daemon_period")
     if p is None:
         return 1, None
     if isinstance(p, bool) or not isinstance(p, (int, float)) or not math.isfinite(float(p)) or float(p) <= 0:
         return 1, f"meta.daemon_period {p!r} is not a positive number of ticks: the header was edited"
-    if float(p) > DAEMON_PERIOD_MAX:
-        return 1, f"meta.daemon_period {p:g} ticks is longer than {DAEMON_PERIOD_MAX}: the per-snapshot rule does not widen its allowance that far (a game whose daemon runs so rarely is not audited by it)"
-    return max(1, math.ceil(float(p) / HAND_CRAFT_MIN_TICKS)), None
+    if float(p) != HAND_CRAFT_MIN_TICKS:
+        return 1, f"meta.daemon_period {p:g} is not 30: the recorder writes no daemon_period today (the field is reserved), so any other value is a header that was edited; the allowance stays one craft"
+    return 1, None
 
 
 def snapshot_lag_allowance(spec: MacroSpec, it: str, fly: float = 0.0, crafts: int = 1) -> float:
@@ -1708,7 +1707,7 @@ def snapshot_lag_allowance(spec: MacroSpec, it: str, fly: float = 0.0, crafts: i
     ``SNAPSHOT_PLACED_SLACK`` or the last decision's own hand craft (``fly``: what it yields of the item, intermediates included).  What a forger can hide per snapshot: that one allowance per
     item, a constant that does not grow with the game (cumulative counts keep the 100-item slack of ``COUNT_ABS``).
     Why ONE: the production statistic of a hand craft is fed when the logistics daemon runs (every ``period`` ticks, 30 by default, recorded as ``meta.daemon_period`` when the recorder writes it) and
-    the fastest hand recipe takes 30 ticks, so at most one craft ends between two daemon runs; a longer recorded period widens it to ``crafts`` = ``ceil(period / 30)`` (``daemon_crafts``)."""
+    the fastest hand recipe takes 30 ticks, so at most one craft ends between two daemon runs; ``daemon_crafts`` returns one craft, and a finding for a recorded period other than 30 (the field is reserved)."""
     if it not in spec.item_index or spec.gd.items[it].is_fluid:
         return SNAPSHOT_PLACED_SLACK
     return max(SNAPSHOT_PLACED_SLACK, item_max_yield(spec, it) * crafts + 0.001, fly + 0.001)
