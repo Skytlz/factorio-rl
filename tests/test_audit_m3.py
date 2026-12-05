@@ -75,7 +75,8 @@ def test_the_measured_fluid_boxes_replace_the_volume_bound_in_the_balance(dflt):
         d = r["path"]["water"]
         d["daemon_inserted"], d["daemon_removed"] = 0.0, 0.5 * d["produced"]  # made-minus-removed and consumed-minus-inserted do not agree
     assert not any("fluid boxes hold" in p for p in audit_counters(spec, tr, lie))  # version 2: inside the volume bound
-    probs = audit_counters(spec, _v3(tr), lie)  # the mod measured empty fluid boxes
+    assert not any("fluid boxes hold" in p for p in audit_counters(spec, _v3(tr), lie)), "no log that agrees: master's bound, the game data's volume (seventh review, 7-A2)"
+    probs = audit_counters(spec, _v3(tr), lie, direct_trusted=True)  # the mod measured empty fluid boxes, and a log agrees with it
     assert any("water" in p and "fluid boxes hold" in p for p in probs), probs
 
 
