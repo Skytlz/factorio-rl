@@ -1,4 +1,4 @@
-"""Summary of the files of ``scripts/measure_jobs.py`` (docs/EXECUTOR.md 15.4): one row per file.
+"""Summary of the files of ``scripts/measure_jobs.py`` (docs/EXECUTOR.md 15.8): one row per file.
 
     python scripts/jobs_table.py runs/measure/*.jsonl
 

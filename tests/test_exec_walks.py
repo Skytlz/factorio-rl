@@ -1,4 +1,5 @@
-"""Plan stops sit inside the reach, not on its edge (fix-executor-walks, docs/EXECUTOR.md 15.4): pure tests, no game."""
+"""Plan stops sit inside the reach, not on its edge (fix-executor-walks, docs/EXECUTOR.md 15.8): pure tests, no game."""
+import dataclasses
 import math
 
 import pytest
@@ -7,8 +8,8 @@ from factorio_rl import paths
 from factorio_rl.gamedata.model import GameData
 from factorio_rl.solvers import WorldGrid
 from factorio_rl.solvers.clearing import clearings_in
-from factorio_rl.solvers.steps import GridMetric, Params
-from factorio_rl.solvers.trips import JobSpec, Placement, Stop, charges_of, plan_job, validate_plan
+from factorio_rl.solvers.steps import GridMetric, Params, Unreachable
+from factorio_rl.solvers.trips import JobSpec, Placement, Stop, charges_of, plan_job, step_off, validate_plan
 
 MARGIN = 0.25
 
@@ -65,3 +66,57 @@ def test_the_side_step_does_not_stand_beside_the_next_placement(gd):
                   home=(2, 2), start=(6.2421875, 11.65625))
     plan = plan_job(job, gd, params=P, metric=GridMetric(g, P), grid=g)
     assert validate_plan(plan, job=job, grid=g, gd=gd, slots=P.slots, charges=charges_of(P)) == []
+
+
+def _tight_job(gd, P):
+    """A tree at tile (45, 5) in a lake: the one land tile within reach of it whose nearest point is 2.79 from the tree is reached by a one-tile corridor
+    (the reviewer's tight7 case).  At the margin 0.25 (a stand within 2.75) no tile does."""
+    rows = []
+    for y in range(12):
+        rows.append("".join("T" if (x, y) == (45, 5) else "~" if 41 <= x <= 49 and 1 <= y <= 9 and not (y == 4 and x <= 42) else "." for x in range(70)))
+    g = WorldGrid.from_text(rows)
+    tree = clearings_in(g, [(45, 5)], gd, P)[0]
+    return g, JobSpec.build((20.0, 5.0), [Placement("wooden-chest", 20.5, 5.5)], home=(2.0, 5.3), clearings=(tree,))
+
+
+def test_the_margin_is_a_preference_a_tight_spot_is_still_walked_to(gd):
+    P = Params.load(gd)
+    g, job = _tight_job(gd, P)
+    plan = plan_job(job, gd, params=P, grid=g)                       # falls back to a smaller margin and plans
+    mine_walk = [s for s in plan.steps if s.kind == "walk" and s.target == (45.5, 5.5)]
+    assert mine_walk and 2.75 < math.hypot(mine_walk[-1].to[0] - 45.5, mine_walk[-1].to[1] - 5.5) <= 3.0 - 0.05 + 1e-6
+    with pytest.raises(Unreachable):                                  # without the fallback it is refused, as before
+        plan_job(job, gd, params=dataclasses.replace(P, reach_margin_fallback=()), grid=g)
+
+
+def test_an_open_spot_uses_the_preferred_margin(gd):
+    P = Params.load(gd)
+    g = WorldGrid.from_text(["." * 70] * 12)
+    job = JobSpec.build((50.0, 5.0), [Placement("wooden-chest", 50.5, 5.5)], home=(2.0, 5.3))
+    plan = plan_job(job, gd, params=P, grid=g)
+    w = [s for s in plan.steps if s.kind == "walk" and s.target is not None and s.reach > 1.0][0]
+    assert math.hypot(w.to[0] - w.target[0], w.to[1] - w.target[1]) == pytest.approx(w.reach - P.reach_margin, abs=1e-6)
+
+
+class _Tl:
+    def __init__(self, pos, ok):
+        self.pos, self.calls = pos, []
+        self.metric = type("M", (), {"can_stand": staticmethod(lambda x, y, hw: ok(x, y))})()
+
+    def walk_to(self, c, reach, note=""):
+        self.calls.append(tuple(c))
+
+
+def test_step_off_falls_back_to_this_placements_box_only_when_the_next_one_leaves_no_point(gd):
+    """The character stands in the box of the chest at (5.5, 5.5); the only point it may stand on lies in the box of the NEXT chest.  The first pass (outside
+    both) finds nothing, the second (outside this one only) takes it; with another point free the first pass takes that one instead."""
+    hw = float(gd.character["collision_half_width"])
+    x_in_next = 5.5 + 0.35 + hw + 3e-6 + 0.08                          # just outside this chest's enlarged box, inside the enlarged box of a chest at (6.5, 5.5)
+    only = lambda x, y: abs(x - x_in_next) < 1e-9 and abs(y - 5.5) < 1e-9
+    tl = _Tl((5.5, 5.5), only)
+    step_off(tl, "wooden-chest", 5.5, 5.5, gd, later=[("wooden-chest", 6.5, 5.5)])
+    assert tl.calls == [(x_in_next, 5.5)]
+    other = lambda x, y: only(x, y) or (abs(x - (5.5 - 0.35 - hw - 3e-6 - 0.08)) < 1e-9 and abs(y - 5.5) < 1e-9)
+    tl = _Tl((5.5, 5.5), other)
+    step_off(tl, "wooden-chest", 5.5, 5.5, gd, later=[("wooden-chest", 6.5, 5.5)])
+    assert len(tl.calls) == 1 and tl.calls[0][0] < 5.5

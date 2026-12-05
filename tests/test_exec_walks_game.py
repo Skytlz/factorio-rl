@@ -46,3 +46,28 @@ def test_seed_5_forest_040_job_9_walks_where_it_planned():
 def test_seed_31_forests_walk_where_they_planned():
     """Side steps and an adjust walk in the old code, and (at 0.40, job 9) a plan that stood inside the box of the chest it placed."""
     _clean(_run(31, 0.40) + _run(31, 0.50))
+
+
+def test_a_walk_out_of_a_later_placements_box_is_not_refused():
+    """The character already stands inside the box of a placement that comes later in the job (24 of 501 planned mine stands are in that position): the segment
+    out of that box is allowed, its end point is not.  Without the skipped box every segment starts blocked and the adjust walk (and the job) fails."""
+    from factorio_rl.envs.real_backend import RealBackend, RealConfig
+    from factorio_rl.exec_builder import BuilderConfig
+    from factorio_rl.spec import MacroSpec
+
+    be = RealBackend(MacroSpec(logistics="inserters"), 1, instance_ids=[94], seed=1234,
+                     cfg=RealConfig(reseed=False, measure_logistics=True, builder=BuilderConfig()))
+    try:
+        be.reset()
+        inst = be.instances[0]
+        cx, cy = (float(v) for v in inst.lua("local c = game.surfaces[1].find_entities_filtered{name = 'character'}[1]; rcon.print(c.position.x .. ',' .. c.position.y)").split(","))
+        places = [{"name": "wooden-chest", "x": cx + 0.3, "y": cy, "d": 0}]
+        cands = [[cx + dx, cy + dy] for dx in (-2.0, -1.2, 1.2, 2.0) for dy in (-1.2, 0.0, 1.2)]
+        r = inst.call("macro_builder_clear_point", pos=[cx, cy], places=places, cands=cands)
+        assert r["to"], "no way out of the later placement's box"
+        x, y = r["to"]
+        assert not (cx + 0.3 - 0.55 < x < cx + 0.3 + 0.55 and cy - 0.55 < y < cy + 0.55), "the end point is inside the box"
+        r = inst.call("macro_builder_clear_point", pos=[cx, cy], places=places, cands=[[cx + 0.4, cy]])   # the only candidate lies in the box: refused
+        assert r["to"] is False
+    finally:
+        be.close()

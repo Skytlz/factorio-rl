@@ -291,10 +291,10 @@ end
 
 local function in_box(b, x, y) return x > b[1] + 1e-6 and x < b[3] - 1e-6 and y > b[2] + 1e-6 and y < b[4] - 1e-6 end
 
---- Can the character stand at (x, y)?  Not inside a box of `boxes` (but `skip`), not overlapping a standing entity or a tile that stops it.
+--- Can the character stand at (x, y)?  Not inside a box of `boxes` (but those of the set `skip`), not overlapping a standing entity or a tile that stops it.
 local function can_stand(S, boxes, x, y, skip)
   for _, b in ipairs(boxes) do
-    if b ~= skip and in_box(b, x, y) then return false end
+    if not (skip and skip[b]) and in_box(b, x, y) then return false end
   end
   local x0, y0, x1, y1 = char_box(S)
   local area = { { x + x0, y + y0 }, { x + x1, y + y1 } }
@@ -323,12 +323,15 @@ local function can_walk(S, boxes, a, b, skip)
   return true
 end
 
---- The nearest of `cands` (points) to `p` that the character can walk to along a clear straight segment.  `skip_i`: the index of a placement of
---- the job whose own box the first part of the way may cross (the character stands in it and walks out), never the end point.
-local function nearest_clear(S, J, p, cands, skip_i)
+--- The nearest of `cands` (points) to `p` that the character can walk to along a clear straight segment.  The boxes of the job's placements that
+--- contain `p` itself (the character stands inside them already: a later placement's box, or the one it is about to make) may be crossed on the way
+--- out, never at the end point.
+local function nearest_clear(S, J, p, cands)
   local boxes = own_boxes(S, J)
-  local skip
-  for _, b in ipairs(boxes) do if b.i == skip_i then skip = b end end
+  local skip = {}
+  for _, b in ipairs(boxes) do
+    if in_box(b, p.x, p.y) then skip[b] = true end
+  end
   table.sort(cands, function(u, v) return dist(u[1], u[2], p.x, p.y) < dist(v[1], v[2], p.x, p.y) end)
   for _, q in ipairs(cands) do
     if can_stand(S, boxes, q[1], q[2]) and can_walk(S, boxes, { p.x, p.y }, q, skip) then return q end
@@ -409,7 +412,7 @@ init_step = function(S, J, st)
           end
         end
       end
-      local to = nearest_clear(S, J, p, cands, ex.i)
+      local to = nearest_clear(S, J, p, cands)
       if not to then return fail(S, J, "the character stands where the " .. st.name .. " goes and no clear point beside it is open") end
       table.insert(ex.steps, ex.i, { k = "walk", ph = "walk", ticks = 0, via = { { p.x, p.y }, to }, side = true })
       ex.i = ex.i - 1
@@ -841,6 +844,17 @@ bridge.register("macro_builder_plan", function(req)
   if not S.builder then return { ok = false, why = "the real builder is off" } end
   S.builder_plan = { tick = game.tick, kind = req.kind, fail = req.fail, plan = req.plan }
   return { ok = true, tick = game.tick }
+end)
+
+--- Test hook (tests/test_exec_walks_game.py): the point the adjust and side-step walks would choose.  {pos = {x, y}, places = {{name, x, y, d}}, cands = {{x, y}}}:
+--- the nearest of `cands` that the character can walk to from `pos` when the job still has to place `places`.  Changes nothing in the game.
+bridge.register("macro_builder_clear_point", function(req)
+  local S = state()
+  local J = { ex = { i = 1, steps = {} } }
+  for _, pl in ipairs(req.places or {}) do
+    J.ex.steps[#J.ex.steps + 1] = { k = "place", name = pl.name, x = pl.x, y = pl.y, d = pl.d }
+  end
+  return { ok = true, to = nearest_clear(S, J, { x = req.pos[1], y = req.pos[2] }, req.cands) or false }
 end)
 
 return builder

@@ -1,4 +1,4 @@
-"""Furnace-cell jobs of the real builder on one map seed, with or without a planted forest (docs/EXECUTOR.md 15.4).
+"""Furnace-cell jobs of the real builder on one map seed, with or without a planted forest (docs/EXECUTOR.md 15.8).
 
     python scripts/measure_jobs.py --seed 5 --jobs 10 --density 0.40 --instance 94 --out runs/measure/s5d40.jsonl
 
@@ -17,10 +17,13 @@ the game lock (``.factorio_game.lock`` beside the repository when several people
 from __future__ import annotations
 
 import argparse
+import sys
 import json
 import random
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from factorio_rl.envs.real_backend import RealBackend, RealConfig
 from factorio_rl.exec_builder import BuilderConfig
