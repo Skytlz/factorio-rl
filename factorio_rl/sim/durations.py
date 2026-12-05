@@ -53,6 +53,8 @@ HOUSEKEEPING = ("haul", "refuel", "rebuild")  # created by the executor, not cho
 LABELS = ("prior", "measured")
 POOLED = "*"
 DEFAULT_MIN_JOBS = 30  # [designed] floor under which a bucket borrows (the parameter of SCRIPTED_EXECUTOR.md section 6)
+BIND_RULES = 2  # the version of the rules that bind a table (which source a bucket's quantity is read from): 1 = acbae1d / e995dd6, 2 = issue 41.
+# A table file keeps its hash whatever rules bind it, so ``meta()`` carries the version (the prior binds as it always did and carries none).
 DEFAULT_MIN_FAIL = 5  # [measured, docs/SIM.md 14.2] failures a bucket needs to stand on its own FAILURE durations (a failure is rare in a row that mostly succeeds)
 MAX_TICKS = 10 ** 9  # [designed] the longest job a table may hold (193 days of game time; the longest game here is 2e6 ticks).  Above ~9.2e18 the
 # float32 -> int64 conversion of the simulator wraps to the smallest integer and ``clamp(min=1)`` made such a job last ONE tick (issue 24, D8)
@@ -322,6 +324,8 @@ class DurationTable:
              "n_buckets": self.n_buckets}
         if self.version >= 2:
             m["min_fail"] = int(self.min_fail)
+        if self.label != "prior":
+            m["binding_rules"] = BIND_RULES  # (a format 1 measured file bound under the rules of issue 41 is no longer the table it was bound as before)
         if self.header.get(PRIOR_SUCCESSES_KEY) is not None:  # a degraded table says so downstream (checkpoints, result headers); no other meta has the key
             m[PRIOR_SUCCESSES_KEY] = self.header[PRIOR_SUCCESSES_KEY]
         return m
@@ -621,8 +625,8 @@ class BoundDurations:
     below ``min_jobs`` reads it from the nearest bucket of its own row that has ``min_jobs`` of that count (the lower on a tie), a row
     with no such bucket from the pooled row's.  The failure durations have a floor of their own, ``min_fail`` (a row that mostly succeeds
     has few failures), and four steps in this order, the first that applies: (1) the bucket's own failures if it has ``min_fail``; (2) the
-    nearest bucket of the row that has ``min_fail``; (3) the row's own failures of every bucket mixed (``mix_quantiles``) if they number
-    ``min_fail``; (4) the pooled row's nearest bucket that has them, counted as borrowed; (5) none anywhere: the success durations, counted as
+    nearest bucket of the row that has ``min_fail``; (3) the row's own failures of every bucket mixed (``mix_quantiles``) if it has any (1 to
+    ``min_fail - 1`` in all: measured, docs/SIM.md 14.2, better than the pool and than shrinking toward it); (4) the pooled row's nearest bucket that has them, counted as borrowed; (5) none anywhere: the success durations, counted as
     borrowed.  The timeouts of a bucket are part of its failures, a point mass at their ticks.  The pooled row stands for the other kinds
     only where finished jobs, or the jobs of kinds other than its largest, stand behind it (the timeouts of ONE kind say nothing about them).  ``borrowed_by[q]`` [R, nb] says where a quantity is borrowed
     (and where it matters: success durations only where a job can connect, failure durations only where it can fail), ``borrowed`` is
@@ -710,7 +714,7 @@ class BoundDurations:
             if rs[0].p_partial is not None:
                 ppart[r] = rs[0].p_partial[rs[1]]
             # failure durations, the first that applies: its own bucket if it has ``min_fail`` failures; else the nearest bucket of the row
-            # that has them; else (a kind or class row) its own failures of every bucket mixed if they number ``min_fail``; else the nearest
+            # that has them; else (a kind or class row) its own failures of every bucket mixed if it has any; else the nearest
             # bucket of the pooled row that has them (borrowed); else (none measured anywhere) the success durations, counted as borrowed
             ffl, from_pool = np.ones(nb, bool), np.zeros(nb, bool)
             if own.ticks_q_fail is None:  # a table without failure durations (the prior): a failed job takes as long as one that connected
@@ -726,7 +730,7 @@ class BoundDurations:
                         (tqf[r, b], tsh[r, b], tcp[r, b]), ffl[b] = self._failq(own, [b], v2), False
                     elif own_pop.any():  # the nearest bucket of the row that has failures (another bucket of the same row)
                         tqf[r, b], tsh[r, b], tcp[r, b] = self._failq(own, [self._nearest(own_pop)[b]], v2)
-                    elif not same and own_total >= mf:  # failures of its own, too few in every bucket: all of them
+                    elif not same and own_total >= 1:  # failures of its own, too few in every bucket (any number): all of them, counted as borrowed
                         if mixed is None:
                             mixed = self._failq(own, range(nb), v2)
                         tqf[r, b], tsh[r, b], tcp[r, b] = mixed
@@ -761,8 +765,10 @@ class BoundDurations:
                     self.report["housekeeping_rate_missing"].append(JOB_CLASSES[r - K])
                 rate[r] = own.rate_per_machine_hour or 0.0
                 for b in np.nonzero(pok[r] < 1.0)[0]:  # the simulator draws an arrival's duration from tq alone: tq is the duration of any outcome
-                    full = tqf[r, b] if tsh[r, b] <= 0.0 else mix_quantiles(np.stack([tqf[r, b], np.full(NQ, tcp[r, b])]), np.array([1.0 - tsh[r, b], tsh[r, b]]))
-                    tq[r, b] = tqf[r, b] = mix_quantiles(np.stack([tq[r, b], full]), np.array([pok[r, b], 1.0 - pok[r, b]]))
+                    if tsh[r, b] <= 0.0:
+                        tq[r, b] = tqf[r, b] = mix_quantiles(np.stack([tq[r, b], tqf[r, b]]), np.array([pok[r, b], 1.0 - pok[r, b]]))
+                    else:
+                        tq[r, b] = tqf[r, b] = self._hk_knots(tq[r, b], tqf[r, b], float(pok[r, b]), float(tsh[r, b]), float(tcp[r, b]))
                     tsh[r, b] = 0.0  # (the point mass is in tq now)
             if r >= K and JOB_CLASSES[r - K] == "remove":
                 if own.return_share is None:
@@ -784,6 +790,35 @@ class BoundDurations:
         self.borrowed_by = {q: t(by[q], torch.bool) for q in self.QUANTITIES}
         self.hk_rows = torch.arange(K + JOB_CLASSES.index(HOUSEKEEPING[0]), K + JOB_CLASSES.index(HOUSEKEEPING[-1]) + 1, device=device)
         self.row_connect, self.row_remove = K + JOB_CLASSES.index("connect"), K + JOB_CLASSES.index("remove")
+
+    @staticmethod
+    def _hk_knots(ok_k: np.ndarray, fail_k: np.ndarray, p_ok: float, share: float, cap: float) -> np.ndarray:
+        """The knots a housekeeping arrival draws from when some of its jobs time out: the mixture of the successes, the other failures and the cap.
+        The simulator reads these 33 knots alone, so the point mass is the run of top knots at the cap (one more knot than ``round(pt * (NQ - 1))``: the
+        drawn share at the cap is a multiple of 1/32), and the one knot below it (the top end knot if there is none) is set so that the trapezoid mean of the
+        knots is the mixture's exact mean (a mixture sampled at the knots had the share 5/32 for 0.187 and the mean up to 5 % off)."""
+        mean = lambda k: (k[0] + k[-1]) / 2 / (NQ - 1) + k[1:-1].sum() / (NQ - 1)
+        pt = (1.0 - p_ok) * share  # the share of all arrivals that time out
+        target = p_ok * mean(ok_k) + (1.0 - p_ok) * ((1.0 - share) * mean(fail_k) + share * cap)
+        base = mix_quantiles(np.stack([ok_k, fail_k, np.full(NQ, cap)]), np.array([p_ok, (1.0 - p_ok) * (1.0 - share), pt]))
+        c0 = int(round(pt * (NQ - 1)))  # the share drawn at the cap, in 1/32: the cap knots after the one that reaches it
+
+        def build(c: int) -> tuple[np.ndarray, float]:
+            k = base.copy()
+            if c:
+                if c + 1 >= NQ:
+                    return np.full(NQ, cap), abs(cap - target)
+                k[NQ - c - 1:] = cap  # (the first knot at the cap ends the ramp: it is the draws at and above it that are the cap)
+            f = NQ - 1 - (c + 1 if c else 0)  # the free knot: just below the point mass
+            coef = (0.5 if f == NQ - 1 else 1.0) / (NQ - 1)
+            k[f] = min(max(k[f] + (target - mean(k)) / coef, k[f - 1]), cap)
+            return k, abs(mean(k) - target)
+
+        # the share nearest to the asked one (a multiple of 1/32); where the free knot cannot carry the mean then, the candidate whose relative
+        # errors of share and (3 times) mean are smallest together (one cap knot more or fewer)
+        best = min((build(c) for c in (c0, c0 - 1, c0 + 1) if 0 <= c <= NQ - 1),
+                   key=lambda kv: abs(float((kv[0] >= cap).sum() - 1 if (kv[0] >= cap).any() else 0) / (NQ - 1) - pt) / max(pt, 1e-12) + 3.0 * kv[1] / max(target, 1e-12))
+        return best[0]
 
     @staticmethod
     def _failq(row: Row, buckets, v2: bool) -> tuple[np.ndarray, float, float]:
@@ -881,6 +916,9 @@ def mismatch_warnings(saved: dict | None, current: dict | None) -> list[str]:
         return out
     if (s or {}).get("hash") != (c or {}).get("hash"):
         out.append(f"duration table: trained with {_name(s)}, now {_name(c)}")
+    if (s or {}).get("binding_rules") != (c or {}).get("binding_rules") and s is not None and c is not None:
+        out.append(f"duration table binding rules: trained under rules {(s or {}).get('binding_rules', 1)}, now {(c or {}).get('binding_rules', 1)} "
+                   f"(the same table file {c.get('hash')} binds some of its cells differently)")
     if (saved or {}).get("ranges") != (current or {}).get("ranges"):
         out.append(f"duration ranges: trained with {(saved or {}).get('ranges')}, now {(current or {}).get('ranges')}")
     return out

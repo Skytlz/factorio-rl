@@ -1904,7 +1904,7 @@ def test_the_fit_script_writes_a_table_the_loader_and_the_checker_accept(tmp_pat
 def test_the_tables_hash_and_the_ranges_are_recorded_and_a_mismatch_warns(lspec, fspec):
     a, b = lsim(lspec, hand_table(ticks=(1.0, 2.0))), lsim(lspec, hand_table(ticks=(1.0, 3.0)), job_time_scale=(1.0, 2.0))
     ma, mb = a.job_meta(), b.job_meta()
-    assert ma["duration_table"] == {"hash": a.duration_table.hash, "label": "measured", "format": D.FORMAT, "min_jobs": 1, "n_buckets": 1}
+    assert ma["duration_table"] == {"hash": a.duration_table.hash, "label": "measured", "format": D.FORMAT, "min_jobs": 1, "n_buckets": 1, "binding_rules": D.BIND_RULES}
     assert ma["ranges"]["job_time_scale"] == [1.0, 1.0] and mb["ranges"]["job_time_scale"] == [1.0, 2.0]
     assert D.mismatch_warnings(ma, ma) == [] and D.mismatch_warnings(None, None) == []
     msgs = D.mismatch_warnings(ma, mb)
