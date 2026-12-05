@@ -132,7 +132,7 @@ def test_a1_with_the_balance_alone_a_forger_hides_a_fluids_inserts_and_removals_
     tr = _v3(_with_pair(tr, spec))
     honest = _honest(tr, spec)
     forged = forge(spec, tr, honest, None, rules="new", new_floors=False)
-    assert audit_counters(spec, tr, forged) == [], "no log that agrees: master's fluid rules"
+    assert audit_counters(spec, tr, forged, direct_trusted=False) == [], "no log that agrees: master's fluid rules"
     monkeypatch.setattr(T, "FLUID_FLOOR_UNMEASURED", 0.0)
     assert audit_counters(spec, tr, forged, direct_trusted=True) == []
     monkeypatch.undo()

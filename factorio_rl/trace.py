@@ -1337,11 +1337,18 @@ def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str
     declared_plus = [{**r, "virtual_scope": list(r["virtual_scope"]) + sorted(bad)} for r in counters]
     ml = audit_modlog(spec, tr, modlog, jobs) if modlog is not None and rules_version(tr) >= 3 else None
     trusted = (ml == []) if direct_trusted is None else direct_trusted  # the measured direct passing is used only when the evidence is log-consistent
+    nolog: list[str] = []
+    if direct_trusted is None and rules_version(tr) >= 3:  # seventh review, decision 4: a version 3 trace was recorded by a mod that writes the log (the evidence is in it)
+        if modlog is None:
+            nolog.append("the trace is of snapshot version 3 (the mod's evidence is in it, so the game was recorded with the mod's log on) but the log of the game (X.modlog.jsonl) is missing: a deleted log is a finding, "
+                         "not a way to the fluid rules of master (a trace recorded with the log off carries no evidence and is of version 2)")
+        if (tr.meta or {}).get("record_log") is False:
+            nolog.append("the header says record_log was off, but the snapshots carry the mod's evidence, which the mod writes only with the log on: the header was edited")
     return (audit_scopes(declared_plus) + audit_cannot_occur(spec, counters) + audit_abstractions(counters)
             + audit_virtual_scope(spec, counters[-1]["virtual_scope"], step, **kw) + audit_skill_stub(counters, jobs) + audit_real_moves(spec, counters, cells)
             + audit_jobs_vs_trace(spec, tr, jobs) + audit_snapshot_counts(spec, tr)
             + audit_coverage(spec, tr, counters, jobs=cells, final_forced=final_forced, final_marked=final_marked, direct_trusted=trusted)
-            + (ml or [])
+            + (ml or []) + nolog
             + (modlog_downgrade(tr, modlog) if modlog is not None and rules_version(tr) < 3 else []))
 
 
@@ -1675,16 +1682,36 @@ def item_max_yield(spec: MacroSpec, it: str) -> float:
     return float(max(1.0, math.ceil(max(ys)))) if ys else 1.0
 
 
-def snapshot_lag_allowance(spec: MacroSpec, it: str, fly: float = 0.0) -> float:
+HAND_CRAFT_MIN_TICKS = 30  # the fastest recipe the character crafts by hand takes 30 ticks (0.5 s: copper cable, iron stick, ...)
+DAEMON_PERIOD_MAX = 300  # a daemon that runs less often than every 5 s is refused by the per-snapshot rule (it would widen the allowance without a bound)
+
+
+def daemon_crafts(tr: "Trace") -> tuple[int, str | None]:
+    """How many crafts of one producer can be uncounted by the statistic at a snapshot, and a finding when the header's ``daemon_period`` cannot be used (seventh review, item 3).
+    The hand-craft products reach the production statistic when the logistics daemon runs (``macro.lua``, ``period``, 30 ticks by default) and the fastest hand recipe takes
+    ``HAND_CRAFT_MIN_TICKS`` = 30 ticks, so at most ONE craft ends between two daemon runs: ``ceil(period / 30)`` crafts for a longer period.  A trace without the field keeps one."""
+    p = (tr.meta or {}).get("daemon_period")
+    if p is None:
+        return 1, None
+    if isinstance(p, bool) or not isinstance(p, (int, float)) or not math.isfinite(float(p)) or float(p) <= 0:
+        return 1, f"meta.daemon_period {p!r} is not a positive number of ticks: the header was edited"
+    if float(p) > DAEMON_PERIOD_MAX:
+        return 1, f"meta.daemon_period {p:g} ticks is longer than {DAEMON_PERIOD_MAX}: the per-snapshot rule does not widen its allowance that far (a game whose daemon runs so rarely is not audited by it)"
+    return max(1, math.ceil(float(p) / HAND_CRAFT_MIN_TICKS)), None
+
+
+def snapshot_lag_allowance(spec: MacroSpec, it: str, fly: float = 0.0, crafts: int = 1) -> float:
     """What a snapshot's stock + standing + consumed of an item may exceed the game's production statistic by, in a genuine game (seventh review, 7-A1): ONE craft in flight, whatever its yield,
-    ``item_max_yield`` (the largest yield of any recipe of the item).  The statistic lags the stock by the craft that ended in the game after the sample's tick: a hand craft ordered one or two
+    ``item_max_yield`` (the largest yield of any recipe of the item; times ``crafts``, ``daemon_crafts``: the daemon period over the fastest hand recipe).  The statistic lags the stock by the craft that ended in the game after the sample's tick: a hand craft ordered one or two
     decisions earlier (the character crafts one recipe at a time, queued crafts end one after the other) or a machine's.  Measured: the excess is exactly the yield of one craft, 1.0 in
     every scripted game of the corpus, and 2.0 or 3.0 (never more than the item's largest yield) in the co-owner's trained-policy games and in ours (docs/LOGI_EVAL.md 5.11).  Never less than
     ``SNAPSHOT_PLACED_SLACK`` or the last decision's own hand craft (``fly``: what it yields of the item, intermediates included).  What a forger can hide per snapshot: that one allowance per
-    item, a constant that does not grow with the game (cumulative counts keep the 100-item slack of ``COUNT_ABS``)."""
+    item, a constant that does not grow with the game (cumulative counts keep the 100-item slack of ``COUNT_ABS``).
+    Why ONE: the production statistic of a hand craft is fed when the logistics daemon runs (every ``period`` ticks, 30 by default, recorded as ``meta.daemon_period`` when the recorder writes it) and
+    the fastest hand recipe takes 30 ticks, so at most one craft ends between two daemon runs; a longer recorded period widens it to ``crafts`` = ``ceil(period / 30)`` (``daemon_crafts``)."""
     if it not in spec.item_index or spec.gd.items[it].is_fluid:
         return SNAPSHOT_PLACED_SLACK
-    return max(SNAPSHOT_PLACED_SLACK, item_max_yield(spec, it) + 0.001, fly + 0.001)
+    return max(SNAPSHOT_PLACED_SLACK, item_max_yield(spec, it) * crafts + 0.001, fly + 0.001)
 
 
 def audit_snapshot_counts(spec: MacroSpec, tr: "Trace") -> list[str]:
@@ -1699,6 +1726,9 @@ def audit_snapshot_counts(spec: MacroSpec, tr: "Trace") -> list[str]:
     from .spec import START_ITEMS
     from .flow import _craft_totals
     out: list[str] = []
+    crafts, bad_period = daemon_crafts(tr)
+    if bad_period:
+        out.append(bad_period)
     builds: dict[str, int] = {}
     over_b = over_p = False
     snaps = [(tr.start, None)] + [(x["after"], x) for x in tr.steps]
@@ -1729,7 +1759,7 @@ def audit_snapshot_counts(spec: MacroSpec, tr: "Trace") -> list[str]:
                     continue
                 got = float(START_ITEMS.get(it, 0)) + float(snap["produced"].get(it, 0.0))
                 used = float(snap["stock"].get(it, 0.0)) + placed.get(it, 0.0) + (float(snap["consumed"].get(it, 0.0)) if isinstance(snap.get("consumed"), dict) else 0.0)
-                if used > got + snapshot_lag_allowance(spec, it, float(fly.get(it, 0.0))):
+                if used > got + snapshot_lag_allowance(spec, it, float(fly.get(it, 0.0)), crafts):
                     over_p = True
                     out.append(f"{where} (t={float(snap['t']):g}s) has {used:g} {it} in stock, standing as machines and consumed (the statistic) but the game's production statistic and the start stock give {got:g}")
                     break

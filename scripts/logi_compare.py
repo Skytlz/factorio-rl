@@ -83,7 +83,7 @@ def load_for_compare(path: str | Path) -> dict:
             "jobs": load_jobs(jp, spec.items, spec.kind_index) if jp.exists() else [], "game_ticks": float(tr.steps[-1]["after"]["t"]) * TICKS_PER_S, "game_hours": float(tr.steps[-1]["after"]["t"]) / 3600.0,
             "factory_eta": None if isinstance(fe, str) else {k: fe[k]["research"].get("eta") for k in ("w600", "w3600")},
             "idle": None if isinstance(idle, str) else dict(idle), "virtual_share": None if isinstance(vs, str) else vs.get("virtual"),
-            "real_builder": h.get("real_builder"), "audit": h["audit"]["status"], "rules_version": h.get("rules_version", 1), "evidence_log_consistent": bool(h.get("evidence_log_consistent")), "jobs_witnessed": bool(h.get("jobs_witnessed")), "job_credit_unwitnessed": bool(h.get("job_credit_unwitnessed")), "modlog_out_of_process": bool(h.get("modlog_out_of_process")), "audit_revision": h.get("audit_revision"), "jobs_incomplete": bool(h.get("jobs_incomplete"))}
+            "real_builder": h.get("real_builder"), "audit": h["audit"]["status"], "rules_version": h.get("rules_version", 1), "evidence_log_consistent": bool(h.get("evidence_log_consistent")), "jobs_witnessed": bool(h.get("jobs_witnessed")), "job_credit_unwitnessed": bool(h.get("job_credit_unwitnessed")), "modlog_out_of_process": bool(h.get("modlog_out_of_process")), "audit_revision": h.get("audit_revision"), "jobs_incomplete": bool(h.get("jobs_incomplete")), "fluid_note": bool(h.get("fluid_note"))}
 
 
 # ------------------------------------------------------------------------------------------------ statistics
@@ -408,6 +408,10 @@ def floor_problems(script: list[dict], learned: list[dict], piece: str, rule: Ru
     older = sorted(g["name"] for g in script + learned if (g.get("audit_revision") or 1) < AUDIT_REVISION)  # the revision the trace was RECORDED under (its own stamp; absent: 1)
     if older:
         out.append(f"games recorded under an older audit revision than the current {AUDIT_REVISION}: {older} (record them again with the current code)")
+    noted = sorted(g["name"] for g in script + learned if g.get("fluid_note"))  # seventh review: fluids held to master's rules (no log that agrees) are not compared with measured fluids
+    if noted and len(noted) != len(script + learned):
+        out.append(f"games with and without a fluid note are mixed: {noted} have their fluids UNMEASURED (no log-consistent evidence), the others are measured; the two kinds were not audited by the same fluid rules, "
+                   "so no comparison group may hold both (record them all with the log)")
     vers = {label: sorted({g.get("rules_version", 1) for g in gs}) for label, gs in (("script", script), ("learned", learned))}
     if vers["script"] != vers["learned"] or any(v not in ([2], [3]) for v in vers.values()):
         out.append(f"the audit rule sets differ or are weak (snapshot versions: script {vers['script']}, learned {vers['learned']}): a version 1 game has no consumption statistic, so its virtual share can hide far more "
