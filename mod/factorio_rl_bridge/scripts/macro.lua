@@ -899,7 +899,7 @@ local function relocate_drill(S, m)
 end
 logistics.relocate = relocate_drill
 
-local bank_direct -- (defined with the evidence report below: banks the direct fluid of a consumer that is about to be lost)
+local note_direct -- (defined with the evidence report below: brings the direct-fluid peaks of the machines joined to one that is about to be lost up to date)
 
 --- A machine (or a drill's chest) has been destroyed or has vanished.  The machine is taken
 --- out of every list, its site becomes free again, and the loss is counted.  A drill and its
@@ -914,7 +914,7 @@ local function lose_machine(S, m, gone, cause)
     T.lost[#T.lost + 1] = { tick = game.tick - S.tick0, kind = K.name, by = cause and cause.valid and cause.name or nil,
                             x = floor(p.x), y = floor(p.y) }
   end
-  if bank_direct then pcall(bank_direct, S, m.e) end -- before the machine goes: what it could have taken from the makers joined to it stays in the evidence's `direct` (confirmation fix 2)
+  if note_direct then pcall(note_direct, S, m.e) end -- before the machine goes: the peaks of the consumers joined to it, and its own, stay in the evidence's `direct` (confirmation fix 2)
   unregister(S, m, true)
   for _, part in ipairs({ m.e, m.chest_entity }) do
     if part and part.valid and part ~= gone then part.destroy() end
@@ -1591,7 +1591,7 @@ end)
 -- take F from that maker with no daemon move.  direct[F] is then the most such consumers consumed of F: for each joined consumer C (once), (products_finished + 1) x the amount of F in the
 -- ingredients of C's recipe (the +1: a craft in progress has taken its ingredients).  A neighbour that is not a crafting machine (a pipe, a tank, a pump, a boiler), or whose box is
 -- input-output, could carry F anywhere, so F is listed in direct_unmeasured and the audit holds it to the unmeasured floor.  The registry holds the machines the daemon knows; a consumer
--- lost and rebuilt starts its products_finished again: lose_machine banks what the lost one could have taken (bank_direct), and the audit also detects a restart.
+-- lost and rebuilt is a consumer of its own: each consumer's highest value is kept (peak, note_direct from lose_machine), so `direct` never falls.
 --- The side of fluid box `i` of entity `e`: "input" or "output" (or "input-output", "none").  LuaEntity.get_fluid_box_prototype gives an ARRAY of prototypes for a crafting machine
 --- (a live probe found `production_type` absent from it), so the first element is read then.
 local function box_side(e, i)
@@ -1600,105 +1600,111 @@ local function box_side(e, i)
   return proto and proto.production_type
 end
 
-local function direct_scan(ents, banked, banked_un)
-  local direct, direct_unmeasured, joined = {}, {}, {}
+local function amount_of(rec, f)
+  local a = 0
+  for _, ing in ipairs(rec.ingredients) do
+    if ing.type == "fluid" and ing.name == f then a = a + ing.amount end
+  end
+  return a
+end
+
+--- The highest value consumer `c` has had for fluid `f` while joined to a maker: (products_finished + 1) x the recipe's amount.  Kept per consumer in S.direct_peak (bookkeeping the evidence
+--- reads; nothing in the game reads it), so the sum below never falls: a consumer that is lost keeps its peak, one whose maker is lost or rebuilt keeps it, a machine built in its place is
+--- another consumer with a count of its own (the confirmation review of issue 40, fix 2).
+local function peak(S, c, f, rec)
+  local cur = ((c.products_finished or 0) + 1) * amount_of(rec, f)
+  local key = f .. ":" .. tostring(c.unit_number)
+  local p = S.direct_peak[key]
+  if not p then S.direct_peak[key] = { f = f, v = cur } elseif cur > p.v then p.v = cur end
+end
+
+local function direct_scan(ents, S0)
+  local S = S0 or { direct_peak = {}, direct_un = {} }
   for _, e in ipairs(ents) do
     if e.valid and e.fluids_count and e.fluids_count > 0 then
       for i = 1, e.fluids_count do
-      local ok, f, pt = pcall(function()
-        local flt = e.get_fluid_filter(i)
-        if not flt then return nil end
-        return flt.name, box_side(e, i)
-      end)
-      if ok and f and pt == "output" then
-        local okn, nbs = pcall(function() return e.get_fluid_box_neighbours(i) end)
-        for _, nb in ipairs(okn and nbs or {}) do
-          local c, j = nb.entity, nb.index
-          if c and c.valid then
-            local okc, cf, cpt, rec = pcall(function()
-              local flt2 = c.get_fluid_filter(j)
-              return flt2 and flt2.name, box_side(c, j), c.get_recipe()
-            end)
-            if not okc or cf == nil then
-              if okc == false or c.type == "pipe" or c.type == "pipe-to-ground" or c.type == "storage-tank" or c.type == "pump" then direct_unmeasured[f] = true end
-            elseif cf == f then
-              if cpt == "input" and rec then
-                local key = f .. ":" .. tostring(c.unit_number)
-                if not joined[key] then
-                  joined[key] = true
-                  local amount = 0
-                  for _, ing in ipairs(rec.ingredients) do
-                    if ing.type == "fluid" and ing.name == f then amount = amount + ing.amount end
-                  end
-                  direct[f] = (direct[f] or 0) + ((c.products_finished or 0) + 1) * amount
+        local ok, f, pt = pcall(function()
+          local flt = e.get_fluid_filter(i)
+          if not flt then return nil end
+          return flt.name, box_side(e, i)
+        end)
+        if ok and f and pt == "output" then
+          local okn, nbs = pcall(function() return e.get_fluid_box_neighbours(i) end)
+          for _, nb in ipairs(okn and nbs or {}) do
+            local c, j = nb.entity, nb.index
+            if c and c.valid then
+              local okc, cf, cpt, rec = pcall(function()
+                local flt2 = c.get_fluid_filter(j)
+                return flt2 and flt2.name, box_side(c, j), c.get_recipe()
+              end)
+              if not okc or cf == nil then
+                if okc == false or c.type == "pipe" or c.type == "pipe-to-ground" or c.type == "storage-tank" or c.type == "pump" then S.direct_un[f] = true end
+              elseif cf == f then
+                if cpt == "input" and rec then
+                  peak(S, c, f, rec)
+                elseif cpt ~= "output" then
+                  S.direct_un[f] = true -- a consumer without a recipe (boiler, engine) or an input-output box: nothing says how much it took
                 end
-              elseif cpt ~= "output" then
-                direct_unmeasured[f] = true -- a consumer without a recipe (boiler, engine) or an input-output box: nothing says how much it took
               end
+            else
+              S.direct_un[f] = true
             end
-          else
-            direct_unmeasured[f] = true
           end
         end
       end
-      end
     end
   end
-  for f, a in pairs(banked or {}) do direct[f] = (direct[f] or 0) + a end
-  for f in pairs(banked_un or {}) do direct_unmeasured[f] = true end
-  local l = {}
-  for f in pairs(direct_unmeasured) do l[#l + 1] = f end
+  local direct, l = {}, {}
+  for _, p in pairs(S.direct_peak) do direct[p.f] = (direct[p.f] or 0) + p.v end
+  for f in pairs(S.direct_un) do l[#l + 1] = f end
   table.sort(l)
   return direct, l
 end
 
---- A consumer is about to be lost (lose_machine): its (products_finished + 1) x the fluid its recipe takes is added to the amounts of the consumers that are gone, for every fluid whose INPUT box
---- meets the OUTPUT box of the same fluid of another crafting machine (the join `direct_scan` looks for).  The evidence's `direct` then holds banked + standing, and a machine rebuilt in its place
---- starts its own count again on top of it (the way `real_banked` keeps the moves of cells that are gone).  A neighbour that is a pipe, tank or pump makes the fluid unmeasured, as in the scan.
-bank_direct = function(S, c)
-  if not (c and c.valid and c.type == "assembling-machine" and c.fluids_count and c.fluids_count > 0) then return end
-  local rec = c.get_recipe()
-  if not rec then return end
-  for j = 1, c.fluids_count do
-    local ok, f, pt = pcall(function()
-      local flt = c.get_fluid_filter(j)
+--- A crafting machine is about to be lost (lose_machine; the test op does the same): the peaks of every consumer joined to it are brought up to date NOW (it as a consumer: its own;
+--- it as a maker: the consumers on its output boxes), because after the loss no scan sees the join.  A neighbour that is a pipe, tank or pump makes the fluid unmeasured, as in the scan.
+note_direct = function(S, e)
+  if not (e and e.valid and e.type == "assembling-machine" and e.fluids_count and e.fluids_count > 0) then return end
+  for i = 1, e.fluids_count do
+    local ok, f, side = pcall(function()
+      local flt = e.get_fluid_filter(i)
       if not flt then return nil end
-      return flt.name, box_side(c, j)
+      return flt.name, box_side(e, i)
     end)
-    if ok and f and pt == "input" then
-      local okn, nbs = pcall(function() return c.get_fluid_box_neighbours(j) end)
-      local joined = false
+    if ok and f and (side == "input" or side == "output") then
+      local okn, nbs = pcall(function() return e.get_fluid_box_neighbours(i) end)
       for _, nb in ipairs(okn and nbs or {}) do
-        local p, pj = nb.entity, nb.index
-        if p and p.valid then
-          local okp, pf, ppt = pcall(function()
-            local f2 = p.get_fluid_filter(pj)
-            return f2 and f2.name, box_side(p, pj)
+        local o, oj = nb.entity, nb.index
+        if o and o.valid then
+          local okp, of, oside, orec = pcall(function()
+            local f2 = o.get_fluid_filter(oj)
+            return f2 and f2.name, box_side(o, oj), o.get_recipe()
           end)
-          if okp and pf == f and ppt == "output" then joined = true
-          elseif okp and pf == nil and (p.type == "pipe" or p.type == "pipe-to-ground" or p.type == "storage-tank" or p.type == "pump") then S.direct_banked_un[f] = true end
+          if okp and of == f then
+            if side == "input" and oside == "output" then
+              local rec = e.get_recipe()
+              if rec then peak(S, e, f, rec) end
+            elseif side == "output" and oside == "input" and orec then
+              peak(S, o, f, orec)
+            end
+          elseif okp and of == nil and (o.type == "pipe" or o.type == "pipe-to-ground" or o.type == "storage-tank" or o.type == "pump") then
+            S.direct_un[f] = true
+          end
         end
-      end
-      if joined then
-        local amount = 0
-        for _, ing in ipairs(rec.ingredients) do
-          if ing.type == "fluid" and ing.name == f then amount = amount + ing.amount end
-        end
-        S.direct_banked[f] = (S.direct_banked[f] or 0) + ((c.products_finished or 0) + 1) * amount
       end
     end
   end
 end
 
---- Test op (state-changing: it is logged as an op and the audit refuses the game, like macro_test_kill_cell; needs test_ops): bank the direct fluid of the machine standing at `position`, then destroy it,
---- exactly what lose_machine does to a registered consumer (script-made test machines are not in the registry).
+--- Test op (state-changing: it is logged as an op and the audit refuses the game, like macro_test_kill_cell; needs test_ops): note the direct fluid of the machine standing at `position`, then
+--- destroy it.  tests/test_direct_scan_real.py also kills registered machines with die(), which goes through lose_machine itself.
 bridge.register("macro_test_lose_consumer", function(req)
   local S = state()
   if not S.test_ops then error("macro_test_lose_consumer is a test-only op: macro_reset must be given test_ops") end
   note_op(S, "macro_test_lose_consumer", {})
   for _, e in ipairs(game.surfaces[1].find_entities_filtered{ position = req.position, radius = 1 }) do
     if e.type == "assembling-machine" then
-      pcall(bank_direct, S, e)
+      pcall(note_direct, S, e)
       e.destroy()
       return { lost = true }
     end
@@ -1714,12 +1720,11 @@ bridge.register("macro_direct_scan", function(req)
       if e.type == "assembling-machine" then ents[#ents + 1] = e end
     end
   end
-  local S = storage.macro
-  local direct, un = direct_scan(ents, S and S.direct_banked, S and S.direct_banked_un)
+  local direct, un = direct_scan(ents, (not req.fresh) and storage.macro or nil) -- `fresh`: a scan of its own, that neither reads nor adds to the peaks kept for the evidence
   return { direct = direct, direct_unmeasured = un }
 end)
 
-local EVIDENCE_VERSION = 4 -- 4: `direct` / `direct_unmeasured` (the fluid that machines joined directly could pass, review of issue 40 fix 3: no `links`); 3 had `links` (fluid segment ids: unusable for machines); 2 had none
+local EVIDENCE_VERSION = 5 -- 5: `direct` never falls (the highest value of each consumer is kept, also across the loss of a consumer or of its maker); 4: `direct` / `direct_unmeasured` (the fluid that machines joined directly could pass, review of issue 40 fix 3: no `links`); 3 had `links` (fluid segment ids: unusable for machines); 2 had none
 bridge.register("macro_evidence", function(req)
   local S = state()
   local held, held_fluid, n_m = {}, {}, 0
@@ -1747,7 +1752,7 @@ bridge.register("macro_evidence", function(req)
     for name, n in pairs(real_in) do real[name] = n end
     for name, n in pairs(real_out) do real[name] = (real[name] or 0) + n end
   end
-  local direct, direct_unmeasured = direct_scan(ents, S.direct_banked, S.direct_banked_un)
+  local direct, direct_unmeasured = direct_scan(ents, S)
   local res = { lua_version = EVIDENCE_VERSION, t = (game.tick - S.tick0) / 60, held = held, held_fluid = held_fluid, real = real, real_in = real_in, real_out = real_out, machines = n_m, direct = direct, direct_unmeasured = direct_unmeasured }
   if S.mlog then
     local rec = { k = "evidence" }

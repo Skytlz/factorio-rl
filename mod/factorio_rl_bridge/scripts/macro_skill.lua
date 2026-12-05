@@ -121,7 +121,7 @@ function skill.setup(S, spec)
   S.job, S.job_id, S.job_log, S.job_stats = nil, 0, {}, { started = 0, blocked = 0, flat = 0, depots = 0 }
   S.real_banked_in, S.real_banked_out = {}, {} -- the same, kept apart in what the cells delivered and what they took out (evidence report)
   S.real_banked, S.real_cells = {}, 0 -- real_moves of cells that are gone, and how many cells ever stood (docs/EXECUTOR.md 14.3)
-  S.direct_banked, S.direct_banked_un = {}, {} -- the fluid joined consumers that are gone could have taken from their makers (macro.lua bank_direct; evidence `direct`)
+  S.direct_peak, S.direct_un = {}, {} -- the highest direct fluid value of every consumer that was ever joined to a maker, and the fluids with a pipe, tank or pump in the way (macro.lua peak / note_direct; evidence `direct`)
   S.task, enc, geo_cache = nil, nil, {}
   local T = S.cfg.job_task
   if not (spec.logistics and type(T) == "table" and prototypes.entity["inserter"] and #S.chest_priority > 0) then return end
@@ -349,13 +349,21 @@ local function finish(S, J, status, reason)
   end
   S.job_log[#S.job_log + 1] = rec
   if S.mlog and not J.start_logged then -- the real builder (macro_builder.lua) starts its jobs itself and writes no job_start: the start is logged here, with the end, from the job's own record (review of issue 40, confirmation fix 1)
-    mlog.write(S, S.mlog, { k = "job_start", job = J.id, kind = J.K.name })
+    mlog.write(S, S.mlog, { k = "job_start", job = J.id, kind = J.K.name, late = true }) -- `late`: written at the END of the job (the audit says it is no evidence of when the job started)
     J.start_logged = true
   end
   if S.mlog then mlog.write(S, S.mlog, { k = "job", job = rec.job, kind = rec.kind, status = rec.status, t_start = rec.t_start, t_end = rec.t_end, rh = mlog.sha256(canon_job(rec)) }) end -- the mod's own witness of the job log (fifth review, A3)
   S.job = nil
 end
 skill.finish = finish
+
+--- Log the start of a job (a `job_start` line) when it begins.  `start_job` does it itself; a dispatch that starts jobs another way (the real builder, macro_builder.lua) calls this right after `S.job = J`.
+function skill.log_start(S, J)
+  if S.mlog and not J.start_logged then
+    mlog.write(S, S.mlog, { k = "job_start", job = J.id, kind = J.K.name })
+    J.start_logged = true
+  end
+end
 
 --- The machine of the running job was destroyed (macro.lua lose_machine calls this): the job ends, the registry is consistent.
 function skill.on_destroyed(S, m, why)
