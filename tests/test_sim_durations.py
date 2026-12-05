@@ -879,7 +879,7 @@ def test_under_bill_a_build_takes_what_the_codec_plans_and_the_hand_crafts_lengt
         sim = lsim(sp, hand_table(ticks=(2000.0, 2000.0), p=p), codec=codec)
         sim.set_state(stock=stock, techs=list(sp.techs))
         assert bool(codec.action_mask(sim.raw())[0, sp.encode_action("build", FURNACE)])
-        ok, consume, gain, seconds = codec.build_execute(sim.whole_stock(), sim.tech_done, torch.tensor([k]), sim._pole_need())
+        ok, consume, gain, seconds = codec.build_execute(sim.whole_stock(), sim.tech_done, torch.tensor([k]), pole_need=sim._pole_need(), machines=sim.machines)
         assert bool(ok[0]) and float(seconds[0]) > 0 and float(consume[0, ix["iron-plate"]]) > 0 and float(consume[0, ix["wood"]]) > 0
         before = sim.stock.clone()
         step(sim, "build", FURNACE)
@@ -985,6 +985,39 @@ def test_what_a_cell_was_not_charged_is_kept_with_the_cell(fullspec):
     assert float(sim.unpaid.sum()) == 0 and float(sim.pend_waived.sum()) == 0
 
 
+def test_a_cell_built_while_a_same_plate_cell_stands_is_charged_in_full_and_its_remove_returns_the_full_share(fullspec):
+    """Bill v4 in the simulator (issue 43): with an iron-plate cell standing a second one is charged its parts in full, so ``unpaid`` stays 0 and a REMOVE
+    returns the whole share; the same stock with no cell standing waives the inserters (``unpaid`` 2).  The poor stock is not enough for the full bill with a
+    cell standing, so the BUILD is invalid there (nothing taken): a ``build_execute`` that did not see the standing machines would build it."""
+    sp = fullspec
+    k, ix = sp.kind_index[FURNACE], sp.item_index
+    table = hand_table(ticks=(100.0, 100.0), ret=1.0)
+    have = lambda sim, n: float(sim.stock[0, ix[n]])
+    # the parts are in stock: charged in full, nothing unpaid, and the REMOVE returns all of it
+    sim = _furnace_game(sp, table, stone_furnace=1, wood=40, inserter=2, wooden_chest=2)
+    sim.set_state(techs=["electronics"], machines={FURNACE: 1})
+    ins = sim.waiv_cols.tolist().index(ix["inserter"])
+    step(sim, "build", FURNACE), step(sim, "wait")
+    assert float(sim.machines[0, k]) == 2 and have(sim, "inserter") == 0 and have(sim, "wooden-chest") == 0
+    assert float(sim.unpaid[0, k].sum()) == 0
+    step(sim, "remove", FURNACE), step(sim, "wait")
+    assert float(sim.machines[0, k]) == 1 and have(sim, "inserter") == 2 and have(sim, "wooden-chest") == 2 and have(sim, "stone-furnace") == 1
+    assert float(sim.unpaid.sum()) == 0
+    # a poor stock (3 iron plates pay no inserter): a cell stands, so the BUILD is refused and nothing is taken ...
+    poor = dict(stone_furnace=1, wood=40, iron_plate=3, copper_plate=20)
+    sim = _furnace_game(sp, table, **poor)
+    sim.set_state(techs=["electronics"], machines={FURNACE: 1})
+    before = sim.stock.clone()
+    step(sim, "build", FURNACE, check=False)
+    assert not bool(sim.last_valid.all()) and int(sim.invalid_count[0]) == 1 and torch.equal(sim.stock, before)
+    assert float(sim.machines[0, k]) == 1 and float(sim.unpaid.sum()) == 0
+    # ... and with no cell standing the same stock builds it, waived two inserters
+    sim = _furnace_game(sp, table, **poor)
+    sim.set_state(techs=["electronics"])
+    step(sim, "build", FURNACE), step(sim, "wait")
+    assert float(sim.machines[0, k]) == 1 and float(sim.unpaid[0, k, ins]) == 2
+
+
 def test_random_builds_and_removes_never_mint_or_lose_an_inserter(fullspec):
     """24 random games of BUILD, REMOVE and WAIT on the three stone-furnace cells, with a few inserters in stock, no way to make one, and
     the technology that unlocks the recipe arriving in the middle: the stock never holds more inserters than at the start, and once
@@ -1073,8 +1106,8 @@ def test_randomized_games_conserve_items_exactly(fullspec):
                       cls=sim.pend_cls.clone(), k=sim.pend_k.clone(), gain=sim.pend_gain.clone(), machines=sim.machines.clone())
         kind = sim.act_kind[a]
         whole = sim.whole_stock()
-        ok, consume, gain, _ = codec.build_execute(whole, sim.tech_done, kind, sim._pole_need())  # the plan, before the step
-        waived = codec.bill_waived(whole, sim.tech_done, kind)
+        ok, consume, gain, _ = codec.build_execute(whole, sim.tech_done, kind, pole_need=sim._pole_need(), machines=sim.machines)  # the plan, before the step
+        waived = codec.bill_waived(whole, sim.tech_done, kind, pole_need=sim._pole_need(), machines=sim.machines)
         full = kind_bill[kind]
         skip = torch.minimum(full, torch.minimum(unpaid[rows, kind], sim.machines.gather(1, kind.unsqueeze(1)) * full))  # (what a remove would skip)
         held_old = held.clone()
@@ -1545,7 +1578,10 @@ def test_the_fit_leaves_timeouts_out_keeps_failed_jobs_apart_and_the_simulator_d
     t = fit_table(recs, n_buckets=3)
     row = t.rows["*"]
     assert int(row.n_timeout.sum()) == 300 and int(row.n_jobs.sum()) == 6000  # counted, and in no other number
-    assert float(row.ticks_q.max()) < 1e5 and float(row.ticks_q_fail.max()) < 1e5
+    # a timeout has no success duration; it is a failure that lasts the ticks its record says (format 2, issue 41), here the cap 10 ** 6
+    # (the fit keeps the timeouts as an exact point mass: their share and their cap, apart from the failed jobs' own ticks)
+    assert float(row.ticks_q.max()) < 1e5 and float(row.ticks_q_fail.max()) < 1e5 and t.version == 2
+    assert float(row.timeout_ticks.max()) == 10 ** 6 and bool((row.timeout_ticks[:2] == 0).all()) and bool((row.timeout_ticks[2:] == 10 ** 6).all())
     assert bool((row.ticks_q_fail[:, 16] > 1.8 * row.ticks_q[:, 16]).all())  # the failed ones are slower than the connected ones
     assert 0.005 < float(row.p_partial[0]) < 0.03 and float(row.p_success.max()) < 0.95
     assert all(not r.p_partial is None for r in t.rows.values())
@@ -1894,15 +1930,14 @@ def test_the_fit_script_writes_a_table_the_loader_and_the_checker_accept(tmp_pat
     step(sim, "build", FURNACE)
     assert bool((sim.pend_due >= 1).all())
     out.write_text(out.read_text().replace('"label": "measured"', '"label": "prior"'))
-    with pytest.raises(DurationError, match="hash"):
-        mod.main(["--check", str(out)])
+    assert mod.main(["--check", str(out)]) == 2  # a refusal (the hash), with its reason on stderr, not a traceback
 
 
 # ============================================================================= what checkpoints and headers record
 def test_the_tables_hash_and_the_ranges_are_recorded_and_a_mismatch_warns(lspec, fspec):
     a, b = lsim(lspec, hand_table(ticks=(1.0, 2.0))), lsim(lspec, hand_table(ticks=(1.0, 3.0)), job_time_scale=(1.0, 2.0))
     ma, mb = a.job_meta(), b.job_meta()
-    assert ma["duration_table"] == {"hash": a.duration_table.hash, "label": "measured", "format": D.FORMAT, "min_jobs": 1, "n_buckets": 1}
+    assert ma["duration_table"] == {"hash": a.duration_table.hash, "label": "measured", "format": D.FORMAT, "min_jobs": 1, "n_buckets": 1, "binding_rules": D.BIND_RULES}
     assert ma["ranges"]["job_time_scale"] == [1.0, 1.0] and mb["ranges"]["job_time_scale"] == [1.0, 2.0]
     assert D.mismatch_warnings(ma, ma) == [] and D.mismatch_warnings(None, None) == []
     msgs = D.mismatch_warnings(ma, mb)

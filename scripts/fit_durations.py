@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from factorio_rl.sim.durations import PRIOR_FILE, DEFAULT_MIN_JOBS, BoundDurations, DurationError, DurationTable, build_prior, fit_table, select_executor  # noqa: E402
+from factorio_rl.sim.durations import PRIOR_FILE, DEFAULT_MIN_JOBS, DEFAULT_MIN_FAIL, BoundDurations, DurationError, DurationTable, build_prior, fit_table, select_executor  # noqa: E402
 from factorio_rl.spec import MacroSpec  # noqa: E402
 from factorio_rl.trace import load_jobs  # noqa: E402
 
@@ -64,6 +64,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--check", metavar="FILE", help="verify a table file and print its header")
     p.add_argument("--buckets", type=int, default=6, help="machine-count buckets (quantiles of the pooled log)")
     p.add_argument("--min-jobs", type=int, default=DEFAULT_MIN_JOBS, help="a bucket with fewer jobs borrows from its nearest populated one")
+    p.add_argument("--min-fail", type=int, default=DEFAULT_MIN_FAIL, help="a bucket with fewer failures reads its failure durations from the nearest bucket of its row with this many")
     p.add_argument("--machine-hours", type=float, default=None, help="exposure behind the logs, for the housekeeping arrival rates")
     p.add_argument("--prior-successes", action="store_true",
                    help="degraded mode: where the pooled row has no bucket of --min-jobs jobs that connected (an early log), read the pool's success "
@@ -76,7 +77,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--pieces", default=None, help="the executor's piece table (the header of docs/LOGI_EVAL.md), as given")
     a = p.parse_args(argv)
     if a.check:
-        t = DurationTable.load(a.check)  # raises on a wrong hash
+        try:
+            t = DurationTable.load(a.check)  # a wrong hash, an unknown format, a malformed table: refused with the reason, exit 2
+        except (DurationError, OSError, ValueError) as e:
+            print(f"REFUSED, not a table: {e}", file=sys.stderr)
+            return 2
         print(json.dumps({"hash": t.hash, "label": t.label, "buckets": t.n_buckets, "rows": sorted(t.rows), "header": t.header}, indent=1))
         return 0
     if a.prior:
@@ -87,18 +92,26 @@ def main(argv: list[str] | None = None) -> int:
         if not a.jobs or not a.out:
             p.error("fitting needs job files and --out (or use --prior / --check)")
         recs, h = [], hashlib.sha256()
-        for path in a.jobs:
-            recs += load_jobs(path)
-            h.update(Path(path).read_bytes())
+        try:
+            for path in a.jobs:
+                recs += load_jobs(path)
+                h.update(Path(path).read_bytes())
+        except (DurationError, OSError, ValueError) as e:
+            print(f"REFUSED, no table written: {e}", file=sys.stderr)
+            return 2
         try:
             recs, executor = select_executor(recs, a.executor)
         except DurationError as e:
             print(f"REFUSED, no table written: {e}", file=sys.stderr)
             return 2
         print(f"fitting {len(recs)} jobs of executor {executor!r}")
-        t = fit_table(recs, n_buckets=a.buckets, min_jobs=a.min_jobs, machine_hours=a.machine_hours, prior_successes=a.prior_successes,
-                      header={"kind": "measured", "jobs_hash": h.hexdigest()[:12], "n_jobs": len(recs), "files": [Path(x).name for x in a.jobs],
-                              "executor": executor, "executor_commit": a.executor_commit, "executor_params": _params(a.param), "pieces": a.pieces})
+        try:  # a log that cannot be fitted (no jobs, a malformed record, no usable pool) is refused with its reason, not a traceback
+            t = fit_table(recs, n_buckets=a.buckets, min_jobs=a.min_jobs, min_fail=a.min_fail, machine_hours=a.machine_hours, prior_successes=a.prior_successes,
+                          header={"kind": "measured", "jobs_hash": h.hexdigest()[:12], "n_jobs": len(recs), "files": [Path(x).name for x in a.jobs],
+                                  "executor": executor, "executor_commit": a.executor_commit, "executor_params": _params(a.param), "pieces": a.pieces})
+        except DurationError as e:
+            print(f"REFUSED, no table written: {e}", file=sys.stderr)
+            return 2
         out = a.out
         try:  # what training would refuse is refused here, with its reason, and no file is written
             lines = bind_report(t, a.specs)
@@ -106,6 +119,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"REFUSED, no table written: {e}" + ("" if a.prior_successes else "\n  (an early log: --prior-successes reads the pool's success "
                                                          "durations from the shipped prior)"), file=sys.stderr)
             return 2
+        if t.header.get("game_end_aborts"):
+            print(f"left out of the fit: {t.header['game_end_aborts']} job(s) cut by the end of the game (censored, not failures)")
         print("binds to " + ", ".join(a.specs) + ":\n" + "\n".join(lines))
     print(f"{t.label} table {t.save(out)} -> {out}  ({t.n_buckets} buckets, rows: {', '.join(sorted(t.rows))})")
     return 0

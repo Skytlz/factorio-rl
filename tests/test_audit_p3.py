@@ -13,8 +13,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import factorio_rl.trace as T
 
-from factorio_rl.envs.real_backend import RealBackend
+from factorio_rl.envs.real_backend import RealBackend, RealConfig
 from factorio_rl.spec import MacroSpec
 from factorio_rl.trace import (SIDECAR_SUFFIXES, SNAPSHOT_VERSION, Trace, UnknownFingerprint, _craft_ticks_only, _RealCapacity, audit_coverage, audit_counters, terminal_is_stale,
                                audit_real_moves, final_report_is_forced, resolve_forced, sidecar_path, snapshot, spec_for_fingerprint)
@@ -30,6 +31,13 @@ sys.modules["logi_eval_p3"] = le
 _spec.loader.exec_module(le)
 
 
+@pytest.fixture(autouse=True)
+def _synthetic_machine_counts(monkeypatch):
+    """These tests edit ``machines`` of the snapshots freely (a cell kind standing from the start, a machine count without BUILD decisions): the per-snapshot machine rule of
+    the fifth review (A2, ``audit_snapshot_counts``; tested in ``test_audit_a5.py``) is switched off here so that each test still checks the rule it is about."""
+    monkeypatch.setattr(T, "audit_snapshot_counts", lambda *a, **k: [])
+
+
 @pytest.fixture(scope="module")
 def dflt():
     import tempfile
@@ -43,6 +51,7 @@ def logi():
     import tempfile
     spec = _logi()
     tr, _ = _short_trace(Path(tempfile.mkdtemp()), spec, hours=0.6)
+    tr.backend = "real"  # a cell-credit test needs a game whose job log can count (fifth review, A3: a simulator trace's job log is no witness of a cell; test_audit_a5.py)
     return spec, tr
 
 
@@ -64,7 +73,7 @@ def _cells8():
 # ------------------------------------------------------------------------------------------------ the trace records consumption
 def test_the_snapshot_records_the_consumption_statistic_and_the_trace_says_so(dflt):
     spec, tr = dflt
-    assert SNAPSHOT_VERSION == 2 and tr.meta["snapshot_version"] == 2
+    assert SNAPSHOT_VERSION == 3 and tr.meta["snapshot_version"] == 2  # the simulator has no evidence from the mod: version 2
     last = tr.steps[-1]["after"]
     assert isinstance(last["consumed"], dict) and last["consumed"].get("iron-plate", 0.0) > 0
     assert all("consumed" in s for s in [tr.start] + [x["after"] for x in tr.steps])
@@ -87,11 +96,11 @@ def test_a_trace_of_version_1_loads_and_audits_under_its_old_rules(dflt, tmp_pat
     assert "consumed" not in json.dumps(tr2.start) and _audit_main(path) == 4  # passed under the version 1 rules (fourth review A6: exit 4, never 0)
     capsys.readouterr()
     assert Trace.load(path).meta.get("snapshot_version") is None
-    # a stamp of 2 whose snapshots lack consumed is a finding, not a downgrade; a stamp that is not 1 or 2 is refused
+    # a stamp of 2 whose snapshots lack consumed is a finding, not a downgrade; a stamp that is not 1, 2 or 3 is refused
     cut = copy.deepcopy(tr)
     cut.steps[3]["after"].pop("consumed")
     assert any("snapshot_version 2" in p and "no consumed" in p for p in audit_coverage(spec, cut, _honest(old, spec)))
-    for bad in (3, 0, "2", True, None, 2.0):
+    for bad in (4, 0, "2", True, None, 2.0):
         broken = copy.deepcopy(tr)
         broken.meta["snapshot_version"] = bad
         with pytest.raises(ValueError, match="snapshot_version"):
@@ -381,6 +390,8 @@ def _fake_backend(spec, recs):
     be.job_records = [[]]
     be.job_archive = [[]]
     be.final_report_archive = [[]]
+    be.modlog_archive = [[]]
+    be.cfg = RealConfig()  # record_log off: no mod log to collect
     be.job_stats = [{"started": 2}]
     be._obs = [{"t": 1234.0}]
     return be

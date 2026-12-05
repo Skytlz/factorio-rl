@@ -2215,12 +2215,27 @@ def test_near_tied_real_prices_still_give_the_exact_cheapest_run_exhaustive_inte
         ex, path = _exact_relaxed_cost(W, H, surch.ravel().tolist(), a, b, pb, pug, reach)
         if ex is None or not _relaxed_path_is_valid(path, W, H, b):
             continue
-        try:
-            rt = find_route(g, bm, a, b, costs=cm)
-        except NoRoute:
-            continue
+        rt = find_route(g, bm, a, b, costs=cm)                # a valid exact optimum exists: no refusal and no cap is allowed (fifth review R6: this used to skip on NoRoute)
         checked += 1
         assert rt.cost >= float(ex) - 1e-9          # never below the relaxed bound
         dearer += rt.cost > float(ex) + 1e-9
     assert checked > 300
     assert dearer == 0
+
+
+# ------------------------------------------------------------------------------------------------ fifth review (issue 39)
+@pytest.mark.parametrize("n", [150, 256, 512])
+@pytest.mark.parametrize("kind", ["belt", "pipe"])
+def test_a_goal_behind_a_wall_of_water_reads_no_path_from_a_budget_of_16000_whatever_the_grid(gd, unit, n, kind):
+    """R1 (fifth review): the connectivity proof of a goal no run reaches fired late (after min(max(2000, W x H), 40 000) units), so a budget of 16 000 to 50 000 read
+    ``search_cap`` on a 150 x 150 to 512 x 512 grid where the code before the fourth review said ``no_path`` from 16 000 on.  It fires after max(2000, budget / 8)
+    units again, with no cap on the charge, so every budget from 16 000 on gives the verdict, on every grid size, and the verdict never goes back to a cap."""
+    mv = Mover.belt(gd) if kind == "belt" else Mover.pipe(gd)
+    g = WorldGrid.empty(n, n)
+    g.terrain[:, n // 2 - 6:n // 2 + 6] = int(Terrain.WATER)             # 12 tiles: wider than any hop reach
+    seen = []
+    for b in (5_000, 16_000, 20_000, 40_000, 50_000, 120_000):
+        with pytest.raises(NoRoute) as e:
+            find_route(g, mv, (4, n // 2), (n - 5, n // 2 + 3), costs=unit, max_nodes=b)
+        seen.append(e.value.code)
+    assert seen == ["no_path"] * 6, seen

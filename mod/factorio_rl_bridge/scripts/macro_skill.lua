@@ -24,6 +24,7 @@ local plan = require("scripts.macro_plan")
 local planes = require("scripts.planes")
 local bridge = require("scripts.bridge")
 local logistics = require("scripts.macro_logistics")
+local mlog = require("scripts.macro_log")
 
 local skill = {}
 
@@ -118,7 +119,9 @@ local function dist(a, b) return math.sqrt((a[1] - b[1]) ^ 2 + (a[2] - b[2]) ^ 2
 --- flat build.
 function skill.setup(S, spec)
   S.job, S.job_id, S.job_log, S.job_stats = nil, 0, {}, { started = 0, blocked = 0, flat = 0, depots = 0 }
+  S.real_banked_in, S.real_banked_out = {}, {} -- the same, kept apart in what the cells delivered and what they took out (evidence report)
   S.real_banked, S.real_cells = {}, 0 -- real_moves of cells that are gone, and how many cells ever stood (docs/EXECUTOR.md 14.3)
+  S.direct_peak, S.direct_un = {}, {} -- the highest direct fluid value of every consumer that was ever joined to a maker, and the fluids with a pipe, tank or pump in the way (macro.lua peak / note_direct; evidence `direct`)
   S.task, enc, geo_cache = nil, nil, {}
   local T = S.cfg.job_task
   if not (spec.logistics and type(T) == "table" and prototypes.entity["inserter"] and #S.chest_priority > 0) then return end
@@ -292,6 +295,28 @@ function skill.count_rebuilt(S, J)
   end
 end
 
+--- The canonical text of a finished job's record, for the hash the mod logs with it (``rh`` of the "job" line; review of issue 40, fix 2).  Every number is
+--- printed with "%.14g" and the fields come in this fixed order; items_spent is sorted by item name.  ``factorio_rl.trace.job_canon`` builds the SAME text from the
+--- X.jobs.jsonl record (the fields of the mod's raw record that the python side copies unchanged), so a record whose placements, items_spent, flow, times or any
+--- other of these fields was edited after the game no longer matches the hash the mod logged.
+local function jnum(x) return string.format("%.14g", tonumber(x) or 0) end
+local function canon_job(rec)
+  local sp = {}
+  for name, n in pairs(rec.items_spent or {}) do sp[#sp + 1] = tostring(name) end
+  table.sort(sp)
+  for i, name in ipairs(sp) do sp[i] = name .. ":" .. jnum(rec.items_spent[name]) end
+  local an, cl = rec.anchor or {}, rec.clearing or {}
+  local fl = rec.flow == nil and "-" or jnum(rec.flow)
+  local ws = rec.window_s == nil and "-" or jnum(rec.window_s)
+  local ms = {}
+  for name in pairs(rec.machine_status or {}) do ms[#ms + 1] = tostring(name) end
+  table.sort(ms)
+  for i, name in ipairs(ms) do ms[i] = name .. ":" .. jnum(rec.machine_status[name]) end -- (log format 4: the machine status shares the record carries)
+  return table.concat({ jnum(rec.job), tostring(rec.kind), tostring(rec.status), tostring(rec.fail_reason or ""), jnum(rec.t_start), jnum(rec.t_end), jnum(rec.ticks),
+    jnum(an[1]), jnum(an[2]), jnum(rec.anchor_dist), jnum(rec.store_dist), jnum(rec.machines_at_start), jnum(rec.walk_ticks), jnum(rec.walk_tiles), jnum(rec.trips),
+    jnum(rec.placements), jnum(rec.removed), jnum(rec.invalid), table.concat(sp, ","), jnum(cl.trees), jnum(cl.rocks), fl, ws, jnum(rec.actions), #ms > 0 and table.concat(ms, ",") or "-" }, "|")
+end
+
 local function finish(S, J, status, reason)
   if status == "entity_destroyed" then
     J.m = nil -- the registry already dropped the machine (lose_machine); the other parts went with it, and what they held is lost
@@ -323,9 +348,22 @@ local function finish(S, J, status, reason)
     for key, v in pairs(extra) do rec[key] = v end
   end
   S.job_log[#S.job_log + 1] = rec
+  if S.mlog and not J.start_logged then -- the real builder (macro_builder.lua) starts its jobs itself and writes no job_start: the start is logged here, with the end, from the job's own record (review of issue 40, confirmation fix 1)
+    mlog.write(S, S.mlog, { k = "job_start", job = J.id, kind = J.K.name, late = true }) -- `late`: written at the END of the job (the audit says it is no evidence of when the job started)
+    J.start_logged = true
+  end
+  if S.mlog then mlog.write(S, S.mlog, { k = "job", job = rec.job, kind = rec.kind, status = rec.status, t_start = rec.t_start, t_end = rec.t_end, rh = mlog.sha256(canon_job(rec)) }) end -- the mod's own witness of the job log (fifth review, A3)
   S.job = nil
 end
 skill.finish = finish
+
+--- Log the start of a job (a `job_start` line) when it begins.  `start_job` does it itself; a dispatch that starts jobs another way (the real builder, macro_builder.lua) calls this right after `S.job = J`.
+function skill.log_start(S, J)
+  if S.mlog and not J.start_logged then
+    mlog.write(S, S.mlog, { k = "job_start", job = J.id, kind = J.K.name })
+    J.start_logged = true
+  end
+end
 
 --- The machine of the running job was destroyed (macro.lua lose_machine calls this): the job ends, the registry is consistent.
 function skill.on_destroyed(S, m, why)
@@ -347,25 +385,41 @@ function skill.real_of(S, m)
   if not c then return nil end
   local e = m.e
   if e and e.valid then
+    local rin, rout = skill.real_parts(S, m)
+    local out = {}
+    for name, n in pairs(rin) do out[name] = n end
+    for name, n in pairs(rout) do out[name] = (out[name] or 0) + n end
+    c.real_snap, c.real_snap_in, c.real_snap_out = out, rin, rout
+  end
+  return c.real_snap
+end
+
+--- The same count split in what the cell's inserters delivered INTO the machine and what they took OUT of it, and assigning nothing (a read for the
+--- evidence report: whether it is taken must not change what the counters later say).  A machine that is gone gives the last split `real_of` stored.
+function skill.real_parts(S, m)
+  local c = m.cell
+  if not c then return {}, {} end
+  local e = m.e
+  if e and e.valid then
     local r = prototypes.recipe[S.kinds[m.k].recipe]
     local fin = e.products_finished
     local started = fin + (e.is_crafting() and 1 or 0)
     local inp, outp = e.get_inventory(defines.inventory.crafter_input), e.get_inventory(defines.inventory.crafter_output)
-    local out = {}
+    local rin, rout = {}, {}
     for _, ing in ipairs(r.ingredients) do
       if ing.type == "item" then
-        out[ing.name] = (out[ing.name] or 0) + started * ing.amount + (inp and inp.get_item_count(ing.name) or 0)
+        rin[ing.name] = (rin[ing.name] or 0) + started * ing.amount + (inp and inp.get_item_count(ing.name) or 0)
       end
     end
     for _, p in ipairs(r.products) do
       if p.type == "item" then
         local amt = (p.amount or ((p.amount_min + p.amount_max) / 2)) * (p.probability or 1)
-        out[p.name] = max(0, (out[p.name] or 0) + fin * amt - (outp and outp.get_item_count(p.name) or 0))
+        rout[p.name] = max(0, fin * amt - (outp and outp.get_item_count(p.name) or 0))
       end
     end
-    c.real_snap = out
+    return rin, rout
   end
-  return c.real_snap
+  return c.real_snap_in or {}, c.real_snap_out or {}
 end
 
 --- A cell leaves the registry: its last counts are kept.
@@ -375,6 +429,26 @@ function skill.bank_real(S, m)
   local r = skill.real_of(S, m)
   c.banked = true
   for name, n in pairs(r or {}) do S.real_banked[name] = (S.real_banked[name] or 0) + n end
+  for name, n in pairs(c.real_snap_in or {}) do S.real_banked_in[name] = (S.real_banked_in[name] or 0) + n end
+  for name, n in pairs(c.real_snap_out or {}) do S.real_banked_out[name] = (S.real_banked_out[name] or 0) + n end
+end
+
+--- What the cells delivered into their machines and took out of them, cumulative, per item: the cells that are gone (banked, kept apart in and out) and the
+--- ones that stand or are dead but not yet banked (their last split).  Assigns nothing.
+function skill.real_split(S)
+  local rin, rout = {}, {}
+  for name, n in pairs(S.real_banked_in or {}) do rin[name] = n end
+  for name, n in pairs(S.real_banked_out or {}) do rout[name] = n end
+  for _, K in ipairs(S.kinds) do
+    for _, m in ipairs(K.recs) do
+      if m.cell and not m.cell.banked and not m.dead then
+        local i, o = skill.real_parts(S, m)
+        for name, n in pairs(i) do rin[name] = (rin[name] or 0) + n end
+        for name, n in pairs(o) do rout[name] = (rout[name] or 0) + n end
+      end
+    end
+  end
+  return rin, rout
 end
 
 --- Cumulative real moves of all cells: those gone and those standing.
@@ -455,6 +529,10 @@ function skill.begin(S, K, k, site, poles, pole_item, cleared0)
   -- flat BUILDs the strategist makes while the job runs (review 2, bug 8)
   J.clearing = { trees = P.cleared.trees - cleared0.trees, rocks = P.cleared.rocks - cleared0.rocks }
   S.job = J
+  if S.mlog then
+    mlog.write(S, S.mlog, { k = "job_start", job = J.id, kind = J.K.name })
+    J.start_logged = true
+  end
   S.job_stats.started = S.job_stats.started + 1
   return true
 end
@@ -783,6 +861,19 @@ bridge.register("macro_jobs", function(req)
            phase = S.job and S.job.phase or "", clock = S.job and (S.job.clock or S.job.due) or 0, now = game.tick,
            started = st.started or 0, blocked = st.blocked or 0, flat = st.flat or 0, depots = st.depots or 0,
            builder = st.builder or 0, flat_why = st.flat_why or {} }
+end)
+
+--- The skill identity the python side gave to finished jobs (``skill_hash`` of the job records: the mod does not know it, the executor does).  Each entry is
+--- logged as a "job_skill" line, so the hash a record carries is the one the executor reported when the job ended (review of issue 40, fix 2).  Writes only that line.
+bridge.register("macro_job_skills", function(req)
+  local S = storage.macro
+  if not S then error("macro: no episode") end
+  local n = 0
+  for _, e in ipairs(type(req.skills) == "table" and req.skills or {}) do
+    if S.mlog then mlog.write(S, S.mlog, { k = "job_skill", job = e.job, skill_hash = tostring(e.hash), window = tonumber(e.window), level = tonumber(e.level) }) end
+    n = n + 1
+  end
+  return { n = n }
 end)
 
 return skill

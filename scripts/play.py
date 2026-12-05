@@ -41,7 +41,7 @@ def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Name
         if a.min_wells:
             executor["min_wells"] = a.min_wells
         return RealBackend(spec, 1, instance_ids=[a.instance], seed=a.seed,
-                           cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics),
+                           cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics), record_log=True,  # record_log: the mod's evidence and its own chained log, for the audit
                                           builder=(BuilderConfig(place_ticks=getattr(a, "place_ticks", None)) if getattr(a, "real_builder", False) else None)))
     raise ValueError(kind)
 
@@ -170,20 +170,8 @@ def main() -> int:
         Counted over the chunks that existed at the first call (``mark``): with pollution on, the
         cloud and the biters make the game generate new chunks during the episode, and ore patches in
         those would otherwise show up as ore that "appeared"."""
-        import json as _json
-
-        code = 'local s = game.surfaces.nauvis '
-        if mark:
-            code += ('__rl_audit_chunks = {} for c in s.get_chunks() do if s.is_chunk_generated(c) then '
-                     '__rl_audit_chunks[#__rl_audit_chunks + 1] = {c.x, c.y} end end ')
-        code += ('local out = {["iron-ore"] = 0, ["copper-ore"] = 0, coal = 0, stone = 0} '
-                 'for _, c in ipairs(__rl_audit_chunks) do local x, y = c[1] * 32, c[2] * 32 '
-                 'for _, e in ipairs(s.find_entities_filtered{area = {{x, y}, {x + 32, y + 32}}, type = "resource"}) do '
-                 'local p = e.position if out[e.name] and p.x >= x and p.x < x + 32 and p.y >= y and p.y < y + 32 then '
-                 'out[e.name] = out[e.name] + e.amount end end end '
-                 'out.chunks = #__rl_audit_chunks local n = 0 for c in s.get_chunks() do if s.is_chunk_generated(c) then n = n + 1 end end '
-                 'out.chunks_now = n rcon.print(helpers.table_to_json(out))')
-        return _json.loads(backend.instances[0].lua(code, timeout=300))
+        # the mod's read-only op (a /sc here would be a console command in the game, which the mod's log records and the audit refuses)
+        return backend.instances[0].call("macro_ground_ore", timeout=300, mark=mark)
 
     def on_step(i: int, step: dict) -> None:
         if step["action"].startswith("build("):
@@ -244,6 +232,7 @@ def main() -> int:
                 tr.meta["real_builder"] = {**backend._builder.settings(), "planning": backend._builder.summary()}
             if a.backend == "real":  # the simulator has no executor: nothing there is a step of it, and no piece table (its jobs are the spec's builder_jobs)
                 tr.meta["executor_step"] = "R1"
+                tr.meta["min_wells"] = backend.info()["min_wells"]  # the executor's effective value (the mod's default when --min-wells is not given), issue 44 E6
                 # every piece is scripted, and the cell skill is the oracle stub (oracle_skill_stub), unless a job of the game recorded another ``skill_hash``
                 game_jobs = backend.job_archive[0][-1] if backend.job_archive[0] else backend.job_records[0]
                 tr.meta["pieces"] = scripted_pieces(game_jobs)

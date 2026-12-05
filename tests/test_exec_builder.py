@@ -174,3 +174,147 @@ def test_the_return_walk_ends_within_reach_of_the_home_chests_true_centre(spec):
     assert walks
     ex, ey = walks[-1]["via"][-1]
     assert ((ex - home[0]) ** 2 + (ey - home[1]) ** 2) ** 0.5 <= 10.0 + 1e-9
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ issue 44
+def _well_map(centres):
+    """An open map with every well's 3 x 3 footprint marked ore (what the game's read says: the resource's box) and the wells listed."""
+    rows = open_map()
+    for wx, wy in centres:
+        for y in range(wy - 1, wy + 2):
+            for x in range(wx - 1, wx + 2):
+                rows[y - 200] = rows[y - 200][:x - 100] + "o" + rows[y - 200][x - 100 + 1:]
+    return rows
+
+
+class WellGame(FakeGame):
+    def __init__(self, *a, wells=(), **kw):
+        super().__init__(*a, **kw)
+        self.wells = wells
+
+    def call(self, op, **kw):
+        out = super().call(op, **kw)
+        if op == "macro_world":
+            out = {**out, "wells": [list(w) for w in self.wells]}
+        return out
+
+
+def test_no_pole_chest_or_inserter_stands_on_the_footprint_of_a_well_of_oil(spec):
+    """Issue 44 E2 (the well rule of issue 30): the cell planner's free-tile map marks the footprint of every well; wells all over the planner's block leave no cell
+    there, wells beside it leave one that keeps off them.  On open ground the cell's poles are at (124, 214) and (128, 220), its chests at (130, 218) and (130, 223)."""
+    pole = ("small-electric-pole", "electric-pole", 118, 215, 118, 215, 0)
+    wells = [(128, 220), (130, 223)]      # on the pole and the output chest of the cell that the planner lays out here on open ground (without the rule)
+    game = WellGame(_well_map(wells), [130, 220, 135, 226], [120.0, 215.0], [120.0, 215.0], wells=wells, own=[pole],
+                    stock={"stone-furnace": 5, "inserter": 5, "wooden-chest": 5, "small-electric-pole": 5})
+    rec = RealBuilder(spec, BuilderConfig()).prepare(game, KIND)
+    feet = {(wx + dx, wy + dy) for wx, wy in wells for dx in (-1, 0, 1) for dy in (-1, 0, 1)}
+    assert rec["ok"] or rec["why"]
+    if rec["ok"]:
+        bad = [(s["name"], s["x"], s["y"]) for s in game.sent[0]["plan"]["steps"] if s["k"] == "place" and (int(s["x"] // 1), int(s["y"] // 1)) in feet]
+        assert not bad, bad
+    else:
+        assert rec["why"] and "plan" not in game.sent[0]
+    dense = [(x, y) for x in range(124, 141, 3) for y in range(214, 233, 3)]     # ore everywhere in reach of the cell: the planner may price ore, it may not build on a well
+    g3 = WellGame(_well_map(dense), [130, 220, 135, 226], [120.0, 215.0], [120.0, 215.0], wells=dense, own=[pole],
+                  stock={"stone-furnace": 5, "inserter": 5, "wooden-chest": 5, "small-electric-pole": 5})
+    r3 = RealBuilder(spec, BuilderConfig()).prepare(g3, KIND)
+    assert not r3["ok"] and "plan" not in g3.sent[0], r3
+    one = [(120, 232)]    # a well beside the block: the cell is made, off the footprint
+    g2 = WellGame(_well_map(one), [130, 220, 135, 226], [120.0, 215.0], [120.0, 215.0], wells=one, own=[pole],
+                  stock={"stone-furnace": 5, "inserter": 5, "wooden-chest": 5, "small-electric-pole": 5})
+    assert RealBuilder(spec, BuilderConfig()).prepare(g2, KIND)["ok"]
+
+
+def test_the_grid_carries_the_wells_and_the_cell_grid_blocks_their_footprints():
+    from factorio_rl.exec_world import with_wells_blocked
+    g = grid_from_reply({**reply(open_map(10, 10), 0, 0), "wells": [[4, 4]]})
+    assert g.wells == ((4, 4),)
+    c = with_wells_blocked(g)
+    assert int(c.terrain[3, 3]) == int(Terrain.FOREIGN) and int(c.terrain[5, 5]) == int(Terrain.FOREIGN) and int(c.terrain[2, 2]) == int(Terrain.FREE)
+    assert int(g.terrain[4, 4]) == int(Terrain.FREE)          # the walk planner's grid is untouched
+
+
+@pytest.mark.parametrize("name", ["PlanInvalid", "InventoryError", "NoRoute", "FluidError", "NotImplementedError", "BridgeError", "RuntimeError"])
+def test_any_exception_of_the_planning_side_is_an_error_entry_and_never_reaches_the_game_loop(spec, monkeypatch, name):
+    """Issue 44 E4: the solver stack raises more than the five classes that prepare used to catch; every one is a counted planning error with the reason sent to the mod."""
+    from factorio_rl.instance import BridgeError
+    from factorio_rl.solvers import cells, fluids, router, trips
+    cls = {"PlanInvalid": trips.PlanInvalid, "InventoryError": trips.InventoryError, "NoRoute": lambda m: router.NoRoute("no_path", m), "FluidError": lambda m: fluids.FluidError("invalid", m),
+           "NotImplementedError": NotImplementedError, "BridgeError": BridgeError, "RuntimeError": RuntimeError}[name]
+    rb = RealBuilder(spec, BuilderConfig())
+
+    def boom(*a, **k):
+        raise cls("injected")
+    monkeypatch.setattr(RealBuilder, "_plan", boom)
+    game = FakeGame(open_map(), [130, 220, 135, 226], [120.0, 215.0], [120.0, 215.0])
+    rec = rb.prepare(game, KIND)
+    assert rec["ok"] is False and rec["error"] is True and "injected" in rec["why"]
+    assert game.sent[0]["fail"].startswith("planning error: ")
+    assert rb.summary()["errors"] and not rb.summary()["refused"]
+
+
+def test_the_log_is_kept_per_env_and_reset_per_episode_while_the_game_counts_go_on(spec):
+    rb = RealBuilder(spec, BuilderConfig())
+    g = FakeGame(["~" * 80 for _ in range(60)], [130, 220, 135, 226], [120.0, 215.0], [120.0, 215.0])
+    rb.prepare(g, KIND, 0)
+    rb.prepare(g, KIND, 0)
+    rb.prepare(g, KIND, 1)
+    assert len(rb.logs[0]) == 2 and len(rb.logs[1]) == 1
+    rb.reset(0)
+    assert rb.logs[0] == [] and len(rb.logs[1]) == 1
+    assert rb.summary()["prepared"] == 3 and rb.summary(0)["prepared"] == 0 and rb.summary(1)["prepared"] == 1
+
+
+def test_the_rcon_calls_of_the_builder_name_their_timeouts(spec):
+    seen = {}
+
+    class G(FakeGame):
+        def call(self, op, **kw):
+            seen[op] = kw.get("timeout")
+            return super().call(op, **kw)
+    RealBuilder(spec, BuilderConfig()).prepare(G(open_map(), [130, 220, 135, 226], [120.0, 215.0], [120.0, 215.0]), KIND)
+    assert seen == {"macro_builder_prepare": 30.0, "macro_world": 60.0, "macro_builder_plan": 30.0}
+
+
+def test_the_solver_stack_is_not_imported_until_a_builder_is_made():
+    """Issue 44 E5: every real game imports exec_builder (BUILDER_HASH) in its poll; with the builder off that must not load numpy and the solvers."""
+    import subprocess
+    import sys
+    code = ("import sys; import factorio_rl.exec_builder as e; assert e.BUILDER_HASH.startswith('solver:e3'); "
+            "bad = [m for m in sys.modules if m.startswith('factorio_rl.solvers')]; assert not bad, bad")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=str(paths.PROJECT_ROOT))
+    assert out.returncode == 0, out.stderr[-600:]
+
+
+@pytest.mark.parametrize("op", ["macro_builder_prepare", "macro_builder_plan"])
+def test_a_bridge_error_of_a_builder_op_is_a_counted_planning_error_not_a_crash(spec, op):
+    """Review of issue 44: the mod's own Lua error in a builder op reaches Python as a BridgeError; prepare counts it and the game goes on."""
+    from factorio_rl.instance import BridgeError
+
+    class Bad(FakeGame):
+        n = 0
+
+        def call(self, name, **kw):
+            if name == op and (op == "macro_builder_prepare" or "plan" in kw):
+                raise BridgeError(f"bridge error for op='{name}': boom")
+            return super().call(name, **kw)
+    g = Bad(open_map(), [130, 220, 135, 226], [120.0, 215.0], [120.0, 215.0],
+            own=[("small-electric-pole", "electric-pole", 118, 215, 118, 215, 0)], stock={"stone-furnace": 5, "inserter": 5, "wooden-chest": 5, "small-electric-pole": 5})
+    rb = RealBuilder(spec, BuilderConfig())
+    rec = rb.prepare(g, KIND)
+    assert rec["ok"] is False and rec["error"] is True and "BridgeError" in rec["why"]
+    assert rb.summary()["errors"]
+
+
+def test_the_wells_blocked_copy_keeps_the_trees_and_rocks_tables_consistent():
+    """Integration of issue 44 E2 with the trips validator (issue 42): the cell grid is a copy whose tables follow its terrain; the walk grid is untouched."""
+    from factorio_rl.exec_world import with_wells_blocked
+    rows = ["." * 12 for _ in range(12)]
+    rows[4] = "...T........"
+    rows[8] = "........R..."
+    g = grid_from_reply({**reply(rows, 0, 0, trees=[("tree-01", 3.5, 4.5), ("tree-01", 9.5, 1.5)], rocks=[("rock-big", 8.5, 8.5, 8, 8, 8, 8)]), "wells": [[4, 4], [8, 8]]})
+    assert len(g.trees) == 2 and len(g.rocks) == 1
+    c = with_wells_blocked(g)
+    assert len(c.trees) == 1 and c.trees[0][2] > 9 and len(c.rocks) == 0           # the tree at (3, 4) and the rock at (8, 8) lie on a footprint
+    assert int(c.terrain[4, 3]) == int(Terrain.FOREIGN) and int(c.terrain[8, 8]) == int(Terrain.FOREIGN)
+    assert len(g.trees) == 2 and len(g.rocks) == 1 and int(g.terrain[4, 3]) == int(Terrain.TREE)    # the original is untouched
