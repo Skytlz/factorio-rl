@@ -618,7 +618,7 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
                 continue
             finally:
                 _restore(work, saved)
-                budget[0] -= min(used0, used0 - sub[0])
+                budget[0] -= used0 - sub[0]       # all that was spent, the gate's charge after the search too (it may take the share below 0)
             cut.pop(ci, None)
             last = route.pieces[-1]
             if cd.kind == "merge" and last.direction != cd.heading:

@@ -443,7 +443,7 @@ def _fair(params, items, run, cost_of=None, lb_of=None, first: bool = False) -> 
             try:
                 r = run(items[i], replace(params, _budget=sub))
             except NoRoute as e:
-                total[0] -= min(a, a - sub[0])
+                total[0] -= a - sub[0]       # all that was spent, the gate's charge after the search too (it may take the share below 0)
                 if e.code == "search_cap":
                     cut[i] = e
                     wait.append(i)
@@ -451,7 +451,7 @@ def _fair(params, items, run, cost_of=None, lb_of=None, first: bool = False) -> 
                     cut.pop(i, None)
                     errs[i] = e
                 continue
-            total[0] -= min(a, a - sub[0])
+            total[0] -= a - sub[0]       # all that was spent, the gate's charge after the search too (it may take the share below 0)
             cut.pop(i, None)
             res[i] = r
         queue, rnd = wait, rnd + 1

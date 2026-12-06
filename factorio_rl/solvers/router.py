@@ -891,6 +891,10 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
         cap_stock = bool(costs.explosive) and bool(cliff.any()) and ncaps != INF      # explosives matter only where there is a cliff
         if hop_stock or cap_stock:  # is there a run if stock were not a limit?  then say so (``max_hops`` is no stock: it still binds)
             full = mover.hop_reach >= 2 and mover.hop_entity is not None and (max_hops is None or max_hops >= 1)
+            if budget_n - bud[0] >= max(_STAGE1, budget_n // 8) and not _same_part(sl_on, W, H, src, dst, mover.hop_reach if full else 0):
+                # the search above ran past its trip, so the connectivity check was charged and the diagnosis below has little budget left (it could only say search_cap): but no run exists even with unlimited stock (the same
+                # over-approximation, on the ground with every cliff and every hop allowed), so the verdict is no_path (seventh review, Opus fix 2)
+                raise NoRoute("no_path", f"no {mover.kind} run from {src} to {dst} over this terrain, whatever the stock")
             try:
                 r2 = _solve_end(W, H, sl_on, cl_all, bad, pc, nogap, src, dst, pb, costs.piece_price(mover.hop_entity) if full else None,
                                 mover.hop_reach if full else 0, tpc, costs.capsule_price() if costs.explosive or costs.unit_prices else 0.0,

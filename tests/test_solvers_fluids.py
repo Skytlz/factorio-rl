@@ -1164,3 +1164,24 @@ def test_an_unreachable_goal_reads_no_path_from_the_recorded_budget_on_for_every
             net(g, 5, 50, 6)
             plan_pumpjacks(g, data, gd, [(150, 50)], FluidEnd((6, 50), W_), count=1, fluid_ids={"crude-oil": 6}, params=p)
     assert e.value.code == "no_path", e.value
+
+
+def test_fair_charges_the_whole_overspend_of_a_candidate_to_the_shared_budget(gd, data):
+    """Opus fix 1 (seventh review): a candidate whose search ended below 0 (the gate's charge comes after the search) was charged only its share, so the overspend was
+    dropped and a call could cost budget + W x H / 20 without the plan noticing.  The whole spend is charged."""
+    import factorio_rl.solvers.fluids as F
+    from factorio_rl.solvers.router import NoRoute
+
+    class Route:
+        cost = 1.0
+
+    seen = []
+
+    def run(item, p2):
+        b = p2._budget
+        seen.append(b[0])
+        b[0] -= b[0] + 500                  # spent its share and 500 more
+        return Route()
+    params = F._with_budget(FluidParams(search_budget=100_000))
+    res, errs, cut = F._fair(params, [0], run, first=True)
+    assert sorted(res) == [0] and params._budget[0] == 100_000 - seen[0] - 500, (params._budget, seen)

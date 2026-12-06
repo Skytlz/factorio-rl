@@ -2358,3 +2358,39 @@ def test_part_checker_joins_parts_across_a_gap_a_hop_can_cross_and_not_across_a_
     assert part_checker(g, belt, unit)((10, 5), (35, 5)) is True       # (10, 5) is water: not this check's business
     assert part_checker(g, belt, unit)((2, 5), (99, 99)) is True       # outside the grid
 
+
+@pytest.mark.parametrize("n,budgets", [(64, (2_100, 3_000, 5_000)), (512, (2_100, 12_500, 50_000)), (1024, (2_100, 50_000))])
+@pytest.mark.parametrize("stock_kind", ["undergrounds", "explosives"])
+def test_a_goal_behind_a_wall_reads_no_path_from_2100_units_with_a_finite_stock_too(gd, unit, belt, n, budgets, stock_kind):
+    """Opus fix 2 (seventh review): with finite undergrounds, or finite explosives and a cliff on the grid, the stock diagnosis ran after the connectivity check had taken
+    the budget below 0 and said ``search_cap`` (up to 2 100 on 64 x 64, 12 500 on 512 x 512, 50 000 on 1024 x 1024).  The diagnosis is skipped when no run exists even with
+    unlimited stock: ``no_path`` at every budget from 2 100 up."""
+    g = WorldGrid.empty(n, n)
+    g.terrain[:, n // 2 - 6:n // 2 + 6] = int(Terrain.WATER)
+    g.terrain[3, 3] = int(Terrain.CLIFF)
+    stock = {belt.hop_entity: 0} if stock_kind == "undergrounds" else {EXPL: 0}
+    for b in budgets:
+        with pytest.raises(NoRoute) as e:
+            find_route(g, belt, (4, n // 2), (n - 5, n // 2 + 3), costs=unit, stock=stock, max_nodes=b)
+        assert e.value.code == "no_path", (n, b, stock_kind, e.value.code)
+
+
+def test_a_call_spends_at_most_its_budget_plus_the_gate_and_the_gate_is_charged(gd, unit, belt):
+    """Opus fix 3 (seventh review): the connectivity check is charged AFTER the search it served.  Pinned from both sides on 256 x 256 (check = 3 276 units): a goal
+    behind a wall spends at least the check and at most budget + the check, and a run that needs 5 606 units under a budget of 6 000 is routed and leaves the budget
+    below 0 by the check.  Without the charge (or with a charge that is not taken at all) the first spends 2 500 or so, the second leaves 394."""
+    n = 256
+    chk = n * n // 20
+    walled = WorldGrid.empty(n, n)
+    walled.terrain[:, n // 2 - 6:n // 2 + 6] = int(Terrain.WATER)
+    left = [20_000]
+    with pytest.raises(NoRoute) as e:
+        find_route(walled, belt, (4, n // 2), (n - 5, n // 2 + 3), costs=unit, max_nodes=left)
+    assert e.value.code == "no_path"
+    spent = 20_000 - left[0]
+    assert chk <= spent <= 20_000 + chk, spent
+    assert spent >= chk + 2_000, spent          # the trip (an eighth of 20 000 is 2 500) and the check
+    left = [6_000]
+    find_route(WorldGrid.empty(n, n), belt, (4, 100), (24, 120), costs=unit, max_nodes=left)
+    assert left[0] < 0 and 6_000 - left[0] <= 6_000 + chk, left[0]
+    assert 6_000 - left[0] >= 5_606 + chk, left[0]
