@@ -291,6 +291,35 @@ _SQ2 = math.sqrt(2.0)
 _MOVES = ((1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, _SQ2), (1, -1, _SQ2), (-1, 1, _SQ2), (-1, -1, _SQ2))
 
 
+def _seg_through(p: Tile, q: Tile, E: tuple) -> bool:
+    """Does the segment p to q pass through the open interior of the box ``E`` = (x0, y0, x1, y1)?  (Touching is not through.)"""
+    eps = 1e-7
+    lo, hi = 0.0, 1.0
+    for a, d, A, B in ((p[0], q[0] - p[0], E[0] + eps, E[2] - eps), (p[1], q[1] - p[1], E[1] + eps, E[3] - eps)):
+        if abs(d) < 1e-12:
+            if not A < a < B:
+                return False
+        else:
+            t0, t1 = (A - a) / d, (B - a) / d
+            lo, hi = max(lo, min(t0, t1)), min(hi, max(t0, t1))
+    return hi - lo > 1e-12
+
+
+def _round_box(p: Tile, q: Tile, E: tuple):
+    """The corners of the box ``E`` (one or two, in walking order) of the shortest way from p to q that does not pass through the box's interior, or None."""
+    cs = [(E[0], E[1]), (E[2], E[1]), (E[2], E[3]), (E[0], E[3])]
+    cands = [[c] for c in cs] + [[cs[i], cs[(i + 1) % 4]] for i in range(4)] + [[cs[(i + 1) % 4], cs[i]] for i in range(4)]
+    best = None
+    for mid in cands:
+        pts = [p] + mid + [q]
+        if any(_seg_through(u, v, E) for u, v in zip(pts, pts[1:])):
+            continue
+        n = sum(math.hypot(v[0] - u[0], v[1] - u[1]) for u, v in zip(pts, pts[1:]))
+        if best is None or n < best[0] - 1e-12:
+            best = (n, mid)
+    return None if best is None else list(best[1])
+
+
 class GridMetric:
     """Walking path length on a ``WorldGrid``: 8-connected A* over a window around the two points (grown on failure), with its own cache.
 
@@ -304,6 +333,7 @@ class GridMetric:
 
     def __init__(self, grid: WorldGrid, params: Params, *, margin: int = 16):
         self.grid, self.margin = grid, int(margin)
+        self.own_small: dict = {}      # set by ``check_start``: the tiles of own one-tile entities and their true boxes
         t, own = grid.terrain, grid.own
         blocked = np.isin(t, [int(Terrain.WATER), int(Terrain.CLIFF), int(Terrain.ROCK), int(Terrain.FOREIGN), int(Terrain.ENEMY),
                               int(Terrain.UNEXPLORED)])
@@ -412,15 +442,24 @@ class GridMetric:
             self.cnt[...] = self._cnt0
             self._blk_cache = {}
 
-    def check_start(self, a: Tile) -> None:
+    def check_start(self, a: Tile, own_small=None) -> None:
         """Refuse a start the character cannot be at (issue 21, T5): outside the grid, or on blocked ground (a tile edge counts as the walkable
         tile that meets there, as in ``_start_tile``).  A start exactly on the grid's border is accepted: the first walk steps in by the
-        character's half width."""
+        character's half width.  ``own_small`` is ``{tile: (x0, y0, x1, y1)}``: the tiles an own entity of one tile (a pole, a chest, an inserter) fills in
+        the grid, with the entity's TRUE box.  A start in such a tile is judged by the character's box against that box (touching is fine), not by the whole
+        tile: the character really stands beside a pole, in its tile.  It is refused when the boxes overlap."""
+        self.own_small = dict(own_small or {})
         g = self.grid
         x, y = float(a[0]), float(a[1])
         if not (math.isfinite(x) and math.isfinite(y)) or x < 0.0 or y < 0.0 or x > g.W or y > g.H:
             raise Unreachable(f"the start {(x, y)} is outside the grid (0..{g.W} by 0..{g.H})")
         ta = self._start_tile(a)
+        box = self.own_small.get(ta) if not math.isfinite(self.cost[ta[1], ta[0]]) else None
+        if box is not None:
+            hw = float(self.params.char_half_width)
+            if x - hw < box[2] - 1e-7 and x + hw > box[0] + 1e-7 and y - hw < box[3] - 1e-7 and y + hw > box[1] + 1e-7:
+                raise Unreachable(f"the start {(x, y)} is inside the box of an own entity (tile {ta}, box {tuple(round(v, 3) for v in box)})")
+            return
         if not math.isfinite(self.cost[ta[1], ta[0]]):
             raise Unreachable(f"the start {(x, y)} is on blocked ground (tile {ta}: water, cliff, rock, a foreign structure or one of our own pipes, poles or machines)")
 
@@ -463,6 +502,29 @@ class GridMetric:
         return (float(b[0]), float(b[1]))
 
     def approach(self, a: Tile, target: Tile, r: float, hw: float = 0.0) -> tuple:
+        """``_approach`` (below), then the way round an own entity the start stands beside: a start in the tile of an own pole, chest or inserter (``check_start``:
+        the character stands beside its true box) whose first leg would cross that box (enlarged by ``hw``) first walks round it, by the corners of the enlarged box (one or two
+        points, the shortest way), a planned part of the polyline that is charged its length."""
+        walked, end = self._approach(a, target, r, hw)
+        if not self.own_small or not self.last_via or len(self.last_via) < 2:
+            return walked, end
+        ta = self._start_tile(a)
+        box = self.own_small.get(ta)
+        if box is None or math.isfinite(float(self.cost[ta[1], ta[0]])):
+            return walked, end
+        E = (box[0] - hw, box[1] - hw, box[2] + hw, box[3] + hw)
+        via = list(self.last_via)
+        if not _seg_through(via[0], via[1], E):
+            return walked, end
+        mid = _round_box(via[0], via[1], E)
+        if mid is None:
+            raise Unreachable(f"the start {via[0]} is beside an own entity and no way round it to {via[1]} is clear")
+        extra = sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip([via[0]] + mid, mid + [via[1]])) - math.hypot(via[1][0] - via[0][0], via[1][1] - via[0][1])
+        self.last_via = tuple([via[0]] + mid + via[1:])
+        self.last_mines = tuple((m[0] + len(mid),) + tuple(m[1:]) for m in self.last_mines)
+        return walked + extra, end
+
+    def _approach(self, a: Tile, target: Tile, r: float, hw: float = 0.0) -> tuple:
         """The shortest walk from ``a`` (the real position) that ends within ``r`` of ``target``: ``(tiles walked, end point)``.  The walk goes from the
         real start over tile CENTRES (never over a corner, so never into water) to the walkable goal tile, and stops at the first point of that polyline
         within ``r``, which may be partway along a segment; the last segment ends at the point of the goal tile nearest the target.  The goal is any
@@ -487,7 +549,7 @@ class GridMetric:
         end = (min(max(tx, gx + hw), gx + 1.0 - hw), min(max(ty, gy + hw), gy + 1.0 - hw))   # the point of the goal tile, hw inside, nearest the target
         pts = [(float(a[0]), float(a[1]))]
         s0 = (min(max(pts[0][0], ta[0] + hw), ta[0] + 1.0 - hw), min(max(pts[0][1], ta[1] + hw), ta[1] + 1.0 - hw))
-        clamped = s0 != pts[0]
+        clamped = s0 != pts[0] and ta not in self.own_small     # a start in the tile of an own pole is beside it: stepping to the middle of that tile would be into it
         if clamped:                  # the start is nearer the edge of its tile than the character's width: first step in to ``hw`` from the edge
             pts.append(s0)
         pts += [(x + 0.5, y + 0.5) for x, y in path[1:-1]]
@@ -539,7 +601,7 @@ class GridMetric:
         T = self.trees
         p0 = (float(a[0]), float(a[1]))
         s0 = (min(max(p0[0], ta[0] + hw), ta[0] + 1.0 - hw), min(max(p0[1], ta[1] + hw), ta[1] + 1.0 - hw))
-        S = [p0] if s0 == p0 else [p0, s0]
+        S = [p0] if s0 == p0 or ta in self.own_small else [p0, s0]     # a start beside an own pole in its tile does not step to the middle of that tile (`approach`)
         pre_blk = self._blockers(p0, s0) if len(S) == 2 else ()
         pre_cost = (math.hypot(s0[0] - p0[0], s0[1] - p0[1]) + self._xcost(pre_blk, ())) if len(S) == 2 else 0.0
         g = self.grid

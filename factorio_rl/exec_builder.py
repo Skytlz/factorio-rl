@@ -261,10 +261,7 @@ class RealBuilder:
         st = (float(char[0]) - x0, float(char[1]) - y0)
         home_tile = (math.floor(hm[0]), math.floor(hm[1]))   # ``home`` of a JobSpec is a TILE NUMBER (the reach is to the tile's centre, issue 21); the mod's home is a position
         job = JobSpec(kind="build", stops=(Stop(tile=centre, placements=placements, clearings=tuple(clears)),), home=home_tile, start=st)
-        metric = GridMetric(grid, self.params)
-        st = self._free_start(metric, st)
-        job = JobSpec(kind="build", stops=job.stops, home=home_tile, start=st)
-        jp = plan_job(job, gd, params=self.params, metric=metric, grid=grid)   # trees are boxes; the ones in the way are mined (Unreachable only where no way exists)
+        jp = plan_job(job, gd, params=self.params, metric=GridMetric(grid, self.params), grid=grid)   # trees are boxes; the ones in the way are mined (Unreachable only where no way exists)
         rec["tree_walk"] = cfg.tree_walk
         rec["mined_on_the_way"] = sum(1 for s in jp.steps if s.kind == "mine" and s.note == "a tree in the way")
         errs = validate_plan(jp, job=job, grid=grid, gd=gd, slots=self.params.slots, charges=charges_of(self.params))   # against the charges this builder gave the planner (BuilderConfig place_ticks and the rest)
@@ -301,31 +298,6 @@ class RealBuilder:
                "steps": steps, "store_dist": round(self._store_dist(hm, centre), 3)}
         rec.update(ok=True, why="", planned=planned, lua_plan=lua, n_steps=len(steps))
         return rec
-
-    def _free_start(self, metric, st):
-        """The planner refuses a start on a tile that is blocked in its grid (``check_start``).  A walk of the mod ends within ``tol_end`` of its stand, so the character can
-        stand on the edge of a blocked tile (beside a pole that fills the tile in the grid) after a job: the start is then the nearest point of the nearest walkable tile
-        (the character's half width inside it), at most 3 tiles away; the mod's first walk goes from where it really stands to the first point of its path."""
-        import math
-        try:
-            metric.check_start(st)
-            return st
-        except _solvers()["Unreachable"]:
-            pass
-        g, hw = metric.grid, float(self.params.char_half_width)
-        tx0, ty0 = int(math.floor(st[0])), int(math.floor(st[1]))
-        for r in range(1, 4):
-            best = None
-            for ty in range(ty0 - r, ty0 + r + 1):
-                for tx in range(tx0 - r, tx0 + r + 1):
-                    if 0 <= tx < g.W and 0 <= ty < g.H and math.isfinite(metric.cost[ty, tx]):
-                        q = (min(max(st[0], tx + hw), tx + 1.0 - hw), min(max(st[1], ty + hw), ty + 1.0 - hw))
-                        d = math.hypot(q[0] - st[0], q[1] - st[1])
-                        if best is None or d < best[0]:
-                            best = (d, q)
-            if best is not None:
-                return best[1]
-        return st
 
     @staticmethod
     def _store_dist(home, centre) -> float:

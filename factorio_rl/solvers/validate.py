@@ -71,7 +71,7 @@ class _Ground:
     each a box at its true position (issue 21, T7): the grid's table, or one tree at the centre of every tree tile of a grid with no table; the box is the
     data file's (the dump's) for the prototype."""
 
-    def __init__(self, grid, facts, hw: float):
+    def __init__(self, grid, facts, hw: float, gd=None):
         self.grid, self.hw = grid, float(hw)
         t, own = grid.terrain, grid.own
         self.blocked = np.isin(t, [int(x) for x in _HARD]) | np.isin(own, [int(x) for x in _OWN_HARD])
@@ -93,6 +93,18 @@ class _Ground:
             self.t_box.append((r[2] + bx0 - self.hw, r[3] + by0 - self.hw, r[2] + bx1 + self.hw, r[3] + by1 + self.hw))   # the box the character's centre may not enter
         self.standing = [True] * len(rows)
         self.n_trees = len(rows)                  # the entries after these are the plan's own placed entities (``solid``)
+        # An own entity of one tile (a pole, a chest, an inserter, a pipe) fills its tile in ``blocked`` (nothing is placed on it) but the character walks up to its
+        # true box, which the data file gives (a pole 0.3 wide): for walking such a tile is open ground and its box is a solid of its own.  ``small`` marks the tiles.
+        self.small = np.zeros_like(self.blocked)
+        if gd is not None and grid.own is not None:
+            for y, x in zip(*np.nonzero(np.isin(own, [int(o) for o in _OWN_HARD]) & ~np.isin(t, [int(h) for h in _HARD]))):
+                nm = grid.proto_name(int(x), int(y))
+                b = gd.collision_boxes.get(nm) if nm else None
+                if b is None or not gd.blocks_character(nm) or tuple(gd.tile_sizes.get(nm) or gd.footprints.get(nm, (1, 1))) != (1, 1):
+                    continue
+                self.small[y, x] = True
+                self.solid(nm, (int(x) + 0.5, int(y) + 0.5), (b[0][0], b[0][1], b[1][0], b[1][1]))
+        self.n_own = len(self.t_name) - self.n_trees    # the own entities of the grid, solids from the start
 
     def solid(self, name: str, centre, box) -> int:
         """An entity the plan placed stands at ``centre`` with the collision box ``box`` (x0, y0, x1, y1 about its centre): a box the character may not enter, never mined."""
@@ -182,7 +194,7 @@ class _Ground:
             for ty in (y0, y1):
                 inside = (tx >= 0) & (tx < g.W) & (ty >= 0) & (ty < g.H)
                 bad = ~inside
-                bad[inside] = self.blocked[ty[inside], tx[inside]]
+                bad[inside] = self.blocked[ty[inside], tx[inside]] & ~self.small[ty[inside], tx[inside]]
                 ok &= ~bad
         return ok
 
@@ -195,7 +207,7 @@ class _Ground:
             return "edge"
         tx0, ty0 = max(0, int(math.floor(xlo))), max(0, int(math.floor(ylo)))
         tx1, ty1 = min(g.W - 1, int(math.floor(xhi))), min(g.H - 1, int(math.floor(yhi)))
-        for dy, dx in zip(*np.nonzero(self.blocked[ty0:ty1 + 1, tx0:tx1 + 1])):
+        for dy, dx in zip(*np.nonzero((self.blocked & ~self.small)[ty0:ty1 + 1, tx0:tx1 + 1])):
             tx, ty = tx0 + int(dx), ty0 + int(dy)
             if _seg_in_box(p, q, (tx - hw, ty - hw, tx + 1 + hw, ty + 1 + hw)):
                 return (tx, ty)
@@ -207,7 +219,7 @@ class _Ground:
         for tx in range(int(math.floor(x - hw)), int(math.floor(x + hw)) + 1):
             for ty in range(int(math.floor(y - hw)), int(math.floor(y + hw)) + 1):
                 ix, iy = min(x + hw, tx + 1) - max(x - hw, tx), min(y + hw, ty + 1) - max(y - hw, ty)
-                if ix > 0 and iy > 0 and (not (0 <= tx < g.W and 0 <= ty < g.H) or self.blocked[ty, tx]):
+                if ix > 0 and iy > 0 and (not (0 <= tx < g.W and 0 <= ty < g.H) or (self.blocked[ty, tx] and not self.small[ty, tx])):
                     area += ix * iy
         return area
 
@@ -219,7 +231,7 @@ class _Ground:
         ix, iy = int(math.floor(x + _EPS)), int(math.floor(y + _EPS))
         xs = [ix - 1, ix] if abs(x - round(x)) < 1e-9 else [ix]
         ys = [iy - 1, iy] if abs(y - round(y)) < 1e-9 else [iy]
-        return any(0 <= a < g.W and 0 <= b < g.H and not self.blocked[b, a] for a in xs for b in ys)
+        return any(0 <= a < g.W and 0 <= b < g.H and (not self.blocked[b, a] or self.small[b, a]) for a in xs for b in ys)
 
 
 def _tile_size(gd, entity) -> tuple:
@@ -551,7 +563,7 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
     build_r, reach_r = D["build_r"], D["reach_r"]
     n_slots = D["slots"] if slots is None else min(D["slots"], int(slots))
     cliff = getattr(gd, "cliff", None) or {}
-    ground = _Ground(grid, facts, hw) if grid is not None else None
+    ground = _Ground(grid, facts, hw, gd) if grid is not None else None
 
     # ---- what the job asks for, derived from the job and the world
     start = tuple(float(v) for v in (job.start if job.start is not None else job.home))
@@ -604,6 +616,10 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
     if ground is not None and not ground.start_ok(*start):
         errs.append(f"the job starts at {start}, which is outside the grid or on blocked ground")
     start_overlaps = ground is not None and not bool(ground.box_free(np.array([start[0]]), np.array([start[1]]), hw)[0])
+    if ground is not None:                                   # the character's box may not overlap the true box of an own entity: it could not stand there (touching is fine)
+        for i in ground.inside(start):
+            if i >= ground.n_trees:
+                errs.append(f"the job starts at {start}, inside the box of the own {ground.t_name[i]} at {ground.t_pos[i]}")
     if ground is not None:                                   # what the job clears and blasts must be there: trees and rocks, cliffs
         g = ground.grid
         for proto, c, tiles in clears:
@@ -664,7 +680,7 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
                     if hit is not None:
                         errs.append(f"step {i} ({s.note}): the character's box on segment {k} of the walk overlaps blocked ground or leaves the grid ({'the edge of the grid' if hit == 'edge' else 'tile ' + str(hit)})")
                         break
-                skip = set(ground.inside(pts[0])) if first_walk and _dist(pts[0], start) < tol else set()      # a start inside a tree's box: that tree is not blamed
+                skip = {i for i in ground.inside(pts[0]) if i < ground.n_trees} if first_walk and _dist(pts[0], start) < tol else set()      # a start inside a tree's box: that tree is not blamed
                 for k, (p, q) in enumerate(zip(pts, pts[1:])):
                     hit = ground.crossings(p, q, skip)
                     if hit:
