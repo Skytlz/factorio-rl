@@ -191,3 +191,262 @@ def test_p1_the_routers_own_clearing_of_a_tree_on_a_grid_without_a_table_validat
     plan = plan_job(job, gd, grid=g)
     assert validate_plan(plan, job=job, grid=g, gd=gd) == []
     assert [s.entity for s in plan.steps if s.kind == "mine"] == [name]
+
+
+# ------------------------------------------------------------------------------------------------------------------- 7-V3, 7-V4, 7-P2
+def mines_of(plan):
+    return [s for s in plan.steps if s.kind == "mine"]
+
+
+def test_v3_a_turned_steam_engine_clears_the_trees_in_its_turned_box(gd):
+    """The steam engine's box is 2.5 x 4.7 about its centre, 5 x 3 tiles when it heads east.  A tree at (32.5, 10.5) is under the turned engine and beside the
+    unturned one: the job that says east clears it and the plan validates; the same plan without the mine is refused; the job that says nothing about the heading
+    is judged by its footprint as given (north) and the tree is not its business."""
+    g = put_trees(open_grid(), [(32.5, 10.5)])
+    east = JobSpec.build((30.5, 10.5), [Placement("steam-engine", 30.5, 10.5, direction=1)], home=(5, 10))
+    plan = plan_of(east, gd, g)
+    assert len(mines_of(plan)) == 1
+    forged = replace(plan, steps=tuple(s for s in plan.steps if s.kind != "mine"))
+    assert has(validate_plan(forged, job=east, grid=g, gd=gd), "stands on a tree that is still there")
+    north = JobSpec.build((30.5, 10.5), [Placement("steam-engine", 30.5, 10.5)], home=(5, 10))
+    assert mines_of(plan_of(north, gd, g)) == []
+
+
+def test_v3_the_validator_takes_the_footprint_from_the_jobs_heading(gd):
+    """A steam engine headed east covers tile (32, 10); with water there the plan of the same job headed north (3 x 5 tiles, 29 to 32) is refused against the east job."""
+    g = open_grid()
+    g.terrain[10, 32] = int(Terrain.WATER)
+    north = JobSpec.build((30.5, 10.5), [Placement("steam-engine", 30.5, 10.5)], home=(5, 10))
+    plan = plan_of(north, gd, g)
+    east = JobSpec.build((30.5, 10.5), [Placement("steam-engine", 30.5, 10.5, direction=1)], home=(5, 10))
+    errs = validate_plan(plan, job=east, grid=g, gd=gd)
+    assert has(errs, "is blocked ground") and has(errs, "(32, 10)")
+
+
+def test_v3_a_turned_boiler_is_solid_in_its_turned_box(gd):
+    """After a boiler headed east is placed the next walk may not go through its turned box (the unknown heading took the square that holds it, which is looser for a
+    walk along the long side and tighter across)."""
+    from factorio_rl.solvers.trips import solid_box
+    b = solid_box("boiler", gd, 1)
+    assert b == pytest.approx((-0.79, -1.29, 0.79, 1.29))
+    assert solid_box("boiler", gd, 0) == pytest.approx((-1.29, -0.79, 1.29, 0.79))
+    assert solid_box("boiler", gd, 2) == pytest.approx((-1.29, -0.79, 1.29, 0.79))
+    assert solid_box("boiler", gd, 3) == pytest.approx((-0.79, -1.29, 0.79, 1.29))
+    r = solid_box("boiler", gd)
+    assert r == pytest.approx((-1.29, -1.29, 1.29, 1.29))                    # unknown: the square, as before
+
+
+def test_p2_a_tree_on_the_tile_above_the_offshore_pump_is_cleared_by_the_pumps_box(gd):
+    """The pump is 1 x 1 in the data but its box runs from y -1.05 to +0.3: a tree at (20.5, 9.3) stands on the tile above the footprint and inside the box."""
+    g = put_trees(open_grid(), [(20.5, 9.3)])
+    job = JobSpec.build((20.5, 10.5), [Placement("offshore-pump", 20.5, 10.5)], home=(5, 10))
+    plan = plan_of(job, gd, g)
+    assert len(mines_of(plan)) == 1
+    forged = replace(plan, steps=tuple(s for s in plan.steps if s.kind != "mine"))
+    assert has(validate_plan(forged, job=job, grid=g, gd=gd), "stands on a tree that is still there")
+
+
+def test_v4_two_trees_of_one_prototype_at_one_position_are_two_mines(gd):
+    """Stacked trees (two ids, one prototype, one point): the honest plan mines both and is accepted; the plan that mines one is refused."""
+    g = put_trees(open_grid(), [(20.5, 10.5), (20.5, 10.5)])
+    job = JobSpec.build((20.5, 10.5), [Placement("wooden-chest", 20.5, 10.5)], home=(5, 10))
+    plan = plan_of(job, gd, g)
+    ms = [i for i, s in enumerate(plan.steps) if s.kind == "mine"]
+    assert len(ms) == 2
+    one = replace(plan, steps=tuple(s for i, s in enumerate(plan.steps) if i != ms[-1]))
+    assert has(validate_plan(one, job=job, grid=g, gd=gd), "stands on a tree that is still there")
+
+
+# ------------------------------------------------------------------------------------------------------------------- 7-V5: one test per check
+import math
+
+from factorio_rl.solvers.trips import housekeeping_job
+
+
+def retimed(plan, steps):
+    """The builder's steps with a consistent t0 chain and every non-walk step standing where the last walk ended; the plan's tick total follows."""
+    t, cur, out = 0, None, []
+    for s in steps:
+        if s.track == "builder":
+            if cur is not None and s.kind != "walk":
+                s = replace(s, at=cur)
+            s = replace(s, t0=t)
+            t = s.t0 + s.ticks
+            if s.kind == "walk":
+                cur = tuple(s.to)
+        out.append(s)
+    return replace(plan, steps=tuple(out), ticks=t)
+
+
+def far(plan, kind, dx):
+    """The walk before the first ``kind`` step ends ``dx`` tiles beyond the step's target; the walk is charged what it needs, so only the reach is wrong."""
+    st = list(plan.steps)
+    j = next(i for i, s in enumerate(st) if s.kind == kind and s.track == "builder")
+    k = max(i for i in range(j) if st[i].kind == "walk")
+    w, new = st[k], (st[j].to[0] + dx, st[j].to[1])
+    length = math.hypot(new[0] - w.at[0], new[1] - w.at[1])
+    st[k] = replace(w, to=new, via=(tuple(w.at), new), tiles=length, ticks=int(math.ceil(length / 0.1484375 * 1.15)) + 5)
+    return retimed(plan, st)
+
+
+def cliff_job(gd):
+    ex = gd.cliff["explosive"]
+    return JobSpec(kind="connect", stops=(Stop(tile=(30, 0), capsule_tiles=((30, 0), (30, 4))),), stores=(Store((0, 0), {ex: 2}),))
+
+
+def test_v5_place_reach(gd):
+    job = chests_job()
+    forged = far(plan_of(job, gd), "place", 12.0)
+    assert has(validate_plan(forged, job=job, grid=None, gd=gd), "(place): done from")
+
+
+def test_v5_take_reach(gd):
+    job = chests_job()
+    plan = plan_of(job, gd)
+    job2 = replace(job, start=(5.0 + 15.0, 10.0))                  # the builder stands 15 tiles from the stockpile when it takes
+    assert has(validate_plan(plan, job=job2, grid=None, gd=gd), "(take): done from")
+
+
+def test_v5_give_reach(gd):
+    job = housekeeping_job("refuel", [((30, 10), {"coal": 20})], home=(5, 10))
+    forged = far(plan_of(job, gd), "give", 12.0)
+    assert has(validate_plan(forged, job=job, grid=None, gd=gd), "(give): done from")
+
+
+def test_v5_throw_range(gd):
+    job = cliff_job(gd)
+    forged = far(plan_of(job, gd), "throw", 40.0)
+    assert has(validate_plan(forged, job=job, grid=None, gd=gd), "(throw): thrown from")
+
+
+def test_v5_throw_ticks(gd):
+    job = cliff_job(gd)
+    plan = plan_of(job, gd)
+    forged = retimed(plan, [replace(s, ticks=1) if s.kind == "throw" else s for s in plan.steps])
+    assert has(validate_plan(forged, job=job, grid=None, gd=gd), "(throw): charged 1 ticks")
+
+
+def test_v5_a_capsule_tile_is_never_cleared(gd):
+    job = cliff_job(gd)
+    plan = plan_of(job, gd)
+    forged = retimed(plan, [s for s in plan.steps if s.kind != "throw"])
+    assert has(validate_plan(forged, job=job, grid=None, gd=gd), "is never cleared by the blast")
+
+
+def test_v5_the_pickup_is_made(gd):
+    job = JobSpec.build((30.5, 10.5), [Placement("wooden-chest", 30.5 + i, 10.5) for i in range(3)], kind="remove", home=(5, 10))
+    plan = plan_of(job, gd)
+    last = max(i for i, s in enumerate(plan.steps) if s.kind == "pick")
+    forged = retimed(plan, [s for i, s in enumerate(plan.steps) if i != last])
+    assert has(validate_plan(forged, job=job, grid=None, gd=gd), "is never picked up")
+
+
+def test_v5_the_slots_of_the_inventory(gd):
+    job = JobSpec.build((30.5, 10.5), [Placement("wooden-chest", 30.5, 10.5), Placement("stone-furnace", 33.0, 10.0), Placement("inserter", 36.5, 10.5)], home=(5, 10))
+    plan = plan_of(job, gd)
+    assert has(validate_plan(plan, job=job, grid=None, gd=gd, slots=2), "of 2 slots")
+
+
+def test_v5_the_plans_tick_total(gd):
+    job = chests_job()
+    plan = plan_of(job, gd)
+    assert has(validate_plan(replace(plan, ticks=plan.ticks + 5), job=job, grid=None, gd=gd), "the plan says")
+
+
+def test_v5_negative_ticks(gd):
+    job = chests_job()
+    plan = plan_of(job, gd)
+    forged = replace(plan, steps=tuple(replace(s, ticks=-1) if s.kind == "place" else s for s in plan.steps))
+    assert has(validate_plan(forged, job=job, grid=None, gd=gd), "charged -1 ticks")
+
+
+def test_v5_the_recorded_tiles_of_a_walk(gd):
+    job = chests_job()
+    plan = plan_of(job, gd)
+    forged = replace(plan, steps=tuple(replace(s, tiles=s.tiles * 0.5) if s.kind == "walk" and s.tiles > 3 else s for s in plan.steps))
+    assert has(validate_plan(forged, job=job, grid=None, gd=gd), "is recorded as")
+
+
+def test_v5_a_place_in_a_remove_job_and_a_pick_in_a_build_job(gd):
+    build = chests_job()
+    plan = plan_of(build, gd)
+    forged = replace(plan, steps=tuple(replace(s, kind="pick") if s.kind == "place" else s for s in plan.steps))
+    assert has(validate_plan(forged, job=build, grid=None, gd=gd), "a pick in a build job")
+    remove = JobSpec.build((30.5, 10.5), [Placement("wooden-chest", 30.5, 10.5)], kind="remove", home=(5, 10))
+    plan = plan_of(remove, gd)
+    forged = replace(plan, steps=tuple(replace(s, kind="place") if s.kind == "pick" else s for s in plan.steps))
+    assert has(validate_plan(forged, job=remove, grid=None, gd=gd), "a place in a remove job")
+
+
+def test_v5_the_clearing_tiles_are_trees_on_the_grid(gd):
+    g = put_trees(open_grid(), [(20.5, 10.5)])
+    job = JobSpec.build((20.5, 10.5), [Placement("wooden-chest", 20.5, 10.5)], home=(5, 10))
+    plan = plan_of(job, gd, g)
+    from factorio_rl.solvers.clearing import clearings_in
+    cl = clearings_in(g, [(20, 10)], gd, Params.load(gd))
+    job_cl = JobSpec.build((20.5, 10.5), [Placement("wooden-chest", 20.5, 10.5)], home=(5, 10), clearings=cl)
+    plan = plan_of(job_cl, gd, g)
+    g2 = open_grid()
+    g2.trees = g.trees
+    g2.entity_id[:] = g.entity_id
+    errs = validate_plan(plan, job=job_cl, grid=g2, gd=gd)               # the grid the plan is judged on has no tree on those tiles
+    assert has(errs, "is not a tree on the grid")
+
+
+def test_v5_a_hand_step_charged_nothing(gd):
+    job = belts_job()
+    plan = plan_of(job, gd)
+    forged = replace(plan, steps=tuple(replace(s, ticks=0) if s.kind == "craft" else s for s in plan.steps))
+    assert has(validate_plan(forged, job=job, grid=None, gd=gd), "(craft): charged 0 ticks")
+
+
+def test_v5_a_tree_in_the_way_is_mined_once(gd):
+    g = open_grid(40, 12)
+    g.terrain[0:5, 16:26] = int(Terrain.WATER)
+    g.terrain[7:12, 16:26] = int(Terrain.WATER)
+    put_trees(g, [(20.5, 5.5), (20.5, 6.5)])
+    job = JobSpec.build((35.5, 6.5), [Placement("wooden-chest", 35.5, 6.5)], home=(3, 6))
+    plan = plan_of(job, gd, g)
+    way = [i for i, s in enumerate(plan.steps) if s.kind == "mine" and s.note == "a tree in the way"]
+    assert way
+    st = list(plan.steps)
+    st.insert(way[0] + 1, st[way[0]])
+    forged = retimed(plan, st)
+    assert has(validate_plan(forged, job=job, grid=g, gd=gd), "not (or no longer) a clearing of the job")
+
+
+# ------------------------------------------------------------------------------------------------------------------- 7-V5: the builder calls the validator
+class _FakeGame:
+    def __init__(self, rows, hint, home, char, x0=100, y0=200, stock=None, own=()):
+        self.rows, self.hint, self.home, self.char, self.x0, self.y0, self.stock, self.own, self.sent = rows, hint, home, char, x0, y0, stock or {}, list(own), []
+
+    def call(self, op, **kw):
+        if op == "macro_builder_prepare":
+            return {"ok": True, "hint": self.hint, "home": self.home, "char": self.char, "stock": self.stock, "tick": 1, "origin": [0, 0], "reach": 10}
+        if op == "macro_world":
+            x, y, w, h = kw["x0"], kw["y0"], kw["w"], kw["h"]
+            rows = ["".join(self.rows[j - self.y0][i - self.x0] if 0 <= j - self.y0 < len(self.rows) and 0 <= i - self.x0 < len(self.rows[0]) else "." for i in range(x, x + w)) for j in range(y, y + h)]
+            return {"ok": True, "x0": x, "y0": y, "w": w, "h": h, "rows": rows, "trees": [], "rocks": [], "own": self.own}
+        if op == "macro_builder_plan":
+            self.sent.append(kw)
+            return {"ok": True}
+        raise AssertionError(op)
+
+
+def test_v5_the_real_builder_hands_every_plan_to_validate_plan(gd, monkeypatch):
+    """A plan the planner side forges (every place consuming 0, no take needed) must come back as a refusal naming validate_plan; with the call removed from
+    ``exec_builder._plan`` the builder would send it to the game.  (A test of its own: ``test_exec_builder.py`` passed 24 of 24 without the call.)"""
+    from factorio_rl import exec_builder as eb
+    from factorio_rl.spec import MacroSpec
+    spec = MacroSpec(gd, logistics="inserters", builder_jobs=True)
+    real = eb._solvers()
+
+    def forged_plan_job(job, gd_, **kw):
+        plan = real["plan_job"](job, gd_, **kw)
+        return replace(plan, steps=tuple(replace(s, count=0) if s.kind == "place" else s for s in plan.steps if s.kind != "take"))
+    game = _FakeGame(["." * 80 for _ in range(60)], hint=[130, 220, 135, 226], home=[120.0, 215.0], char=[120.0, 215.0],
+                     stock={"stone-furnace": 5, "inserter": 5, "wooden-chest": 5, "small-electric-pole": 5},
+                     own=[("small-electric-pole", "electric-pole", 118, 215, 118, 215, 0)])
+    monkeypatch.setattr(eb, "_solvers", lambda: {**real, "plan_job": forged_plan_job})
+    rec = eb.RealBuilder(spec, eb.BuilderConfig()).prepare(game, "stone-furnace:iron-plate")
+    assert len(game.sent) == 1 and "plan" not in game.sent[0] and game.sent[0]["fail"].startswith("validate_plan:")      # the game is told the job failed, with the validator's reason

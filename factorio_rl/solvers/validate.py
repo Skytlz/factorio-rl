@@ -209,19 +209,38 @@ def _tile_size(gd, entity) -> tuple:
     return gd.footprints.get(entity, (1, 1))
 
 
+def _quarter_turns(box, d) -> tuple:
+    """A box (x0, y0, x1, y1) about an entity's centre turned ``d`` quarter turns clockwise (d: 0 north, 1 east, 2 south, 3 west; None: as given)."""
+    x0, y0, x1, y1 = box
+    for _ in range(0 if d is None else int(d) % 4):
+        x0, y0, x1, y1 = -y1, x0, -y0, x1
+    return x0, y0, x1, y1
+
+
+def _turned_size(gd, entity, d) -> tuple:
+    """``_tile_size`` of the entity turned ``d`` quarter turns (an east or west heading swaps width and height)."""
+    w, h = _tile_size(gd, entity)
+    return (h, w) if d is not None and int(d) % 2 else (w, h)
+
+
 def _text_tree(name, facts) -> str:
     """The prototype of a tree of a grid with no table (one per tree tile, at its centre): the grid's own name, ``tree-01`` where the data file has no box for it."""
     return name if name in facts["collision_boxes"]["boxes"] else "tree-01"
 
 
-def _box_of_entity(gd, entity, centre) -> tuple:
-    """What a placed entity closes to a tree: its collision box about ``centre`` as the data gives it, else its tile footprint."""
+def _box_of_entity(gd, entity, centre, d=None) -> tuple:
+    """What a placed entity closes to a tree: its collision box about ``centre`` as the data gives it (turned ``d`` quarter turns), else its tile footprint."""
     b = gd.collision_boxes.get(entity)
     if b is None:
-        w, h = _tile_size(gd, entity)
+        w, h = _turned_size(gd, entity, d)
         return (centre[0] - w / 2.0, centre[1] - h / 2.0, centre[0] + w / 2.0, centre[1] + h / 2.0)
-    (x0, y0), (x1, y1) = b                       # as the data gives it: the orientation of the footprint (w, h) used for the tiles
+    x0, y0, x1, y1 = _quarter_turns((b[0][0], b[0][1], b[1][0], b[1][1]), d)
     return (centre[0] + x0, centre[1] + y0, centre[0] + x1, centre[1] + y1)
+
+
+def _tiles_of(box) -> set:
+    """The tiles a box (x0, y0, x1, y1) overlaps with positive area."""
+    return {(a, b) for a in range(int(math.floor(box[0] + 1e-7)), int(math.ceil(box[2] - 1e-7))) for b in range(int(math.floor(box[1] + 1e-7)), int(math.ceil(box[3] - 1e-7)))}
 
 
 def footprint_centre(tile, entity, gd) -> tuple:
@@ -494,7 +513,7 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
 
     # ---- what the job asks for, derived from the job and the world
     start = tuple(float(v) for v in (job.start if job.start is not None else job.home))
-    placements = [(pl.item, (float(pl.x), float(pl.y)), pl.entity or pl.item) for st in job.stops for pl in st.placements]
+    placements = [(pl.item, (float(pl.x), float(pl.y)), pl.entity or pl.item, getattr(pl, "direction", None)) for st in job.stops for pl in st.placements]
     clears = []
     for st in job.stops:
         for c in st.clearings:
@@ -518,7 +537,7 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
     if grid is not None:
         for st in job.stops:
             for pl in st.placements:
-                fw, fh = _tile_size(gd, pl.entity or pl.item)
+                fw, fh = _turned_size(gd, pl.entity or pl.item, getattr(pl, "direction", None))
                 needed_cliff |= {(a, b) for a in range(int(math.floor(pl.x - fw / 2 + 1e-7)), int(math.ceil(pl.x + fw / 2 - 1e-7)))
                                  for b in range(int(math.floor(pl.y - fh / 2 + 1e-7)), int(math.ceil(pl.y + fh / 2 - 1e-7)))
                                  if 0 <= a < grid.W and 0 <= b < grid.H and int(grid.terrain[b, a]) == int(Terrain.CLIFF)}
@@ -527,9 +546,11 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
     if ground is not None:
         for st in job.stops:
             for pl in st.placements:
-                fw, fh = _tile_size(gd, pl.entity or pl.item)
+                pe, pd = pl.entity or pl.item, getattr(pl, "direction", None)
+                fw, fh = _turned_size(gd, pe, pd)
                 under_job |= set(ground.on_tiles({(a, b) for a in range(int(math.floor(pl.x - fw / 2 + 1e-7)), int(math.ceil(pl.x + fw / 2 - 1e-7)))
-                                                  for b in range(int(math.floor(pl.y - fh / 2 + 1e-7)), int(math.ceil(pl.y + fh / 2 - 1e-7)))}))
+                                                  for b in range(int(math.floor(pl.y - fh / 2 + 1e-7)), int(math.ceil(pl.y + fh / 2 - 1e-7)))}
+                                                 | _tiles_of(_box_of_entity(gd, pe, (float(pl.x), float(pl.y)), pd))))
     holders = [{"c": footprint_centre(s.tile, getattr(s, "entity", None), gd), "left": None if s.contents is None else dict(s.contents), "must": False} for s in (job.stores or ())]
     if not job.stores:                                       # no store listed: the stockpile at home holds what is asked for
         holders.append({"c": home_c, "left": None, "must": False})
@@ -622,18 +643,19 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
                 errs.append(f"step {i} ({s.kind}): charged {s.ticks} ticks, the data file charges {D['place_ticks']} for a placement")
             if s.kind != kind_pl:
                 errs.append(f"step {i}: a {s.kind} in a {job.kind} job")
-            m = next((k for k, (item, pt, _) in enumerate(left_pl) if item == s.item and _dist(pt, s.to) <= tol), None)
+            m = next((k for k, (item, pt, _, _) in enumerate(left_pl) if item == s.item and _dist(pt, s.to) <= tol), None)
             ent = getattr(s, "entity", None) or s.item
+            dirn = None
             if m is None:
                 errs.append(f"step {i} ({s.kind}): {s.item} at {s.to} is not (or no longer) a placement of the job")
             else:
-                ent_job = left_pl.pop(m)[2]                        # the entity is the job's, whatever the step says (issue 42, 7-V2)
+                _, _, ent_job, dirn = left_pl.pop(m)               # the entity and its heading are the job's, whatever the step says (issue 42, 7-V2)
                 if ent != ent_job:
                     errs.append(f"step {i} ({s.kind}): the step names the entity {ent} at {s.to}, the job places a {ent_job} there")
                 ent = ent_job
             if s.count != 1:
                 errs.append(f"step {i} ({s.kind}): {s.count!r} of {s.item} for one entity; a {s.kind} moves exactly one")
-            fw, fh = _tile_size(gd, ent)
+            fw, fh = _turned_size(gd, ent, dirn)
             ftiles = {(a, b) for a in range(int(math.floor(s.to[0] - fw / 2 + 1e-7)), int(math.ceil(s.to[0] + fw / 2 - 1e-7)))
                       for b in range(int(math.floor(s.to[1] - fh / 2 + 1e-7)), int(math.ceil(s.to[1] + fh / 2 - 1e-7)))}
             if s.kind == "place":
@@ -642,7 +664,7 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
                     bad = next((t for t in sorted(ftiles) if 0 <= t[0] < g.W and 0 <= t[1] < g.H and ground.blocked[t[1], t[0]]), None)
                     if bad is not None:
                         errs.append(f"step {i} (place): {s.item} at {s.to} stands on tile {bad}, which is blocked ground (water, cliff, a rock still there, a foreign or own structure)")
-                    if ground.on_box(_box_of_entity(gd, ent, s.to)):
+                    if ground.on_box(_box_of_entity(gd, ent, s.to, dirn)):
                         errs.append(f"step {i} (place): {s.item} at {s.to} stands on a tree that is still there")
             if s.kind == "place" and ground is not None:       # what is placed is a box the character may not stand in nor walk through from now on
                 if gd.blocks_character(ent):
@@ -650,7 +672,9 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
                     if bx is None:
                         bx = ((-fw / 2.0, -fh / 2.0), (fw / 2.0, fh / 2.0))
                     (bx0, by0), (bx1, by1) = bx
-                    if abs((bx1 - bx0) - (by1 - by0)) > 1e-9:       # direction unknown to the plan: the square that holds the box turned either way
+                    if dirn is not None:                             # the job gives the heading: the box turned as it is
+                        bx0, by0, bx1, by1 = _quarter_turns((bx0, by0, bx1, by1), dirn)
+                    elif abs((bx1 - bx0) - (by1 - by0)) > 1e-9:      # heading unknown: the square that holds the box turned either way
                         r = max(abs(bx0), abs(by0), abs(bx1), abs(by1))
                         bx0 = by0 = -r
                         bx1 = by1 = r
@@ -744,7 +768,7 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
     errs += r_errs
     if t_end != plan.ticks and builder:
         errs.append(f"the builder's steps end at tick {t_end}, the plan says {plan.ticks}")
-    for item, pt, _ in left_pl:
+    for item, pt, _, _ in left_pl:
         errs.append(f"the job's {item} at {pt} is never {'picked up' if kind_pl == 'pick' else 'placed'}")
     for proto, c, _ in left_cl:
         errs.append(f"the clearing of {proto} at {c} is never mined")
