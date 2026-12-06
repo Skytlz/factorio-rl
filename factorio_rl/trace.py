@@ -199,8 +199,8 @@ def _logistics_block(spec: MacroSpec, raw: RawObs, i: int) -> dict:
 # is written by the recorder, not by whoever writes the counters file, so the audit holds the counters to what the game measured instead of to the stack size x machines
 # and fluid box volume bounds (docs/LOGI_EVAL.md 5.6).  A stamp of 3 with a snapshot that lacks ``evidence`` is a finding; a trace of an older mod stays version 2.
 SNAPSHOT_VERSION = 3
-EVIDENCE_LUA_VERSION = 7  # the format of the mod's report that this reader knows (the mod bumps it whenever the table changes; 1 had a differently split `real_in`/`real_out`; 3 added `links`; 4 `direct` / `direct_unmeasured`; 5 `direct` never falls: the mod keeps each consumer's highest value)
-EVIDENCE_LUA_VERSIONS = (2, 3, 4, 5, 6, 7)  # the formats this reader accepts: 2 and 3 do not measure the fluid that machines pass on directly (3 recorded fluid segments, which the API does not give for machine boxes: unused), so a
+EVIDENCE_LUA_VERSION = 8  # the format of the mod's report that this reader knows (the mod bumps it whenever the table changes; 8 `kinds` (per kind machine counts, compared with the snapshot's); 1 had a differently split `real_in`/`real_out`; 3 added `links`; 4 `direct` / `direct_unmeasured`; 5 `direct` never falls: the mod keeps each consumer's highest value)
+EVIDENCE_LUA_VERSIONS = (2, 3, 4, 5, 6, 7, 8)  # the formats this reader accepts: 2 and 3 do not measure the fluid that machines pass on directly (3 recorded fluid segments, which the API does not give for machine boxes: unused), so a
 #   fluid's direct passing is held to the unmeasured floor; 4 measures it per fluid (``direct``: what the machines joined to a maker consumed; ``direct_unmeasured``: fluids with a pipe or a consumer without a recipe in the way)
 
 
@@ -1030,13 +1030,13 @@ def rules_version(tr: "Trace") -> int:
 
 
 # ------------------------------------------------------------------------------------------------ the mod's own log (snapshot version 3)
-MODLOG_FORMAT = 9  # 9: the logged text also holds the real builder's own fields of the record (``JOB_EXT_KEYS``, as JSON, the last field: tenth review 10-A4); 8: the job line carries ``rc``, the exact canonical text of the record that ``rh`` hashes (no float is re-rendered by python: the game's "%.14g" is not correctly rounded, so a re-rendering fails on about 1 % of honest job records); 7: the evidence of lua_version 7 (``lost_items``: the items in the output slots and chests of the machines that left); 6: the evidence of lua_version 6 (``lost_fluid``, ``lost_blind``: fluid that left with machines destroyed or taken away, eighth review 8-A1); the first line of the mod's log says which format it is (scripts/macro_log.lua); 2 adds the job_start / job lines (fifth review, A3); 3 the hash of the whole job record; 4 the hash also covers machine_status, job_skill carries window and level (confirmation review of issue 40)
+MODLOG_FORMAT = 10  # 10: the evidence line carries the machines per kind (``kinds``, evidence 8: eleventh review, item 1); 9: the logged text also holds the real builder's own fields of the record (``JOB_EXT_KEYS``, as JSON, the last field: tenth review 10-A4); 8: the job line carries ``rc``, the exact canonical text of the record that ``rh`` hashes (no float is re-rendered by python: the game's "%.14g" is not correctly rounded, so a re-rendering fails on about 1 % of honest job records); 7: the evidence of lua_version 7 (``lost_items``: the items in the output slots and chests of the machines that left); 6: the evidence of lua_version 6 (``lost_fluid``, ``lost_blind``: fluid that left with machines destroyed or taken away, eighth review 8-A1); the first line of the mod's log says which format it is (scripts/macro_log.lua); 2 adds the job_start / job lines (fifth review, A3); 3 the hash of the whole job record; 4 the hash also covers machine_status, job_skill carries window and level (confirmation review of issue 40)
 #   (``rh`` of the job line, ``job_canon``) and the job_skill lines (review of issue 40, fix 2)
-MODLOG_FORMATS = (1, 2, 3, 4, 5, 6, 7, 8, 9)
+MODLOG_FORMATS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
 JOB_EXT_KEYS = ("planned", "actual", "counts", "steplog", "builder_ticks", "return_walk_ticks", "walk_straight_tiles", "stuck", "steps_done", "steps_planned", "side_steps", "adjust_steps", "unstuck", "unstuck_log", "reactive",
                 "stuck_near", "adjust_timeouts")  # the real builder's own fields of a job record (docs/EXECUTOR.md 15; ``skills/jobs.py`` copies them): in the hash from log format 9
 JOB_TEXT_TOL = 1e-9  # a number of the record against the number the mod logged in ``rc`` (relative to max(1, |logged|)): the record went through the game's JSON printer (about 15 digits) and the log text has 14, so honest differences are below 1e-13; a forged value hides behind it only if it changes the number by less than 1e-9 of itself (a flow of 0.5 by 5e-10, a time of 5000 s by 5e-6 s, a count by under 1e-9)
-MODLOG_MIN_FORMAT = {4: 4, 5: 5, 6: 6, 7: 7}  # the log format a mod writes when its evidence is of this lua_version: evidence of a version above the log's format means the log was relabelled
+MODLOG_MIN_FORMAT = {4: 4, 5: 5, 6: 6, 7: 7, 8: 10}  # the log format a mod writes when its evidence is of this lua_version: evidence of a version above the log's format means the log was relabelled
 DIRECT_MEASURED_LUA = 5  # the evidence lua_version from which `direct` is monotone and measured (4: a consumer lost and rebuilt restarted the count): older evidence keeps the flat floor
 MODLOG_JOB_TOL_S = 0.05  # a job record's t_start / t_end against the mod's job line (both are tick / 60: the same number)
 MODLOG_TICK_TOL = 1.0  # s: an action's game time against the end of the decision before it
@@ -1387,6 +1387,7 @@ def audit_modlog(spec: MacroSpec, tr: "Trace", text: str, jobs: list[dict] | Non
             problems.append(f"the evidence blocks of the mod's log are not in time order (a block of t={float(b['t']):.1f}s comes after one of t={float(a['t']):.1f}s)")
             break
     miss = 0
+    sum_bad: list[int] = []
     ptr = 0  # the next snapshot's block is looked for from the block the last one matched: the blocks come in time order
     for n, s in enumerate([tr.start] + [x["after"] for x in tr.steps]):
         ev = s.get("evidence")
@@ -1403,6 +1404,7 @@ def audit_modlog(spec: MacroSpec, tr: "Trace", text: str, jobs: list[dict] | Non
                 break
         if hit is not None:
             ptr = hit
+            problems += _kinds_sum_problem(n, s, evs[hit], sum_bad)
             continue
         miss += 1
         if miss <= 3:
@@ -1414,7 +1416,31 @@ def audit_modlog(spec: MacroSpec, tr: "Trace", text: str, jobs: list[dict] | Non
             problems.append(f"snapshot {n} (t={st:.1f}s): the evidence in the trace (t={ev.get('t')}): {why}")
     if miss > 3:
         problems.append(f"... {miss} snapshots in all carry evidence the mod's log does not have")
+    if len(sum_bad) > 3:
+        problems.append(f"... {len(sum_bad)} snapshots in all have per-kind machine counts that are not the count the mod logged")
     return problems
+
+
+def _kinds_sum_problem(n: int, s: dict, rec: dict, bad: list[int]) -> list[str]:
+    """A snapshot's per-kind machine counts (``machines``, the trace's own and unwitnessed) must add up to the registry's machine count the mod LOGGED at that time (``rec["machines"]``, a line of the hash-chained
+    log): counts moved between kinds or zeroed to enlarge the machines that "left the game" are a finding (eleventh review, item 1).  From evidence 8 the log also holds the count per kind (``kinds``), and each must equal."""
+    out: list[str] = []
+    ms = s.get("machines")
+    if not isinstance(ms, dict):
+        return out
+    logged = rec.get("machines")
+    if isinstance(logged, (int, float)) and not isinstance(logged, bool):
+        if abs(sum(float(v) for v in ms.values()) - float(logged)) >= 0.5:
+            bad.append(n)
+            if len(bad) <= 3:
+                out.append(f"snapshot {n} (t={float(s['t']):.1f}s): its machines per kind add up to {sum(float(v) for v in ms.values()):g}, the mod logged {float(logged):g} machines then")
+    if int(rec.get("lua_version", 0)) >= 8:
+        ks = rec.get("kinds")
+        if not isinstance(ks, dict) or any(abs(float(ks.get(k, 0.0)) - float(v)) >= 0.5 for k, v in ms.items()) or any(k not in ms and float(v) >= 0.5 for k, v in ks.items()):
+            bad.append(n)
+            if len(bad) <= 3:
+                out.append(f"snapshot {n} (t={float(s['t']):.1f}s): its machines per kind are not what the mod logged per kind")
+    return out
 
 
 def modlog_downgrade(tr: "Trace", modlog: str) -> list[str]:

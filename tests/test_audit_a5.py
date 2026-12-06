@@ -1087,17 +1087,21 @@ def test_8a1_without_lost_fluid_in_the_evidence_the_measured_boxes_hold_until_th
     gone = int(gap / per) + 2  # machines of each water kind that left: their boxes could have held more than the gap
     spec, tr = _lost_trace(dflt, lua=5, gone=gone)
     total = float(sum(tr.start["machines"].values()))
-    fall = _log_counts(tr, {i: total - gone for i in range(1, n)})
+    def nb(i):  # the machines built by snapshot i (the logged count holds them; the snapshots of this synthetic trace do not move with them)
+        ht = float(_snaps(tr)[i]["t"]) + 1e-6
+        return sum(1 for st in tr.steps if st.get("valid", True) and str(st["action"]).startswith("build(") and float(st["after"]["t"]) <= ht)
+    nk = sum(1 for v in tr.start["machines"].values() if v > 0)  # the trace's snapshots show `gone` fewer of EVERY kind: the logged count falls by `gone` per kind
+    fall = _log_counts(tr, {i: total + nb(i) - gone * nk for i in range(1, n)})
     assert _balance(_floors(spec, tr, lie, log_machines=fall)) == [], "after the logged fall, with machines gone: the boxes of the machines that left are allowed"
     assert _balance(_floors(spec, tr, lie, log_machines=_log_counts(tr))), "machines gone in the trace but no fall in the log: nothing is allowed"
     big = copy.deepcopy(lie)
     for r in big:  # a gap of 30 000 beside boxes of 13 200 for one machine of each kind (50 stood: the game data's volume of all of them is 660 000)
         r["path"]["water"]["consumed"] += 30000.0
     spec, tr = _lost_trace(dflt, lua=5, gone=1)
-    fall1 = _log_counts(tr, {i: total - 1 for i in range(1, n)})
+    fall1 = _log_counts(tr, {i: total + nb(i) - nk for i in range(1, n)})
     assert _balance(_floors(spec, tr, big, log_machines=fall1)), "one machine fell: its boxes are all that is allowed, not the volume of every machine that ever stood (10-A1)"
     spec, tr = _lost_trace(dflt, lua=5, gone=4)
-    assert _balance(_floors(spec, tr, big, log_machines=_log_counts(tr, {i: total - 4 for i in range(1, n)}))) == [], "four machines fell: their boxes cover the gap"
+    assert _balance(_floors(spec, tr, big, log_machines=_log_counts(tr, {i: total + nb(i) - 4 * nk for i in range(1, n)}))) == [], "four machines fell: their boxes cover the gap"
     assert _balance(_floors(spec, tr, lie, log_machines={})) == [], "a log without machine counts is no witness: the boxes of the machines that left hold from the start"
     spec, tr = _lost_trace(dflt, lua=5, gone=gone)
     old = copy.deepcopy(tr)
@@ -1392,3 +1396,63 @@ def test_8d_move_aside_leaves_the_suffixes_it_is_told_to_skip(tmp_path):
     assert (tmp_path / "x.log").exists()
     src = (Path(__file__).resolve().parent.parent / "scripts" / "play.py").read_text(encoding="utf-8")
     assert "FRL_LOG_HELD" in src and "FRL_LOG_HELD" in (Path(__file__).resolve().parent.parent / "scripts" / "logi_eval.py").read_text(encoding="utf-8")
+
+
+def _logged_with_counts(spec, tr, lua=5, fix=None):
+    """The log of ``tr`` as the mod writes it from format 5: every evidence line carries the registry's ``machines`` (and, from evidence 8, the machines per kind in ``kinds``)."""
+    from test_audit_m3 import _chain, _modlog_records
+    recs = _modlog_records(spec, tr)
+    snaps = _snaps(tr)
+    it = iter(snaps)
+    for r in recs:
+        if r.get("k") == "evidence":
+            s = next(it)
+            r["machines"] = float(sum(s["machines"].values()))
+            if lua >= 8:
+                r["kinds"] = {k: float(v) for k, v in s["machines"].items()}
+            if fix:
+                fix(r, s)
+    return _chain(recs)
+
+
+def test_11_1_the_machines_per_kind_of_a_snapshot_add_up_to_the_count_the_mod_logged(dflt):
+    """Eleventh review, item 1: the per-kind machine counts of a snapshot are the trace's own; ``kinds_left`` reads them to size what left the game.  Their sum is a line of the hash-chained log (``machines``): a snapshot whose
+    kinds are zeroed or moved so that they add up to something else is a finding."""
+    spec, tr = _lost_trace(dflt, lua=5, gone=0)
+    log = _logged_with_counts(spec, tr, 5)
+    assert T.audit_modlog(spec, tr, log) == []
+    forged = copy.deepcopy(tr)
+    for s in _snaps(forged)[1:]:
+        s["machines"] = {k: 0.0 for k in s["machines"]}  # the forger's trick: every kind gone, so that every box "left"
+    assert any("add up to" in p for p in T.audit_modlog(spec, forged, log)), "zeroed kinds do not add up to the logged count"
+    moved = copy.deepcopy(tr)
+    for s in _snaps(moved)[1:]:  # a sum-preserving shuffle is not seen by the sum check: for evidence older than 8 it can move what left to the kinds with the largest boxes, up to what the logged sum allows (LOGI_EVAL 5.15); from evidence 8 the kinds are logged
+        ks = list(s["machines"])
+        s["machines"][ks[0]], s["machines"][ks[1]] = s["machines"][ks[1]], s["machines"][ks[0]]
+    assert T.audit_modlog(spec, moved, log) == []
+
+
+def test_11_2_kind_fluids_includes_the_filters_of_the_boxes(dflt):
+    """Mutant N4 of the eleventh review: ``kind_fluids`` without the box filters left a boiler without water and an engine without steam (neither is in the recipe tables)."""
+    spec, _ = dflt
+    kf = T.kind_fluids(spec)
+    by = {}
+    for k, kd in enumerate(spec.kinds):
+        by.setdefault(kd.machine, set()).update(kf[k])
+    assert {"water", "steam"} <= by.get("boiler", {"water", "steam"}) and by.get("steam-engine", {"steam"}) == {"steam"} and by.get("offshore-pump", {"water"}) == {"water"}
+    assert any("water" in v for v in kf.values())
+
+
+def test_11_1_evidence_8_witnesses_the_machines_per_kind(dflt):
+    """From evidence 8 the log holds the machines per kind: a snapshot whose kinds differ from them (even with the same sum) is a finding, and a log line without ``kinds`` is too."""
+    spec, tr = _lost_trace(dflt, lua=8, gone=0)
+    log = _logged_with_counts(spec, tr, 8)
+    assert T.audit_modlog(spec, tr, log) == []
+    moved = copy.deepcopy(tr)
+    for s in _snaps(moved)[1:]:
+        ks = [k for k in s["machines"] if s["machines"][k] > 0]
+        s["machines"][ks[0]] -= 1.0
+        s["machines"][ks[1]] += 1.0
+    assert any("per kind are not what the mod logged" in p for p in T.audit_modlog(spec, moved, log)), "the sum is the same, the kinds are not"
+    bare = _logged_with_counts(spec, tr, 8, fix=lambda r, s: r.pop("kinds"))
+    assert any("per kind are not what the mod logged" in p for p in T.audit_modlog(spec, tr, bare))
