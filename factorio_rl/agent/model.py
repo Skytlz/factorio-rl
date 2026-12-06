@@ -265,7 +265,9 @@ class Policy:
         fp = ckpt.get("spec_fingerprint")
         want = getattr(spec, "fingerprint", spec) if spec is not None else None
         if strict_spec and want is not None and fp is not None and want != fp:
-            raise ValueError(f"checkpoint was trained for spec {fp}, but the current spec is {want}")
+            from ..spec import retired_spec_reason  # a retired bill version says so
+            why = retired_spec_reason(fp)
+            raise ValueError(f"checkpoint was trained for spec {fp}, but the current spec is {want}" + (f": {why}" if why else ""))
         stored = ckpt.get("model_class", model_class_name(ActorCritic))  # checkpoints without the key hold the MLP
         if model is None:
             if stored != model_class_name(ActorCritic):

@@ -648,7 +648,9 @@ class PPO:
         ckpt = torch.load(Path(path), map_location=self.device, weights_only=True)
         fp = ckpt.get("spec_fingerprint")
         if strict_spec and fp is not None and self.spec_fingerprint is not None and fp != self.spec_fingerprint:
-            raise ValueError(f"checkpoint {path} was trained for spec {fp}, the environment has {self.spec_fingerprint}")
+            from ..spec import retired_spec_reason  # a retired bill version says so (bill v5), instead of a bare mismatch
+            why = retired_spec_reason(fp)
+            raise ValueError(f"checkpoint {path} was trained for spec {fp}, the environment has {self.spec_fingerprint}" + (f": {why}" if why else ""))
         stored = ckpt.get("model_class", model_class_name(ActorCritic))  # checkpoints without the key hold the MLP
         if stored != model_class_name(self.model) or ckpt["model_kwargs"] != self.model.config_dict():
             raise ValueError(f"checkpoint network {stored} {ckpt['model_kwargs']} does not match the trainer's "
