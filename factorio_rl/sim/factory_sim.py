@@ -58,7 +58,10 @@ def _default_slot_ore() -> dict:
     return {"iron-ore": (6.0e3, 1.6e4), "copper-ore": (6.0e3, 1.6e4), "coal": (8.0e3, 1.8e4), "stone": (5.0e3, 1.0e4)}
 
 
-SURVEYED_OIL_FIELDS = (0.35, 0.46, 0.17, 0.02)  # 1 / 2 / 3 / 4 oil fields on 48 real maps (scripts/pole_survey.py)
+# 1 / 2 / 3 / 4 oil fields: their share of 48 real maps with the executor's ``min_wells`` 8 (scripts/pole_survey.py: 4 / 20 / 17 / 6 maps, and
+# one map with 6 fields, counted as 4).  Until issue 37 it was (0.35, 0.46, 0.17, 0.02), measured with ``min_wells`` 3 (17 / 22 / 8 / 1 maps);
+# the runs trained with that mix (``runs/sim_oilf_s*``) keep it in their ``run.json``.
+SURVEYED_OIL_FIELDS = (0.08, 0.42, 0.35, 0.15)
 
 
 def _default_pole_line() -> dict:
@@ -88,14 +91,14 @@ class SimConfig:
     oil_wells: tuple = (8, 24)  # number of crude-oil wells (= pumpjack positions); (5, 18) until issue 31, measured with min_wells 3
     oil_yield: tuple = (1.3, 1.7)  # mean yield per well, 1.0 = 100 % = 10 crude oil per pumpjack cycle
     pole_line: dict = field(default_factory=_default_pole_line)  # poles to electrify each resource patch
-    # Oil fields.  On real maps the wells lie in one to four fields, and the first pumpjack of every field needs a pole line of its own
-    # (scripts/pole_survey.py, 48 maps, 30 electric drills per ore placed first: 1 / 2 / 3 / 4 fields on 35 / 46 / 17 / 2 % of the
-    # maps; the first field has 1 / 4 / 10 wells (p10 / median / p90), its line 6 / 27 / 70 poles, the line to a later field 27 / 47 /
-    # 105; a pumpjack inside a field 1.6 on average).  ``oil_fields`` are the probabilities of 1, 2, ... fields: the wells of an
-    # episode are split among its fields at random, the first field's line is ``pole_line["crude-oil"]`` and every further one is
-    # drawn from ``oil_field_line``.  The default (1.0,) is one field, every pumpjack after the first costing one pole: the model
-    # before the survey, in which a policy never meets a second pole line (docs/PPO.md section 13); the surveyed mix is
-    # ``SURVEYED_OIL_FIELDS``.
+    # Oil fields.  On real maps the wells lie in one to four fields (six on one map of 48), and the first pumpjack of every field needs a
+    # pole line of its own (scripts/pole_survey.py, 48 maps, the executor's min_wells 8, 30 electric drills per ore placed first: 1 / 2 /
+    # 3 / 4 or more fields on 8 / 42 / 35 / 15 % of the maps; the first field has 1 / 4 / 11 wells (p10 / median / p90), its line 6 / 28 /
+    # 70 poles, the line to a later field 29 / 57 / 103; a pumpjack inside a field 1.6 on average).  ``oil_fields`` are the probabilities
+    # of 1, 2, ... fields: the wells of an episode are split among its fields at random, the first field's line is
+    # ``pole_line["crude-oil"]`` and every further one is drawn from ``oil_field_line``.  The default (1.0,) is one field, every pumpjack
+    # after the first costing one pole: the model before the survey, in which a policy never meets a second pole line (docs/PPO.md
+    # section 13); the surveyed mix is ``SURVEYED_OIL_FIELDS``.
     oil_fields: tuple = (1.0,)
     oil_field_line: tuple = (25, 110)
     wood: tuple = (3.5e3, 9.0e3)  # wood that can be mined by hand (trees within reach x 4)
