@@ -323,12 +323,12 @@ def _toward(a: Tile, b: Tile) -> int | None:
     return DIRV.index(((dx > 0) - (dx < 0), (dy > 0) - (dy < 0)))
 
 
-def _components(world: ConnectWorld, cliff_ok: bool) -> np.ndarray:
+def _components(world: ConnectWorld, cliff_ok: bool, hops_ok: bool = True) -> np.ndarray:
     """A conservative map of where a belt run could go: connected parts of the ground a belt may stand on (free of own entities, other ports' far tiles,
     water, foreign, enemy and unexplored ground, and cliffs unless explosives are in stock), joined across any straight gap of at most the underground
     reach.  It over-approximates the router (an underground really needs its gap free of an own underground of the same axis and so on), so two ends in
     different parts surely have no run: the search for them, which explores the whole grid before it says no, is skipped.  Cached per world."""
-    key = ("comp", cliff_ok)
+    key = ("comp", cliff_ok, hops_ok)
     c = world.index.cache
     if key in c:
         return c[key]
@@ -361,7 +361,7 @@ def _components(world: ConnectWorld, cliff_ok: bool) -> np.ndarray:
             parent[a] = parent[parent[a]]
             a = parent[a]
         return a
-    for k in range(2, kit.belt_mover.hop_reach + 1 if kit.belt_mover.hop_entity else 1):
+    for k in range(2, kit.belt_mover.hop_reach + 1 if kit.belt_mover.hop_entity and hops_ok else 1):
         for a, b in ((L[:, :-k], L[:, k:]), (L[:-k, :], L[k:, :])):
             m = (a >= 0) & (b >= 0) & (a != b)
             if m.any():
@@ -385,6 +385,24 @@ def _near_labels(comp: np.ndarray, tile: Tile, reach: int) -> set:
             if 0 <= x < W and 0 <= y < H and comp[y, x] >= 0:
                 out.add(int(comp[y, x]))
     return out
+
+
+class _Labels:
+    """What ``_plan_belt`` hands to ``find_route(gate=...)`` (tenth review): the plan has refused the pairs in separate parts of the ground already, so ``labels(a, b)`` is True; the
+    constrained labelling (``_components`` for the stock of the call: no underground pair, no explosives) says whether a run is possible with THIS stock, and False makes ``find_route``
+    skip the search that would have to exhaust the reachable ground and go to its diagnosis (``stock`` when a run exists with unlimited stock).  One labelling per world and distinct stock
+    (``_components`` is cached with the world), not one per search."""
+
+    def __init__(self, world: ConnectWorld, reach: int):
+        self.world, self.reach = world, reach
+
+    def __call__(self, a, b) -> bool:
+        return True
+
+    def constrained(self, a, b, *, hops: bool = True, cliffs: bool = True, fluid=None) -> bool:
+        comp = _components(self.world, cliffs, hops)
+        r = self.reach if hops else 1
+        return bool(_near_labels(comp, a, r) & _near_labels(comp, b, r))
 
 
 def _end_ok(world: ConnectWorld, ref: SlotRef):
@@ -545,6 +563,7 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
     budget = [default_search_cap(g.W, g.H) if budget is None else int(budget)]       # ONE work budget for every route search of this plan (the router counts its work in it)
     reach = kit.belt_mover.hop_reach if kit.belt_mover.hop_entity else 1
     comp = _components(world, Stock.of(stock, kit.costs.explosive)[kit.costs.explosive] >= 1)
+    labels = _Labels(world, reach)
     prepared, cut = {}, {}        # candidate -> (chests to lift, source tile, sink tile); candidate -> the ``search_cap`` of its last search
     queue, rnd, gave, cut_lb, skipped_lb = cands_left, 0, {}, {}, []
     guar = max(_SLICE0, budget[0] // (2 * max(1, min(len(queue), _MAX_ROUTES))))     # every candidate's first search is guaranteed this many units
@@ -605,7 +624,7 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
             saved = _clear_tiles(work, [t for ch in (pch, cch) if ch is not None for t in ch.tiles])
             try:
                 route = find_route(work, kit.belt_mover, src, dst, costs=kit.costs, stock=stock, end_heading=cd.heading, banned=banned_all - {src, dst},
-                                   max_nodes=sub, gate=False)      # ``comp`` above is the plan's ONE labelling: no flood fill per search (10-R1)
+                                   max_nodes=sub, gate=labels)      # ``comp`` above and ``labels`` are the plan's labellings: no flood fill per search (10-R1)
             except NoRoute as e:
                 if e.code == "search_cap":
                     cut[ci], cut_lb[ci] = e, lb

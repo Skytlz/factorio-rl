@@ -1257,3 +1257,54 @@ def test_a_plan_pays_one_labelling_of_the_bare_ground_and_its_searches_spend_at_
     plan_pumpjacks(g, data, gd, [(150, 50)], FluidEnd((6, 50), W_), count=1, fluid_ids={"crude-oil": 6}, params=params2)
     assert box and box[0]._budget[0] == 50_000 - sum(spent) - 160 * 100 // 20, (box[0]._budget, spent)
 
+
+@pytest.mark.parametrize("finite", [False, True])
+@pytest.mark.parametrize("n", [160, 256])
+@pytest.mark.parametrize("budget", [2_100, 12_500, 50_000, 400_000])
+def test_a_band_of_foreign_pipes_across_the_field_reads_no_path_at_every_budget(gd, data, n, budget, finite):
+    """Opus fix 2 (tenth review): a band of 8 columns of foreign-fluid pipes is crossable by a pipe-to-ground on the bare ground (the labelling of the plan saw only the pipes), but nothing may
+    stand beside it, so no run exists: ``search_cap`` up to 400 000 units with the plan's bare labelling alone, ``no_path`` from 100 000 on c63f29e and e74ec1b.  The labelling with the neighbours of
+    other fluids removed says it at once."""
+    g = WorldGrid.empty(n, n)
+    g.own[:, n // 2 - 4:n // 2 + 4] = int(Own.PIPE)
+    g.own_fluid[:, n // 2 - 4:n // 2 + 4] = 77
+    g.terrain[n // 2, n - 10] = int(Terrain.ORE)
+    net(g, 5, n // 2, 9)
+    with pytest.raises(FluidError) as e:
+        plan_oil_field(g, data, gd, [(n - 10, n // 2)], "oil-refinery", "basic-oil-processing", None, sinks={"petroleum-gas": FluidEnd((6, n // 2), W_)}, near=(n - 18, n // 2), count=1,
+                       fluid_ids={"crude-oil": 6, "petroleum-gas": 9}, params=FluidParams(search_budget=budget), stock={"pipe-to-ground": 40} if finite else None)
+    assert e.value.code == "no_path", e.value
+
+
+def test_a_plan_pays_one_flood_fill_per_distinct_labelling(gd, data, monkeypatch):
+    """Opus fixes 1 and 2, the bound: the plan's list ends at budget - (what the searches spent) - W x H / 20 for EVERY labelling the plan built (``PartChecker.floods``: the bare one, and one for the foreign
+    pipes of a given fluid), the searches themselves spent at most the budget."""
+    import factorio_rl.solvers.fluids as F
+    n = 160
+    g = WorldGrid.empty(n, n)
+    g.own[:, n // 2 - 1:n // 2 + 1] = int(Own.PIPE)
+    g.own_fluid[:, n // 2 - 1:n // 2 + 1] = 77
+    g.terrain[n // 2, n - 10] = int(Terrain.ORE)
+    net(g, 5, n // 2, 9)
+    spent = []
+    real = F.find_route
+
+    def spy(*a, **k):
+        b = k["max_nodes"]
+        b0 = b[0]
+        try:
+            return real(*a, **k)
+        finally:
+            spent.append(b0 - b[0])
+    monkeypatch.setattr(F, "find_route", spy)
+    box = []
+    orig = F._with_budget
+    monkeypatch.setattr(F, "_with_budget", lambda p: (box.append(orig(p)), box[-1])[1])
+    try:
+        plan_oil_field(g, data, gd, [(n - 10, n // 2)], "oil-refinery", "basic-oil-processing", None, sinks={"petroleum-gas": FluidEnd((6, n // 2), W_)}, near=(n - 18, n // 2), count=1,
+                       fluid_ids={"crude-oil": 6, "petroleum-gas": 9}, params=FluidParams(search_budget=100_000))
+    except FluidError:
+        pass
+    floods = sum(c.floods for c in box[0]._part["same"].values())
+    assert floods >= 2 and spent and sum(spent) <= 100_000
+    assert box[0]._budget[0] == 100_000 - sum(spent) - floods * (n * n // 20), (box[0]._budget, spent, floods)

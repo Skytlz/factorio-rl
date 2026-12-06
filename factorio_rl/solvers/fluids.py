@@ -469,19 +469,23 @@ def _fair(params, items, run, cost_of=None, lb_of=None, first: bool = False) -> 
     return res, errs, cut
 
 
+def _owed(st: dict) -> int:
+    """W x H / 20 units for every labelling the plan built (``PartChecker.floods``: the bare one and one per distinct stock or foreign-pipe constraint)."""
+    g = st.get("grid")
+    return 0 if g is None else sum(c.floods for c in st.get("same", {}).values()) * (g.W * g.H // 20)
+
+
 def _same_for(params: "FluidParams", mover, costs):
     """The plan's ONE labelling of the bare ground for ``mover`` (``router.part_checker``, built on first use and then asked by every search of the plan, 10-R1): a search that
     the labelling cannot refuse needs no flood fill of its own.  None when the plan has no bare grid (the router then checks by itself).  Its cost, W x H / 20 units, is
-    charged to the plan's budget once, when the plan ends."""
+    charged to the plan's budget once, when the plan ends (and once more for every further labelling a call asks of it, ``PartChecker.constrained``: no underground in stock, no explosives, foreign pipes)."""
     st = params._part
     if not st or "grid" not in st:
         return None
     key = (mover.entity, mover.hop_entity, mover.hop_reach)
     same = st.setdefault("same", {})
     if key not in same:
-        g = st["grid"]
-        same[key] = part_checker(g, mover, costs)
-        st["owed"] = st.get("owed", 0) + g.W * g.H // 20
+        same[key] = part_checker(st["grid"], mover, costs)
     return same[key]
 
 
@@ -499,7 +503,7 @@ def _proven(fn):
             plan = fn(*a, **k)
         finally:
             if creator and params._part:
-                params._budget[0] -= params._part.pop("owed", 0)     # the labellings of ``_same_for``, charged once at the end: a plan costs its budget plus one W x H / 20 per mover
+                params._budget[0] -= _owed(params._part)     # the labellings of ``_same_for``, charged once at the end: a plan costs its budget plus one W x H / 20 per mover
         return replace(plan, proven=False) if params._unproven else plan
     return wrapper
 

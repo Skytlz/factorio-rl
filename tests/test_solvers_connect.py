@@ -1010,3 +1010,23 @@ def test_hard_producers_on_a_big_grid_do_not_starve_the_easy_one_and_the_searche
     m = connect_masks(w, ["iron-plate"])
     assert m.ok[0], (m.codes, spent)
     assert len(spent) > nh and sum(spent) <= C.MASK_BUDGET + 1, (len(spent), sum(spent))
+
+
+@pytest.mark.parametrize("n", [64, 256, 512])
+@pytest.mark.parametrize("wall,w,want", [("water", 3, "stock"), ("cliff", 4, "stock"), ("water", 12, "no_path")])
+def test_a_target_that_needs_undergrounds_or_explosives_the_stock_lacks_reads_stock_at_every_budget(kit, n, wall, w, want):
+    """Opus fix 1 (tenth review): with the searches run without a gate and ``_components`` blind to the stock, a target behind a 3-wide water wall (a 4-wide cliff wall) with no undergrounds in
+    stock exhausted the reachable ground: ``search_cap`` (up to 25 000 units on 512 x 512, and the codec lost the "craft this" answer) where c63f29e, e74ec1b and 0d8dd60 read ``stock`` from
+    5 000 to 25 000.  The plan's labelling with the call's stock (``_Labels``: no underground pair, no explosives) skips that search and the diagnosis finds the run with unlimited stock:
+    ``stock`` from 2 100 units on; a wall wider than any underground is ``no_path``."""
+    g = blank(n, n)
+    x0 = n // 2 - w // 2
+    if wall == "water":
+        water(g, x0, x0 + w, 0, n)
+    else:
+        g.terrain[:, x0:x0 + w] = int(Terrain.CLIFF)
+    world = build(kit, g, [(GEAR, (n // 2 + 20, 4), {"utilisation": 0.2}), (FURNACE, (n // 2 - 24, 4))])
+    for b in (2_100, 12_500, 50_000, 400_000):
+        with pytest.raises(NoConnect) as e:
+            plan_connect(world, "iron-plate", stock={UG: 0}, budget=b)
+        assert e.value.code == want, (n, wall, w, b, e.value.code)
