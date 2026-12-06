@@ -12,7 +12,7 @@
 --   job_skill {k, tick, t, job, skill_hash, window, level}       (format 3; window and level from format 4) the identity the executor reported for that job (macro_job_skills)
 local mlog = {}
 
-mlog.FORMAT = 5  -- 5: the evidence is lua_version 5 (`direct` never falls); 4: the job hash covers machine_status too and job_skill carries window and level (confirmation review of issue 40, fix 3); 2: job_start / job lines (fifth review, A3); 3: the job line carries rh (hash of the whole job record) and a job_skill line follows each job (review of issue 40, fix 2); the reader accepts 1 and 2 too
+mlog.FORMAT = 6  -- 6: the evidence is lua_version 6 (`lost_fluid`, `lost_blind`), the job hash covers the executor, and the log ends with an `end` line {n} when the game ends; 5: the evidence is lua_version 5 (`direct` never falls); 4: the job hash covers machine_status too and job_skill carries window and level (confirmation review of issue 40, fix 3); 2: job_start / job lines (fifth review, A3); 3: the job line carries rh (hash of the whole job record) and a job_skill line follows each job (review of issue 40, fix 2); the reader accepts 1 and 2 too
 mlog.FILE = "macro_log.jsonl"
 local ZERO = string.rep("0", 64)
 

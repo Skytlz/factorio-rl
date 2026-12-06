@@ -121,6 +121,7 @@ function skill.setup(S, spec)
   S.job, S.job_id, S.job_log, S.job_stats = nil, 0, {}, { started = 0, blocked = 0, flat = 0, depots = 0 }
   S.real_banked_in, S.real_banked_out = {}, {} -- the same, kept apart in what the cells delivered and what they took out (evidence report)
   S.real_banked, S.real_cells = {}, 0 -- real_moves of cells that are gone, and how many cells ever stood (docs/EXECUTOR.md 14.3)
+  S.lost_fluid, S.lost_blind = {}, {} -- the fluid that left with the machines that were lost or taken away (per fluid), and the machines whose fluid could not be read (per kind): evidence 6
   S.direct_peak, S.direct_un = {}, {} -- the highest direct fluid value of every consumer that was ever joined to a maker, and the fluids with a pipe, tank or pump in the way (macro.lua peak / note_direct; evidence `direct`)
   S.task, enc, geo_cache = nil, nil, {}
   local T = S.cfg.job_task
@@ -197,6 +198,19 @@ end
 
 local function ret(J, name, n)
   J.returned[name] = (J.returned[name] or 0) + n
+end
+
+--- A machine leaves the registry (destroyed by enemies, removed, undone, picked up): the fluid in its boxes is gone with it, neither consumed nor held.  Read while the entity is valid
+--- (the evidence's `lost_fluid`, per fluid); a machine whose entity is already invalid is counted in `lost_blind` (per kind) and the audit allows what its boxes could hold.
+function skill.note_fluid_loss(S, m, K)
+  if not S.lost_fluid then return end
+  local e = m.e
+  local ok, c = pcall(function() if e and e.valid then return e.get_fluid_contents() end end)
+  if ok and c then
+    for f, a in pairs(c) do S.lost_fluid[f] = (S.lost_fluid[f] or 0) + a end
+  elseif K and K.name then
+    S.lost_blind[K.name] = (S.lost_blind[K.name] or 0) + 1
+  end
 end
 
 --- Hand back what is inside entity `e` (counted per flow scope: a chest's contents are depot_hauling, a furnace's its own scopes).
@@ -314,7 +328,7 @@ local function canon_job(rec)
   for i, name in ipairs(ms) do ms[i] = name .. ":" .. jnum(rec.machine_status[name]) end -- (log format 4: the machine status shares the record carries)
   return table.concat({ jnum(rec.job), tostring(rec.kind), tostring(rec.status), tostring(rec.fail_reason or ""), jnum(rec.t_start), jnum(rec.t_end), jnum(rec.ticks),
     jnum(an[1]), jnum(an[2]), jnum(rec.anchor_dist), jnum(rec.store_dist), jnum(rec.machines_at_start), jnum(rec.walk_ticks), jnum(rec.walk_tiles), jnum(rec.trips),
-    jnum(rec.placements), jnum(rec.removed), jnum(rec.invalid), table.concat(sp, ","), jnum(cl.trees), jnum(cl.rocks), fl, ws, jnum(rec.actions), #ms > 0 and table.concat(ms, ",") or "-" }, "|")
+    jnum(rec.placements), jnum(rec.removed), jnum(rec.invalid), table.concat(sp, ","), jnum(cl.trees), jnum(cl.rocks), fl, ws, jnum(rec.actions), #ms > 0 and table.concat(ms, ",") or "-", tostring(rec.executor or "-") }, "|") -- (log format 6: the executor the record names, "e3" for the real builder, is part of the record the mod vouches for)
 end
 
 local function finish(S, J, status, reason)

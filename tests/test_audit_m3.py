@@ -19,7 +19,7 @@ from test_audit_p3 import dflt  # noqa: F401  (fixture)
 from test_trace import _honest
 
 
-def _v3(tr, held=None, fluid=None, real=None, real_in=None, real_out=None, links=None, lua_version=3, direct=None, unmeasured=None):
+def _v3(tr, held=None, fluid=None, real=None, real_in=None, real_out=None, links=None, lua_version=3, direct=None, unmeasured=None, lost=None, blind=None):
     """The trace as the version 3 recorder writes it: every snapshot carries the mod's measurement (here: the same contents all game long)."""
     out = copy.deepcopy(tr)
     for s in _snaps(out):
@@ -29,6 +29,9 @@ def _v3(tr, held=None, fluid=None, real=None, real_in=None, real_out=None, links
         if lua_version >= 4:  # review of issue 40, fix 3: the fluid that machines joined to a maker could have consumed, per fluid
             s["evidence"]["direct"] = dict(direct or {})
             s["evidence"]["direct_unmeasured"] = list(unmeasured or [])
+        if lua_version >= 6:  # eighth review, 8-A1: the fluid that left with machines destroyed or taken away, and the machines whose fluid the mod could not read
+            s["evidence"]["lost_fluid"] = dict(lost or {})
+            s["evidence"]["lost_blind"] = dict(blind or {})
     out.meta["snapshot_version"] = 3
     return out
 
@@ -185,6 +188,8 @@ def _modlog_records(spec, tr):
         verb, arg = back[st["action"] if st.get("valid", True) else spec.describe_action(spec.A_WAIT)]
         recs.append({"k": "action", "v": verb, "arg": arg, "ok": True, "t": ends[i], "tick": int(ends[i] * 60)})
         recs.append({"k": "evidence", **st["after"]["evidence"], "tick": int(ends[i + 1] * 60)})
+    if T.MODLOG_FORMAT >= 6:  # the mod ends a finished game's log with a line that counts the lines before it
+        recs.append({"k": "end", "n": len(recs), "tick": int(ends[-1] * 60)})
     return recs
 
 
@@ -212,7 +217,7 @@ def test_the_mod_log_refuses_a_dropped_changed_or_inserted_line(dflt):
     for bad in (lines[:5] + lines[6:], lines[:5] + [lines[5].replace('"t":', '"t":1')] + lines[6:], lines[:5] + [lines[4]] + lines[5:]):
         probs = T.audit_modlog(spec, v3, "\n".join(bad) + "\n")
         assert probs and "broken at line" in probs[0], probs
-    assert any("actions but the trace has" in p for p in T.audit_modlog(spec, v3, "\n".join(lines[:-2]) + "\n"))
+    assert any("actions but the trace has" in p for p in T.audit_modlog(spec, v3, "\n".join(lines[:-3]) + "\n"))  # the last action, its evidence and the end line
 
 
 def test_an_executor_that_misreports_its_decisions_is_caught_by_the_mod_log(dflt):

@@ -19,7 +19,7 @@ from test_trace import _honest  # noqa: E402
 @pytest.fixture(autouse=True)
 def _fluid_tests_edit_machine_counts(request, monkeypatch):
     """The A1 tests put machines into a trace without BUILD decisions (``_with_pair``): the per-snapshot rule of A2 is off for them, on for every other test of this file."""
-    if request.node.name.startswith(("test_a1", "test_fix3", "test_fix5", "test_c2", "test_d1", "test_d2", "test_d5", "test_7a3", "test_n7", "test_item4")):
+    if request.node.name.startswith(("test_a1", "test_fix3", "test_fix5", "test_c2", "test_d1", "test_d2", "test_d5", "test_7a3", "test_n7", "test_item4", "test_8a1", "test_8a2", "test_7a4", "test_7a5")):
         monkeypatch.setattr(T, "audit_snapshot_counts", lambda *a, **k: [])
 
 
@@ -88,7 +88,7 @@ def test_a3_a_simulator_trace_with_a_job_log_gets_no_cell_credit(logi):
 
 def _with_job_lines(spec, tr, jobs, v=2, mutate=None):
     v3 = _v3(_as(tr, "real"))
-    recs = _modlog_records(spec, v3)
+    recs = [r for r in _modlog_records(spec, v3) if r["k"] != "end"]  # (the end line goes last, below, for a log of format 6 only)
     recs[0]["v"] = v
     if v >= 2:
         for j in jobs:
@@ -96,6 +96,8 @@ def _with_job_lines(spec, tr, jobs, v=2, mutate=None):
             recs.append({"k": "job", "job": j["job"], "kind": j["kind"], "status": j["status"], "t_start": j["t_start"], "t_end": j["t_end"], "t": j["t_end"], "tick": int(j["t_end"] * 60)})
     if mutate:
         mutate(recs)
+    if v >= 6:
+        recs.append({"k": "end", "n": len(recs), "tick": 0})
     return v3, _chain(recs)
 
 
@@ -319,12 +321,16 @@ def test_7a1_a_craft_ordered_one_or_two_decisions_before_the_snapshot_is_genuine
     for it in spec.items:  # the allowance of every item is its largest recipe yield (at least the one unit), from the game data; one unit more is refused
         if spec.gd.items[it].is_fluid:
             continue
-        y = T.item_max_yield(spec, it)
-        assert y == max([1.0] + [float(r.products[it]) for r in spec.gd.recipes_producing(it)])
+        y = T.hand_max_yield(spec, it)
+        assert y == max([1.0] + [float(spec.gd.recipes[r].products[it]) for r in spec.hand if it in spec.gd.recipes[r].products])
         allowed = T.snapshot_lag_allowance(spec, it)
         assert allowed == y + 0.001 or allowed == T.SNAPSHOT_PLACED_SLACK, (it, allowed)
     assert T.item_max_yield(spec, "copper-cable") == T.item_max_yield(spec, "rail") == T.item_max_yield(spec, "iron-stick") == 2.0
-    assert T.item_max_yield(spec, "production-science-pack") == 3.0  # a machine craft of yield 3 (the reviewer's 6 traces with an excess of 3)
+    assert T.item_max_yield(spec, "production-science-pack") == T.hand_max_yield(spec, "production-science-pack") == 3.0  # the reviewer's 6 traces with an excess of 3 (the character crafts it)
+    assert T.hand_craft_min_ticks(spec) == 30.0  # read from the game data, not written
+    for it in ("sulfur", "plastic-bar", "concrete"):  # machines only (a fluid in the recipe, or a machine category): the craft in flight is one unit
+        if it in spec.item_index:
+            assert T.hand_max_yield(spec, it) == 1.0 and T.item_max_yield(spec, it) >= 1.0, it
     ps = "production-science-pack"
     assert audit_snapshot_counts(spec, _stock_over(spec, tr, ps, 2.9, "wait(60)")) == []
     assert audit_snapshot_counts(spec, _stock_over(spec, tr, ps, 3.5, "wait(60)")), "yield + 1 beyond the slack is refused: the forger at the new slack hides at most one craft"
@@ -770,7 +776,7 @@ def test_n7_an_evidence_less_trace_gets_masters_verdict_on_the_pumpjack_only_flu
     assert any("only pumpjacks make it" in p for p in _floors(spec, tr, lie)), "beside log-consistent evidence the refusal holds"
 
 
-def test_item3_the_allowance_widens_with_the_recorded_daemon_period(dflt):
+def test_item3_the_allowance_never_widens_and_a_recorded_daemon_period_other_than_30_is_a_finding(dflt):
     spec, tr = dflt
     item = "copper-cable"  # yield 2
 
@@ -837,3 +843,137 @@ def test_item4_a_trace_recorded_with_the_log_off_is_version_2_and_keeps_masters_
     assert _audit_main(path) == 0
     out = capsys.readouterr().out
     assert "UNMEASURED" in out and "recorded without the mod evidence" in out, out
+
+
+# ------------------------------------------------------------------------------------------------ eighth review, 8-A1: fluid lost with a machine
+def _lost_trace(dflt, lost=None, blind=None, losses=0, lua=6):
+    from test_audit_a4 import _with_pair
+    spec, tr = dflt
+    tr = _v3(_with_pair(tr, spec), lua_version=lua, direct={}, unmeasured=[], lost=lost, blind=blind)
+    for s in _snaps(tr):
+        s["losses"] = float(losses)
+    return spec, tr
+
+
+def _gap_lie(spec, tr, frac=0.5):
+    """The counters of a game in which fluid vanished with machines: made minus removed does not agree with consumed minus inserted."""
+    lie = _honest(tr, spec)
+    for r in lie:
+        d = r["path"]["water"]
+        d["daemon_inserted"], d["daemon_removed"] = 0.0, frac * d["produced"]
+    last = lie[-1]["path"]["water"]
+    return lie, abs((last["produced"] - last["daemon_removed"]) - (last["consumed"] - last["daemon_inserted"]))
+
+
+def _balance(probs):
+    return [p for p in probs if "fluid boxes hold" in p and "water" in p]
+
+
+def test_8a1_fluid_lost_with_destroyed_machines_is_in_the_balance_and_only_up_to_the_bound(dflt):
+    spec, tr = _lost_trace(dflt)
+    lie, gap = _gap_lie(spec, tr)
+    assert gap > 100 and _balance(_audit(spec, tr, lie)), "no lost fluid recorded: the gap is refused (the old behaviour)"
+    spec, tr = _lost_trace(dflt, lost={"water": gap + 1.0}, losses=100000)  # the mod measured that this much water went with the machines biters destroyed
+    assert _balance(_audit(spec, tr, lie)) == []
+    spec, tr = _lost_trace(dflt, lost={"water": gap / 2}, losses=100000)
+    assert _balance(_audit(spec, tr, lie)), "less than the gap: refused"
+    spec, tr = _lost_trace(dflt, lost={"water": gap + 1.0}, losses=0)  # no machine was lost, removed or undone: the forged figure has nothing to come from
+    assert _balance(_audit(spec, tr, lie)), "bounded by the boxes of the machines that left"
+    spec, tr = _lost_trace(dflt, lost={"water": gap + 1.0}, losses=100000)
+    for s in _snaps(tr)[:-2]:
+        s["evidence"]["lost_fluid"] = {"water": gap + 10.0}
+    assert any("lost fluid falls" in p for p in _audit(spec, tr, lie)), "cumulative: it never falls"
+
+
+def test_8a1_a_machine_whose_fluid_the_mod_could_not_read_allows_its_boxes(dflt):
+    spec, tr = _lost_trace(dflt)
+    lie, gap = _gap_lie(spec, tr)
+    spec, tr = _lost_trace(dflt, blind={"no-such-kind": 5}, losses=100000)
+    assert _balance(_audit(spec, tr, lie)), "a kind the spec does not know allows nothing"
+    kinds = [k.name for k in spec.kinds]
+    vols = {k: sum(float(b.volume or 0.0) for b in spec.gd.fluid_boxes.get(spec.kinds[i].machine, ())) for i, k in enumerate(kinds)}
+    big = max(vols, key=vols.get)
+    n = int(gap / vols[big]) + 2
+    spec, tr = _lost_trace(dflt, blind={big: n}, losses=100000)
+    assert _balance(_audit(spec, tr, lie)) == []
+
+
+def test_8a1_evidence_of_lua_version_5_gets_no_lost_fluid(dflt):
+    spec, tr = _lost_trace(dflt, lua=5)
+    lie, gap = _gap_lie(spec, tr)
+    for s in _snaps(tr):
+        s["evidence"]["lost_fluid"] = {"water": gap + 1.0}  # a lua_version 5 mod never wrote it: the key is ignored
+        s["losses"] = 100000.0
+    assert _balance(_floors(spec, tr, lie))
+
+
+def test_8a1_the_lost_fluid_tables_are_validated(dflt):
+    spec, tr = _lost_trace(dflt, lost={"water": 1.0})
+    check_trace_numbers(tr)
+    for bad in (-1.0, float("nan"), True):
+        forged = copy.deepcopy(tr)
+        _snaps(forged)[2]["evidence"]["lost_fluid"] = {"water": bad}
+        with pytest.raises(ValueError, match="lost_fluid"):
+            check_trace_numbers(forged)
+    forged = copy.deepcopy(tr)
+    _snaps(forged)[2]["evidence"].pop("lost_blind")
+    with pytest.raises(ValueError, match="lost_blind"):
+        check_trace_numbers(forged)
+
+# ------------------------------------------------------------------------------------------------ seventh review 7-A4 / 7-A5 and eighth review 8-A2 (log format 6)
+def _tail_logged(spec, tr):
+    from test_audit_m3 import _chain, _modlog_records
+    v3 = _v3(tr, lua_version=6)
+    return v3, _modlog_records(spec, v3)
+
+
+def test_7a5_a_log_of_format_6_must_end_with_its_end_line_and_a_prefix_is_refused(dflt):
+    spec, tr = dflt
+    v3, recs = _tail_logged(spec, tr)
+    assert recs[-1]["k"] == "end" and recs[-1]["n"] == len(recs) - 1
+    assert T.audit_modlog(spec, v3, _chain(recs), None, True) == []
+    no_end = recs[:-1]
+    assert any("no end line" in p for p in T.audit_modlog(spec, v3, _chain(no_end), None, True))
+    assert not any("end line" in p for p in T.audit_modlog(spec, v3, _chain(no_end), None, False)), "a game in progress has none yet"
+    wrong = recs[:-1] + [{**recs[-1], "n": recs[-1]["n"] - 1}]
+    assert any("end line" in p for p in T.audit_modlog(spec, v3, _chain(wrong), None, False))
+    twice = recs + [recs[-1]]
+    assert any("end line" in p for p in T.audit_modlog(spec, v3, _chain(twice), None, False))
+    old = [{**recs[0], "v": 5}] + [r for r in recs[1:] if r["k"] != "end"]
+    assert not any("end line" in p for p in T.audit_modlog(spec, v3, _chain(old), None, True)), "a log of format 5 has no end line and keeps its exit code"
+
+
+def test_7a4_the_executor_is_part_of_the_hash_and_a_job_type_other_than_build_is_refused(logi):
+    import hashlib
+    spec, tr = logi
+    jobs = [dict(j, executor="e3", job_type="build", flow=None, job_eta=None, ideal=None) for j in _cells_of(tr, spec)]
+
+    def log_for(js, ver=6):
+        v3 = _v3(_as(tr, "real"), lua_version=6)
+        recs = [r for r in _modlog_records(spec, v3) if r["k"] != "end"]
+        recs[0]["v"] = ver
+        for j in js:
+            recs.append({"k": "job_start", "job": j["job"], "kind": j["kind"], "t": j["t_start"], "tick": int(j["t_start"] * 60)})
+            recs.append({"k": "job", "job": j["job"], "kind": j["kind"], "status": j["status"], "t_start": j["t_start"], "t_end": j["t_end"], "t": j["t_end"], "tick": int(j["t_end"] * 60),
+                         "rh": hashlib.sha256(T.job_canon(j, executor=ver >= 6).encode()).hexdigest()})
+            recs.append({"k": "job_skill", "job": j["job"], "skill_hash": j["skill_hash"], "window": j["window"], "level": j["level"], "t": j["t_end"], "tick": 0})
+        recs.append({"k": "end", "n": len(recs), "tick": 0})
+        return v3, _chain(recs)
+    v3, log = log_for(jobs)
+    assert T.audit_modlog(spec, v3, log, jobs, True) == []
+    edited = [dict(jobs[0], executor="e1")] + jobs[1:]  # the executor of a record edited after the game
+    assert any("hash" in p for p in T.audit_modlog(spec, v3, log, edited, True))
+    other = [dict(jobs[0], job_type="rebuild")] + jobs[1:]
+    v3b, log_b = log_for(other)
+    assert any("job_type" in p for p in T.audit_modlog(spec, v3b, log_b, other, True))
+
+
+def test_8a2_a_log_consistent_trace_with_an_unmeasured_fluid_is_not_called_log_inconsistent(dflt):
+    from test_audit_a4 import _with_pair
+    spec, tr = dflt
+    v6 = _v3(_with_pair(tr, spec), lua_version=6, direct={}, unmeasured=["water"])
+    note = T.fluid_hiding_note(spec, v6, True)
+    assert note is not None and "NOT log-consistent" not in note and "unmeasured" in note, note
+    v5 = _v3(_with_pair(tr, spec), lua_version=5, direct={}, unmeasured=[])
+    note5 = T.fluid_hiding_note(spec, v5, False)
+    assert note5 is not None and "log" in note5 and "NOT log-consistent" not in note5

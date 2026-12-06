@@ -231,3 +231,33 @@ rcon.print("{}")""", timeout=60)
         assert all(b >= a for a, b in zip(seq, seq[1:])), seq  # never falls
     finally:
         be.close() if hasattr(be, "close") else None
+
+
+def _lose(kind, how, fluid, amount):
+    """A live game: BUILD one machine of ``kind`` (a boiler, an offshore pump, a steam engine), fill its boxes, take it out of the game as ``how`` says, read the evidence."""
+    spec = MacroSpec()
+    be = RealBackend(spec, 1, instance_ids=[21], seed=1234, cfg=RealConfig(reseed=False, record_log=True, test_ops=True))
+    try:
+        be.reset()
+        inst = be.instances[0]
+        a = next(i for i in range(spec.n_actions) if spec.describe_action(i) == f"build({kind})")
+        for _ in range(6):  # a build may need more decisions (the executor's daemon crafts the parts first); the op below says whether a machine of the kind stands
+            be.step(torch.tensor([a]))
+        before = inst.call("macro_evidence")
+        assert before["lua_version"] == 6 and not before["lost_fluid"], before
+        assert inst.call("macro_test_lose_fluid_machine", kind=kind, how=how, fluid=fluid, amount=amount)["lost"]
+        return inst.call("macro_evidence"), before
+    finally:
+        be.close() if hasattr(be, "close") else None
+
+
+@pytest.mark.parametrize("kind,fluid,amount", [("boiler", "water", 150.0), ("offshore-pump", "water", 90.0), ("steam-engine", "steam", 120.0)])
+@pytest.mark.parametrize("how", ["die", "remove"])
+def test_8a1_the_fluid_of_a_machine_that_dies_or_is_removed_is_counted_as_lost(kind, how, fluid, amount):
+    """Eighth review, 8-A1: the fluid inside a machine that biters destroy (``die``: ``lose_machine``) or that a job removes, undoes or picks up (``remove``: ``unregister``) is neither consumed nor
+    held, so the mod notes it in ``lost_fluid``.  Boiler, offshore pump and steam engine: the fluid kinds of the game with boxes of their own.  Pipes and tanks are no registered machines:
+    their fluid is in no ``held_fluid`` either, so nothing is owed for them."""
+    ev, before = _lose(kind, how, fluid, amount)
+    assert ev["lost_fluid"].get(fluid, 0.0) >= amount - 0.5, ev["lost_fluid"]
+    assert not ev["lost_blind"], ev["lost_blind"]
+    assert ev["held_fluid"].get(fluid, 0.0) < before["held_fluid"].get(fluid, 0.0) + amount, "the machine no longer holds it"
