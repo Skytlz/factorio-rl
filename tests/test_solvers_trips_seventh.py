@@ -465,3 +465,77 @@ def test_v5_the_real_builder_hands_every_plan_to_validate_plan(gd, monkeypatch):
     monkeypatch.setattr(eb, "_solvers", lambda: {**real, "plan_job": forged_plan_job})
     rec = eb.RealBuilder(spec, eb.BuilderConfig()).prepare(game, "stone-furnace:iron-plate")
     assert len(game.sent) == 1 and "plan" not in game.sent[0] and game.sent[0]["fail"].startswith("validate_plan:")      # the game is told the job failed, with the validator's reason
+
+
+# ------------------------------------------------------------------------------------------------------------------- 7-V6, 7-P4
+def test_v6_a_start_box_on_blocked_ground_may_leave_it_but_not_walk_deeper_into_it(gd):
+    """The start (9.9, 5.5) has its box 0.1 over a water tile.  The honest first step out is accepted; a first walk that goes 0.55 into the pond is refused."""
+    g = open_grid(30, 12)
+    g.terrain[4:8, 10] = int(Terrain.WATER)
+    job = JobSpec.build((20.5, 5.5), [Placement("wooden-chest", 20.5, 5.5)], home=(5, 5), start=(9.9, 5.5))
+    plan = plan_of(job, gd, g)
+    w = next(s for s in plan.steps if s.kind == "walk")
+    via = (tuple(w.at), (10.45, 5.5))
+    length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(via, via[1:]))
+    forged = replace(plan, steps=tuple(replace(s, via=via, to=(10.45, 5.5), tiles=length, ticks=int(math.ceil(length / 0.1484375 * 1.15)) + 5) if s is w else s for s in plan.steps))
+    assert has(validate_plan(forged, job=job, grid=g, gd=gd), "overlaps blocked ground")
+
+
+def test_v6_a_water_corner_clipped_by_a_hundredth_of_a_tile_is_a_hit(gd):
+    """The segment from (9.0, 10.62) to (10.62, 9.0) passes 0.014 inside the character's box around the corner (10, 10) of a water tile; the old 0.05 sampling stepped over it."""
+    open_g = open_grid(30, 20)
+    job = JobSpec.build((20.5, 5.5), [Placement("wooden-chest", 20.5, 5.5)], home=(5, 5), start=(9.0, 10.62))
+    plan = plan_of(job, gd, open_g)
+    g = open_grid(30, 20)
+    g.terrain[10, 10] = int(Terrain.WATER)
+    seg = ((9.0, 10.62), (10.62, 9.0))
+    L = math.hypot(1.62, 1.62)
+    w = next(s for s in plan.steps if s.kind == "walk")
+    forged = replace(plan, steps=tuple(replace(s, via=seg, to=seg[1], tiles=L, ticks=int(math.ceil(L / 0.1484375 * 1.15)) + 5) if s is w else s for s in plan.steps))
+    assert has(validate_plan(forged, job=job, grid=g, gd=gd), "tile (10, 10)")
+    safe = replace(plan, steps=tuple(replace(s, via=((9.0, 10.58), (10.58, 9.0)), to=(10.58, 9.0), tiles=L, ticks=int(math.ceil(L / 0.1484375 * 1.15)) + 5) if s is w else s for s in plan.steps))
+    assert not has(validate_plan(safe, job=job, grid=g, gd=gd), "tile (10, 10)")           # 0.02 further out: clear
+
+
+def test_v6_a_nan_in_a_walk_is_a_finding_not_an_exception(gd):
+    job = chests_job()
+    plan = plan_of(job, gd)
+    w = next(s for s in plan.steps if s.kind == "walk")
+    for bad in (replace(w, via=(tuple(w.at), (float("nan"), 1.0))), replace(w, to=(float("nan"), 1.0)), replace(w, ticks=float("nan")), replace(w, tiles=float("inf"))):
+        forged = replace(plan, steps=tuple(bad if s is w else s for s in plan.steps))
+        assert has(validate_plan(forged, job=job, grid=open_grid(), gd=gd), "not a finite number")
+
+
+def test_v6_the_end_position_and_the_trips_of_a_plan_are_checked(gd):
+    job = chests_job()
+    plan = plan_of(job, gd)
+    assert has(validate_plan(replace(plan, end_pos=(0.0, 0.0)), job=job, grid=None, gd=gd), "the plan says the character ends at")
+    t0 = replace(plan.trips[0], peak_slots=99)
+    assert has(validate_plan(replace(plan, trips=(t0,) + plan.trips[1:]), job=job, grid=None, gd=gd), "says it needs 99 slots")
+    t2 = replace(plan.trips[0], end=plan.trips[0].t0 - 1)
+    assert has(validate_plan(replace(plan, trips=(t2,) + plan.trips[1:]), job=job, grid=None, gd=gd), "before it starts")
+
+
+def test_p4_the_wood_of_150_trees_in_the_way_gets_the_slots_it_needs(gd, P):
+    """150 columns of trees to cross (600 wood, six slots) and 78 stacks of coal in 80 slots: the reserve grows past four slots, the plan makes two trips and every piece of wood is given."""
+    W = 200
+    g = put_trees(open_grid(W, 3), [(15 + k + 0.5, y + 0.5) for k in range(150) for y in range(3)])
+    job = housekeeping_job("refuel", [((W - 5, 1), {"coal": 50 * 78})], home=(2, 1))
+    plan = plan_job(job, gd, grid=g)
+    wood = sum(c for s in plan.steps if s.kind == "mine" for i, c in s.gain if i == "wood")
+    given = sum(s.count for s in plan.steps if s.kind == "give" and s.item == "wood")
+    assert wood == 600 and given == 600 and len(plan.trips) == 2, (wood, given, len(plan.trips))
+
+
+def test_p4_a_clearing_with_the_id_minus_one_listed_twice_is_mined_once(gd, P):
+    from factorio_rl.solvers.router import Clearing
+    g = put_trees(open_grid(), [(20.5, 10.5)])
+    c = Clearing(entity_id=-1, x=20, y=10, proto="tree-01", seconds=0.55, yields=(("wood", 4),))
+    job = JobSpec.build((20.5, 10.5), [Placement("wooden-chest", 20.5, 10.5)], home=(5, 10), clearings=(c, c))
+    plan = plan_job(job, gd, grid=g)
+    assert len(mines_of(plan)) == 1
+    assert validate_plan(plan, job=job, grid=g, gd=gd) == []
+    g2 = open_grid()                                                           # no table: the tile alone holds the tree
+    g2.terrain[10, 20] = int(Terrain.TREE)
+    plan2 = plan_job(job, gd, grid=g2)
+    assert len(mines_of(plan2)) == 1 and validate_plan(plan2, job=job, grid=g2, gd=gd) == []

@@ -186,6 +186,31 @@ class _Ground:
                 ok &= ~bad
         return ok
 
+    def seg_blocked(self, p, q, hw: float):
+        """The first blocked tile (or ``"edge"``) that the character's box, its centre going from p to q, passes through the open interior of: exact, the box
+        swept along the segment against each blocked tile enlarged by ``hw`` (no sampling: a water corner clipped by 0.01 is a hit).  None: clear."""
+        g = self.grid
+        xlo, xhi, ylo, yhi = min(p[0], q[0]) - hw, max(p[0], q[0]) + hw, min(p[1], q[1]) - hw, max(p[1], q[1]) + hw
+        if xlo < -_EPS or ylo < -_EPS or xhi > g.W + _EPS or yhi > g.H + _EPS:
+            return "edge"
+        tx0, ty0 = max(0, int(math.floor(xlo))), max(0, int(math.floor(ylo)))
+        tx1, ty1 = min(g.W - 1, int(math.floor(xhi))), min(g.H - 1, int(math.floor(yhi)))
+        for dy, dx in zip(*np.nonzero(self.blocked[ty0:ty1 + 1, tx0:tx1 + 1])):
+            tx, ty = tx0 + int(dx), ty0 + int(dy)
+            if _seg_in_box(p, q, (tx - hw, ty - hw, tx + 1 + hw, ty + 1 + hw)):
+                return (tx, ty)
+        return None
+
+    def overlap_area(self, x: float, y: float, hw: float) -> float:
+        """The area of the character's box at (x, y) that lies on blocked tiles or outside the grid."""
+        g, area = self.grid, 0.0
+        for tx in range(int(math.floor(x - hw)), int(math.floor(x + hw)) + 1):
+            for ty in range(int(math.floor(y - hw)), int(math.floor(y + hw)) + 1):
+                ix, iy = min(x + hw, tx + 1) - max(x - hw, tx), min(y + hw, ty + 1) - max(y - hw, ty)
+                if ix > 0 and iy > 0 and (not (0 <= tx < g.W and 0 <= ty < g.H) or self.blocked[ty, tx]):
+                    area += ix * iy
+        return area
+
     def start_ok(self, x: float, y: float) -> bool:
         """A start point: inside the closed grid and on (or, on a tile edge, beside) a walkable tile."""
         g = self.grid
@@ -221,6 +246,19 @@ def _turned_size(gd, entity, d) -> tuple:
     """``_tile_size`` of the entity turned ``d`` quarter turns (an east or west heading swaps width and height)."""
     w, h = _tile_size(gd, entity)
     return (h, w) if d is not None and int(d) % 2 else (w, h)
+
+
+def _finite_step(s) -> bool:
+    """Every number a step carries that the checks compute with is a finite number (a NaN is a finding, not an exception)."""
+    try:
+        vals = [s.ticks, s.t0, s.tiles, *s.at]
+        if s.to is not None:
+            vals += list(s.to)
+        for pt in (s.via or ()):
+            vals += list(pt)
+        return all(math.isfinite(float(v)) for v in vals)
+    except (TypeError, ValueError):
+        return False
 
 
 def _text_tree(name, facts) -> str:
@@ -458,6 +496,10 @@ def _craft_errors(i: int, s, gd, D: dict, by: dict) -> list:
     return errs
 
 
+def errs_nonfinite(builder) -> bool:
+    return any(not _finite_step(s) for _, s in builder)
+
+
 def _half_sides(box) -> tuple:
     """(shortest, longest) of the four half sides of a collision box [[x0, y0], [x1, y1]] around the entity's position."""
     (x0, y0), (x1, y1) = box
@@ -577,6 +619,9 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
     cur, t_end, first_walk, prev = start, 0, True, None
     builder = [(i, s) for i, s in enumerate(plan.steps) if s.track == "builder"]
     for i, s in builder:
+        if not _finite_step(s):
+            errs.append(f"step {i} ({s.kind}): a time, length or position that is not a finite number")
+            continue
         if s.ticks < 0:
             errs.append(f"step {i} ({s.kind}): charged {s.ticks} ticks")
         if s.t0 != t_end:
@@ -601,15 +646,23 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
                 errs.append(f"step {i} ({s.note}): the walk is recorded as {s.tiles:.3f} tiles but its polyline is {length:.3f}")
             if ground is not None:
                 for k, (p, q) in enumerate(zip(pts, pts[1:])):
-                    n = max(1, int(math.ceil(_dist(p, q) / 0.05)))
-                    f = np.arange(n + 1) / n
-                    xs, ys = p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1])
-                    ok = ground.box_free(xs, ys, hw)
                     if first_walk and k == 0 and start_overlaps and _dist(pts[0], start) < tol:
-                        ok |= np.hypot(xs - p[0], ys - p[1]) <= 3.0 * hw      # the first step in from a start nearer blocked ground than the character is wide
-                    if not ok.all():
-                        j = int(np.argmin(ok))
-                        errs.append(f"step {i} ({s.note}): the character's box at ({xs[j]:.3f}, {ys[j]:.3f}) overlaps blocked ground or leaves the grid")
+                        # a start nearer blocked ground than the character is wide: the first step OUT of it (within 3 half widths, never onto more blocked ground than the start has)
+                        n = max(1, int(math.ceil(_dist(p, q) / 0.05)))
+                        f = np.arange(n + 1) / n
+                        xs, ys = p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1])
+                        ok = ground.box_free(xs, ys, hw)
+                        a0 = ground.overlap_area(start[0], start[1], hw)
+                        for j in np.nonzero(~ok & (np.hypot(xs - p[0], ys - p[1]) <= 3.0 * hw))[0]:
+                            ok[j] = ground.overlap_area(float(xs[j]), float(ys[j]), hw) <= a0 + 1e-9
+                        if not ok.all():
+                            j = int(np.argmin(ok))
+                            errs.append(f"step {i} ({s.note}): the character's box at ({xs[j]:.3f}, {ys[j]:.3f}) overlaps blocked ground or leaves the grid")
+                            break
+                        continue
+                    hit = ground.seg_blocked(p, q, hw)
+                    if hit is not None:
+                        errs.append(f"step {i} ({s.note}): the character's box on segment {k} of the walk overlaps blocked ground or leaves the grid ({'the edge of the grid' if hit == 'edge' else 'tile ' + str(hit)})")
                         break
                 skip = set(ground.inside(pts[0])) if first_walk and _dist(pts[0], start) < tol else set()      # a start inside a tree's box: that tree is not blamed
                 for k, (p, q) in enumerate(zip(pts, pts[1:])):
@@ -766,6 +819,14 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
             errs.append(f"step {j} (mine): the tree {ground.t_name[ti]} at {ground.t_pos[ti]} is neither a clearing of the job nor crossed by a later walk of the plan")
     r_errs, held = _replay(plan.steps, gd, n_slots)          # order and inventory: nothing is used before it is held, the slots are never exceeded
     errs += r_errs
+    if builder and not errs_nonfinite(builder) and _dist(cur, plan.end_pos) > tol:
+        errs.append(f"the plan says the character ends at {tuple(plan.end_pos)}, its last step ends at {cur}")
+    for tp in (plan.trips or ()):
+        if tp.peak_slots > n_slots:
+            errs.append(f"trip {tp.index} says it needs {tp.peak_slots} slots at most, the character has {n_slots}")
+        if tp.end < tp.t0:
+            errs.append(f"trip {tp.index} ends at tick {tp.end} before it starts at {tp.t0}")
+
     if t_end != plan.ticks and builder:
         errs.append(f"the builder's steps end at tick {t_end}, the plan says {plan.ticks}")
     for item, pt, _, _ in left_pl:

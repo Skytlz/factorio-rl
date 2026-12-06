@@ -449,6 +449,11 @@ class _Work:
         if table and stop.placements:                       # a tile can hold two trees, the grid keeps one id per tile: the table is the source (issue 21, T7)
             from .clearing import clearings_in
             have = {int(getattr(c, "entity_id", -1)) for c in self.clears}
+            no_id = {}                                       # the clearings the job lists with no id, by prototype and point: each stands for one tree of the table (7-P4)
+            for c in self.clears:
+                if int(getattr(c, "entity_id", -1)) <= 0:
+                    k = (c.proto, round(float(c.x), 6), round(float(c.y), 6))
+                    no_id[k] = no_id.get(k, 0) + 1
             tiles = set()
             for p in stop.placements:
                 w, h = _footprint(p.entity or p.item, p.direction, gd)
@@ -460,6 +465,10 @@ class _Work:
             for c in clearings_in(grid, sorted(tiles), gd, params):
                 if c.kind == "tree" and not any(_overlaps(box_of(c.proto), (c.x, c.y), b) for b in boxes):
                     continue                                # the tree touches a tile of the footprint but not the machine's collision box: the game places over it (issue 42, sixth review)
+                k = (c.proto, round(float(c.x), 6), round(float(c.y), 6))
+                if no_id.get(k, 0) > 0 and int(c.entity_id) not in have:
+                    no_id[k] -= 1
+                    continue
                 if int(c.entity_id) not in have:
                     self.clears.append(c)
                     have.add(int(c.entity_id))
@@ -866,20 +875,20 @@ def plan_job(job: JobSpec, gd, *, params: Optional[Params] = None, metric=None, 
     try:
         plan = _Planner(job, gd, params, metric, codec, grid).run()
     except InventoryError as first:
-        # a walk that mines a tree in the way takes its wood (stacks of 100, 25 trees a slot) into the slots the loads filled: plan again with one to four slots
-        # left free for it.  Only a plan that really overflows pays for it; a map whose trees are all out of the way plans as it did without trees.  The wood goes
-        # to the stockpile with the rest of the yields (P8); a route that needs more than four slots of it is refused as ``Infeasible``, not left to a bare error.
+        # a walk that mines a tree in the way takes its wood (stacks of 100, 25 trees a slot) into the slots the loads filled: plan again with one to eight slots
+        # left free for it (7-P4: a belt through 100 trees with the slots full of the bill needs five or six).  Only a plan that really overflows pays for it; a map whose trees are all out of the way plans as it did without trees.  The wood goes
+        # to the stockpile with the rest of the yields (P8); a route that needs more than eight slots of it is refused as ``Infeasible``, not left to a bare error.
         if not getattr(getattr(metric, "trees", None), "n0", 0):
             raise
         plan = None
-        for reserve in (1, 2, 3, 4):
+        for reserve in range(1, 9):
             try:
                 plan = _Planner(job, gd, params, metric, codec, grid, reserve=reserve).run()
                 break
             except InventoryError:
                 continue
         if plan is None:
-            raise Infeasible("capacity", f"the wood of the trees the walks have to mine does not fit the four slots kept free for it ({first})")
+            raise Infeasible("capacity", f"the wood of the trees the walks have to mine does not fit the eight slots kept free for it ({first})")
     if os.environ.get(VALIDATE_ENV):
         _self_check(plan, params, job, grid, gd)
     return plan
