@@ -1456,3 +1456,20 @@ def test_11_1_evidence_8_witnesses_the_machines_per_kind(dflt):
     assert any("per kind are not what the mod logged" in p for p in T.audit_modlog(spec, moved, log)), "the sum is the same, the kinds are not"
     bare = _logged_with_counts(spec, tr, 8, fix=lambda r, s: r.pop("kinds"))
     assert any("per kind are not what the mod logged" in p for p in T.audit_modlog(spec, tr, bare))
+
+
+def test_11_1_a_small_sum_difference_and_a_format_9_label_on_evidence_8_are_refused(dflt):
+    """Mutants S2 (a sum tolerance of 10) and S6 (evidence 8 under a log labelled format 9) of the confirmation review."""
+    from test_audit_m3 import _modlog_records
+    spec, tr = _lost_trace(dflt, lua=5, gone=0)
+    log = _logged_with_counts(spec, tr, 5)
+    off = copy.deepcopy(tr)
+    for s in _snaps(off)[1:]:
+        k = next(k for k, v in s["machines"].items() if v > 0)
+        s["machines"][k] += 3.0  # three machines more than the log says: far inside a tolerance of 10, outside the count
+    assert any("add up to" in p for p in T.audit_modlog(spec, off, log))
+    spec, tr8 = _lost_trace(dflt, lua=8, gone=0)
+    recs = _modlog_records(spec, tr8)
+    assert T.modlog_format_problems(recs) == []
+    recs[0]["v"] = 9
+    assert any("relabelled" in p for p in T.modlog_format_problems(recs))
