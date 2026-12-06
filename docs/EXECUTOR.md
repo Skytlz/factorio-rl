@@ -1287,7 +1287,7 @@ Job 9 of seed 5 at 0.40, replayed in a second game of the same seed (same job, p
 | 0.15 | 120 | 120 | 0 | 0 | 0 | 0 | 0 | 67 487 / 66 548 |
 | 0.25 | 120 | 120 | 0 | 0 | 0 | 0 | 0 | 65 567 / 64 645 |
 
-All three are clean, so the smallest, 0.10, is kept (0.25 was the first choice and is not needed).  Beside these 360 jobs, the reviewer's 30 jobs on seeds 13, 61 and 47 at 0.50 and our 150-job table at 0.10 below are clean too: more than 180 clean jobs at 0.10.  The margin is a **preference, not a wall**: when no stand exists within the reach less the margin, `walk_to` tries the margins of `reach_margin_fallback` (0.05) before it raises `Unreachable`.  A single land tile whose nearest point is 2.79 from a tree is unreachable at a margin of 0.25 and is walked to now (`test_the_margin_is_a_preference_a_tight_spot_is_still_walked_to`; an open spot keeps the preferred margin, `test_an_open_spot_uses_the_preferred_margin`).  A fallback stand is the old edge of the reach and can bring the executor's adjust walk back (with the margin reverted to 0.05, seed 5 job 9 and seed 31 job 7 each get one adjust).  Only the planner uses the margin: `validate_plan` checks the true reach.  Tests: `tests/test_exec_walks.py`.
+**(Superseded by 15.10, 9-E2: the margin is DERIVED from `tol_end` and the game's reach, 0.10 has no spare by one lattice step, and the value is now 0.15.)**  All three are clean, so the smallest, 0.10, is kept (0.25 was the first choice and is not needed).  Beside these 360 jobs, the reviewer's 30 jobs on seeds 13, 61 and 47 at 0.50 and our 150-job table at 0.10 below are clean too: more than 180 clean jobs at 0.10.  The margin is a **preference, not a wall**: when no stand exists within the reach less the margin, `walk_to` tries the margins of `reach_margin_fallback` (0.05) before it raises `Unreachable`.  A single land tile whose nearest point is 2.79 from a tree is unreachable at a margin of 0.25 and is walked to now (`test_the_margin_is_a_preference_a_tight_spot_is_still_walked_to`; an open spot keeps the preferred margin, `test_an_open_spot_uses_the_preferred_margin`).  A fallback stand is the old edge of the reach and can bring the executor's adjust walk back (with the margin reverted to 0.05, seed 5 job 9 and seed 31 job 7 each get one adjust).  Only the planner uses the margin: `validate_plan` checks the true reach.  Tests: `tests/test_exec_walks.py`.
 
 **The planner's step-off.**  The forest table showed one plan refused by `validate_plan` (seed 31, 0.40, job 9: the builder stood in the box of the chest it placed, in a ring of trees and the power plant).  `step_off` chose the nearest free point for the placement it was cut off by, which lay in the box of a LATER chest of the same cell; the step-off for that chest then found no way out and silently did nothing.  It now takes the placements still to come and chooses a point outside their boxes too when one exists (first pass), else outside this one's box only (second pass).  Tests: `test_the_side_step_does_not_stand_beside_the_next_placement` (the map copied from the game; fails on the old `step_off`) and `test_step_off_falls_back_to_this_placements_box_only_when_the_next_one_leaves_no_point` (kills the mutant without the second pass).
 
@@ -1336,3 +1336,67 @@ The plan is the same for the four kinds (the same machine footprint, the same ce
 2. *What each machine needs.*  `K.cell_key` and the cell class: a lattice class per cell footprint (the planner's block grid; the furnace cell's class is `plan.cell_class(S.P)`), one per distinct bounding rectangle of `plan_cell`'s cell (assembler and lab 3 x 3 plus inserters, drill, chemical plant, silo 9 x 9), kept in `K.builder_cell_key` so `K.cell_key` stays untouched; `bill_in_stock` already reads the spec's bill in the real-builder branch (macro.lua line 609), which holds the machine, inserters and chests of every kind (the spec's `kind_bill`), so it needs no change per machine; a **drill** needs the ore survey: `macro_builder_prepare` returns the resource tiles under the kind's resource near the site (the flat build already finds the drill site; reuse it as the hint) and `plan_cell` anchors on ore; the drill needs a direction (blocked on the trips slice for `Placement.direction`; the cell's inserters already carry theirs); the **chemical plant with solid recipes** is an assembler-like cell; the **silo** is the same with a 9 x 9 footprint and 12 inserters, last.
 3. *MDP-visible or executor-only.*  The legality of a BUILD of a job kind needs `S.cell_ok` (a cell site) and power (`macro.lua` line 612), where the flat BUILD needs only the items: widening the set changes the BUILD mask of every newly built kind, so it is MDP-visible and an **opt-in with its own fingerprint** (a `JOB_SETTINGS` entry such as `builder_kinds`, off by default; the fingerprint 55897a13be6c does not move when it is off).  Planning, walking, the ore survey, directions and the machine's cell are executor-only.
 4. *The test that proves the stand-in path is untouched.*  (a) a recorded default game of 300 decisions on the new commit equal to one on the base commit (`cmptrace`: 0 differing fields); (b) the same with `--job-materials` (the R1 skill-job path, level-4 `job_task`) and no `--real-builder`; (c) a game test that dumps `S.job_kinds` and `K.cell_key` of every kind through `macro_info` with the builder off and with it on, before and after, equal; (d) with the builder on and the opt-in off, a game equal to the base commit's.
+
+### 15.10 Ninth review: the side step, the arrival tolerance, the margin derived (slice fix-executor-ninth)
+
+**9-E1: the side step did not get the character out.**  Two faults of macro_builder.lua, both measured in the game by the reviewer (a chest at centre distance 0.546875 from the character is refused, at 0.55078125 allowed: the boxes TOUCH, and positions and boxes lie on the 1/256 lattice): (a) in_box called a point on the edge of the enlarged box clear; it is now inclusive (>= ... - 1e-6), so a touch is inside; (b) the first ring of side-step candidates lay 0.08 outside the box and a walk ends within 	ol_end (0.2) of its end; the ring is now at 1.5 * tol_end (0.3, derived from the mod's own 	ol_end, not a second literal), so a walk that stops short is still outside.  (c) The root, in the planner: it does not know the arrival tolerance (6 of 903 planned stands lie within 0.2 of the placement's enlarged box).  RealBuilder now gives the planner Params.arrival_tol (the mod's 	ol_end, read from the first prepare) where Params has that field; solvers/trips.py and steps.py are another slice's files and have no such field yet, so it has no effect until this hunk (against ix-trips-seventh) lands: Params gets `arrival_tol: float = 0.0` and step_off takes `arr = float(getattr(tl.params, "arrival_tol", 0.0))` and enlarges its box by it on each side (`enlarged`: - hw - tol - arr and + hw + tol + arr). 
+
+**The new walks run in a test (	ests/test_exec_forced_walks_game.py).**  In the 360 jobs of the walks table and the reviewer's 170 the adjust and side-step counters are 0, so the three walks of the mod ran in no job.  Each game below makes the plan send the character where the walk is needed (the plan is the planner's, validated, with one change made after validation: where the walk before the first step of the kind ends; natural map, seed 1234, character 30 tiles east of the site): the read-only hook says a point on the edge of a chest's enlarged box is not clear and one lattice step beyond it is; a job whose walk ends at the first placement's centre gets a side step, the placement is accepted (so the character is outside by more than the touch distance) and the job connects; a mine stop 3.4 tiles from a tree (the box 3.0 away, the reach 2.7, can_reach_entity refuses) gets a mine adjust, the tree is mined and the job connects; a walk that ends 1.2 tiles beyond the build reach gets a place adjust and the job connects.  **On the code before this fix the first two fail** ( point on the edge of the enlarged box (touching) was called clear; the job fails with 	he character stands where the stone-furnace goes and cannot step aside); the other two pass before and after (the adjust walks were right; they were never run).  One game each.
+
+**The reviewer's forest (scripts/measure_jobs.py --jitter J --area).**  --jitter moves each planted tree by a uniform offset of up to J tiles in x and y (the default 0 draws nothing, so today's forests and the old table reproduce).  --area plants once before the first job a 41 x 41 square of tiles round the first site hint (its first two numbers as the corner reference), each tile with probability density, a 	ree-01 at the tile centre plus the offset (--jitter 0.2 unless given) where the game allows it, from 
+andom.Random(seed * 1000 + int(density * 100)), and puts the character at hint + (18, 3) before each job.  Abstraction as 15.8: real builder, virtual logistics, 10 jobs a game.  **His 17 games on that planting, margin 0.15, this slice:**
+
+| seed | density | jobs | connected | adjust | side steps | unsticks | reactive | flat | planned / actual ticks |
+|---|---|---|---|---|---|---|---|---|---|
+| 5 | 0.25 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 4184 / 4068 |
+| 5 | 0.40 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 6984 / 6837 |
+| 5 | 0.50 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 6965 / 6799 |
+| 7 | 0.25 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 3554 / 3506 |
+| 7 | 0.40 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 5238 / 5105 |
+| 7 | 0.50 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 6973 / 6775 |
+| 31 | 0.25 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 4326 / 4262 |
+| 31 | 0.40 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 5909 / 5762 |
+| 31 | 0.50 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 6828 / 6680 |
+| 11 | 0.40 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 6214 / 6113 |
+| 11 | 0.50 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 6857 / 6745 |
+| 23 | 0.40 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 5824 / 5692 |
+| 23 | 0.50 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 7568 / 7439 |
+| 47 | 0.40 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 6747 / 6610 |
+| 47 | 0.50 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 6675 / 6527 |
+| 17 | natural | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 2405 / 2383 |
+| 300 | natural | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 2405 / 2383 |
+| total | | 170 | 170 | 0 | 0 | 0 | 0 | 0 | |
+
+Seed 23 at 0.50 job 4 (his 9-E1 case, 845 planned / 832 actual with one side step) connects with 842 / 827 and no side step: the planting is the reviewer's recipe but the hint and the teleport target are read from this repository's first prepare, so a tree is not the same tree.  (A hand-made case of the same kind is the side-step game above.)
+
+**Our 15 rows of 15.8 (default planting, margin 0.15, 10 jobs a row), unchanged at 150 of 150:**
+
+| seed | density | jobs | connected | adjust | side steps | unsticks | reactive | flat | planned / actual ticks |
+|---|---|---|---|---|---|---|---|---|---|
+| 5 | 0.40 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 5186 / 5115 |
+| 7 | 0.40 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 5077 / 5006 |
+| 31 | 0.40 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 5152 / 5054 |
+| 11 | 0.40 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 5373 / 5306 |
+| 23 | 0.40 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 5016 / 4947 |
+| 47 | 0.40 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 4965 / 4891 |
+| 5 | 0.50 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 6430 / 6345 |
+| 7 | 0.50 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 6367 / 6288 |
+| 31 | 0.50 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 5554 / 5477 |
+| 11 | 0.50 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 6812 / 6719 |
+| 23 | 0.50 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 5955 / 5874 |
+| 47 | 0.50 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 5600 / 5526 |
+| 1234 | natural | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 2405 / 2383 |
+| 17 | natural | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 2405 / 2383 |
+| 300 | natural | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 2405 / 2383 |
+| total | | 150 | 150 | 0 | 0 | 0 | 0 | 0 | |
+
+The planned ticks are lower than the 0.10 table (for example seed 5 at 0.40: 5186 / 5115 against 5468 / 5386): a stop 0.05 further from a tree is a shorter walk.
+
+**9-E2: the margin is derived.**  The game reaches a resource to the nearest point of its collision box up to 
+each_resource_distance 2.7 (probed by the reviewer: yes at 2.699, no at 2.703); the planner stops a 	ree-01 3.0 - 0.4 = 2.6 from its box; the mod's walk ends up to 	ol_end 0.2 short.  So the margin must be at least 	ol_end - (2.7 - 2.6) + 1/256 = 0.104 (RealBuilder.derived_reach_margin, from the game data for every tree and rock; the rocks have more spare): 0.10 had no spare, by one lattice step.  The next 0.05 step, 0.15, is now the value of walk_mine.json (
+each_margin, note says DERIVED; the 12-game table of 15.8 had 0 refusals at 0.15 as at 0.10, and the 15 rows above at 0.15 have 0 adjusts, side steps and unsticks).  
+each_margin_fallback stays 0.05 (a preference that gives way to the reach where no stand exists; alidate_plan checks the true reach).  Test: 	est_the_margin_is_derived_from_tol_end_and_the_true_reach.
+
+**9-E3: own_boxes.**  It turned a box with `a, b, c, d = b, a, d, c` for an odd direction, right only for a box symmetric about the entity's position.  It now does the quarter turn (x, y) -> (-y, x) of the box, as many times as the direction says (0 to 3, the arena's headings), so an off-centre box moves with the entity.  Not run in a game: the planner does not send directions yet (Placement.direction is another slice), so every placement of the executor has direction 0 today.
+
+**9-E4: not changed here (trips side).**  With the fallback a goal that is Unreachable for another reason is searched twice (the margin, then the fallback); a note for the trips agent: remember the first Unreachable when the fallback finds no stand either for the same reason.
