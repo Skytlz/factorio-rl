@@ -2239,3 +2239,122 @@ def test_a_goal_behind_a_wall_of_water_reads_no_path_from_a_budget_of_16000_what
             find_route(g, mv, (4, n // 2), (n - 5, n // 2 + 3), costs=unit, max_nodes=b)
         seen.append(e.value.code)
     assert seen == ["no_path"] * 6, seen
+
+
+# ------------------------------------------------------------------------------------------------ seventh review (issue 39)
+@pytest.mark.parametrize("n,d,budget", [(256, 20, 5_700), (256, 20, 6_000), (512, 30, 9_600), (512, 30, 10_000)])
+def test_a_reachable_goal_that_fits_the_budget_is_routed_on_a_big_grid_whatever_the_connectivity_check_costs(gd, unit, belt, monkeypatch, n, d, budget):
+    """7-R1: the connectivity check (W x H / 20 units: 3 276 on 256 x 256, 13 107 on 512 x 512) was charged when it fired, after max(2000, budget / 8) units, so a run
+    that needed N units with budget - W x H / 20 < N <= budget read ``search_cap`` where the code before the fourth review routed it.  The diagonal runs below need
+    5 606 and 9 487 units (measured with the check off, asserted here) and every budget of the table fits them: they are routed, and the cost equals the cost with the check off."""
+    import factorio_rl.solvers.router as R
+    g = WorldGrid.empty(n, n)
+    a, b = (4, 100), (4 + d, 100 + d)
+    monkeypatch.setattr(R, "_STAGE1", 10 ** 9)          # no check at all
+    left = [400_000]
+    ref = find_route(g, belt, a, b, costs=unit, max_nodes=left)
+    needed = 400_000 - left[0]
+    assert 0 <= budget - needed < n * n // 20, (needed, budget)     # in the window that lost the run
+    monkeypatch.setattr(R, "_STAGE1", 2000)
+    got = find_route(g, belt, a, b, costs=unit, max_nodes=budget)
+    assert got.cost == ref.cost
+    assert validate_route(g, got, belt) == []
+
+
+def _gate_cases(rng, count):
+    for it in range(count):
+        W, H = rng.randint(6, 12), rng.randint(6, 12)
+        g = WorldGrid.empty(W, H)
+        t = np.array(g.terrain)
+        t[np.random.default_rng(it).random((H, W)) < rng.choice([0.2, 0.35, 0.5])] = int(Terrain.WATER)
+        g.terrain[:, :] = t
+        free = [(x, y) for y in range(H) for x in range(W) if g.terrain[y, x] == 0]
+        if len(free) < 2:
+            continue
+        a, b = rng.sample(free, 2)
+        yield g, a, b
+
+
+def _gate_errors(monkeypatch, gd, unit, belt, count, check=None):
+    """Run ``count`` small random grids with the connectivity gate forced to fire at the first expansion and compare with the same call without any gate: the
+    answer must be the same (a refusal where the plain search routes it is a MISSED run, a dearer or invalid run is a bug)."""
+    import factorio_rl.solvers.router as R
+    rng = random.Random(7)
+    cases = list(_gate_cases(rng, count))
+    monkeypatch.setattr(R, "_STAGE1", 10 ** 9)
+    ref = []
+    for g, a, b in cases:
+        try:
+            ref.append(find_route(g, belt, a, b, costs=unit))
+        except NoRoute as e:
+            ref.append(e.code)
+    monkeypatch.setattr(R, "_STAGE1", 0)
+    orig = R._Gate.__init__
+    monkeypatch.setattr(R._Gate, "__init__", lambda self, trig, chk, cost: orig(self, 10 ** 9, chk, cost))       # trips at the first expansion
+    if check is not None:
+        monkeypatch.setattr(R, "_same_part", check)
+    missed = dearer = invalid = 0
+    for (g, a, b), r in zip(cases, ref):
+        try:
+            got = find_route(g, belt, a, b, costs=unit)
+        except NoRoute as e:
+            missed += not isinstance(r, str) or e.code != r
+            continue
+        if isinstance(r, str):
+            invalid += 1
+            continue
+        dearer += got.cost > r.cost + 1e-9
+        invalid += bool(validate_route(g, got, belt))
+    return missed, dearer, invalid, sum(not isinstance(r, str) for r in ref)
+
+
+def test_the_connectivity_gate_forced_to_fire_at_the_first_expansion_misses_no_run_and_gives_no_dearer_or_invalid_one(gd, unit, belt, monkeypatch):
+    """The gate is an over-approximation: forced to fire at the first expansion on small random grids it must agree with the search without it (0 missed, 0 dearer,
+    0 invalid), and the harness must be able to see an unsound gate (next test)."""
+    missed, dearer, invalid, routed = _gate_errors(monkeypatch, gd, unit, belt, 600)
+    assert routed > 100
+    assert (missed, dearer, invalid) == (0, 0, 0)
+
+
+def test_the_gate_harness_sees_a_gate_that_ignores_the_hops(gd, unit, belt, monkeypatch):
+    """A mutant gate that does not join two parts across a hop (reach 0) says "no run" for a goal behind a narrow wall: the harness above must count those."""
+    import factorio_rl.solvers.router as R
+    real = R._same_part
+    missed, _, _, _ = _gate_errors(monkeypatch, gd, unit, belt, 600, check=lambda surch, W, H, P, T, reach: real(surch, W, H, P, T, 0))
+    assert missed > 5
+
+
+def test_the_verdict_is_monotone_in_the_budget_on_a_big_grid_whatever_the_check_costs(gd, unit, belt):
+    """7-R1: once a call routes the goal (or says it cannot be reached) a larger budget gives the same kind of answer, on 256 x 256 where the check costs 3 276 units."""
+    n = 256
+    g = WorldGrid.empty(n, n)
+    walled = WorldGrid.empty(n, n)
+    walled.terrain[:, n // 2 - 6:n // 2 + 6] = int(Terrain.WATER)
+    for grid_, a, b in ((g, (4, 100), (24, 120)), (walled, (4, 120), (n - 5, 120))):
+        seq = []
+        for bud in (2_000, 3_000, 4_000, 5_000, 5_700, 6_000, 8_000, 12_500, 16_000, 25_000, 50_000):
+            try:
+                find_route(grid_, belt, a, b, costs=unit, max_nodes=bud)
+                seq.append("ok")
+            except NoRoute as e:
+                seq.append(e.code)
+        first = next((i for i, k in enumerate(seq) if k != "search_cap"), None)
+        assert first is not None and all(k == seq[first] for k in seq[first:]), seq
+
+
+def test_part_checker_joins_parts_across_a_gap_a_hop_can_cross_and_not_across_a_wider_one(gd, unit, belt):
+    """7-R2: ``part_checker`` is the over-approximation the fluid planners use to read ``no_path`` without a search: a wall narrower than the hop reach is crossable, a
+    wider one is not, no hop mover cannot cross any, and a tile that is not free on the bare ground (the router's ``blocked_endpoint``) answers "maybe"."""
+    from factorio_rl.solvers.router import part_checker
+    reach = belt.hop_reach
+    for width, want in ((reach - 2, True), (reach + 3, False)):
+        g = WorldGrid.empty(40, 12)
+        g.terrain[:, 10:10 + width] = int(Terrain.WATER)
+        assert part_checker(g, belt, unit)((2, 5), (35, 5)) is want, (width, want)
+    g = WorldGrid.empty(40, 12)
+    g.terrain[:, 10:12] = int(Terrain.WATER)
+    no_hops = Mover("belt", belt.entity, None, 0)
+    assert part_checker(g, no_hops, unit)((2, 5), (35, 5)) is False
+    assert part_checker(g, belt, unit)((10, 5), (35, 5)) is True       # (10, 5) is water: not this check's business
+    assert part_checker(g, belt, unit)((2, 5), (99, 99)) is True       # outside the grid
+
