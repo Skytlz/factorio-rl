@@ -124,7 +124,7 @@ def test_the_direct_fluid_of_a_consumer_that_crafts_is_kept_when_it_is_destroyed
         assert d1["direct"]["sulfuric-acid"] >= banked + (fin1 + 1) * 20, (banked, fin1, d1)  # the old amount plus the new machine's own: not the new one's alone
         assert d1["direct"]["sulfuric-acid"] > (fin1 + 1) * 20
         ev = inst.call("macro_evidence")  # the report the audit reads carries the banked amount too (the plants are not in the registry: the kept peaks)
-        assert ev["direct"]["sulfuric-acid"] >= banked and ev["lua_version"] == 6
+        assert ev["direct"]["sulfuric-acid"] >= banked and ev["lua_version"] == 7
     finally:
         be.close() if hasattr(be, "close") else None
 
@@ -244,7 +244,7 @@ def _lose(kind, how, fluid, amount):
         be.do(0, "build", kind)
         assert inst.call("macro_test_lose_fluid_machine", kind=kind, how="peek").get("exists"), "the machine stands"
         before = inst.call("macro_evidence")
-        assert before["lua_version"] == 6 and not before["lost_fluid"], before
+        assert before["lua_version"] == 7 and not before["lost_fluid"], before
         assert inst.call("macro_test_lose_fluid_machine", kind=kind, how=how, fluid=fluid, amount=amount)["lost"]
         return inst.call("macro_evidence"), before
     finally:

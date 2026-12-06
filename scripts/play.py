@@ -154,7 +154,7 @@ def main() -> int:
     # a game of this name that ran before left its trace and these files: nothing of it may be read with the new trace (a leftover X.jobs.jsonl: issue 13), and its
     # TRACE must not stay either (it would audit as a game without counters: fourth review A9).  All of them move, together, to runs/play/replaced/<name>.<UTC time>/.
     try:
-        stale = move_aside(out)
+        stale = move_aside(out, skip=(".log",) if __import__("os").environ.get("FRL_LOG_HELD") else ())  # (logi_eval holds X.log open as this process's stdout, and says so: a rename of an open file fails on Windows; play.py writes no .log)
     except OSError as e:  # a file of the earlier game is held open by another process: nothing was moved, and no game starts over it
         raise SystemExit(f"play.py: {e}")
     if stale:
@@ -239,8 +239,8 @@ def main() -> int:
                 tr.meta["pieces"] = scripted_pieces(game_jobs)
         if a.backend == "real":  # the backend takes a last counters report when the game ends (RealBackend._close_game_records / episode_counters): the audit may demand it within 1 s
             tr.meta["final_report_forced"] = True
-            if getattr(a, "no_record_log", False):
-                tr.meta["record_log"] = False  # written only when the log is off: a default trace's bytes do not change
+        if getattr(a, "no_record_log", False):
+            tr.meta["record_log"] = False  # written only when the log is off: a default trace's bytes do not change
         if a.backend == "real" and a.logistics:  # how many furnace BUILDs ran as jobs and how many fell back to the flat build
             tr.meta["job_stats"] = dict(backend.job_stats_archive[0][-1] if backend.job_stats_archive[0] else backend.job_stats[0])
         tr.save(out)

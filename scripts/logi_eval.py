@@ -1215,7 +1215,7 @@ def run_set(a: argparse.Namespace, missing: list[str] | None = None) -> list[Pat
             t0 = time.time()
             killed = "not needed"
             with open(ROOT / "runs" / "play" / f"{name}.log", "w") as log:
-                proc = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=(os.name != "nt"))
+                proc = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=(os.name != "nt"), env={**os.environ, "FRL_LOG_HELD": "1"})  # (play.py then leaves this open X.log where it is)
                 try:
                     code = proc.wait(timeout=a.wall_limit_min * 60)
                 except subprocess.TimeoutExpired:

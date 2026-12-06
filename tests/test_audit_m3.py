@@ -29,6 +29,8 @@ def _v3(tr, held=None, fluid=None, real=None, real_in=None, real_out=None, links
         if lua_version >= 4:  # review of issue 40, fix 3: the fluid that machines joined to a maker could have consumed, per fluid
             s["evidence"]["direct"] = dict(direct or {})
             s["evidence"]["direct_unmeasured"] = list(unmeasured or [])
+        if lua_version >= 7:
+            s["evidence"]["lost_items"] = {}
         if lua_version >= 6:  # eighth review, 8-A1: the fluid that left with machines destroyed or taken away, and the machines whose fluid the mod could not read
             s["evidence"]["lost_fluid"] = dict(lost or {})
             s["evidence"]["lost_blind"] = dict(blind or {})

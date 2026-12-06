@@ -121,6 +121,7 @@ function skill.setup(S, spec)
   S.job, S.job_id, S.job_log, S.job_stats = nil, 0, {}, { started = 0, blocked = 0, flat = 0, depots = 0 }
   S.real_banked_in, S.real_banked_out = {}, {} -- the same, kept apart in what the cells delivered and what they took out (evidence report)
   S.real_banked, S.real_cells = {}, 0 -- real_moves of cells that are gone, and how many cells ever stood (docs/EXECUTOR.md 14.3)
+  S.lost_items = {} -- the items in the output slots / chests of those machines (evidence 7)
   S.lost_fluid, S.lost_blind = {}, {} -- the fluid that left with the machines that were lost or taken away (per fluid), and the machines whose fluid could not be read (per kind): evidence 6
   S.direct_peak, S.direct_un = {}, {} -- the highest direct fluid value of every consumer that was ever joined to a maker, and the fluids with a pipe, tank or pump in the way (macro.lua peak / note_direct; evidence `direct`)
   S.task, enc, geo_cache = nil, nil, {}
@@ -204,6 +205,12 @@ end
 --- (the evidence's `lost_fluid`, per fluid); a machine whose entity is already invalid is counted in `lost_blind` (per kind) and the audit allows what its boxes could hold.
 function skill.note_fluid_loss(S, m, K)
   if not S.lost_fluid then return end
+  local inv = m.out or m.chest -- what `held` of the evidence counts while the machine stands: its output slots, a drill's chest; it is lost with it (evidence 7)
+  pcall(function()
+    if inv and inv.valid then
+      for _, st in ipairs(inv.get_contents()) do S.lost_items[st.name] = (S.lost_items[st.name] or 0) + st.count end
+    end
+  end)
   local e = m.e
   local ok, c = pcall(function() if e and e.valid then return e.get_fluid_contents() end end)
   if ok and c then

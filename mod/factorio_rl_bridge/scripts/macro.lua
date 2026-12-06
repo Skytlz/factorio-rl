@@ -1759,7 +1759,7 @@ bridge.register("macro_direct_scan", function(req)
   return { direct = direct, direct_unmeasured = un }
 end)
 
-local EVIDENCE_VERSION = 6 -- 6: `lost_fluid` / `lost_blind` (the fluid that left with machines that were destroyed or taken away); 5: `direct` never falls (the highest value of each consumer is kept, also across the loss of a consumer or of its maker); 4: `direct` / `direct_unmeasured` (the fluid that machines joined directly could pass, review of issue 40 fix 3: no `links`); 3 had `links` (fluid segment ids: unusable for machines); 2 had none
+local EVIDENCE_VERSION = 7 -- 7: `lost_items` (the items in the output slots and chests of machines that left the game); 6: `lost_fluid` / `lost_blind` (the fluid that left with machines that were destroyed or taken away); 5: `direct` never falls (the highest value of each consumer is kept, also across the loss of a consumer or of its maker); 4: `direct` / `direct_unmeasured` (the fluid that machines joined directly could pass, review of issue 40 fix 3: no `links`); 3 had `links` (fluid segment ids: unusable for machines); 2 had none
 bridge.register("macro_evidence", function(req)
   local S = state()
   local held, held_fluid, n_m = {}, {}, 0
@@ -1788,7 +1788,7 @@ bridge.register("macro_evidence", function(req)
     for name, n in pairs(real_out) do real[name] = (real[name] or 0) + n end
   end
   local direct, direct_unmeasured = direct_scan(ents, S)
-  local res = { lua_version = EVIDENCE_VERSION, t = (game.tick - S.tick0) / 60, held = held, held_fluid = held_fluid, real = real, real_in = real_in, real_out = real_out, machines = n_m, direct = direct, direct_unmeasured = direct_unmeasured, lost_fluid = S.lost_fluid or {}, lost_blind = S.lost_blind or {} }
+  local res = { lua_version = EVIDENCE_VERSION, t = (game.tick - S.tick0) / 60, held = held, held_fluid = held_fluid, real = real, real_in = real_in, real_out = real_out, machines = n_m, direct = direct, direct_unmeasured = direct_unmeasured, lost_fluid = S.lost_fluid or {}, lost_blind = S.lost_blind or {}, lost_items = S.lost_items or {} }
   if S.mlog then
     local rec = { k = "evidence" }
     for k, v in pairs(res) do rec[k] = v end

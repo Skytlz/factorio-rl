@@ -19,7 +19,7 @@ from test_trace import _honest  # noqa: E402
 @pytest.fixture(autouse=True)
 def _fluid_tests_edit_machine_counts(request, monkeypatch):
     """The A1 tests put machines into a trace without BUILD decisions (``_with_pair``): the per-snapshot rule of A2 is off for them, on for every other test of this file."""
-    if request.node.name.startswith(("test_a1", "test_fix3", "test_fix5", "test_c2", "test_d1", "test_d2", "test_d5", "test_7a3", "test_n7", "test_item4", "test_8a1", "test_8a2", "test_7a4", "test_7a5")):
+    if request.node.name.startswith(("test_a1", "test_fix3", "test_fix5", "test_c2", "test_d1", "test_d2", "test_d5", "test_7a3", "test_n7", "test_item4", "test_8a1", "test_8a2", "test_7a4", "test_7a5", "test_8a5", "test_8a4", "test_16", "test_8d")):
         monkeypatch.setattr(T, "audit_snapshot_counts", lambda *a, **k: [])
 
 
@@ -846,13 +846,24 @@ def test_item4_a_trace_recorded_with_the_log_off_is_version_2_and_keeps_masters_
 
 
 # ------------------------------------------------------------------------------------------------ eighth review, 8-A1: fluid lost with a machine
-def _lost_trace(dflt, lost=None, blind=None, losses=0, lua=6):
+def _lost_trace(dflt, lost=None, blind=None, gone=0, lua=7, losses=None, items=None):
+    """A trace whose snapshots after the start show ``gone`` machines fewer of every kind that stood at the start (and no BUILD decision: so ``gone`` machines of each kind left the game)."""
     from test_audit_a4 import _with_pair
     spec, tr = dflt
     tr = _v3(_with_pair(tr, spec), lua_version=lua, direct={}, unmeasured=[], lost=lost, blind=blind)
     for s in _snaps(tr):
-        s["losses"] = float(losses)
+        s["losses"] = float(gone if losses is None else losses)
+        if s is not tr.start:
+            s["machines"] = {k: max(0.0, float(v) - gone) for k, v in tr.start["machines"].items()}
+            if items is not None and lua >= 7:
+                s["evidence"]["lost_items"] = dict(items)
     return spec, tr
+
+
+def _water_boxes(spec, tr):
+    """The volume of the fluid boxes of one machine of every kind that uses or makes water (the most one lost machine of each kind can have held)."""
+    kinds_with_start = {k for k, v in tr.start["machines"].items() if v > 0}
+    return sum(sum(float(b.volume or 0.0) for b in spec.gd.fluid_boxes.get(k.machine, ())) for k in spec.kinds if k.name in kinds_with_start)
 
 
 def _gap_lie(spec, tr, frac=0.5):
@@ -872,39 +883,110 @@ def _balance(probs):
 def test_8a1_fluid_lost_with_destroyed_machines_is_in_the_balance_and_only_up_to_the_bound(dflt):
     spec, tr = _lost_trace(dflt)
     lie, gap = _gap_lie(spec, tr)
+    per = _water_boxes(spec, tr)
+    gone = int(gap / per) + 2  # machines of each water kind that left: their boxes could have held more than the gap
     assert gap > 100 and _balance(_audit(spec, tr, lie)), "no lost fluid recorded: the gap is refused (the old behaviour)"
-    spec, tr = _lost_trace(dflt, lost={"water": gap + 1.0}, losses=100000)  # the mod measured that this much water went with the machines biters destroyed
+    spec, tr = _lost_trace(dflt, lost={"water": gap + 1.0}, gone=gone)  # the mod measured that this much water went with the machines biters destroyed
     assert _balance(_audit(spec, tr, lie)) == []
-    spec, tr = _lost_trace(dflt, lost={"water": gap / 2}, losses=100000)
+    spec, tr = _lost_trace(dflt, lost={"water": gap / 2}, gone=gone)
     assert _balance(_audit(spec, tr, lie)), "less than the gap: refused"
-    spec, tr = _lost_trace(dflt, lost={"water": gap + 1.0}, losses=0)  # no machine was lost, removed or undone: the forged figure has nothing to come from
+    spec, tr = _lost_trace(dflt, lost={"water": gap + 1.0}, gone=0)  # no machine left: the forged figure has nothing to come from
     assert _balance(_audit(spec, tr, lie)), "bounded by the boxes of the machines that left"
-    spec, tr = _lost_trace(dflt, lost={"water": gap + 1.0}, losses=100000)
+    spec, tr = _lost_trace(dflt, lost={"water": gap + 1.0}, gone=gone)
     for s in _snaps(tr)[:-2]:
         s["evidence"]["lost_fluid"] = {"water": gap + 10.0}
-    assert any("lost fluid falls" in p for p in _audit(spec, tr, lie)), "cumulative: it never falls"
+    assert any("lost_fluid falls" in p for p in _audit(spec, tr, lie)), "cumulative: it never falls"
 
 
-def test_8a1_a_machine_whose_fluid_the_mod_could_not_read_allows_its_boxes(dflt):
+def test_8a1_the_cap_is_the_boxes_of_the_machines_that_left_and_not_a_multiple_of_it(dflt):
+    """Opus review of the eighth slice, finding 1 (and the mutant that took the cap times ten): a forger who claims MORE than the boxes of the machines that left can have held gets the cap, not the claim."""
     spec, tr = _lost_trace(dflt)
-    lie, gap = _gap_lie(spec, tr)
-    spec, tr = _lost_trace(dflt, blind={"no-such-kind": 5}, losses=100000)
-    assert _balance(_audit(spec, tr, lie)), "a kind the spec does not know allows nothing"
-    kinds = [k.name for k in spec.kinds]
-    vols = {k: sum(float(b.volume or 0.0) for b in spec.gd.fluid_boxes.get(spec.kinds[i].machine, ())) for i, k in enumerate(kinds)}
-    big = max(vols, key=vols.get)
-    n = int(gap / vols[big]) + 2
-    spec, tr = _lost_trace(dflt, blind={big: n}, losses=100000)
-    assert _balance(_audit(spec, tr, lie)) == []
+    per = _water_boxes(spec, tr)
+    lie = _honest(tr, spec)
+    for r in lie:  # water made and not consumed, taken out or put in: a gap of three times the boxes of one machine of each kind
+        d = r["path"]["water"]
+        d["produced"], d["consumed"], d["daemon_inserted"], d["daemon_removed"] = 3.0 * per, 0.0, 0.0, 0.0
+    gap = 3.0 * per
+    spec, tr = _lost_trace(dflt, lost={"water": 10 * per}, gone=1)  # one machine of each kind left: the claim of ten times what it could hold
+    assert _balance(_audit(spec, tr, lie)), "capped at what the machines that left could hold: the claim of ten times that is no help"
+    spec, tr = _lost_trace(dflt, lost={"water": gap + 1.0}, gone=4)
+    assert _balance(_audit(spec, tr, lie)) == [], "a cap above the gap lets the genuine figure through"
 
 
-def test_8a1_evidence_of_lua_version_5_gets_no_lost_fluid(dflt):
-    spec, tr = _lost_trace(dflt, lua=5)
+def test_8a1_the_removal_floor_counts_the_fluid_that_left_with_machines(dflt):
+    """Mutant L2 of the review: the lost fluid was left out of the removal floor (``vol_b``).  The daemon took out too little of what machines made, and the fluid that machines made and lost explains it."""
+    from test_audit_a4 import _with_pair
+    spec, base = dflt
+    base = _with_pair(base, spec)
+    t_rep = _honest(base, spec)[-2]["t"]
+    per = _water_boxes(spec, base)
+
+    def trace(lost, gone):
+        out = _v3(base, lua_version=7, direct={}, unmeasured=[], lost=lost)
+        for s in _snaps(out):
+            s["losses"] = float(gone)
+            s["machines"] = {k: max(0.0, float(v) - (gone if s["t"] > 0 else 0)) for k, v in out.start["machines"].items()}
+            s["evidence"]["held_fluid"] = {"water": 1e9} if s["t"] > t_rep else {}  # (the balance tolerates the gap: the removal floor reads the snapshot BEFORE the report)
+        return out
+    plain = trace(None, 0)
+    lie = _hide_in_last_report(spec, plain, _honest(plain, spec), rem=0.9, idx=-2)
+    assert any("took out only" in p for p in _floors(spec, plain, lie))
+    produced = float(_snaps(plain)[-2]["produced"].get("water", 0.0))
+    gone = int(produced / per) + 2
+    with_loss = trace({"water": produced}, gone)  # the boxes that left held what the daemon did not take out
+    assert not any("took out only" in p for p in _floors(spec, with_loss, lie)), _floors(spec, with_loss, lie)
+
+
+def test_8a1_without_lost_fluid_in_the_evidence_the_held_fluid_stops_at_the_first_loss(dflt):
+    """Opus review, finding 2: a biter game recorded with the mod of master (evidence lua_version 5, no lost_fluid) is not refused for fluid that left with a machine: the measured figure of the boxes is
+    used up to the first snapshot with a loss, the game data's volume after it."""
+    spec, tr = _lost_trace(dflt, lua=5, gone=0)
     lie, gap = _gap_lie(spec, tr)
+    assert _balance(_floors(spec, tr, lie)), "no loss: the measured (empty) boxes bound the balance, the gap is refused"
     for s in _snaps(tr):
-        s["evidence"]["lost_fluid"] = {"water": gap + 1.0}  # a lua_version 5 mod never wrote it: the key is ignored
-        s["losses"] = 100000.0
-    assert _balance(_floors(spec, tr, lie))
+        s["losses"] = 3.0 if s["t"] > 0 else 0.0
+    assert _balance(_floors(spec, tr, lie)) == [], "after the first loss: master's volume (the game data's boxes of the machines that stood)"
+    old = copy.deepcopy(tr)
+    for s in _snaps(old):
+        s["evidence"]["lost_fluid"] = {"water": 1e12}  # a lua_version 5 mod never wrote it: ignored
+    assert _balance(_floors(spec, old, lie)) == []
+
+
+def test_8a5_the_items_that_left_with_a_machine_are_added_to_the_output_slots_up_to_the_stack(dflt):
+    """Opus review, finding 3: ore inside a drill that biters destroy is neither held nor removed.  The mod's ``lost_items`` (evidence 7) is added to the held items; the cap is one stack per machine of a
+    kind that makes the item that left, from the trace alone."""
+    from test_audit_a4 import _with_pair
+    spec, tr = dflt
+    tr = _with_pair(tr, spec)
+    item = next(it for it in spec.items if not spec.gd.items[it].is_fluid and (spec.kind_out[:, spec.item_index[it]] > 0).any() and it in ("iron-plate", "copper-plate", "iron-gear-wheel"))
+    ii = spec.item_index[item]
+    makers = [k.name for k in spec.kinds if float(spec.kind_out[k.index, ii]) > 0]
+    # the first machine counts of the makers are 0 in the fixture: stand them at 5 from the start, and have all 5 leave
+    tr2 = _v3(tr, lua_version=7, direct={}, unmeasured=[])
+    stack = float(spec.gd.items[item].stack_size)
+    for s in _snaps(tr2):
+        s["machines"] = {**s.get("machines", {}), **{k: (5.0 if s is tr2.start else 0.0) for k in makers}}
+        s["losses"] = 0.0 if s is tr2.start else 5.0
+    honest = _honest(tr2, spec)
+    last = _snaps(tr2)[-1]
+    # (every report: the daemon removed nothing of what the 5 machines made)
+    lie = copy.deepcopy(honest)
+    gap = 0.9 * min(float(last["produced"].get(item, 0.0)), stack * 5 * len(makers))
+    for r in lie:
+        d = r["path"][item]
+        d["daemon_removed"] = max(0.0, d["produced"] - gap)
+    assert gap > 100
+    bad = [p for p in _floors(spec, tr2, lie) if item in p and "daemon removed only" in p]
+    for s in _snaps(tr2):
+        s["evidence"]["lost_items"] = {item: gap}
+    ok = [p for p in _floors(spec, tr2, lie) if item in p and "daemon removed only" in p]
+    assert bad and not ok, (bad, ok)
+    for s in _snaps(tr2):
+        s["evidence"]["lost_items"] = {item: gap * 100}  # more than the machines that left can hold: one of each maker left, not five
+        if s is not tr2.start:
+            s["machines"] = {**s["machines"], **{k: 4.0 for k in makers}}
+    huge = [p for p in _floors(spec, tr2, lie) if item in p and "daemon removed only" in p]
+    assert huge, "capped at one stack per machine that left: a claim of a hundred times the gap does not hide it"
 
 
 def test_8a1_the_lost_fluid_tables_are_validated(dflt):
@@ -977,3 +1059,53 @@ def test_8a2_a_log_consistent_trace_with_an_unmeasured_fluid_is_not_called_log_i
     v5 = _v3(_with_pair(tr, spec), lua_version=5, direct={}, unmeasured=[])
     note5 = T.fluid_hiding_note(spec, v5, False)
     assert note5 is not None and "log" in note5 and "NOT log-consistent" not in note5
+
+
+def test_16_play_py_says_in_the_header_that_the_log_was_off_and_only_then(tmp_path, monkeypatch):
+    """Mutant L16 of the review: ``--no-record-log`` writes ``record_log: false`` in the header, a default game writes no such key (its bytes do not change)."""
+    import json
+    import runpy
+
+    root = Path(__file__).resolve().parent.parent
+    monkeypatch.chdir(tmp_path)
+
+    def play(*extra):
+        monkeypatch.setattr(sys, "argv", ["play.py", "--backend", "sim", "--policy", "scripted", "--max-steps", "6", "--seed", "1", "--quiet", "--name", "t" + str(len(extra)), *extra])
+        with pytest.raises(SystemExit) as e:
+            runpy.run_path(str(root / "scripts" / "play.py"), run_name="__main__")
+        assert e.value.code in (0, None)
+        out = tmp_path / "runs" / "play" / ("t" + str(len(extra)) + ".jsonl")
+        return json.loads(out.read_text(encoding="utf-8").splitlines()[0])
+    off = play("--no-record-log")
+    on = play()
+    meta = lambda h: h.get("meta", h)
+    assert meta(off).get("record_log") is False
+    assert "record_log" not in meta(on)
+
+
+def test_8a4_the_job_log_goes_to_evidence_log_consistent_in_the_audit_and_in_logi_eval(logi):
+    """Mutant L15 of the review: ``evidence_log_consistent`` and ``logi_eval`` give the job log to ``audit_modlog`` as ``audit_counters`` does, so the three say the same."""
+    import importlib.util
+    spec, tr = logi
+    jobs = _cells_of(tr, spec)
+    v3, log = _with_job_lines(spec, tr, jobs)
+    extra = jobs + [{**jobs[0], "job": 999}]  # a job the mod never logged
+    assert T.evidence_log_consistent(spec, v3, log, jobs) and T.evidence_log_consistent(spec, v3, log)
+    assert not T.evidence_log_consistent(spec, v3, log, extra)
+    root = Path(__file__).resolve().parent.parent
+    sp = importlib.util.spec_from_file_location("logi_eval_a8", root / "scripts" / "logi_eval.py")
+    le = importlib.util.module_from_spec(sp)
+    sys.modules["logi_eval_a8"] = le
+    sp.loader.exec_module(le)
+    src = (root / "scripts" / "logi_eval.py").read_text(encoding="utf-8")
+    assert src.count("evidence_log_consistent(spec, tr, modlog, jobs)") == 2, "both calls in logi_eval pass the job log"
+
+def test_8d_move_aside_leaves_the_suffixes_it_is_told_to_skip(tmp_path):
+    """Review of the eighth slice, item 5: play.py started by logi_eval must not move aside the ``.log`` that logi_eval holds open (a rename of an open file fails on Windows)."""
+    for suf in ("", ".counters.jsonl", ".log"):
+        (tmp_path / f"x.jsonl{suf}" if suf == "" else tmp_path / ("x" + suf)).write_text("old")
+    moved = T.move_aside(tmp_path / "x.jsonl", skip=(".log",))
+    assert any(q.name == "x.counters.jsonl" for q in moved) and not any(q.name == "x.log" for q in moved)
+    assert (tmp_path / "x.log").exists()
+    src = (Path(__file__).resolve().parent.parent / "scripts" / "play.py").read_text(encoding="utf-8")
+    assert "FRL_LOG_HELD" in src and "FRL_LOG_HELD" in (Path(__file__).resolve().parent.parent / "scripts" / "logi_eval.py").read_text(encoding="utf-8")
