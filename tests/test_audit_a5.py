@@ -1,0 +1,839 @@
+"""Issue 40 (the fifth review's audit findings A1 to A7).  Every forged trace here is one that the audit of master (``e995dd6``) accepted and that is refused now.  Pure:
+no Factorio.  Where a rule's old behaviour can be re-created by one switch it is (the test says which), so each test fails when its fix is taken out."""
+import copy
+import sys
+from pathlib import Path
+
+import pytest
+
+import factorio_rl.trace as T
+from factorio_rl.trace import audit_counters, audit_snapshot_counts, check_trace_numbers
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from forger_p3 import forge  # noqa: E402
+from test_audit_a4 import _cells_of, _snaps, dflt, logi  # noqa: E402,F401  (fixtures)
+from test_audit_m3 import _chain, _modlog_records, _v3  # noqa: E402
+from test_trace import _honest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _fluid_tests_edit_machine_counts(request, monkeypatch):
+    """The A1 tests put machines into a trace without BUILD decisions (``_with_pair``): the per-snapshot rule of A2 is off for them, on for every other test of this file."""
+    if request.node.name.startswith(("test_a1", "test_fix3", "test_fix5", "test_c2", "test_d1", "test_d2", "test_d5", "test_7a3", "test_n7", "test_item4")):
+        monkeypatch.setattr(T, "audit_snapshot_counts", lambda *a, **k: [])
+
+
+def _audit(spec, tr, counters, **kw):
+    """``audit_counters`` with the mod's log of the trace beside it: the evidence is then log-consistent, which is what lets the measured direct passing loosen the fluid floors."""
+    from test_audit_m3 import _chain, _modlog_records
+    return audit_counters(spec, tr, counters, modlog=_chain(_modlog_records(spec, tr)), **kw)
+
+
+def _as(tr, backend):
+    out = copy.deepcopy(tr)
+    out.backend = backend
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ A2: every snapshot
+def test_a2_one_edited_snapshot_with_a_million_machines_is_refused(dflt):
+    spec, tr = dflt
+    assert audit_snapshot_counts(spec, tr) == []
+    forged = copy.deepcopy(tr)
+    kind = next(iter(_snaps(forged)[-1]["machines"]))
+    _snaps(forged)[3]["machines"][kind] = 1e6  # one early snapshot: every allowance took the largest count over the snapshots, only the last was checked
+    probs = audit_counters(spec, forged, _honest(forged, spec))
+    assert any("valid BUILD decisions" in p for p in probs), probs
+
+
+def test_a2_five_of_every_item_added_to_the_stock_is_refused(dflt):
+    spec, tr = dflt
+    forged = copy.deepcopy(tr)
+    for s in _snaps(forged)[2:]:
+        s["stock"] = {k: float(v) + 5.0 for k, v in s["stock"].items()}
+    assert any("production statistic" in p for p in audit_snapshot_counts(spec, forged)), "the slack is one unit in flight, not five"
+    one = copy.deepcopy(tr)
+    for s in _snaps(one)[2:]:
+        s["stock"] = {k: float(v) + 0.5 for k, v in s["stock"].items()}
+    assert audit_snapshot_counts(spec, one) == []  # a craft in flight (under one unit) is the genuine games' only excess
+
+
+# ------------------------------------------------------------------------------------------------ A4: stamp and content
+def test_a4_deleted_stamps_with_version_2_content_are_refused_with_a_message(dflt):
+    spec, tr = dflt
+    forged = copy.deepcopy(tr)
+    forged.meta.pop("snapshot_version", None)
+    forged.meta.pop("audit_revision", None)
+    with pytest.raises(ValueError, match="stamp"):
+        check_trace_numbers(forged)
+    v3 = _v3(tr)
+    v3.meta.pop("snapshot_version", None)
+    with pytest.raises(ValueError, match="stamp"):
+        check_trace_numbers(v3)
+
+
+# ------------------------------------------------------------------------------------------------ A3: the job log is witnessed or it is not
+def test_a3_a_simulator_trace_with_a_job_log_gets_no_cell_credit(logi):
+    spec, tr = logi
+    jobs = _cells_of(tr, spec)  # one cell per valid BUILD of the trace: nothing in the trace was edited
+    honest = _honest(tr, spec)
+    forged = forge(spec, tr, honest, jobs, rules="new")
+    real, sim = _as(tr, "real"), _as(tr, "sim")
+    assert audit_counters(spec, real, forged, jobs=jobs) == []  # the game of before: passes, and a real game without job lines keeps this credit
+    probs = audit_counters(spec, sim, forged, jobs=jobs)
+    assert probs and any("real" in p for p in probs), probs
+    assert not T.jobs_witness(sim, jobs, None)[0]
+    assert audit_counters(spec, sim, honest, jobs=jobs) == []  # an honest simulator game claims no real move: not refused
+
+
+def _with_job_lines(spec, tr, jobs, v=2, mutate=None):
+    v3 = _v3(_as(tr, "real"))
+    recs = _modlog_records(spec, v3)
+    recs[0]["v"] = v
+    if v >= 2:
+        for j in jobs:
+            recs.append({"k": "job_start", "job": j["job"], "kind": j["kind"], "t": j["t_start"], "tick": int(j["t_start"] * 60)})
+            recs.append({"k": "job", "job": j["job"], "kind": j["kind"], "status": j["status"], "t_start": j["t_start"], "t_end": j["t_end"], "t": j["t_end"], "tick": int(j["t_end"] * 60)})
+    if mutate:
+        mutate(recs)
+    return v3, _chain(recs)
+
+
+def test_a3_the_mods_job_lines_witness_the_job_log_and_a_different_log_is_refused(logi):
+    spec, tr = logi
+    jobs = _cells_of(tr, spec)
+    v3, log = _with_job_lines(spec, tr, jobs)
+    assert T.audit_modlog(spec, v3, log, jobs) == [] and T.jobs_witness(v3, jobs, log)[0]
+    # a job the mod never logged, a changed kind, a changed status
+    extra = jobs + [{**jobs[0], "job": 999}]
+    assert any("never logged" in p for p in T.audit_modlog(spec, v3, log, extra)) and not T.jobs_witness(v3, extra, log)[0]
+    other = [{**jobs[0], "kind": "lab" if jobs[0]["kind"] != "lab" else "boiler"}] + jobs[1:]
+    assert any("is not what the mod logged" in p for p in T.audit_modlog(spec, v3, log, other))
+    failed = [{**jobs[0], "status": "failed"}] + jobs[1:]
+    assert T.audit_modlog(spec, v3, log, failed)
+    # fewer records than lines is a job that ended after the last collection: allowed
+    assert T.audit_modlog(spec, v3, log, jobs[:-1]) == []
+    # the counters audit refuses the forged file when the log is given
+    assert any("never logged" in p for p in audit_counters(spec, v3, _honest(v3, spec), jobs=extra, modlog=log))
+
+
+def test_a3_a_log_of_format_1_or_none_leaves_the_job_log_unwitnessed_but_not_refused(logi):
+    spec, tr = logi
+    jobs = _cells_of(tr, spec)
+    v3, old = _with_job_lines(spec, tr, jobs, v=1)
+    assert T.audit_modlog(spec, v3, old, jobs) == []  # a game of before format 2 audits as it did
+    assert not T.jobs_witness(v3, jobs, old)[0] and not T.jobs_witness(v3, jobs, None)[0]
+
+
+def test_a3_an_unwitnessed_job_credit_does_not_let_the_virtual_share_count_in_logi_compare():
+    import importlib.util
+    root = Path(__file__).resolve().parent.parent
+    spec_ = importlib.util.spec_from_file_location("logi_compare_a5", root / "scripts" / "logi_compare.py")
+    lc = importlib.util.module_from_spec(spec_)
+    sys.modules["logi_compare_a5"] = lc
+    spec_.loader.exec_module(lc)
+    from test_logi_compare import RULE, _sets
+    better = {"p_ok": 0.97, "ticks": 2000.0}
+    s, l = _sets({"p_ok": 0.80}, better)
+    assert lc.compare_sets(s, l, "trips", RULE)["verdict"] == "win"
+    for g in l:
+        g["job_credit_unwitnessed"] = True
+    res = lc.compare_sets(s, l, "trips", RULE)
+    assert res["verdict"] == "no win" and any("virtual share" in x and "not measured" in x for x in res["reasons"]), res["reasons"]
+
+
+# ------------------------------------------------------------------------------------------------ A1: the fluids
+def _floors(spec, tr, counters, **kw):
+    """The audit as it runs beside a log that agrees with the trace (seventh review, 7-A2: the floors this pull request added apply only then; without one the fluid rules are master's)."""
+    return audit_counters(spec, tr, counters, direct_trusted=True, **kw)
+
+
+def _fluid_trace(dflt, *, v3=False, links=None, v4=False, direct=None, unmeasured=None):
+    from test_audit_a4 import _with_pair
+    spec, tr = dflt
+    tr = _with_pair(tr, spec)
+    if v4:
+        return spec, _v3(tr, lua_version=5, direct=direct, unmeasured=unmeasured)
+    return spec, (_v3(tr, links=links) if v3 else tr)
+
+
+def _share(forged, item="water"):
+    w = forged[-1]["path"][item]
+    return (w["daemon_inserted"] + w["daemon_removed"]) / (w["consumed"] + w["produced"])
+
+
+def test_a1_the_old_forger_that_hides_every_move_of_a_fluid_is_refused_on_statistics_alone(dflt, monkeypatch):
+    """Version 2 (no measured links): the co-owner's forgery on his seed-7026 game lowered ``daemon_inserted`` and ``daemon_removed`` of every oil-chain fluid together; the balance
+    held and the pair cap never bound.  Now the floors refuse it from the game's own consumption and production statistics."""
+    spec, tr = _fluid_trace(dflt, v4=True, direct={}, unmeasured=["water"])  # evidence of lua_version 5; the mod could not measure water (a pipe in the way): the unmeasured floor of 0.25
+    honest = _honest(tr, spec)
+    assert audit_counters(spec, tr, honest, direct_trusted=False) == []
+    hidden = forge(spec, tr, honest, None, rules="new", new_floors=False)
+    assert _share(hidden) < 0.10  # both sides hidden
+    assert audit_counters(spec, tr, hidden, direct_trusted=False) == [], "no log that agrees with the trace: master's fluid rules (the balance and the pair cap), no floor (seventh review, 7-A2)"
+    monkeypatch.setattr(T, "FLUID_FLOOR_UNMEASURED", 0.0)  # master: no floor
+    assert _floors(spec, tr, hidden) == []
+    monkeypatch.setattr(T, "FLUID_FLOOR_UNMEASURED", 0.25)
+    probs = _floors(spec, tr, hidden)
+    assert any("water" in p and "hidden" in p for p in probs), probs
+
+
+def test_a1_a_forger_at_the_unmeasured_floor_passes_and_is_left_to_the_residual(dflt):
+    spec, tr = _fluid_trace(dflt)
+    honest = _honest(tr, spec)
+    at_floor = forge(spec, tr, honest, None, rules="new")  # the floors of the new rules, exactly
+    assert audit_counters(spec, tr, at_floor) == []
+    assert 0.10 < _share(at_floor) < 0.60  # it still has to leave about a quarter of the fluid's moves in the counters (less the boxes and COUNT_ABS)
+
+
+def test_a1_genuine_games_that_pass_a_fluid_on_directly_are_not_refused(dflt):
+    from test_audit_a4 import _acid_like
+    spec, tr = _fluid_trace(dflt, v4=True, direct={}, unmeasured=["water"])
+    honest = _honest(tr, spec)
+    assert _floors(spec, tr, _acid_like(honest, 0.40)) == []  # the genuine seed-7026 game: 0.40 inserted and 0.50 removed
+    assert _floors(spec, tr, _acid_like(honest, 0.30)) == []
+    assert any("water" in p and "hidden" in p for p in _floors(spec, tr, _acid_like(honest, 0.05)))
+    for share in (0.40, 0.30, 0.19, 0.05):  # seventh review, 7-A2 (policy oilf_s3, seed 7026: acid insert share 0.19 to 0.24): without a log that agrees, master's exit code, whatever the share
+        assert audit_counters(spec, tr, _acid_like(honest, share), direct_trusted=False) == [], share
+
+
+def test_a1_version_3_with_measured_links_holds_the_full_floor_and_credits_the_segments(dflt, monkeypatch):
+    monkeypatch.setattr(T, "FLUID_LINKS_TRUSTED", True)  # off in the audit until a live game shows a join of machine fluid boxes (see the constant)
+    from test_audit_a4 import _acid_like
+    spec, tr = dflt
+    ii = spec.item_index["water"]
+    mk = next(k.name for k in spec.kinds if float(spec.kind_out[k.index, ii]) > 0)
+    us = next(k.name for k in spec.kinds if float(spec.kind_in[k.index, ii]) > 0)
+    _, none = _fluid_trace(dflt, v3=True, links={})  # the mod measured NO segment that joins a maker of water to a user
+    honest = _honest(none, spec)
+    assert _floors(spec, none, honest) == []
+    hidden = forge(spec, none, honest, None, rules="new", new_floors=False)
+    assert any("water" in p for p in _floors(spec, none, hidden))
+    at_floor = forge(spec, none, honest, None, rules="new")
+    assert _floors(spec, none, at_floor) == [] and _share(at_floor) > 0.9  # 0.98 of the consumption and of the production (less the boxes) stays in the counters
+    _, joined = _fluid_trace(dflt, v3=True, links={"water": [{"m": {mk: 50.0}, "u": {us: 50.0}}]})  # a segment joins 50 makers to 50 users: direct passing is possible
+    assert _floors(spec, joined, _acid_like(_honest(joined, spec), 0.40)) == []
+    assert _floors(spec, none, _acid_like(honest, 0.40))  # but with no segment measured, passing 0.60 of the flow directly is refused
+
+
+def test_a1_a_fluid_that_only_pumpjacks_make_is_held_to_the_full_floor():
+    from factorio_rl.spec import MacroSpec
+    pj = T.pumpjack_only_fluids(MacroSpec())
+    assert pj.get("crude-oil") is True and not pj.get("water") and not pj.get("sulfuric-acid")
+
+
+# ------------------------------------------------------------------------------------------------ A7: NaN in the header, the picture and the log move with the game
+def test_a7_a_non_finite_ground_ore_in_the_header_is_refused_not_a_traceback(dflt, tmp_path, capsys):
+    from test_audit_p2 import _game
+    from test_trace import _audit_main
+    spec, tr = dflt
+    honest = _honest(tr, spec)
+    ores = ("iron-ore", "copper-ore", "coal", "stone")
+    for n, bad in enumerate((float("nan"), float("inf"), "lots")):
+        t = copy.deepcopy(tr)
+        t.meta["ground_ore"] = {"start": {r: 1000.0 for r in ores}, "end": {r: (bad if r == "coal" else 900.0) for r in ores}}
+        _, path = _game(tmp_path, t, honest, name=f"nan_{n}.jsonl")
+        assert _audit_main(path) == 2
+        assert "REFUSED" in capsys.readouterr().out
+
+
+def test_a7_a_string_or_a_missing_key_in_ground_ore_is_refused_not_a_traceback(dflt, tmp_path, capsys):
+    """Seventh review, 7-A7: ``ground_ore`` as text, ``start`` as text, an ore missing from one of the two tables."""
+    from test_audit_p2 import _game
+    from test_trace import _audit_main
+    spec, tr = dflt
+    honest = _honest(tr, spec)
+    ores = ("iron-ore", "copper-ore", "coal", "stone")
+    ok = {r: 900.0 for r in ores}
+    for n, bad in enumerate(("lots of it", {"start": "lots", "end": ok}, {"start": ok, "end": {r: 1.0 for r in ores[:3]}}, {"start": {r: 1.0 for r in ores[1:]}, "end": ok}, ["start", "end"])):
+        t = copy.deepcopy(tr)
+        t.meta["ground_ore"] = bad
+        _, path = _game(tmp_path, t, honest, name=f"shape_{n}.jsonl")
+        assert _audit_main(path) == 2, bad
+        assert "REFUSED" in capsys.readouterr().out
+
+def test_a7_move_aside_carries_the_picture_and_the_games_log(tmp_path):
+    runs = tmp_path / "runs" / "play"
+    runs.mkdir(parents=True)
+    for name in ("old.jsonl", "old.png", "old.log"):
+        (runs / name).write_text("x")
+    moved = T.move_aside(runs / "old.jsonl", stamp="T9")
+    assert {m.name for m in moved} == {"old.jsonl", "old.png", "old.log"} and sorted(p.name for p in runs.iterdir()) == ["replaced"]
+
+
+def test_a1_games_of_lua_version_2_already_played_still_audit_under_their_own_rules(dflt):
+    """The 18 log-consistent games were recorded by a mod that knew no ``links``: the reader knows lua versions 2 and 3, each with its own rules."""
+    spec, tr = dflt
+    from test_audit_a4 import _with_pair
+    tr = _with_pair(tr, spec)
+    v2 = _v3(tr, lua_version=2)
+    assert "links" not in v2.start["evidence"] and T.rules_version(v2) == 3
+    log = _chain(_modlog_records(spec, v2))
+    honest = _honest(v2, spec)
+    assert T.audit_modlog(spec, v2, log) == [] and audit_counters(spec, v2, honest, modlog=log) == []
+    assert T.fluid_link_cum(spec, [v2.start] + [s["after"] for s in v2.steps]) is None  # no links measured: the unmeasured floor, not the measured one
+    hidden = forge(spec, v2, honest, None, rules="new", new_floors=False)
+    assert any("water" in p and "hidden" in p for p in audit_counters(spec, v2, hidden, modlog=log))
+    check_trace_numbers(v2)  # a lua 2 trace is not refused by the number checks
+
+
+def _stock_over(spec, tr, item, extra, action):
+    """The last snapshot with ``extra`` more ``item`` in stock than start + production allow, and ``action`` as the last decision."""
+    from factorio_rl.spec import START_ITEMS
+    out = copy.deepcopy(tr)
+    last, snap = out.steps[-1], _snaps(out)[-1]
+    last["action"], last["valid"] = action, True
+    placed = sum(float(v) for k, v in snap["machines"].items() if k.split(":")[0] == item)
+    got = float(START_ITEMS.get(item, 0)) + float(snap["produced"].get(item, 0.0))
+    snap["stock"][item] = got - placed - float(snap["consumed"].get(item, 0.0)) + extra
+    return out
+
+
+def test_a2_the_slack_is_the_yield_of_the_craft_in_flight_not_one_unit(dflt):
+    """Review of issue 40, finding 1: a craft that yields 2 (copper-cable, small-electric-pole) leaves 2 units in stock before the statistic counts them.  Seventh review, 7-A1: and it does
+    so whatever the last decision is (the craft may have been ordered one or two decisions earlier), up to the largest yield of a recipe of the item."""
+    spec, tr = dflt
+    item = "copper-cable"
+    assert spec.gd.recipes[item].products[item] == 2 and T.item_max_yield(spec, item) == 2.0
+    assert audit_snapshot_counts(spec, _stock_over(spec, tr, item, 1.9, "craft(copper-cable)")) == [], "a 2-yield craft in flight is genuine"
+    assert audit_snapshot_counts(spec, _stock_over(spec, tr, item, 1.9, "wait(60)")) == [], "...whatever the last decision is: the craft may have been ordered earlier"
+    assert audit_snapshot_counts(spec, _stock_over(spec, tr, item, 2.6, "craft(copper-cable)")), "two units and a half are more than the craft in flight"
+    assert audit_snapshot_counts(spec, _stock_over(spec, tr, item, 5.0, "craft(copper-cable)")), "+5 stays refused"
+
+
+def _two_decisions_before(spec, tr, item, extra, first, second):
+    """The last snapshot has ``extra`` more ``item`` than start + production; the decision before the last is ``first``, the last is ``second`` (the reviewer's seed-200 case)."""
+    out = _stock_over(spec, tr, item, extra, second)
+    out.steps[-2]["action"], out.steps[-2]["valid"] = first, True
+    return out
+
+
+def test_7a1_a_craft_ordered_one_or_two_decisions_before_the_snapshot_is_genuine(dflt):
+    """Seventh review, 7-A1 (131 of 293 stored traces refused): ``craft(copper-cable)`` at decision 17, ``craft(wooden-chest)`` at 18: after 18 the stock holds 2 cable and the statistic shows them
+    at 19.  The slack is the largest yield of a recipe of the item, from the game data; a forger adding a unit more than that is refused."""
+    spec, tr = dflt
+    cable = "copper-cable"
+    assert audit_snapshot_counts(spec, _two_decisions_before(spec, tr, cable, 2.0, "craft(copper-cable)", "craft(wooden-chest)")) == []
+    assert audit_snapshot_counts(spec, _two_decisions_before(spec, tr, cable, 2.0, "wait(60)", "wait(60)")) == [], "any decisions: it is the game's lag, not the trace's hand"
+    assert audit_snapshot_counts(spec, _two_decisions_before(spec, tr, cable, 3.0, "craft(copper-cable)", "craft(wooden-chest)")), "one unit more than the yield: refused"
+    for it in spec.items:  # the allowance of every item is its largest recipe yield (at least the one unit), from the game data; one unit more is refused
+        if spec.gd.items[it].is_fluid:
+            continue
+        y = T.item_max_yield(spec, it)
+        assert y == max([1.0] + [float(r.products[it]) for r in spec.gd.recipes_producing(it)])
+        allowed = T.snapshot_lag_allowance(spec, it)
+        assert allowed == y + 0.001 or allowed == T.SNAPSHOT_PLACED_SLACK, (it, allowed)
+    assert T.item_max_yield(spec, "copper-cable") == T.item_max_yield(spec, "rail") == T.item_max_yield(spec, "iron-stick") == 2.0
+    assert T.item_max_yield(spec, "production-science-pack") == 3.0  # a machine craft of yield 3 (the reviewer's 6 traces with an excess of 3)
+    ps = "production-science-pack"
+    assert audit_snapshot_counts(spec, _stock_over(spec, tr, ps, 2.9, "wait(60)")) == []
+    assert audit_snapshot_counts(spec, _stock_over(spec, tr, ps, 3.5, "wait(60)")), "yield + 1 beyond the slack is refused: the forger at the new slack hides at most one craft"
+
+
+# ------------------------------------------------------------------------------------------------ review of issue 40, fix 2: the whole job record is witnessed (log format 3)
+def _full_jobs(spec):
+    """Two complete job records (``logi-job/3``, made by ``job_record`` from a raw record as the mod writes it) of a kind that makes something."""
+    from factorio_rl.skills.jobs import job_record
+    k = next(k for k in spec.kinds if any(float(spec.kind_out[k.index, i]) > 0 for i in range(spec.n_items)))
+    item = next(spec.items[i] for i in range(spec.n_items) if float(spec.kind_out[k.index, i]) > 0)
+    out = []
+    for n in (1, 2):
+        raw = dict(job=n, kind=k.name, t_start=10.0 * n, t_end=10.0 * n + 31.5, ticks=1890, anchor=[1.0, 2.0], anchor_dist=3.5, store_dist=0.0, machines_at_start=2, walk_ticks=50,
+                   walk_tiles=5.5, trips=0, placements=4, removed=0, invalid=0, items_spent={"iron-plate": 4.0, "copper-plate": 1.0}, clearing={"trees": 0, "rocks": 0},
+                   status="connected", fail_reason=None, flow=0.25, window_s=20.0, product=item, actions=4)
+        out.append(job_record(spec, raw, "oracle"))
+    return out
+
+
+def _log3(spec, tr, jobs, skills=None, v=3):
+    """The mod's log of format 3 for ``jobs``: job_start, job (with rh) and job_skill lines, exactly as macro_skill.lua writes them."""
+    import hashlib
+    v3 = _v3(_as(tr, "real"))
+    recs = _modlog_records(spec, v3)
+    recs[0]["v"] = v
+    for j in jobs:
+        recs.append({"k": "job_start", "job": j["job"], "kind": j["kind"], "t": j["t_start"], "tick": int(j["t_start"] * 60)})
+        recs.append({"k": "job", "job": j["job"], "kind": j["kind"], "status": j["status"], "t_start": j["t_start"], "t_end": j["t_end"],
+                     "rh": hashlib.sha256(T.job_canon(j, machine_status=v >= 4).encode("utf-8")).hexdigest(), "t": j["t_end"], "tick": int(j["t_end"] * 60)})
+        sk = {"k": "job_skill", "job": j["job"], "skill_hash": (skills or {}).get(j["job"], j["skill_hash"]), "t": j["t_end"], "tick": int(j["t_end"] * 60)}
+        if v >= 4:
+            sk.update(window=j["window"], level=j["level"])
+        recs.append(sk)
+    return v3, _chain(recs)
+
+
+def test_fix2_every_edit_of_a_job_record_that_the_credit_rests_on_is_refused(logi):
+    spec, tr = logi
+    jobs = _full_jobs(spec)
+    v3, log = _log3(spec, tr, jobs)
+    assert T.modlog_jobs_problems(T.parse_modlog(log)[0], jobs, spec) == [] and T.jobs_witness(v3, jobs, log, spec)[0]
+    edits = {
+        "skill_hash": lambda j: {**j, "skill_hash": "learned-abc"},  # the piece identity logi_compare rests on
+        "items_spent x50": lambda j: {**j, "items_spent": {k: v * 50 for k, v in j["items_spent"].items()}},
+        "placements x3": lambda j: {**j, "placements": j["placements"] * 3},
+        "job_eta 1.5": lambda j: {**j, "job_eta": 1.5},
+        "flow": lambda j: {**j, "flow": 0.5},
+        "trips": lambda j: {**j, "trips": 9},
+    }
+    for what, edit in edits.items():
+        forged = [edit(jobs[0])] + jobs[1:]
+        assert T.modlog_jobs_problems(T.parse_modlog(log)[0], forged, spec), what
+        assert not T.jobs_witness(v3, forged, log, spec)[0], what
+        assert any("job record 0" in p for p in T.audit_modlog(spec, v3, log, forged)), what
+    # a forger that recomputes nothing but picks another product's reference rate
+    assert T.modlog_jobs_problems(T.parse_modlog(log)[0], [{**jobs[0], "ideal": 0.999, "job_eta": 0.25 / 0.999}] + jobs[1:], spec)
+
+
+def test_fix2_a_log_of_format_2_still_witnesses_kind_status_and_times_only(logi):
+    spec, tr = logi
+    jobs = _full_jobs(spec)
+    v3, log = _with_job_lines(spec, tr, jobs, v=2)
+    assert T.jobs_witness(v3, [{**jobs[0], "placements": 99}] + jobs[1:], log, spec)[0]  # the earlier format cannot see it: said so in the audit's output
+
+
+# ------------------------------------------------------------------------------------------------ review of issue 40, fix 3: the measured direct passing (evidence lua_version 4)
+def _consumed_last(tr, item="water"):
+    return float(_snaps(tr)[-1]["consumed"].get(item, 0.0))
+
+
+def test_fix3_with_no_machine_joined_the_full_floor_holds_and_the_forger_hides_almost_nothing(dflt):
+    spec, tr = _fluid_trace(dflt, v4=True, direct={}, unmeasured=[])  # the mod found no consumer joined to a maker: direct_max 0
+    honest = _honest(tr, spec)
+    assert _audit(spec, tr, honest) == []  # an honest game with no joined machines has share 1.000
+    hidden = forge(spec, tr, honest, None, rules="new", new_floors=False)
+    assert any("water" in p and "hidden" in p for p in _audit(spec, tr, hidden))
+    at_floor = forge(spec, tr, honest, None, rules="new")  # the forger at the measured floors
+    assert _audit(spec, tr, at_floor) == [] and _share(at_floor) > 0.9, _share(at_floor)  # it hides about 2 %, not 75 %
+    _, v2 = _fluid_trace(dflt)
+    assert _share(forge(spec, v2, _honest(v2, spec), None, rules="new")) < 0.60  # without the measurement: the 0.25 floor
+
+
+def test_fix3_a_joined_pair_lets_the_honest_game_pass_with_a_share_below_one(dflt):
+    from test_audit_a4 import _acid_like
+    spec, tr = _fluid_trace(dflt, v4=True, direct={}, unmeasured=[])
+    honest = _honest(tr, spec)
+    part = _acid_like(honest, 0.40)  # 0.60 of what was consumed passed on directly between joined machines
+    assert _audit(spec, tr, part), "no consumer joined: passing 0.60 of the flow directly is refused"
+    _, joined = _fluid_trace(dflt, v4=True, direct={"water": 0.70 * _consumed_last(tr)}, unmeasured=[])  # the mod measured the joined consumers took 70 % of the consumption
+    assert _audit(spec, joined, _acid_like(_honest(joined, spec), 0.40)) == []
+    # ... but not more than they took: a forger who hides 95 % of the flow has only 70 % to explain it with
+    assert _audit(spec, joined, _acid_like(_honest(joined, spec), 0.05))
+    # a fluid the mod could not measure (a pipe in the way) is held to the unmeasured floor of the old rules
+    _, pipe = _fluid_trace(dflt, v4=True, direct={}, unmeasured=["water"])
+    assert _audit(spec, pipe, _acid_like(_honest(pipe, spec), 0.40)) == []
+    assert _audit(spec, pipe, _acid_like(_honest(pipe, spec), 0.05))
+
+
+def test_fix3_the_audit_says_what_is_left_open_when_the_fluids_are_not_measured(dflt):
+    spec, tr = _fluid_trace(dflt, v4=True, direct={}, unmeasured=[])
+    assert T.fluid_hiding_note(spec, tr) is None
+    _, old = _fluid_trace(dflt, v3=True)
+    note = T.fluid_hiding_note(spec, old)
+    assert note and "up to 75 % of each oil-chain fluid" in note and "water" in note
+    _, piped = _fluid_trace(dflt, v4=True, direct={}, unmeasured=["water"])
+    assert "water" in (T.fluid_hiding_note(spec, piped) or "")
+
+
+def test_fix3_a_forged_direct_figure_is_not_what_the_mod_logged(dflt):
+    from test_audit_m3 import _logged
+    from test_audit_a4 import _with_pair
+    spec, tr = dflt
+    tr = _with_pair(tr, spec)
+    v4, log = _logged(spec, tr, lua_version=4, direct={}, unmeasured=[])
+    assert T.audit_modlog(spec, v4, log) == []
+    forged = copy.deepcopy(v4)
+    for s in _snaps(forged):
+        s["evidence"]["direct"] = {"water": 1e9}  # a forger explains any hidden flow by joined machines
+    assert any("not what the mod logged" in p for p in T.audit_modlog(spec, forged, log))
+
+
+# ------------------------------------------------------------------------------------------------ review of issue 40, fix 4: a version 3 game cannot be downgraded to version 2
+def test_fix4_evidence_removed_and_stamp_lowered_is_refused_when_the_mods_log_shows_the_evidence(dflt):
+    from test_audit_m3 import _logged
+    spec, tr = dflt
+    v3, log = _logged(spec, tr)
+    forged = copy.deepcopy(v3)
+    for s in _snaps(forged):
+        s.pop("evidence", None)
+    forged.meta["snapshot_version"] = 2
+    assert T.rules_version(forged) == 2
+    assert audit_counters(spec, forged, _honest(forged, spec)) == []  # alone: a genuine version 2 trace (no log to show the evidence)
+    probs = audit_counters(spec, forged, _honest(forged, spec), modlog=log)
+    assert any("evidence lines" in p and "stamp 2" in p for p in probs), probs
+    # a genuine version 2 game beside a log that has no evidence line (the mod's log of format 1 with the actions only) is not refused
+    only_actions = _chain([r for r in _modlog_records(spec, v3) if r.get("k") != "evidence"])
+    assert audit_counters(spec, forged, _honest(forged, spec), modlog=only_actions) == []
+
+
+def test_fix4_a_stamp_finding_names_the_stamp_not_the_content(dflt, tmp_path, capsys):
+    from test_audit_p2 import _game
+    from test_trace import _audit_main
+    spec, tr = dflt
+    t = copy.deepcopy(tr)
+    t.meta["snapshot_version"] = 3  # the stamp says 3, the content is version 2 (no evidence)
+    _, path = _game(tmp_path, t, _honest(t, spec), name="stamp3.jsonl")
+    assert _audit_main(path) == 1
+    out = capsys.readouterr().out
+    assert "snapshot version 3 (stamped" in out and "content is of version 2" in out, out
+
+
+# ------------------------------------------------------------------------------------------------ review of issue 40, fix 5: the three floors that no test pinned
+def _hide_in_last_report(spec, tr, honest, *, ins=None, rem=None, idx=-1):
+    """The report ``idx`` (the last) with ``daemon_inserted`` and/or ``daemon_removed`` of water lowered by ``ins`` / ``rem`` (a share of what was consumed / made); the others stay."""
+    lie = copy.deepcopy(honest)
+    d = lie[idx]["path"]["water"]
+    if ins is not None:
+        d["daemon_inserted"] = max(0.0, d["daemon_inserted"] - ins * d["consumed"])
+    if rem is not None:
+        d["daemon_removed"] = max(0.0, d["daemon_removed"] - rem * d["produced"])
+    for sc in lie[idx]["moved"].values():
+        sc["inserted"].pop("water", None)
+        sc["removed"].pop("water", None)
+    return lie
+
+
+def _boxes_fill_at_the_end(tr, water=1e9, after=None):
+    """Evidence whose fluid boxes hold nothing until time ``after`` (default: the last snapshot) and a great deal after it: a report between the two snapshots around ``after`` has the
+    balance tolerate a large gap (it takes the larger of both snapshots' boxes) while the floors read the snapshot BEFORE the report (the smaller)."""
+    out = _v3(tr)
+    for s in _snaps(out):
+        s["evidence"]["held_fluid"] = {"water": water} if (after is not None and s["t"] > after) or (after is None and s is _snaps(out)[-1]) else {}
+    return out
+
+
+def test_fix5_the_removal_floor_refuses_a_daemon_that_took_out_too_little(dflt):
+    from test_audit_a4 import _with_pair
+    spec, tr = dflt
+    base = _with_pair(tr, spec)
+    t_rep = _honest(base, spec)[-2]["t"]
+    tr = _boxes_fill_at_the_end(base, after=t_rep)
+    honest = _honest(tr, spec)
+    assert audit_counters(spec, tr, honest, direct_trusted=False) == []
+    lie = _hide_in_last_report(spec, tr, honest, rem=0.9, idx=-2)  # 90 % of what was made not taken out (the unmeasured floor is 25 %): the balance (boxes full at the end) allows it, the removal floor does not
+    assert any("took out only" in p for p in _floors(spec, tr, lie)), _floors(spec, tr, lie)
+    assert not any("took out only" in p for p in audit_counters(spec, tr, lie, direct_trusted=False)), "no log that agrees: master's fluid rules, no floor"
+
+
+def test_fix5_a_fluid_that_only_pumpjacks_make_is_held_to_the_full_floor_not_the_unmeasured_one(dflt, monkeypatch):
+    from test_audit_a4 import _with_pair
+    spec, tr = dflt
+    tr = _boxes_fill_at_the_end(_with_pair(tr, spec))
+    honest = _honest(tr, spec)
+    lie = _hide_in_last_report(spec, tr, honest, ins=0.5, rem=0.5)  # half of both hidden together: above the unmeasured floor of 0.25
+    assert not any("put in only" in p for p in _floors(spec, tr, lie))
+    monkeypatch.setattr(T, "pumpjack_only_fluids", lambda sp: {"water": True})  # the same fluid, if only pumpjacks made it (crude oil)
+    assert any("put in only" in p for p in _floors(spec, tr, lie)), _floors(spec, tr, lie)
+    assert not any("put in only" in p for p in audit_counters(spec, tr, lie)), "no log that agrees: master's fluid rules, no floor"
+
+
+def test_fix5_evidence_under_a_stamp_of_2_is_refused_even_with_no_other_change(dflt):
+    spec, tr = dflt
+    v3 = _v3(tr)
+    forged = copy.deepcopy(v3)
+    forged.meta["snapshot_version"] = 2
+    with pytest.raises(ValueError, match="evidence"):
+        T.check_content_stamp(forged)
+    forged.meta.pop("snapshot_version")
+    with pytest.raises(ValueError, match="evidence"):
+        T.check_content_stamp(forged)
+    T.check_content_stamp(v3)  # the genuine one passes
+
+
+# ------------------------------------------------------------------------------------------------ review of issue 40, fix 7: the job protocol's free depot chests
+def test_fix7_the_depot_chests_the_job_protocol_grants_are_not_an_excess(logi, tmp_path, capsys):
+    """A --render --job-materials game exited 1 on 'iron-chest 10 placed, 0 produced': the executor grants a chest of the level's scenery type at every job (docs/EXECUTOR.md 14.3) and
+    the render's entity count has them.  The allowance is one chest per job record, no more."""
+    import json
+    from test_audit_p2 import _game
+    from test_trace import _audit_main
+    spec, tr = logi
+    jobs = _cells_of(tr, spec)
+    n = len(jobs)
+    assert n >= 1
+    for with_jobs, count, want_excess in ((True, n, False), (True, n + 3, True), (False, n, True)):
+        _, path = _game(tmp_path, tr, _honest(tr, spec), jobs=jobs if with_jobs else None, name=f"d{with_jobs}{count}.jsonl")
+        path.with_suffix(".counts.json").write_text(json.dumps({"iron-chest": count}))
+        _audit_main(path)
+        out = capsys.readouterr().out
+        line = next(ln for ln in out.splitlines() if "items owned or placed beyond start + produced" in ln)
+        assert ("iron-chest" in line.split("produced:")[1].split("(the")[0]) == want_excess, (with_jobs, count, line)
+
+
+# ------------------------------------------------------------------------------------------------ confirmation review of issue 40
+def test_c1_the_real_builder_job_line_without_a_start_is_refused_and_a_complete_log_is_witnessed(logi):
+    """The mod's log of a real-builder game (format 4) holds job_start, job and job_skill for every job (macro_skill.lua writes the start with the end when the builder began the job itself)."""
+    spec, tr = logi
+    jobs = _full_jobs(spec)
+    v4, log = _log3(spec, tr, jobs, v=4)
+    assert T.jobs_witness(v4, jobs, log, spec)[0]
+    recs = [r for r in T.parse_modlog(log)[0] if not (r["k"] == "job_start" and r["job"] == 1)]  # what the builder path wrote before the fix: job lines, no start
+    assert any("not its start" in p for p in T.modlog_jobs_problems(recs, jobs, spec))
+
+
+def test_c3_machine_status_window_and_level_are_covered_from_format_4_and_a_format_3_log_stays_readable(logi):
+    spec, tr = logi
+    jobs = [{**j, "machine_status": {"working": 0.6, "no_ingredients": 0.4}} for j in _full_jobs(spec)]
+    v4, log4 = _log3(spec, tr, jobs, v=4)
+    assert T.jobs_witness(v4, jobs, log4, spec)[0]
+    edits = {
+        "machine_status": lambda j: {**j, "machine_status": {"working": 1.0}},
+        "machine_status removed": lambda j: {k: v for k, v in j.items() if k != "machine_status"},
+        "window": lambda j: {**j, "window": 99},  # asserted by the executor: the job_skill line carries it
+        "level": lambda j: {**j, "level": 7},
+    }
+    for what, edit in edits.items():
+        forged = [edit(jobs[0])] + jobs[1:]
+        assert T.modlog_jobs_problems(T.parse_modlog(log4)[0], forged, spec), what
+    v3, log3 = _log3(spec, tr, jobs, v=3)  # an older log: readable, with its weaker label (machine_status, window and level are not covered)
+    assert T.jobs_witness(v3, jobs, log3, spec)[0]
+    assert T.jobs_witness(v3, [{**jobs[0], "machine_status": {"working": 1.0}, "window": 99}] + jobs[1:], log3, spec)[0]
+    ok, why = T.jobs_witness(v4, jobs, log4, spec)
+    assert "ASSERTED BY THE EXECUTOR" in why and "skill_hash" in why
+    assert "NOT machine_status" in T.jobs_witness(v3, jobs, log3, spec)[1]
+
+
+def _direct_rebuilt(joined, spec, frac=0.7):
+    """``joined`` with the water ``direct`` of its snapshots as the mod (lua_version 5) reports it after a consumer was lost and rebuilt at the half: the lost one's peak stays and the new one's count adds to it (monotone)."""
+    snaps = [joined.start] + [x["after"] for x in joined.steps]
+    cons = [float(s["consumed"].get("water", 0.0)) for s in snaps]
+    t = copy.deepcopy(joined)
+    for n, sn in enumerate([t.start] + [x["after"] for x in t.steps]):
+        if isinstance(sn.get("evidence"), dict):
+            sn["evidence"]["direct"] = {"water": v} if (v := round(frac * cons[n], 1)) else {}
+    return t
+
+
+def test_c2_a_consumer_destroyed_and_rebuilt_passes_when_the_mods_number_keeps_its_peak_and_a_fall_is_refused(dflt):
+    from test_audit_a4 import _acid_like
+    _, joined = _fluid_trace(dflt, v4=True, direct={"water": 1.0}, unmeasured=[])
+    spec = dflt[0]
+    t = _direct_rebuilt(joined, spec)  # monotone: what the mod now reports through a rebuild
+    assert _audit(spec, t, _acid_like(_honest(t, spec), 0.40)) == []  # honest: 70 % passed directly before AND after the rebuild
+    assert _audit(spec, t, _acid_like(_honest(t, spec), 0.05))  # a forger hiding 95 % is refused
+    # the same with a FALL (the old restart): refused, not added up
+    snaps = [t.start] + [x["after"] for x in t.steps]
+    k = len(snaps) // 2
+    fall = copy.deepcopy(t)
+    for n, sn in enumerate([fall.start] + [x["after"] for x in fall.steps]):
+        if n >= k:
+            sn["evidence"]["direct"] = {"water": round(0.7 * (float(sn["consumed"].get("water", 0.0)) - float(snaps[k]["consumed"].get("water", 0.0))), 1)}
+    assert any("falls from" in p for p in _audit(spec, fall, _acid_like(_honest(fall, spec), 0.40)))
+    seq = ([0, 10, 25, 4, 9, 30] + [30] * len(snaps))[:len(snaps)]
+    fake = [{**sn, "evidence": {**sn["evidence"], "direct": {"water": v}}} for sn, v in zip(snaps, seq)]
+    assert T.fluid_direct_falls(spec, fake)
+    assert T.fluid_direct_cum(spec, fake)["water"][:6] == [0, 10, 25, 25, 25, 30]  # the running maximum
+
+
+# ------------------------------------------------------------------------------------------------ confirmation review 2 of issue 40
+def _forged_direct_trace(dflt, kind="mono"):
+    spec, tr0 = _fluid_trace(dflt, v4=True, direct={}, unmeasured=[])
+    t = copy.deepcopy(tr0)
+    for n, sn in enumerate(_snaps(t)):
+        c = float(sn["consumed"].get("water", 0.0))
+        sn["evidence"]["direct"] = {"water": v} if (v := round(c if kind == "mono" else (0.5 * c if n % 2 == 0 else 0.0), 1)) else {}
+    return spec, tr0, t
+
+
+def test_d1_a_forged_direct_loosens_the_floor_only_beside_a_log_that_agrees_with_it(dflt):
+    from test_audit_m3 import _chain, _modlog_records
+    spec, tr0, t = _forged_direct_trace(dflt)
+    hid = forge(spec, t, _honest(t, spec), None, rules="new")  # the forger takes the forged direct for the floor: hides almost every move of the fluid
+    assert _share(hid) < 0.2, _share(hid)
+    assert audit_counters(spec, t, hid, direct_trusted=False) == [], "no mod log: master's fluid rules (the balance and the pair cap) and the note that the fluids are unmeasured, no flat floor (seventh review, 7-A2)"
+    genuine_log = _chain(_modlog_records(spec, tr0))
+    probs = audit_counters(spec, t, hid, modlog=genuine_log)
+    assert any("not what the mod logged" in p for p in probs), probs  # the genuine log disagrees: refused by the log (the evidence is then not trusted, so no floor speaks)
+    assert _audit(spec, t, hid) == []  # a log rewritten, re-chained and consistent with the forged trace passes: the log is unsigned (docs/LOGI_EVAL.md 5.9)
+
+
+def test_d1_the_cap_at_the_consumption_holds_whatever_direct_says(dflt):
+    spec, _, t = _forged_direct_trace(dflt)
+    for sn in _snaps(t):
+        sn["evidence"]["direct"] = {"water": 1e12}  # a number far above everything consumed
+    honest = _honest(t, spec)
+    assert audit_counters(spec, t, honest, direct_trusted=True) == []  # capped at the consumption: the floor is 0 at most, never negative (and a huge number is not an error)
+    assert T.fluid_direct_cum(spec, _snaps(t))["water"][-1] == 1e12  # (the number itself is not clipped: the audit caps what it uses)
+
+
+def test_d2_a_saw_tooth_direct_is_refused_with_or_without_the_log(dflt):
+    spec, _, t = _forged_direct_trace(dflt, "saw")
+    hid = forge(spec, t, _honest(t, spec), None, rules="new")
+    assert any("falls from" in p for p in audit_counters(spec, t, hid))
+    assert any("falls from" in p for p in _audit(spec, t, hid))
+
+
+def test_d3_a_log_relabelled_to_an_older_format_is_refused(logi):
+    spec, tr = logi
+    jobs = _full_jobs(spec)
+    v4, log4 = _log3(spec, tr, jobs, v=4)
+    recs = [dict(r) for r in T.parse_modlog(log4)[0]]
+    recs[0]["v"] = 2
+    recs = [r for r in recs if r.get("k") != "job_skill"]  # relabelled 2, the skill lines dropped, re-chained
+    forged = [{**jobs[0], "items_spent": {"iron-plate": 400.0}, "placements": 40}] + jobs[1:]
+    log2 = _chain(recs)
+    assert any("relabelled" in p for p in T.modlog_jobs_problems(T.parse_modlog(log2)[0], forged, spec))
+    assert not T.jobs_witness(v4, forged, log2, spec)[0]
+    assert not T.jobs_witness(v4, jobs, log2, spec)[0]  # even the genuine records: a format 2 log has no hash
+    # evidence of a newer lua_version than the log's format allows
+    recs3 = [dict(r) for r in _modlog_records(spec, _v3(_as(tr, "real"), lua_version=5, direct={}, unmeasured=[]))]
+    recs3[0]["v"] = 3
+    assert any("relabelled" in p for p in T.modlog_format_problems(recs3))
+    recs3[0]["v"] = 5
+    assert T.modlog_format_problems(recs3) == []
+
+
+def test_d4_the_start_line_must_match_the_job_and_come_first_for_a_skill_job(logi):
+    spec, tr = logi
+    jobs = _full_jobs(spec)
+    v4, log = _log3(spec, tr, jobs, v=4)
+    recs = [dict(r) for r in T.parse_modlog(log)[0]]
+    assert T.modlog_jobs_problems(recs, jobs, spec) == []
+    wrong = [dict(r, kind="lab") if (r["k"] == "job_start" and r["job"] == 1) else r for r in recs]
+    assert any("starts job #1 as" in p for p in T.modlog_jobs_problems(wrong, jobs, spec))
+    after = [dict(r, t=r["t"] + 100.0) if (r["k"] == "job_start" and r["job"] == 1) else r for r in recs]  # written after the job's own start
+    assert any("after the job's start" in p for p in T.modlog_jobs_problems(after, jobs, spec))
+    late = [dict(r, t=jobs[0]["t_end"], late=True) if (r["k"] == "job_start" and r["job"] == 1) else r for r in recs]
+    assert T.modlog_jobs_problems(late, jobs, spec), "a late start of a skill job (no real builder) is refused"
+    eb = [{**j, "executor": "e3"} for j in jobs]  # the real builder's: written at the end, said so
+    assert T.modlog_jobs_problems(late, eb, spec) == [] and T.modlog_late_starts(late) == 1
+    v4b, logb = _log3(spec, tr, eb, v=4)
+    recsb = [dict(r, t=eb[0]["t_end"], late=True) if (r["k"] == "job_start" and r["job"] == 1) else r for r in T.parse_modlog(logb)[0]]
+    ok2, why = T.jobs_witness(v4b, eb, _chain(recsb), spec)
+    assert ok2 and "logged at the end of the job" in why and "not evidence of when it started" in why, why
+
+
+def test_d5_evidence_of_lua_version_4_keeps_the_flat_floor_and_the_note_says_when_the_log_is_missing(dflt):
+    from test_audit_a4 import _acid_like
+    spec, v5 = _fluid_trace(dflt, v4=True, direct={}, unmeasured=[])
+    for sn in _snaps(v5):
+        sn["evidence"]["direct"] = {"water": v} if (v := round(0.95 * float(sn["consumed"].get("water", 0.0)), 1)) else {}
+    hid = _acid_like(_honest(v5, spec), 0.10)  # the daemon moved 10 %: 95 % could have passed directly, the mod measured it (lua_version 5)
+    assert _audit(spec, v5, hid) == []
+    v4 = copy.deepcopy(v5)
+    for sn in _snaps(v4):
+        sn["evidence"]["lua_version"] = 4  # the same numbers from an older mod (its count restarted with a rebuilt consumer): not used, the flat floor of 0.25 holds
+    assert _audit(spec, v4, hid), "lua_version 4 evidence does not loosen the floor"
+    assert "up to 75 %" in (T.fluid_hiding_note(spec, v4) or "")
+    note = T.fluid_hiding_note(spec, v5, False)  # the same trace of lua_version 5 without a log that agrees with it: unmeasured, master's rules
+    assert note and "UNMEASURED" in note and "no mod log that agrees" in note and "master" in note, note
+    assert T.fluid_hiding_note(spec, v5, True) is None
+
+
+def test_d1_audit_trace_prints_the_log_consistency_of_the_fluid_evidence(dflt, tmp_path, capsys):
+    """The script's own path (it called ``audit_modlog`` without importing it: a NameError the unit tests did not reach)."""
+    from test_audit_m3 import _chain, _modlog_records
+    from test_audit_p2 import _game
+    from test_trace import _audit_main
+    from factorio_rl.trace import sidecar_path
+    spec, tr = _fluid_trace(dflt, v4=True, direct={}, unmeasured=[])
+    _, path = _game(tmp_path, tr, _honest(tr, spec))
+    sidecar_path(path, ".modlog.jsonl").write_text(_chain(_modlog_records(spec, tr)), encoding="utf-8")
+    _audit_main(path)
+    out = capsys.readouterr().out
+    assert "consistent with the mod's unsigned log" in out and "up to 75 %" not in out, out
+    sidecar_path(path, ".modlog.jsonl").unlink()
+    _audit_main(path)
+    out = capsys.readouterr().out
+    assert "NOT LOG-CONSISTENT" in out and "UNMEASURED" in out and "up to 75 %" not in out, out
+
+# ------------------------------------------------------------------------------------------------ seventh review, 7-A2/7-A3: an unmeasured game is never reported as plainly audited
+def test_7a3_logi_eval_carries_the_fluid_note_in_its_verdict_line(dflt):
+    from test_audit_a4 import le
+    spec, tr = _fluid_trace(dflt, v4=True, direct={}, unmeasured=[])
+    good = _honest(tr, spec)
+    log = _chain(_modlog_records(spec, tr))
+    measured = {**le.evaluate_trace(tr, spec, counters=good, counters_file="present", modlog=log), "trace": "a.jsonl"}
+    assert measured["header"]["fluid_note"] is None and "FLUIDS UNMEASURED" not in le.format_results([measured])
+    spec2, tr2 = _fluid_trace(dflt)  # recorded with the log off: no evidence, version 2 (a version 3 trace without its log is a finding, not this)
+    bare = {**le.evaluate_trace(tr2, spec2, counters=_honest(tr2, spec2), counters_file="present"), "trace": "b.jsonl"}  # the audit passes under master's fluid rules
+    h = bare["header"]
+    assert h["audit"]["status"] == "audited" and h["fluid_note"] and "UNMEASURED" in h["fluid_note"]
+    text = le.format_results([bare])
+    assert "FLUIDS UNMEASURED" in text and "  fluids: the fluids (" in text, text
+    assert le.format_results([measured, bare]).count("== variant") == 2, "the note is part of the grouping key: an unmeasured game never sits in a measured block"
+
+# ------------------------------------------------------------------------------------------------ review of fix-audit-seventh (items 1 to 4)
+def test_n7_an_evidence_less_trace_gets_masters_verdict_on_the_pumpjack_only_fluid(dflt, monkeypatch):
+    """The pumpjack-only refusal ("but only pumpjacks make it") is a rule of this pull request: it applies beside log-consistent evidence only.  A trace without evidence, or
+    without a log that agrees, has master's verdict: the same findings whether or not the fluid is a pumpjack-only one."""
+    spec, tr2 = _fluid_trace(dflt)
+    lie2 = _hide_in_last_report(spec, tr2, _honest(tr2, spec), rem=0.9)
+    spec, tr = _fluid_trace(dflt, v4=True, direct={}, unmeasured=[])
+    lie = _hide_in_last_report(spec, tr, _honest(tr, spec), rem=0.9)
+    big = copy.deepcopy(lie)  # crude oil hidden past the boxes' volume (665 400 for the 50 pairs of the fixture): the refusal would fire if it were not gated
+    big[-1]["path"]["water"]["produced"], big[-1]["path"]["water"]["daemon_removed"] = 5e6, 0.0
+    lie = big
+    plain = {"v2": audit_counters(spec, tr2, lie2), "v3": audit_counters(spec, tr, lie, direct_trusted=False)}
+    monkeypatch.setattr(T, "pumpjack_only_fluids", lambda sp: {"water": True})  # the same fluid, if only pumpjacks made it (crude oil)
+    assert audit_counters(spec, tr2, lie2) == plain["v2"] and audit_counters(spec, tr, lie, direct_trusted=False) == plain["v3"]
+    assert not any("only pumpjacks make it" in p for p in plain["v2"] + plain["v3"])
+    assert any("only pumpjacks make it" in p for p in _floors(spec, tr, lie)), "beside log-consistent evidence the refusal holds"
+
+
+def test_item3_the_allowance_widens_with_the_recorded_daemon_period(dflt):
+    spec, tr = dflt
+    item = "copper-cable"  # yield 2
+
+    def with_period(extra, period):
+        out = _stock_over(spec, tr, item, extra, "wait(60)")
+        if period is not None:
+            out.meta["daemon_period"] = period
+        return out
+    assert audit_snapshot_counts(spec, with_period(3.9, None))  # no field: one craft (2 units)
+    assert audit_snapshot_counts(spec, with_period(3.9, 30))
+    assert audit_snapshot_counts(spec, with_period(3.9, 10)), "a faster daemon does not widen it"
+    assert audit_snapshot_counts(spec, with_period(1.5, 30)) == [] and audit_snapshot_counts(spec, with_period(1.5, None)) == []  # 30 and absent pass
+    for bad in ("fast", -3, 0, True, float("nan"), 300, 60, 10, 31):  # the recorder writes none today: anything but 30 is a finding, and never widens
+        probs = audit_snapshot_counts(spec, with_period(0.0, bad))
+        assert any("daemon_period" in p for p in probs), (bad, probs)
+        assert audit_snapshot_counts(spec, with_period(3.9, bad)), "no widening"
+
+
+def test_item2_logi_compare_refuses_to_mix_games_with_and_without_a_fluid_note():
+    import importlib.util
+    root = Path(__file__).resolve().parent.parent
+    spec_ = importlib.util.spec_from_file_location("logi_compare_a5b", root / "scripts" / "logi_compare.py")
+    lc = importlib.util.module_from_spec(spec_)
+    sys.modules["logi_compare_a5b"] = lc
+    spec_.loader.exec_module(lc)
+    from test_logi_compare import RULE, _sets
+    s, l = _sets({"p_ok": 0.80}, {"p_ok": 0.97, "ticks": 2000.0})
+    assert lc.compare_sets(s, l, "trips", RULE)["verdict"] == "win"
+    for g in s + l:
+        g["fluid_note"] = True  # all unmeasured: one kind, comparable
+    assert lc.compare_sets(s, l, "trips", RULE)["verdict"] == "win"
+    l[0]["fluid_note"] = False
+    res = lc.compare_sets(s, l, "trips", RULE)
+    assert res["verdict"] == "no verdict" and any("fluid note" in x for x in res["floor_problems"]), res
+
+
+def test_item4_a_version_3_trace_with_its_log_deleted_is_a_finding_not_the_lenient_path(dflt, tmp_path, capsys):
+    from test_audit_p2 import _game
+    from test_trace import _audit_main
+    from factorio_rl.trace import sidecar_path
+    spec, tr0, t = _forged_direct_trace(dflt)  # the reviewer's forgery: ``direct`` raised to the consumption, the log deleted
+    hid = forge(spec, t, _honest(t, spec), None, rules="new")
+    assert _share(hid) < 0.2
+    probs = audit_counters(spec, t, hid)
+    assert any("version 3" in p and "log of the game" in p and "missing" in p for p in probs), probs
+    _, path = _game(tmp_path, t, hid, name="deleted.jsonl")
+    assert _audit_main(path) == 1 and "missing" in capsys.readouterr().out
+    t.meta["record_log"] = False  # the header claims no log was recorded, the snapshots carry the mod's evidence: contradiction, not a way out
+    assert any("record_log was off" in p for p in audit_counters(spec, t, hid))
+    # a version 3 trace WITH its log that agrees has no such finding
+    assert not any("log of the game" in p for p in _audit(spec, tr0, _honest(tr0, spec)))
+
+
+def test_item4_a_trace_recorded_with_the_log_off_is_version_2_and_keeps_masters_exit_with_the_note(dflt, tmp_path, capsys):
+    """No evidence is recorded with the log off: the trace is of version 2 (master parity), the acid-like share 0.19 passes, and the output says the fluids are unmeasured."""
+    from test_audit_a4 import _acid_like
+    from test_audit_p2 import _game
+    from test_trace import _audit_main
+    spec, tr = _fluid_trace(dflt)
+    assert T.rules_version(tr) == 2
+    honest = _honest(tr, spec)
+    assert audit_counters(spec, tr, _acid_like(honest, 0.19)) == []  # the genuine seed-7026 game's lowest acid share: master's exit code (0)
+    _, path = _game(tmp_path, tr, honest)
+    assert _audit_main(path) == 0
+    out = capsys.readouterr().out
+    assert "UNMEASURED" in out and "recorded without the mod evidence" in out, out

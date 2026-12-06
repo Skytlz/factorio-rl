@@ -48,12 +48,13 @@ local function read_world(surface, x0, y0, w, h, force_name)
     end
   end
   local area = { { x0, y0 }, { x0 + w, y0 + h } }
-  local trees, rocks, own = {}, {}, {}
+  local trees, rocks, own, wells = {}, {}, {}, {}
   local ore, tree_t, rock_t, foreign, enemy, cliff = {}, {}, {}, {}, {}, {}
   for _, e in pairs(surface.find_entities_filtered{ area = area }) do
     local t = e.type
     if t == "resource" then
       ore[#ore + 1] = e
+      if e.name == "crude-oil" then wells[#wells + 1] = { floor(e.position.x), floor(e.position.y) } end -- the centre tile of a well: a pumpjack covers it and the eight around
     elseif t == "tree" then
       trees[#trees + 1] = { e.name, e.position.x, e.position.y }
       tree_t[#tree_t + 1] = e
@@ -97,7 +98,7 @@ local function read_world(surface, x0, y0, w, h, force_name)
   end
   local rows = {}
   for j = 1, h do rows[j] = table.concat(g[j]) end
-  return rows, trees, rocks, own
+  return rows, trees, rocks, own, wells
 end
 
 bridge.register("macro_world", function(req)
@@ -108,8 +109,8 @@ bridge.register("macro_world", function(req)
   local S = storage.macro
   local surface = (S and S.surface) or game.surfaces.nauvis or game.surfaces[1]
   local force = (S and S.force and S.force.name) or "player"
-  local rows, trees, rocks, own = read_world(surface, x0, y0, w, h, force)
-  return { x0 = x0, y0 = y0, w = w, h = h, tick = game.tick, rows = rows, trees = trees, rocks = rocks, own = own }
+  local rows, trees, rocks, own, wells = read_world(surface, x0, y0, w, h, force)
+  return { x0 = x0, y0 = y0, w = w, h = h, tick = game.tick, rows = rows, trees = trees, rocks = rocks, own = own, wells = wells }
 end)
 
 return { read_world = read_world }

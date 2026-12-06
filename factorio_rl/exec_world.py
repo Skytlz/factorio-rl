@@ -55,8 +55,10 @@ def grid_from_reply(res: dict) -> WorldGrid:
                 g.terrain[y, x] = int(Terrain.TREE)
                 if g.entity_id[y, x] == 0:
                     g.entity_id[y, x], g.proto[y, x] = eid, pid(name)
-    for name, _, _, lx, ly, rx, ry in (_list(res.get("rocks")) or ()):
+    rock_table = []
+    for name, rpx, rpy, lx, ly, rx, ry in (_list(res.get("rocks")) or ()):
         eid += 1
+        rock_table.append((eid, name, float(rpx) - x0, float(rpy) - y0))      # a rock is at the position the game reports (issue 42 T6), not at the centre of its tiles
         for y in range(int(ly) - y0, int(ry) - y0 + 1):
             for x in range(int(lx) - x0, int(rx) - x0 + 1):
                 if ok(x, y) and g.terrain[y, x] in (int(Terrain.ROCK), int(Terrain.TREE)):
@@ -76,7 +78,42 @@ def grid_from_reply(res: dict) -> WorldGrid:
                     if g.terrain[y, x] in (int(Terrain.TREE), int(Terrain.ROCK)):  # the game's own placement removed it; the read can still see its box
                         g.terrain[y, x], g.entity_id[y, x] = int(Terrain.FREE), 0
     g.names = tuple(names)
+    # the wells of crude oil (their centre tiles, grid coordinates): a pumpjack covers a well's tile and the eight around it, and the cell must not
+    # put a pole, a chest or an inserter there (issue 30: the well rule of macro_plan.on_well; issue 44 E2)
+    g.wells = tuple((int(wx) - x0, int(wy) - y0) for wx, wy in (_list(res.get("wells")) or ()))
+    g.rocks = tuple(r for r in rock_table if (g.entity_id == r[0]).any())      # none whose tiles an own entity took
     g.trees = tuple(t for t in table if not (ok(int(np.floor(t[2])), int(np.floor(t[3]))) and g.own[int(np.floor(t[3])), int(np.floor(t[2]))]))   # none under an own entity
+    for _, name, px, py in g.trees:                 # a tree that still stands keeps every tile its box overlaps, also the ones inside an own entity's tiles (issue 42, G4)
+        for x, y in overlapped_tiles(px, py, name):
+            if ok(x, y) and g.terrain[y, x] == int(Terrain.FREE):
+                g.terrain[y, x] = int(Terrain.TREE)
+                if g.entity_id[y, x] == 0:
+                    g.entity_id[y, x] = next(e for e, n, qx, qy in table if (n, qx, qy) == (name, px, py))
+    return g
+
+
+def with_wells_blocked(grid: WorldGrid) -> WorldGrid:
+    """A copy of ``grid`` in which the 3 x 3 footprint of every well of crude oil is foreign ground: the free-tile map of the cell planner.  (The walk
+    planner keeps the original: the character walks over a well.)  The copy is the grid itself when there is no well."""
+    wells = getattr(grid, "wells", ())
+    if not wells:
+        return grid
+    import copy
+    import numpy as np
+    g = copy.deepcopy(grid)       # the trees and rocks tables are copied with it
+    blocked = set()
+    for wx, wy in wells:
+        for y in range(wy - 1, wy + 2):
+            for x in range(wx - 1, wx + 2):
+                if g.in_bounds(x, y) and int(g.terrain[y, x]) in (int(Terrain.FREE), int(Terrain.ORE), int(Terrain.TREE), int(Terrain.ROCK)):
+                    g.terrain[y, x] = int(Terrain.FOREIGN)
+                    g.entity_id[y, x] = 0
+                    blocked.add((x, y))
+    # the tables stay what the grid says: a tree none of whose tiles is tree ground any more and a rock none of whose tiles is left are no longer there for the cell planner
+    def stands(t):            # a tree stays in the table while one of the tiles its box overlaps is still tree ground (the rule of grid_from_reply)
+        return any(g.in_bounds(x, y) and int(g.terrain[y, x]) == int(Terrain.TREE) for x, y in overlapped_tiles(t[2], t[3], t[1]))
+    g.trees = tuple(t for t in g.trees if stands(t))
+    g.rocks = tuple(r for r in g.rocks if (g.entity_id == r[0]).any())
     return g
 
 
@@ -89,11 +126,11 @@ def _list(v):
     return v
 
 
-def read_world(inst, x0: int, y0: int, w: int, h: int) -> WorldGrid:
+def read_world(inst, x0: int, y0: int, w: int, h: int, timeout: float | None = None) -> WorldGrid:
     """Read the ``w`` x ``h`` tiles from world tile ``(x0, y0)`` (at most 128 on a side) from the running game."""
     if not (1 <= w <= MAX_SIDE and 1 <= h <= MAX_SIDE):
         raise ValueError(f"read_world: the rectangle is at most {MAX_SIDE} x {MAX_SIDE} tiles, got {w} x {h}")
-    return grid_from_reply(inst.call("macro_world", x0=int(x0), y0=int(y0), w=int(w), h=int(h)))
+    return grid_from_reply(inst.call("macro_world", timeout=timeout, x0=int(x0), y0=int(y0), w=int(w), h=int(h)))
 
 
 def ascii_of(grid: WorldGrid) -> list[str]:

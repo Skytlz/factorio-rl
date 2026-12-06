@@ -72,7 +72,7 @@ Two owners work in this repo, Yunushan and Skytlz (agreed on 2026-12-03, `docs/L
 branches from `master` and merges back within a day or two through a pull request, with CI green. Unfinished work may land on `master` behind an
 opt-in flag as long as the default-game tests stay green.
 
-Ownership (proposed by Skytlz 2026-12-02; Yunushan to confirm, `docs/LEDGER.md`, 2026-12-03):
+Ownership (proposed by Skytlz 2026-12-02; accepted by Yunushan 2026-12-05, `docs/LEDGER.md`):
 
 | area | owner |
 |---|---|

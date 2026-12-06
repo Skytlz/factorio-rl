@@ -46,7 +46,7 @@ sys.path.insert(0, str(ROOT))
 from factorio_rl.flow import free_supply, hand_flows, ideal_rates, lab_bonus_of, rocket_part_rate, research_rate  # noqa: E402
 from factorio_rl.spec import LOGISTICS_SELECTABLE, MINE_TARGETS, MacroSpec  # noqa: E402
 from factorio_rl.spec import IDLE_CAUSES  # noqa: E402
-from factorio_rl.trace import (is_scripted_skill, AUDIT_REVISION, check_stamp, check_trace_numbers, rules_version, ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
+from factorio_rl.trace import (fluid_hiding_note, jobs_witness, is_scripted_skill, AUDIT_REVISION, check_stamp, check_trace_numbers, rules_version, evidence_log_consistent, ACCEPTED_RULE_CLASSES, DECIDER_CLASSES, EXECUTOR_PIECES, EXECUTOR_STEPS, PHYSICS_CLASSES, VIRTUAL_SCOPE_ALL, Trace,  # noqa: E402
                                UnknownFingerprint, audit_counters, builder_label, jobs_evidence_missing, move_aside, trace_audit_revision, check_pieces, real_builder_setting, check_step, counters_state, describe_variant, executor_info,
                                SIDECAR_SUFFIXES, load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, resolve_forced,
                                scope_groups, sidecar_path, spec_for_trace)
@@ -277,6 +277,30 @@ def factory_eta(spec: MacroSpec, tr: Trace, full: list[dict], T: np.ndarray, win
     return out
 
 
+_JOBS_STATE_CACHE: dict = {}
+
+
+def _jobs_state(spec, tr, counters, counters_file, ex, jobs, final_forced, marker, modlog, caps_off, audit_status_fn):
+    """(witnessed, credit_unwitnessed): is the game's job log witnessed by the mod's log (``trace.jobs_witness``), and, when it is not, does the audit of the counters pass
+    ONLY because of the cells that job log lists (the same audit without the job log fails)?  Such a game's virtual share rests on an unwitnessed job log: ``logi_compare``
+    does not let it count (fifth review, A3).  A game without a job log, or whose audit does not pass, has no credit to doubt."""
+    key = id(tr)
+    if key in _JOBS_STATE_CACHE:
+        return _JOBS_STATE_CACHE[key]
+    witnessed = jobs_witness(tr, jobs, modlog, spec)[0]
+    credit = False
+    if jobs and not witnessed and counters:
+        with_jobs = audit_status_fn(spec, tr, counters, counters_file, ex["executor_step"], jobs=jobs, final_forced=final_forced, marker=marker, modlog=modlog,
+                                    caps_off=ex["caps_off"], no_repairs=ex["no_repairs"], skill_checkpoint=ex["skill_checkpoint"])
+        if with_jobs["status"] == "audited":
+            without = audit_status_fn(spec, tr, counters, counters_file, ex["executor_step"], jobs=None, final_forced=final_forced, marker=marker, modlog=modlog,
+                                      caps_off=ex["caps_off"], no_repairs=ex["no_repairs"], skill_checkpoint=ex["skill_checkpoint"])
+            credit = without["status"] == "failed" and any(("real_moves" in x or "real cells" in x or "cells" in x) for x in without.get("problems", []))
+    _JOBS_STATE_CACHE.clear()
+    _JOBS_STATE_CACHE[key] = (witnessed, credit)
+    return witnessed, credit
+
+
 def virtual_share(spec: MacroSpec, counters: list[dict], t_max: float | None = None, tr: Trace | None = None) -> dict:
     """Section 7.1, first row, from the daemon's counters (the last report with t <= t_max).  Per item the through-flow ``T`` =
     consumed + produced (the game's statistics) is split into three parts that sum to ``T``:
@@ -422,7 +446,7 @@ def groups_text(h: dict) -> list[str]:
 
 def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict | None = None, counters: list[dict] | None = None,
                    jobs: list[dict] | None = None, counts: dict | None = None, with_eta: bool = True, counters_file: str = "missing",
-                   marker: dict | None = None, final_forced: bool | None = None) -> dict:
+                   marker: dict | None = None, final_forced: bool | None = None, modlog: str | None = None, modlog_out_of_process: bool = False) -> dict:
     """All metrics of section 7.1 that the data allows, for one game.  Values that cannot be computed are the string
     "not measured" (or None inside a structure that says why), never zero.  ``marker``: the game's final-report marker (``load_final_report_marker``;
     ``load_game`` reads it): the audit is then never ``audited`` and the job statistics are flagged incomplete when the marker says the job abort
@@ -472,8 +496,13 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
                                "the trace has no logistics block: its features were not measured (the executor fills them when RealConfig.measure_logistics is on)"),
         "point_result": "one game; not a rate",
         "rules_version": rules_version(tr),
+        "jobs_witnessed": _jobs_state(spec, tr, counters, counters_file, ex, jobs, final_forced, marker, modlog, caps_off, audit_status)[0],  # A3: the job log is the mod's own record (log format 2)
+        "job_credit_unwitnessed": _jobs_state(spec, tr, counters, counters_file, ex, jobs, final_forced, marker, modlog, caps_off, audit_status)[1],  # A3: the audit passes only because of cells an unwitnessed job log lists
+        "evidence_log_consistent": evidence_log_consistent(spec, tr, modlog),  # version 3: the mod's unsigned log of the game exists and agrees with the trace
+        "fluid_note": (fluid_hiding_note(spec, tr, bool(evidence_log_consistent(spec, tr, modlog))) if counters else None),  # seventh review, 7-A2/7-A3: what the fluid rules leave open; a game with it is never reported as plainly audited
+        "modlog_out_of_process": bool(modlog_out_of_process),  # the log was collected by a process other than the recorder's: nothing sets it today (docs/LOGI_EVAL.md 5.6); without it the version 2 residual thresholds apply
         "audit_revision": trace_audit_revision(tr),  # the revision the trace was RECORDED under (absent: 1), not the reader's constant
-        "audit": audit_status(spec, tr, counters, counters_file, ex["executor_step"], jobs=jobs, final_forced=final_forced, marker=marker,
+        "audit": audit_status(spec, tr, counters, counters_file, ex["executor_step"], jobs=jobs, final_forced=final_forced, marker=marker, modlog=modlog,
                               caps_off=ex["caps_off"], no_repairs=ex["no_repairs"], skill_checkpoint=ex["skill_checkpoint"]),
         "final_report_missing": marker_text(marker) if marker else None, "jobs_incomplete": marker_hides_jobs(marker),
         "executor_step": ex["executor_step"], "pieces": ex["pieces"], "executor_label": executor_label(ex, caps_off), "scope_groups": scope_groups(scope),
@@ -667,7 +696,8 @@ def load_game(path: Path) -> dict:
     state = counters_state(cpath)  # an EMPTY file is not unreadable: it is unaudited, as in audit_trace.py (load_counters would raise)
     res = evaluate_trace(tr, spec, settings=settings, counters=load_counters(cpath, spec.gd.items) if state == "present" else None, counters_file=state,
                          jobs=load_jobs(jpath, spec.items, spec.kind_index) if jpath.exists() else None, counts=json.loads(kpath.read_text()) if kpath.exists() else None,
-                         marker=load_final_report_marker(path, tr))  # a malformed marker is a ValueError: the trace is REFUSED, as in audit_trace.py
+                         marker=load_final_report_marker(path, tr),
+                         modlog=sidecar_path(path, ".modlog.jsonl").read_text(encoding="utf-8") if sidecar_path(path, ".modlog.jsonl").exists() else None)  # a malformed marker is a ValueError: the trace is REFUSED, as in audit_trace.py
     res["trace"] = str(path)
     if not lpath.exists():
         res["warnings"].append(f"no {lpath.name}: how the game was run (enemies, caps, exit status) is not recorded, so a game that did not finish cannot be told from one that did")
@@ -710,7 +740,7 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
         h = r["header"]
         groups.setdefault((h["variant"], h["fingerprint"], str(h["enemies"]), h["backend"], tuple(h["virtual_scope"]),
                            h["caps"]["hours"], h["caps"]["decisions"], h["audit"]["status"], h["rules_version"], h["executor_step"],
-                           json.dumps(h["pieces"], sort_keys=True), h["executor_label"], h["step_note"], json.dumps(h["real_builder"], sort_keys=True)), []).append(r)
+                           json.dumps(h["pieces"], sort_keys=True), h["executor_label"], h["step_note"], json.dumps(h["real_builder"], sort_keys=True), bool(h.get("fluid_note"))), []).append(r)
     for key, rows in groups.items():
         h0 = rows[0]["header"]
         lines.append(f"== variant {h0['variant']} (spec {h0['fingerprint']}), enemies {h0['enemies']}, backend {h0['backend']}, caps {_caps_text(h0)}, "
@@ -718,7 +748,8 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
                      f"policy {h0['policy']}, skill checkpoint {h0['skill_checkpoint']}, builder {h0['builder_label']}, "
                      + (f"EXECUTOR {h0['executor_label']}; {piece_line(h0['pieces'])}, " if h0["executor_label"] else "")
                      + (f"{h0['step_note']}, " if h0["step_note"] else "")
-                     + f"AUDIT {audit_word(h0)} (rules v{h0['rules_version']}, audit revision {h0.get('audit_revision')}{', the recipe floor: fuel and fluids unbounded' if h0['rules_version'] < 2 else ''})"
+                     + f"AUDIT {audit_word(h0)} (rules v{h0['rules_version']}, audit revision {h0.get('audit_revision')}{', the recipe floor: fuel and fluids unbounded' if h0['rules_version'] < 2 else ''}{(', evidence consistent with the mod\'s unsigned log' + ('' if h0.get('modlog_out_of_process') else ' (collected in the recorder\'s process): version 2 residual thresholds')) if h0.get('evidence_log_consistent') else (', evidence NOT log-consistent (no agreeing mod log): version 2 residual thresholds' if h0['rules_version'] >= 3 else '')})"
+                     + (" FLUIDS UNMEASURED (the fluid rules of master only, no floor on the daemon's moves: see the per-game note)" if h0.get("fluid_note") else "")
                      + (f" ({'; '.join(h0['audit']['problems'])})" if h0["audit"]["problems"] else ""))
         lines.append(f"{'seed':>5} {'launch':>6} {'h end':>6} {'ended by':<26} {'@14h tech/mach/parts':>21} {'end tech/mach':>14} {'surv h':>7} "
                      f"{'lost':>5} {'sci/h pk':>8} {'evol':>5} {'f_eta 10min':>12} {'f_eta 1h':>12} {'virt share':>12} {'builds refused':>14} {'return':>8}")
@@ -758,6 +789,8 @@ def format_results(results: list[dict], refused: list[str] | None = None) -> str
                      + (f"a launch here is a result of the {h['executor_label']}, with the classes below still virtual"
                         if h["executor_label"] else "a launch here is NOT an unassisted win")
                      + ("" if h["logistics"] is None else f"; variant logistics={h['logistics']}, {h['logistics_features']}"))
+        if h.get("fluid_note"):
+            lines.append("  fluids: " + h["fluid_note"])
         if h["executor_label"]:
             lines.append(f"  executor: {h['executor_label']}; {piece_line(h['pieces'])}")
         if h["show_groups"]:

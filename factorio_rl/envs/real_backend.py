@@ -79,6 +79,13 @@ class RealConfig:
     # with_unmeasured_features (slice F's, left unedited) asserts that they read zero; scripts/play.py switches it on under
     # --logistics.  It costs one more bridge call per step.
     measure_logistics: bool = False
+    # Record the game for the audit (scripts/play.py sets it): every ``raw()`` also asks the mod for its evidence report (snapshot version 3,
+    # docs/LOGI_EVAL.md 5.6) and the mod keeps its own chained log of the actions it ran and of those reports (``X.modlog.jsonl`` beside the
+    # trace).  Off by default: training and other untraced use pay for neither (the report is one more bridge call per decision).
+    record_log: bool = False
+    # Test-only ops of the mod (``macro_test_kill_cell``) work only in a game reset with this on; scripts/play.py never sets it.  A game that used one is
+    # refused by the audit whatever this says (the mod logs the op: docs/LOGI_EVAL.md 5.6).
+    test_ops: bool = False
     # The job skill of the logistics variant (docs/EXECUTOR.md 14.3): the arena level whose TaskSpec the jobs follow, and a factory
     # ``jt -> skill`` (default: the stub oracle, declared oracle_skill_stub; ``CheckpointSkill.load`` wraps an arena checkpoint).
     job_level: str = "level-4"
@@ -166,6 +173,7 @@ class RealBackend:
         self.job_archive: list[list[list[dict]]] = [[] for _ in range(self.num_envs)]
         # per finished game, aligned with counter_archive: None, or the marker of a final report that could not be taken (see _close_game_records)
         self.final_report_archive: list[list[dict | None]] = [[] for _ in range(self.num_envs)]
+        self.modlog_archive: list[list[str | None]] = [[] for _ in range(self.num_envs)]  # the mod's log of each finished game (aligned with counter_archive)
         self._job_running = [False] * self.num_envs  # a job was running at the last poll
         self.job_stats_archive: list[list[dict]] = [[] for _ in range(self.num_envs)]  # the same, of the finished games
         self.job_stats: list[dict] = [{} for _ in range(self.num_envs)]  # jobs started, BUILDs refused for a busy builder, flat fallbacks (last poll)
@@ -184,6 +192,20 @@ class RealBackend:
         self._run(self._reset_one, [(i,) for i in ids])
 
     def raw(self) -> RawObs:
+        """State of every env after its last step / reset (envs never reset before are reset now), with what the machines hold, measured (``evidence``: the mod's
+        ``macro_evidence``, snapshot version 3; ``trace.snapshot`` writes it into the snapshot).  Read-only in the game; ``None`` for an env whose mod has no such call."""
+        r = self._raw_obs()
+        if getattr(self, "cfg", None) is not None and self.cfg.record_log:  # (a backend built without __init__, as some tests do, keeps no log)
+            r.evidence = [self._evidence(i) for i in range(len(self.instances))]
+        return r
+
+    def _evidence(self, i: int) -> dict | None:
+        try:
+            return self.instances[i].call("macro_evidence")
+        except BridgeError:  # a mod from before snapshot version 3
+            return None
+
+    def _raw_obs(self) -> RawObs:
         """State of every env after its last step / reset (envs never reset before are reset now)."""
         missing = [i for i, o in enumerate(self._obs) if o is None]
         if missing:
@@ -329,7 +351,7 @@ class RealBackend:
         inst.stop()
         save = inst.create_map("macro", seed=seed, map_gen_settings=self._map_gen)
         inst.start(save)
-        info = inst.call("macro_reset", timeout=self.cfg.reset_timeout, spec=self._spec_json, cfg=self._executor_cfg)
+        info = inst.call("macro_reset", timeout=self.cfg.reset_timeout, spec=self._spec_json, cfg=self._executor_cfg, record=self.cfg.record_log, test_ops=self.cfg.test_ops)
         info["map_seed"] = seed
         self.reset_info[i] = info
         self._obs[i] = self._read_obs(i, 0)
@@ -346,7 +368,7 @@ class RealBackend:
         if inst.idle_speed:
             req["speed"] = inst.game_speed  # full speed while the ticks run; macro_obs drops it again
         if verb == "build" and self._builder is not None:
-            rec = self._builder.prepare(inst, arg)  # plans the BUILD on the map around the site and sends the plan (or why there is none) to the mod
+            rec = self._builder.prepare(inst, arg, i)  # plans the BUILD on the map around the site and sends the plan (or why there is none) to the mod
             if not rec.get("skipped"):
                 self._builder_log[i].append(rec)
         t0 = time.perf_counter()
@@ -443,8 +465,12 @@ class RealBackend:
             self.counter_archive[i].append(self._counters[i])
             self.job_archive[i].append(self.job_records[i])
             self.final_report_archive[i].append(marker)
+            if hasattr(self, "modlog_archive"):
+                self.modlog_archive[i].append(self._read_modlog(i))
         self._counters[i], self.job_records[i] = [], []
         self._jobs_seen[i], self._builder_busy[i], self._job_running[i] = 0, 0.0, False
+        if getattr(self, "_builder", None) is not None:   # (a stub backend of a test has none)
+            self._builder.reset(i)
         if self._drivers[i] is not None:
             self._drivers[i].job_id = None
         self._flow_hist[i].clear()
@@ -495,11 +521,15 @@ class RealBackend:
             self.job_stats[i]["flat_why"] = {str(k): int(v) for k, v in fw.items()} if isinstance(fw, dict) else {}
         self._jobs_seen[i] = int(res["n"])
         self._builder_busy[i] = float(res.get("busy") or 0.0)
+        told: list[dict] = []
         for raw in res["new"] if isinstance(res.get("new"), list) else []:
             # a real-builder job keeps the skill hash of the scripted skill ("oracle": scripted, not learned: trace.scripted_pieces); the record's own
             # ``executor: "e3"`` says that the character walked, mined and placed it
             hash_ = BUILDER_HASH if raw.get("executor") == "e3" else (drv.skill_hash if drv is not None else ORACLE_SKILL_HASH)
             self.job_records[i].append(job_record(self.spec, raw, hash_, *self._job_geometry()))
+            told.append({"job": int(raw["job"]), "hash": hash_, "window": self._job_geometry()[0], "level": self._job_geometry()[1]})
+        if told:  # the mod logs the identity each finished job carries (a "job_skill" line): the job log's skill_hash is then witnessed too
+            inst.call("macro_job_skills", skills=told)
 
     def counters_report(self, i: int = 0, force: bool = False, obs: dict | None = None) -> dict | None:
         """Ask the game for its counters and append one logi-counters/3 line to the env's list (always when the list is empty or
@@ -574,6 +604,26 @@ class RealBackend:
             return list(self._counters[env])
         raise IndexError(f"env {env} has played {len(self.counter_archive[env])} finished games")
 
+    def _read_modlog(self, i: int) -> str | None:
+        """The mod's chained log of the game in progress (``macro_log.jsonl`` in the instance's script-output, inside the repo's instance folder), when one is kept."""
+        if not getattr(getattr(self, "cfg", None), "record_log", False):
+            return None
+        try:
+            self.instances[i].call("macro_log_flush")  # the mod writes its log in blocks: the lines that wait go to the file first
+        except Exception:  # the server is gone: what reached the file is all there is (the audit sees a log that ends early)
+            pass
+        p = self.instances[i].script_output / "macro_log.jsonl"
+        return p.read_text(encoding="utf-8") if p.exists() else None
+
+    def episode_modlog(self, env: int = 0, episode: int = 0) -> str | None:
+        """The mod's log of game number ``episode`` of the env (a finished game's, or what the game in progress has written so far)."""
+        arch = getattr(self, "modlog_archive", None)
+        if arch is None:  # (a backend built without __init__, as some tests do, has archived no log)
+            return None
+        if episode < len(arch[env]):
+            return arch[env][episode]
+        return self._read_modlog(env) if episode == len(arch[env]) else None
+
     def episode_final_report(self, env: int = 0, episode: int = 0) -> dict | None:
         """The marker of game ``episode`` of the env if its final counters report (or job abort) failed (``_close_game_records``), else None.
         A game in progress has none."""
@@ -619,6 +669,11 @@ class RealBackend:
             p = sidecar_path(trace_path, ".jobs.jsonl")
             p.write_text("".join(json.dumps(r) + "\n" for r in jobs), encoding="utf-8")
             out["jobs"] = p
+        text = self.episode_modlog(env, episode)
+        if text:  # the mod's unsigned log (docs/LOGI_EVAL.md 5.6): the audit compares the trace's decisions and evidence with it
+            p = sidecar_path(trace_path, ".modlog.jsonl")
+            p.write_text(text, encoding="utf-8")
+            out["modlog"] = p
         miss = self.episode_final_report(env, episode)
         if failed:  # a running game whose report or job abort failed: the same marker as when a game is closed (the audit reads it: UNAUDITED, not a crash)
             miss = self._final_marker(env, failed, float(recs[-1]["t"]) if recs else None)

@@ -16,14 +16,30 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 
-from .exec_world import MAX_SIDE, read_world
-from .solvers import Terrain
-from .solvers.cells import CellKit, NoCell, validate_cell, plan_cell
-from .solvers.clearing import as_clear
-from .solvers.steps import GridMetric, Infeasible, Params, Unreachable
-from .solvers.trips import JobSpec, Placement, Stop, plan_job, validate_plan
+# The solver stack (numpy, the cell, step and trip solvers) is imported when a RealBuilder is made, not when this module is: the backend imports BUILDER_HASH
+# in every real game, the builder on or off (issue 44 E5).
+MAX_SIDE = 128                   # exec_world.MAX_SIDE, the op's limit
 
-BUILDER_HASH = "solver:e3"       # what the job records name as the builder's skill
+
+def _solvers():
+    """The solver names this module uses, imported once."""
+    global _S
+    if _S is None:
+        from .exec_world import read_world, with_wells_blocked
+        from .solvers import Terrain
+        from .solvers.cells import CellKit, NoCell, plan_cell, validate_cell
+        from .solvers.clearing import as_clear
+        from .solvers.steps import GridMetric, Infeasible, Params, Unreachable
+        from .solvers.trips import JobSpec, Placement, Stop, charges_of, plan_job, validate_plan
+        _S = dict(read_world=read_world, with_wells_blocked=with_wells_blocked, Terrain=Terrain, CellKit=CellKit, NoCell=NoCell, plan_cell=plan_cell,
+                  validate_cell=validate_cell, as_clear=as_clear, GridMetric=GridMetric, Infeasible=Infeasible, Params=Params, Unreachable=Unreachable,
+                  JobSpec=JobSpec, Placement=Placement, Stop=Stop, plan_job=plan_job, validate_plan=validate_plan, charges_of=charges_of)
+    return _S
+
+
+_S = None
+
+BUILDER_HASH = "solver:e3.1"     # what the job records name as the builder's skill; changed with the planner (trees as obstacles, issue 42 sixth review): the games the records group by it are the games of one planner
 PHASE = {"walk": "walk", "mine": "clear", "throw": "clear", "place": "place"}
 LUA_KIND = {"walk": "walk", "mine": "mine", "place": "place", "take": "take", "give": "give", "pick": "wait", "wait": "wait", "throw": "wait",
             "craft": "wait"}
@@ -54,16 +70,18 @@ class BuilderConfig:
 class RealBuilder:
     """One per backend.  ``cfg_for_lua`` goes into ``macro_reset`` (``cfg.builder``), ``prepare`` runs before each BUILD of a job kind."""
 
-    def __init__(self, spec, cfg: BuilderConfig | None = None, kit: CellKit | None = None):
+    def __init__(self, spec, cfg: BuilderConfig | None = None, kit=None):
+        sv = _solvers()
         self.spec, self.cfg = spec, cfg or BuilderConfig()
         self.gd = spec.gd
-        self.kit = kit or CellKit.load()
+        self.kit = kit or sv["CellKit"].load()
         over = {"tree_tile_cost": self.cfg.tree_tile_cost} if self.cfg.tree_tile_cost is not None else {}
         if self.cfg.place_ticks is not None:
             over["place_ticks"] = int(self.cfg.place_ticks)
-        self.params = Params.load(self.gd, **over)
+        self.params = sv["Params"].load(self.gd, **over)
         self.lua_tol: dict = {}      # the mod's tolerances in force, from the first prepare
-        self.log: list = []          # one dict per prepared BUILD: what was planned, or why not
+        self.logs: dict = {}         # per env: one dict per prepared BUILD of the env's running episode (reset(env) empties it), what was planned or why not
+        self.counts = {"prepared": 0, "planned": 0, "refused": {}, "errors": {}}   # the same over the whole game (what the trace's meta reports); never reset
         self.last_plan: dict | None = None   # the plan of the last prepared BUILD, as sent to the mod
 
     # ----------------------------------------------------------------------------------------------------------------- the mod's side
@@ -89,24 +107,55 @@ class RealBuilder:
                 "mode": c.mode, "power": c.power, "reach_margin": p.reach_margin, "build_reach": p.build_reach, "facts_hash": p.facts_hash,
                 "tree_tile_cost": p.tree_tile_cost, "lua": dict(self.lua_tol)}
 
-    def summary(self) -> dict:
-        """What the planning side did over the game: BUILDs prepared, planned, refused with a reason, and planning errors (counted apart)."""
-        out: dict = {"prepared": len(self.log), "planned": 0, "refused": {}, "errors": {}}
-        for r in self.log:
-            if r.get("ok"):
-                out["planned"] += 1
-            else:
-                bucket = out["errors"] if r.get("error") else out["refused"]
-                key = str(r.get("why"))[:90]
-                bucket[key] = bucket.get(key, 0) + 1
+    @property
+    def log(self) -> list:
+        """The log of env 0 (the list that the single-env tools and tests read); ``logs[env]`` is the log of each env."""
+        return self.logs.setdefault(0, [])
+
+    def reset(self, env: int = 0) -> None:
+        """A new episode of ``env``: its log starts empty (the game's counters in ``summary`` go on)."""
+        self.logs[int(env)] = []
+        self.last_plan = None
+
+    def summary(self, env: int | None = None) -> dict:
+        """What the planning side did: BUILDs prepared, planned, refused with a reason, and planning errors (counted apart).  Over the whole game, or of
+        the running episode of ``env``."""
+        if env is None:
+            return {"prepared": self.counts["prepared"], "planned": self.counts["planned"], "refused": dict(self.counts["refused"]), "errors": dict(self.counts["errors"])}
+        out: dict = {"prepared": 0, "planned": 0, "refused": {}, "errors": {}}
+        for r in self.logs.get(int(env), []):
+            self._count(out, r)
         return out
 
+    @staticmethod
+    def _count(out: dict, r: dict) -> None:
+        out["prepared"] += 1
+        if r.get("ok"):
+            out["planned"] += 1
+        else:
+            bucket = out["errors"] if r.get("error") else out["refused"]
+            key = str(r.get("why"))[:90]
+            bucket[key] = bucket.get(key, 0) + 1
+
     # ----------------------------------------------------------------------------------------------------------------- one BUILD
-    def prepare(self, inst, kind: str) -> dict:
+    # RCON timeouts (the default of ``inst.call`` is 30 s): the prepare op reads a few tables and refreshes the plans (a second at most); the world op lists every
+    # entity of a window of up to 128 x 128 tiles, which in a dense forest takes some seconds (60 s); the plan op stores a table of some hundred numbers (30 s).
+    T_PREPARE, T_WORLD, T_PLAN = 30.0, 60.0, 30.0
+
+    def prepare(self, inst, kind: str, env: int = 0) -> dict:
         """Plan the next BUILD of ``kind`` and send the plan (or the reason) to the mod.  -> the log entry (``ok``, ``why``, ``plan``...)."""
+        sv = _solvers()
         t0 = time.perf_counter()
         rec: dict = {"kind": kind}
-        prep = inst.call("macro_builder_prepare", kind=kind, items=self.bill_items(kind))
+        from .instance import BridgeError
+        try:
+            prep = inst.call("macro_builder_prepare", timeout=self.T_PREPARE, kind=kind, items=self.bill_items(kind))
+        except BridgeError as e:   # the op ran into a Lua error: a counted planning error, the BUILD is the mod's own (no plan was sent)
+            rec.update(ok=False, why=f"BridgeError in macro_builder_prepare: {str(e).splitlines()[0][:200]}", error=True, plan_s=round(time.perf_counter() - t0, 3))
+            self.last_plan = None
+            self.logs.setdefault(int(env), []).append(rec)
+            self._count(self.counts, rec)
+            return rec
         if prep.get("tol") and not self.lua_tol:
             self.lua_tol = dict(prep["tol"])
         if not prep.get("ok"):
@@ -114,21 +163,33 @@ class RealBuilder:
             return rec
         try:
             rec.update(self._plan(inst, kind, prep))
-        except (NoCell, Infeasible, Unreachable) as e:
+        except (sv["NoCell"], sv["Infeasible"], sv["Unreachable"]) as e:   # the planner's own refusals: a reason, not an error
             rec.update(ok=False, why=f"{type(e).__name__}: {e}")
-        except (ValueError, KeyError, IndexError, TypeError, ArithmeticError) as e:   # a bug of the planning side must not stop the game: the BUILD is the declared flat build
-            rec.update(ok=False, why=f"{type(e).__name__}: {e}", error=True)           # and the entry says so (``error``), the mod counts the reason in job_stats.flat_why
+        except Exception as e:   # anything else the planning side raises (a plan that fails its own check, a router or inventory error, an unsupported case, the world op failing)
+            # must not stop the game: the BUILD is the declared flat build and the entry says so (``error``), the mod counts the reason in job_stats.flat_why
+            rec.update(ok=False, why=f"{type(e).__name__}: {e}", error=True)
         rec["plan_s"] = round(time.perf_counter() - t0, 3)
         self.last_plan = rec.get("lua_plan")
-        if rec["ok"]:
-            inst.call("macro_builder_plan", kind=kind, plan=rec.pop("lua_plan"))
-        else:
-            inst.call("macro_builder_plan", kind=kind, fail=("planning error: " if rec.get("error") else "") + rec["why"])
+        try:
+            if rec["ok"]:
+                inst.call("macro_builder_plan", timeout=self.T_PLAN, kind=kind, plan=rec.pop("lua_plan"))
+            else:
+                inst.call("macro_builder_plan", timeout=self.T_PLAN, kind=kind, fail=("planning error: " if rec.get("error") else "") + rec["why"])
+        except BridgeError as e:   # the mod could not take the plan: counted, and the reason is sent instead (the BUILD is then the flat one)
+            rec.update(ok=False, why=f"BridgeError in macro_builder_plan: {str(e).splitlines()[0][:200]}", error=True)
+            try:
+                inst.call("macro_builder_plan", timeout=self.T_PLAN, kind=kind, fail="planning error: " + rec["why"])
+            except BridgeError:
+                pass
         rec.pop("lua_plan", None)
-        self.log.append(rec)
+        self.logs.setdefault(int(env), []).append(rec)
+        self._count(self.counts, rec)
         return rec
 
     def _plan(self, inst, kind: str, prep: dict) -> dict:
+        sv = _solvers()
+        read_world, plan_cell, validate_cell, as_clear = sv["read_world"], sv["plan_cell"], sv["validate_cell"], sv["as_clear"]
+        JobSpec, Placement, Stop, plan_job, validate_plan, GridMetric, charges_of = (sv[n] for n in ("JobSpec", "Placement", "Stop", "plan_job", "validate_plan", "GridMetric", "charges_of"))
         cfg, p, gd, kit = self.cfg, self.params, self.gd, self.kit
         hint = [int(v) for v in prep["hint"]]
         home, char = prep["home"], prep["char"]
@@ -139,16 +200,17 @@ class RealBuilder:
         w, h = int(math.floor(max(xs))) + cfg.margin - x0 + 1, int(math.floor(max(ys))) + cfg.margin - y0 + 1
         if w > MAX_SIDE or h > MAX_SIDE:
             return {"ok": False, "why": f"the site, the home and the character do not fit in a {MAX_SIDE} x {MAX_SIDE} window ({w} x {h})"}
-        grid = read_world(inst, x0, y0, w, h)
+        grid = read_world(inst, x0, y0, w, h, timeout=self.T_WORLD)
         import numpy as np
-        from .solvers.grid import Terrain
+        Terrain = sv["Terrain"]
         counts = np.bincount(grid.terrain.ravel(), minlength=len(Terrain))
         rec: dict = {"window": [x0, y0, w, h], "hint": hint, "tiles": {Terrain(i).name: int(c) for i, c in enumerate(counts) if c}}
         from .spec import BILL_ITEMS
         site = (hint[0] - x0, hint[1] - y0)
-        cp = plan_cell(kind, site, None, grid, None, kit=kit, mode=cfg.mode, radius=cfg.radius, fuel=cfg.fuel, power=cfg.power,
+        cgrid = sv["with_wells_blocked"](grid)   # the cell's free-tile map: no pole, chest or inserter on the footprint of a well of oil
+        cp = plan_cell(kind, site, None, cgrid, None, kit=kit, mode=cfg.mode, radius=cfg.radius, fuel=cfg.fuel, power=cfg.power,
                        chest=BILL_ITEMS["chest"], pole=BILL_ITEMS["pole"], inserters=(BILL_ITEMS["inserter"],))
-        errs = validate_cell(grid, cp, kit, fuel=cfg.fuel, power=cfg.power)
+        errs = validate_cell(cgrid, cp, kit, fuel=cfg.fuel, power=cfg.power)
         if errs:
             return {"ok": False, "why": "validate_cell: " + "; ".join(errs[:3])}
         rec["cell"] = {"anchor": list(cp.anchor), "rect": list(cp.rect), "bill": dict(cp.bill), "n": cp.n_entities, "clearings": len(cp.clearings)}
@@ -165,7 +227,7 @@ class RealBuilder:
         jp = plan_job(job, gd, params=self.params, metric=GridMetric(grid, self.params), grid=grid)   # trees are boxes; the ones in the way are mined (Unreachable only where no way exists)
         rec["tree_walk"] = cfg.tree_walk
         rec["mined_on_the_way"] = sum(1 for s in jp.steps if s.kind == "mine" and s.note == "a tree in the way")
-        errs = validate_plan(jp)
+        errs = validate_plan(jp, job=job, grid=grid, gd=gd, slots=self.params.slots, charges=charges_of(self.params))   # against the charges this builder gave the planner (BuilderConfig place_ticks and the rest)
         if errs:
             return {"ok": False, "why": "validate_plan: " + "; ".join(errs[:3])}
         steps, ip = [], 0

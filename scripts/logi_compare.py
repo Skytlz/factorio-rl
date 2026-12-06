@@ -28,7 +28,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
-from factorio_rl.trace import (AUDIT_REVISION, HOUSEKEEPING_TYPES, MEASURED_MAX_HOURS, Trace, UnknownFingerprint, load_jobs, residual_virtual_share, sidecar_path,  # noqa: E402
+from factorio_rl.trace import (AUDIT_REVISION, HOUSEKEEPING_TYPES, MEASURED_MAX_HOURS, measured_max_hours, Trace, UnknownFingerprint, load_jobs, residual_virtual_share, sidecar_path,  # noqa: E402
                                spec_for_trace)
 from logi_eval import ETA_OK, NOT_MEASURED, load_game  # noqa: E402
 
@@ -83,7 +83,7 @@ def load_for_compare(path: str | Path) -> dict:
             "jobs": load_jobs(jp, spec.items, spec.kind_index) if jp.exists() else [], "game_ticks": float(tr.steps[-1]["after"]["t"]) * TICKS_PER_S, "game_hours": float(tr.steps[-1]["after"]["t"]) / 3600.0,
             "factory_eta": None if isinstance(fe, str) else {k: fe[k]["research"].get("eta") for k in ("w600", "w3600")},
             "idle": None if isinstance(idle, str) else dict(idle), "virtual_share": None if isinstance(vs, str) else vs.get("virtual"),
-            "real_builder": h.get("real_builder"), "audit": h["audit"]["status"], "rules_version": h.get("rules_version", 1), "audit_revision": h.get("audit_revision"), "jobs_incomplete": bool(h.get("jobs_incomplete"))}
+            "real_builder": h.get("real_builder"), "audit": h["audit"]["status"], "rules_version": h.get("rules_version", 1), "evidence_log_consistent": bool(h.get("evidence_log_consistent")), "jobs_witnessed": bool(h.get("jobs_witnessed")), "job_credit_unwitnessed": bool(h.get("job_credit_unwitnessed")), "modlog_out_of_process": bool(h.get("modlog_out_of_process")), "audit_revision": h.get("audit_revision"), "jobs_incomplete": bool(h.get("jobs_incomplete")), "fluid_note": bool(h.get("fluid_note"))}
 
 
 # ------------------------------------------------------------------------------------------------ statistics
@@ -262,12 +262,29 @@ def _refused(games: list[dict]):
     return sum(g["builds_refused"]["refused"] for g in games) / b if b else None
 
 
+# What the virtual-share guard is for (review of issue 40, fix 6).  A forger lowers the LEARNED side's virtual share (it hides virtual moves in the counters), so a guard that says "the learned
+# share may not be higher than the script's" can never catch a forgery: it catches an honest regression (a piece that leans on more virtual moves than the script), and nothing more.  Its
+# tolerance is therefore the HONEST spread of the share between games of one length class, not the audit's residual (the residual is the room a forger has; it is printed beside the row and a
+# lower learned share is never support).  Measured over the genuine audited games on this PC (scripts, 52 games): std of the share 0.0020 (range 0.007) over 11 games of 8 h with inserters,
+# 0.028 (range 0.143) over 24 games of 1 h with inserters, 0.048 over 15 games of 1 h of the default variant; the floor is used when the script's games are fewer than the spread needs
+# (one game has no spread): the larger of that floor and ``spread_k`` standard deviations of the script's own games.
+VIRTUAL_SPREAD_FLOOR = ((1.5, 0.05), (8.5, 0.01), (float("inf"), 0.01))  # (longest game in the sets, hours) -> the least spread
+
+
+def virtual_spread(games: list[dict], script_values: list[float], spread_k: float) -> float:
+    """The tolerance of the virtual-share guard: ``spread_k`` standard deviations of the script's per-game shares, at least the measured spread of the length class (``VIRTUAL_SPREAD_FLOOR``).
+    A game record without ``game_hours`` has no length class: no floor (zero slack beyond the script's own spread, as before)."""
+    hs = [g.get("game_hours") for g in games]
+    floor = 0.0 if not hs or any(h is None for h in hs) else next(f for lim, f in VIRTUAL_SPREAD_FLOOR if max(hs) <= lim)
+    return max(spread_k * _std(script_values), floor)
+
+
 def residual_of(games: list[dict]) -> float:
     """The residual of the audit's virtual share for these games: the largest of the length classes of ``trace.residual_virtual_share`` over the games (the gap in virtual
     share that a forger at the audit's minimum can open grows or shrinks with length: docs/LOGI_EVAL.md 5.1).  A game record without ``game_hours`` has no length class:
     zero slack, the old rule."""
     hs = [g.get("game_hours") for g in games]
-    return 0.0 if any(h is None for h in hs) or not hs else max(residual_virtual_share(h) for h in hs)
+    return 0.0 if any(h is None for h in hs) or not hs else max(residual_virtual_share(h, g.get("rules_version", 1), bool(g.get("evidence_log_consistent")), bool(g.get("modlog_out_of_process"))) for h, g in zip(hs, games))
 
 
 def guards(script: list[dict], learned: list[dict], rule: Rule) -> list[dict]:
@@ -282,9 +299,11 @@ def guards(script: list[dict], learned: list[dict], rule: Rule) -> list[dict]:
     * ``items_spent`` per job (all items counted alike): at most ``spent_tol`` times the script's; the share of failed jobs and the share of refused builds:
       at most ``failed_tol`` above the script's (both [designed]; a strict 'not higher' blocked a clearly better piece on Poisson noise);
     * mean ``job_eta`` of connected jobs: not lower than the script's by more than ``job_eta_floor`` (designed);
-    * ``factory_eta`` (research, 10 minute and 1 hour windows): not below the script's by more than ``eta_floor``; the virtual share: not higher;
+    * ``factory_eta`` (research, 10 minute and 1 hour windows): not below the script's by more than ``eta_floor``; the virtual share: not higher by more than the spread between seeds (``virtual_spread``; non-inferiority only: a forger lowers the learned share, which no one-sided guard can see);
       the audit: AUDITED for every game of both sets.  The virtual share is compared with the audit's RESIDUAL (``residual_of``): a difference smaller than the residual of
-      games of that length is printed as "within the audit's residual: no evidence" and neither blocks nor supports a win; one larger fails the guard."""
+      games of that length is printed as "within the audit's residual: no evidence" and neither blocks nor supports a win; one larger fails the guard.  Where the
+      residual is so large that ``script + residual`` reaches 1 (a limit no share can exceed, so the guard could never fail on a game of 0.85 to 0.98) the limit is
+      the script's share plus half of the headroom it leaves (fifth review, A5); a lower learned share is never support by itself (it is not counted in ``sup``)."""
     rows = []
 
     def add(name, sv, lv, mode, tol=0.0):
@@ -299,11 +318,11 @@ def guards(script: list[dict], learned: list[dict], rule: Rule) -> list[dict]:
         elif mode == "spread_low":
             lim = s - rule.spread_k * _std(sv)
             ok = l >= lim - 1e-12
-        elif mode == "residual":  # a figure the audit can only bound from one side: a gap smaller than its residual is no evidence either way (fourth review, A7)
+        elif mode == "residual":  # non-inferiority on a figure the audit can only bound from one side: the learned share may exceed the script's by the honest spread (fix 6)
             lim = s + tol
             ok = l <= lim + 1e-12
-            if abs(l - s) <= tol + 1e-12 and tol > 0:
-                note = (f"learned {l:.3f} against the script's {s:.3f} (difference {l - s:+.3f}) is within the audit's residual of {tol:.2f} for games of this length (docs/LOGI_EVAL.md 5.1): "
+            if abs(l - s) <= tol + 1e-12 and tol > 0 and ok:
+                note = (f"learned {l:.3f} against the script's {s:.3f} (difference {l - s:+.3f}) is within the spread between seeds of {tol:.3f} for games of this length (docs/LOGI_EVAL.md 5.7): "
                         "no evidence either way")
         elif mode == "floor":
             lim = s - tol
@@ -349,7 +368,11 @@ def guards(script: list[dict], learned: list[dict], rule: Rule) -> list[dict]:
                 ok = ok and _mean(hs[1]) <= lim + 1e-12
             rows.append({"name": f"hours to {m}", "script": _mean(hs[0]) if hs[0] else None, "learned": _mean(hs[1]) if hs[1] else None, "limit": lim, "ok": bool(ok),
                          "mode": "milestone", "note": f"reached in {len(hs[1])} of {len(learned)} learned games against {len(hs[0])} of {len(script)} script games"})
-    add("virtual share", _vals(script, lambda g: g["virtual_share"]), _vals(learned, lambda g: g["virtual_share"]), "residual", residual_of(script + learned))
+    if any(g.get("job_credit_unwitnessed") for g in script + learned):  # fifth review, A3: the audit of such a game passes only on the cells of an unwitnessed job log, so its virtual share is not what the counters alone support
+        add("virtual share", None, None, "residual")
+    else:
+        vs_s = _vals(script, lambda g: g["virtual_share"])
+        add("virtual share", vs_s, _vals(learned, lambda g: g["virtual_share"]), "residual", virtual_spread(script + learned, vs_s, rule.spread_k) if vs_s else 0.0)
     bad = [g["name"] for g in script + learned if g["audit"] != "audited"]
     rows.append({"name": "audit", "script": None, "learned": None, "limit": "AUDITED", "ok": not bad, "mode": "audit",
                  "note": f"not AUDITED: {bad}" if bad else "every game AUDITED"})
@@ -385,8 +408,12 @@ def floor_problems(script: list[dict], learned: list[dict], piece: str, rule: Ru
     older = sorted(g["name"] for g in script + learned if (g.get("audit_revision") or 1) < AUDIT_REVISION)  # the revision the trace was RECORDED under (its own stamp; absent: 1)
     if older:
         out.append(f"games recorded under an older audit revision than the current {AUDIT_REVISION}: {older} (record them again with the current code)")
+    noted = sorted(g["name"] for g in script + learned if g.get("fluid_note"))  # seventh review: fluids held to master's rules (no log that agrees) are not compared with measured fluids
+    if noted and len(noted) != len(script + learned):
+        out.append(f"games with and without a fluid note are mixed: {noted} have their fluids UNMEASURED (no log-consistent evidence), the others are measured; the two kinds were not audited by the same fluid rules, "
+                   "so no comparison group may hold both (record them all with the log)")
     vers = {label: sorted({g.get("rules_version", 1) for g in gs}) for label, gs in (("script", script), ("learned", learned))}
-    if vers["script"] != vers["learned"] or any(v != [2] for v in vers.values()):
+    if vers["script"] != vers["learned"] or any(v not in ([2], [3]) for v in vers.values()):
         out.append(f"the audit rule sets differ or are weak (snapshot versions: script {vers['script']}, learned {vers['learned']}): a version 1 game has no consumption statistic, so its virtual share can hide far more "
                    "(docs/LOGI_EVAL.md 5.1); record both sets with the current code")
     off = [g["name"] for g in script + learned if g["enemies"] != rule.enemies]
@@ -488,7 +515,8 @@ def compare_sets(script: list[dict], learned: list[dict], piece: str, rule: Rule
     return {"verdict": verdict, "reasons": reasons, "piece": piece, "rule": asdict(rule), "reliability": rel, "cost": cost, "guards": gd, "rule5": exempt,
             "audit_rules": {"snapshot_versions": {label: sorted({g.get("rules_version", 1) for g in gs}) for label, gs in (("script", script), ("learned", learned))},
                             "audit_revision": AUDIT_REVISION, "virtual_share_residual": residual_of(script + learned) if script and learned else None,
-                            "unmeasured_length": any((g.get("game_hours") or 0.0) > MEASURED_MAX_HOURS for g in script + learned), "measured_max_hours": MEASURED_MAX_HOURS},
+                            "unmeasured_length": any((g.get("game_hours") or 0.0) > measured_max_hours(g.get("rules_version", 1)) for g in script + learned),
+                            "measured_max_hours": min([measured_max_hours(g.get("rules_version", 1)) for g in script + learned] or [MEASURED_MAX_HOURS])},
             "floor_problems": floor, "rests_on": {label: {"games": len(gs), "maps": sorted(str(m) for m in {g["map"] for g in gs}),
                                                          "jobs": sum(len(_jobs(g)) for g in gs), "game_names": [g["name"] for g in gs]}
                                                   for label, gs in (("script", script), ("learned", learned))}}
