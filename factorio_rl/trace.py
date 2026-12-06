@@ -1334,8 +1334,18 @@ def evidence_log_consistent(spec: MacroSpec, tr: "Trace", modlog: str | None, jo
     return rules_version(tr) >= 3 and modlog is not None and not audit_modlog(spec, tr, modlog, jobs, True)
 
 
+def _log_machines(text: str | None) -> dict[float, float] | None:
+    """The registry's machine count of every evidence line of the mod's log, by the game time of the line (rounded to 0.01 s: the snapshot's ``evidence.t``); None without a readable log."""
+    if not text:
+        return None
+    recs, problems = parse_modlog(text)
+    if problems:
+        return None
+    return {round(float(r["t"]), 2): float(r["machines"]) for r in recs if r.get("k") == "evidence" and "machines" in r and "t" in r}
+
+
 def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str | None = None, *, jobs: list[dict] | None = None,
-                   final_forced: bool = False, final_marked: bool = False, modlog: str | None = None, direct_trusted: bool | None = None, **kw) -> list[str]:
+                   final_forced: bool = False, final_marked: bool = False, modlog: str | None = None, direct_trusted: bool | None = None, log_machines: dict[float, float] | None = None, **kw) -> list[str]:
     """Every audit of a counters file, in one place (``scripts/audit_trace.py`` and LOGI-EVAL's audit status use it): moves in a scope
     declared real, the other keys against the declared abstractions, the minimum ``virtual_scope`` of the variant, the ``real_moves`` against the
     cells of the game (``audit_real_moves``), and the coverage of the game with the agreement against the trace's statistics, which includes the
@@ -1362,7 +1372,7 @@ def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str
     return (audit_scopes(declared_plus) + audit_cannot_occur(spec, counters) + audit_abstractions(counters)
             + audit_virtual_scope(spec, counters[-1]["virtual_scope"], step, **kw) + audit_skill_stub(counters, jobs) + audit_real_moves(spec, counters, cells)
             + audit_jobs_vs_trace(spec, tr, jobs) + audit_snapshot_counts(spec, tr)
-            + audit_coverage(spec, tr, counters, jobs=cells, final_forced=final_forced, final_marked=final_marked, direct_trusted=trusted)
+            + audit_coverage(spec, tr, counters, jobs=cells, final_forced=final_forced, final_marked=final_marked, direct_trusted=trusted, log_machines=log_machines if log_machines is not None else (_log_machines(modlog) if trusted else None))
             + (ml or []) + nolog
             + (modlog_downgrade(tr, modlog) if modlog is not None and rules_version(tr) < 3 else []))
 
@@ -1823,7 +1833,7 @@ def audit_snapshot_counts(spec: MacroSpec, tr: "Trace") -> list[str]:
 
 
 def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: list[dict] | None = None, final_forced: bool = False,
-                   final_marked: bool = False, direct_trusted: bool = False) -> list[str]:
+                   final_marked: bool = False, direct_trusted: bool = False, log_machines: dict[float, float] | None = None) -> list[str]:
     """Problems that make counters unfit as evidence about THIS game (empty list: fine).
 
     * every report lies inside the game (``0 <= t <= trace end``), the first is at most 600 s from the start, consecutive reports at
@@ -1979,11 +1989,26 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
         blind = sum(min(float(n), left[kind_names.index(k)]) * fluid_vol_of.get(kind_names.index(k), 0.0) for k, n in (ev.get("lost_blind") or {}).items() if k in kind_names)
         return min(float((ev.get("lost_fluid") or {}).get(it, 0.0)) + blind, bound)
 
+    # The first loss is read from what the mod LOGGED: the evidence's ``machines`` (the registry's machine count, a line of the hash-chained log, ``log_machines``) falling from one snapshot to the next.  The
+    # snapshot field ``losses`` is not in the log: a forger who writes one early loss into it would move the whole game to master's volume and hide a few percent of every fluid (review, finding 1).  Without
+    # the log there is no witness and the game data's volume holds from the start (the floors apply only beside the log anyway).
+    first_fall_t = float("inf") if log_machines is not None else 0.0
+    if log_machines is not None:
+        top = None
+        for s_ in sorted((s for s in snaps if isinstance(s.get("evidence"), dict)), key=lambda s: float(s["t"])):
+            m_ = log_machines.get(round(float(s_["evidence"].get("t", s_["t"])), 2))
+            if m_ is None:
+                continue
+            if top is not None and m_ < top:
+                first_fall_t = float(s_["t"])
+                break
+            top = m_ if top is None else max(top, m_)
+
     def held_fluid_ok(lo_s: dict, hi_s: dict) -> bool:
         """May the mod's ``held_fluid`` bound the boxes' volume at this report?  Evidence of lua_version 6 and later notes the fluid that left with a machine (``lost_fluid``), so yes.  Older evidence does
         not: a game that lost a machine holds less than it made and consumed, so (the audit-only rule of the co-owner) the measured figure is used only up to the first snapshot with a loss, and the
         game data's volume (master's rule) after it."""
-        return all(int((s.get("evidence") or {}).get("lua_version", 0)) >= 6 or float(s.get("losses", 0.0)) == 0.0 for s in (lo_s, hi_s))
+        return all(int((s.get("evidence") or {}).get("lua_version", 0)) >= 6 or float(s["t"]) < first_fall_t for s in (lo_s, hi_s))
 
     def lost_items_allow(it: str, ii: int, hi_s: dict) -> float:
         """The items that left with machines that were destroyed or taken away (``lost_items``, evidence 7), at most one stack per machine of a kind that makes the item that can have left."""

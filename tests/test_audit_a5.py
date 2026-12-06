@@ -937,20 +937,30 @@ def test_8a1_the_removal_floor_counts_the_fluid_that_left_with_machines(dflt):
     assert not any("took out only" in p for p in _floors(spec, with_loss, lie)), _floors(spec, with_loss, lie)
 
 
+def _log_counts(tr, counts=None):
+    """What the mod's log says of the machine count at every snapshot (the evidence line's ``machines``, by its game time): ``counts`` maps a snapshot index to a number, the start's total otherwise."""
+    base = float(sum(tr.start["machines"].values()))
+    return {round(float(s["evidence"].get("t", s["t"])), 2): float((counts or {}).get(i, base)) for i, s in enumerate(_snaps(tr)) if isinstance(s.get("evidence"), dict)}
+
+
 def test_8a1_without_lost_fluid_in_the_evidence_the_held_fluid_stops_at_the_first_loss(dflt):
-    """Opus review, finding 2: a biter game recorded with the mod of master (evidence lua_version 5, no lost_fluid) is not refused for fluid that left with a machine: the measured figure of the boxes is
-    used up to the first snapshot with a loss, the game data's volume after it."""
+    """Opus review, finding 2, and the confirmation review's finding 1: a biter game recorded with the mod of master (evidence lua_version 5, no lost_fluid) is not refused for fluid that left with a machine.
+    The measured figure of the boxes bounds the balance up to the first snapshot at which the LOGGED machine count of the evidence falls, the game data's volume after it; the snapshot field ``losses``
+    (not in the log) moves nothing."""
     spec, tr = _lost_trace(dflt, lua=5, gone=0)
     lie, gap = _gap_lie(spec, tr)
-    assert _balance(_floors(spec, tr, lie)), "no loss: the measured (empty) boxes bound the balance, the gap is refused"
-    for s in _snaps(tr):
+    n = len(_snaps(tr))
+    flat = _log_counts(tr)
+    assert _balance(_floors(spec, tr, lie, log_machines=flat)), "no loss in the log: the measured (empty) boxes bound the balance, the gap is refused"
+    for s in _snaps(tr):  # a forger writes losses into the snapshots: the log still says nothing was lost
         s["losses"] = 3.0 if s["t"] > 0 else 0.0
-    assert _balance(_floors(spec, tr, lie)) == [], "after the first loss: master's volume (the game data's boxes of the machines that stood)"
+    assert _balance(_floors(spec, tr, lie, log_machines=flat)), "a faked ``losses`` gains nothing: the log's machine count did not fall"
+    fall = _log_counts(tr, {i: float(sum(tr.start["machines"].values())) - 1 for i in range(1, n)})
+    assert _balance(_floors(spec, tr, lie, log_machines=fall)) == [], "after the logged fall: master's volume (the game data's boxes of the machines that stood)"
     old = copy.deepcopy(tr)
     for s in _snaps(old):
         s["evidence"]["lost_fluid"] = {"water": 1e12}  # a lua_version 5 mod never wrote it: ignored
-    assert _balance(_floors(spec, old, lie)) == []
-
+    assert _balance(_floors(spec, old, lie, log_machines=fall)) == []
 
 def test_8a5_the_items_that_left_with_a_machine_are_added_to_the_output_slots_up_to_the_stack(dflt):
     """Opus review, finding 3: ore inside a drill that biters destroy is neither held nor removed.  The mod's ``lost_items`` (evidence 7) is added to the held items; the cap is one stack per machine of a
@@ -988,6 +998,25 @@ def test_8a5_the_items_that_left_with_a_machine_are_added_to_the_output_slots_up
     huge = [p for p in _floors(spec, tr2, lie) if item in p and "daemon removed only" in p]
     assert huge, "capped at one stack per machine that left: a claim of a hundred times the gap does not hide it"
 
+
+def test_8a5_lost_items_never_fall_and_must_agree_with_the_mods_log(dflt):
+    """Confirmation review, mutants K8 and K9.  K8: ``lost_items`` is cumulative like ``lost_fluid``: a fall between snapshots is refused (a forger who adds slack at the last snapshot only, or lowers it after,
+    is not told apart from a restart).  K9: the table is part of what the snapshot's evidence is compared with in the log: a snapshot that claims items the log does not (or the reverse) is refused."""
+    spec, tr = _lost_trace(dflt, gone=1, items={"iron-plate": 50.0})
+    assert not any("lost_items" in p for p in _audit(spec, tr, _honest(tr, spec)))
+    fall = copy.deepcopy(tr)
+    for s in _snaps(fall)[:-2]:
+        s["evidence"]["lost_items"] = {"iron-plate": 80.0}
+    assert any("lost_items falls" in p for p in T.audit_counters(spec, fall, _honest(fall, spec), direct_trusted=True)), "K8: a fall of lost_items between snapshots is refused"
+    from test_audit_m3 import _chain, _modlog_records
+    log = _chain(_modlog_records(spec, tr))
+    assert not T.audit_modlog(spec, tr, log, None, True), T.audit_modlog(spec, tr, log, None, True)
+    for edit in ({"iron-plate": 5000.0}, {}):
+        forged = copy.deepcopy(tr)
+        for s in _snaps(forged)[1:]:
+            s["evidence"]["lost_items"] = dict(edit)
+        probs = T.audit_modlog(spec, forged, log, None, True)
+        assert probs, f"K9: lost_items {edit} in the snapshots against the log's is refused"
 
 def test_8a1_the_lost_fluid_tables_are_validated(dflt):
     spec, tr = _lost_trace(dflt, lost={"water": 1.0})
