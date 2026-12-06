@@ -41,7 +41,7 @@ def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Name
         if a.min_wells:
             executor["min_wells"] = a.min_wells
         return RealBackend(spec, 1, instance_ids=[a.instance], seed=a.seed,
-                           cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics), record_log=True,  # record_log: the mod's evidence and its own chained log, for the audit
+                           cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics), record_log=not getattr(a, "no_record_log", False),  # record_log: the mod's evidence and its own chained log, for the audit
                                           builder=(BuilderConfig(place_ticks=getattr(a, "place_ticks", None)) if getattr(a, "real_builder", False) else None)))
     raise ValueError(kind)
 
@@ -110,6 +110,7 @@ def main() -> int:
                     help="EnvConfig(step_limit_terminal=True): the decision budget used is part of the observation (policies "
                          "trained with --env-cfg step_limit_terminal=True; play them with the --max-steps of their training)")
     ap.add_argument("--enemies", action="store_true", help="real backend: generate the map with biters and leave pollution on")
+    ap.add_argument("--no-record-log", action="store_true", help="real backend: do not record the mod's evidence and chained log (the trace is then of snapshot version 2; the header says record_log false)")
     ap.add_argument("--render", action="store_true", help="real backend: save a picture of the final factory")
     ap.add_argument("--render-radius", type=int, default=600)
     ap.add_argument("--job-materials", action="store_true",
@@ -238,6 +239,8 @@ def main() -> int:
                 tr.meta["pieces"] = scripted_pieces(game_jobs)
         if a.backend == "real":  # the backend takes a last counters report when the game ends (RealBackend._close_game_records / episode_counters): the audit may demand it within 1 s
             tr.meta["final_report_forced"] = True
+            if getattr(a, "no_record_log", False):
+                tr.meta["record_log"] = False  # written only when the log is off: a default trace's bytes do not change
         if a.backend == "real" and a.logistics:  # how many furnace BUILDs ran as jobs and how many fell back to the flat build
             tr.meta["job_stats"] = dict(backend.job_stats_archive[0][-1] if backend.job_stats_archive[0] else backend.job_stats[0])
         tr.save(out)
