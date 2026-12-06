@@ -605,7 +605,7 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
             saved = _clear_tiles(work, [t for ch in (pch, cch) if ch is not None for t in ch.tiles])
             try:
                 route = find_route(work, kit.belt_mover, src, dst, costs=kit.costs, stock=stock, end_heading=cd.heading, banned=banned_all - {src, dst},
-                                   max_nodes=sub)
+                                   max_nodes=sub, gate=False)      # ``comp`` above is the plan's ONE labelling: no flood fill per search (10-R1)
             except NoRoute as e:
                 if e.code == "search_cap":
                     cut[ci], cut_lb[ci] = e, lb
@@ -839,7 +839,7 @@ def apply_connect(world: ConnectWorld, plan: ConnectPlan) -> ConnectWorld:
 
 def connect_masks(world: ConnectWorld, targets: Sequence[str], *, stock: Mapping | None = None, fluid_solver: Callable | None = None) -> ConnectMasks:
     """``connect_ok`` and ``connect_need`` for every target: plan each one from the current world; ``ok`` exactly when a plan exists, ``need`` its
-    ``mover_count`` (pieces of the mover entity).  Each target gets ``MASK_BUDGET`` router work units, so a call costs 46 x 50 000 units at most; a target whose
+    ``mover_count`` (pieces of the mover entity).  Each target gets ``MASK_BUDGET`` router work units, so a call costs 46 x (50 000 + 1) units of search at most (the plan's one labelling of the ground is not billed, tenth review 10-R1); a target whose
     search runs out is masked out (``codes[t] == "search_cap"``): conservative, the policy cannot choose what only a longer search finds.  Planning the chosen
     target again with ``plan_connect(world, t)`` (default budget) usually finds the same plan or a cheaper one, but nothing forces it; the executor should call
     ``plan_connect(world, t, masks=m)``: a PROVEN mask plan is reused as it is, an UNPROVEN one (a cheaper candidate was cut) is planned again with the larger budget and

@@ -576,7 +576,7 @@ def _closed_off(surch, W: int, H: int, A: tuple, B: tuple, reach: int, nogap, pc
     return True
 
 
-def _solve_run(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, budget):
+def _solve_run(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, budget, gate_on=True):
     """``_solve_stages`` with a cheap exit for the goal that no run reaches: once the search has used ``trip = max(_STAGE1, budget // 8)`` units without a
     verdict (the first stage of the code before the fourth review, so a goal no run reaches reads ``no_path`` from a budget of 16 000 units on, on every grid, and
     an ordinary search of the default budget, whose trip is 125 000 units, never pays for the check), the connectivity pre-check (``_same_part``, W x H / 20
@@ -591,7 +591,7 @@ def _solve_run(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, ca
         return None
     args = (W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, budget)
     trip = max(_STAGE1, total // 8)
-    gate = _Gate(total - trip, lambda: _same_part(surch, W, H, P, T, reach if pug is not None else 0), W * H // 20) if total > trip else None
+    gate = _Gate(total - trip, lambda: _same_part(surch, W, H, P, T, reach if pug is not None else 0), W * H // 20) if total > trip and gate_on else None
     try:
         return _solve_stages(*args, 0, gate)
     except _Disconnected:
@@ -672,7 +672,7 @@ def _solve_stages(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc,
     return None
 
 
-def _solve_end(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, own_belt, forced, budget):
+def _solve_end(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, own_belt, forced, budget, gate_on=True):
     """``_solve_run`` plus the end rule of a belt run, exactly.  The rule says: the last belt faces a tile that is not a tile of the run.  With
     ``forced`` (the tile index the last belt faces, given ``end_heading``; None: no rule, pipes) that tile is banned from the run.  Without it
     (``own_belt``: flat list of own belt tiles) some neighbour of the sink that holds no own belt must stay out of the run (a neighbour off the
@@ -686,7 +686,7 @@ def _solve_end(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, ca
         return s
 
     def solve(s):
-        return _solve_run(W, H, s, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, budget)
+        return _solve_run(W, H, s, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, budget, gate_on)
     if forced is not None:
         if forced == pidx and pidx != tidx:
             return None            # the last belt would face the first one
@@ -733,7 +733,7 @@ def _capsule_idx(chain, kinds, cliff_l) -> list:
 
 def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: CostModel, stock=None, end_heading: int | None = None,
                banned: Iterable = (), max_hops: int | None = None, fluid: int = 1, src_feed: int | None = None,
-               allow_fed_dst: bool = False, src_open: int | None = None, dst_open: int | None = None, max_nodes=None) -> Route:
+               allow_fed_dst: bool = False, src_open: int | None = None, dst_open: int | None = None, max_nodes=None, gate=True) -> Route:
     """Cheapest belt or pipe run from ``src`` to ``dst`` (grid tiles; both get a piece; ``src == dst`` gives one piece).
 
     ``stock``: a mapping item -> count, or None.  Items not listed are unlimited, except the cliff explosive, which is 0 unless listed (the
@@ -755,6 +755,10 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
     heading the hop runs in, equals ``dst_open``; with ``dst_open=None`` (or -1) the run ends in a plain pipe, as before.  None means "no rule" and
     gives exactly the results of a call without the keyword.  The search itself keeps the rule (it finds the cheapest run that satisfies it, it
     does not repair a cheaper one), and ``validate_route`` checks it with the same keywords.
+    ``gate``: True (the default) lets the search carry its own connectivity check (``_Gate``); False leaves it out, and the check before the stock diagnosis; a function
+    ``same(src, dst) -> bool`` (``part_checker``) is the planner's ONE labelling of the bare ground, asked once after the endpoint checks (False: ``no_path``, with no search and no budget), and
+    no gate: for a planner with several candidates that must not pay for a flood fill per search
+    (tenth review 10-R1: ``search_cap`` for a candidate that the fair shares had left enough units for).  A search without the gate spends at most the budget it is given.
     ``max_nodes``: the work budget of the whole call (default ``default_search_cap()`` = ``SEARCH_BUDGET``, 1 000 000 work units, see there; every search of the call, the stock diagnosis and the pre-checks are charged to it), or a one-item
     list that several calls share (CONNECT).  A call that uses it up raises ``NoRoute("search_cap")``, which says nothing about whether a run exists.
     ``src_feed`` must name the heading of an own belt that really feeds the source tile (else ``blocked_endpoint``).
@@ -837,6 +841,8 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
                                                       for dx, dy in DIRV):   # cliffs count: with explosives in stock they are ground (``stock`` says so)
         # a belt run enters its sink from a neighbouring tile (an underground never ends ON the sink: the sink is "entered by a belt, never left behind")
         raise NoRoute("no_path", f"the sink tile {dst} has no free neighbour to be entered from")
+    if callable(gate) and not gate(src, dst):          # the planner's one labelling of the bare ground (``part_checker``): surely no run, and no search and no budget for it
+        raise NoRoute("no_path", f"no {mover.kind} run from {src} to {dst} over this terrain: they lie in separate parts of the ground")
     pb = costs.piece_price(mover.entity)
     hop_name = mover.hop_entity if mover.hop_reach >= 2 else None
     cap_u = INF
@@ -864,6 +870,7 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
         forced = fy * W + fx if grid.in_bounds(fx, fy) else None
         if forced is not None and int(grid.own[fy, fx]) in (int(Own.BELT), int(Own.UNDERGROUND)) and int(grid.own_dir[fy, fx]) == (int(end_heading) + 2) % 4:
             raise NoRoute("no_path", f"the last belt at {dst} would face head-on into the own belt at {(fx, fy)}, which faces back at it (items would meet): no run ends so")
+    gate_on = gate is True
     bud = max_nodes if isinstance(max_nodes, list) else [default_search_cap(W, H) if max_nodes is None else int(max_nodes)]
     budget_n = bud[0]
     reach = mover.hop_reach if hop_name else 0
@@ -883,7 +890,7 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
         return e
     try:
         res = _solve_end(W, H, surch_l, cliff_l, bad, pc, nogap, src, dst, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop,
-                         own_belt, forced, bud)
+                         own_belt, forced, bud, gate_on)
     except _SearchCap as cut:
         raise cap_error(cut) from None
     if res is None:
@@ -891,14 +898,14 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
         cap_stock = bool(costs.explosive) and bool(cliff.any()) and ncaps != INF      # explosives matter only where there is a cliff
         if hop_stock or cap_stock:  # is there a run if stock were not a limit?  then say so (``max_hops`` is no stock: it still binds)
             full = mover.hop_reach >= 2 and mover.hop_entity is not None and (max_hops is None or max_hops >= 1)
-            if budget_n - bud[0] >= max(_STAGE1, budget_n // 8) and not _same_part(sl_on, W, H, src, dst, mover.hop_reach if full else 0):
+            if gate_on and budget_n - bud[0] >= max(_STAGE1, budget_n // 8) and not _same_part(sl_on, W, H, src, dst, mover.hop_reach if full else 0):
                 # the search above ran past its trip, so the connectivity check was charged and the diagnosis below has little budget left (it could only say search_cap): but no run exists even with unlimited stock (the same
                 # over-approximation, on the ground with every cliff and every hop allowed), so the verdict is no_path (seventh review, Opus fix 2)
                 raise NoRoute("no_path", f"no {mover.kind} run from {src} to {dst} over this terrain, whatever the stock")
             try:
                 r2 = _solve_end(W, H, sl_on, cl_all, bad, pc, nogap, src, dst, pb, costs.piece_price(mover.hop_entity) if full else None,
                                 mover.hop_reach if full else 0, tpc, costs.capsule_price() if costs.explosive or costs.unit_prices else 0.0,
-                                max_hops if full else None, None, starts, src_hop, dst_hop, own_belt, forced, bud)
+                                max_hops if full else None, None, starts, src_hop, dst_hop, own_belt, forced, bud, gate_on)
             except _SearchCap as cut:
                 raise cap_error(cut) from None
             if r2 is not None:

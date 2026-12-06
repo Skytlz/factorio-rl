@@ -2394,3 +2394,35 @@ def test_a_call_spends_at_most_its_budget_plus_the_gate_and_the_gate_is_charged(
     find_route(WorldGrid.empty(n, n), belt, (4, 100), (24, 120), costs=unit, max_nodes=left)
     assert left[0] < 0 and 6_000 - left[0] <= 6_000 + chk, left[0]
     assert 6_000 - left[0] >= 5_606 + chk, left[0]
+
+
+# ------------------------------------------------------------------------------------------------ tenth review (issue 39)
+def test_a_search_without_the_gate_spends_at_most_its_budget_and_a_labelling_function_refuses_before_any_search(gd, unit, belt):
+    """10-R1: ``gate=False`` leaves out the connectivity check, so a search spends no more than the budget it was given (the planners that share a list between candidates
+    pass it: a flood fill per search starved the later candidates); ``gate=same`` (``part_checker``, the planner's one labelling) answers ``no_path`` at once, spending
+    nothing, and only after the endpoint checks (10-R3: ``blocked_endpoint`` stays ahead of ``no_path``)."""
+    from factorio_rl.solvers.router import part_checker
+    n = 256
+    g = WorldGrid.empty(n, n)
+    g.terrain[:, n // 2 - 6:n // 2 + 6] = int(Terrain.WATER)
+    a, b = (4, n // 2), (n - 5, n // 2 + 3)
+    left = [20_000]
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, a, b, costs=unit, max_nodes=left, gate=False)
+    assert e.value.code == "search_cap" and -1 <= left[0] <= 0, left
+    same = part_checker(g, belt, unit)
+    left = [20_000]
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, a, b, costs=unit, max_nodes=left, gate=same)
+    assert e.value.code == "no_path" and left[0] == 20_000
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, (n // 2, 5), b, costs=unit, max_nodes=[20_000], gate=same)     # the source stands on water
+    assert e.value.code == "blocked_endpoint"
+    pipe = Mover.pipe(gd)
+    gp = WorldGrid.empty(n, n)
+    gp.terrain[:, n // 2 - 6:n // 2 + 6] = int(Terrain.WATER)
+    gp.own[n // 2 + 1, 4], gp.own_fluid[n // 2 + 1, 4] = int(Own.PIPE), 7           # a foreign pipe beside the source: ``blocked_endpoint`` (the ground is free) comes before the labelling's ``no_path``
+    with pytest.raises(NoRoute) as e:
+        find_route(gp, pipe, a, b, costs=unit, max_nodes=[20_000], fluid=1, gate=part_checker(gp, pipe, unit))
+    assert e.value.code == "blocked_endpoint"
+    assert find_route(g, belt, (4, 5), (30, 9), costs=unit, max_nodes=20_000, gate=same).cost == find_route(g, belt, (4, 5), (30, 9), costs=unit).cost

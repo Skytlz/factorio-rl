@@ -966,3 +966,47 @@ def test_a_candidate_that_overspends_its_share_is_charged_in_full_to_the_shared_
     assert len(seen) >= 2, seen
     assert seen[1] == 20_000 - seen[0] - 5_000, seen
 
+
+# ------------------------------------------------------------------------------------------------ tenth review (issue 39, 10-R1)
+def big_wall_world(kit, n, nh):
+    """``many_wall_world`` on an n x n grid: the wall (8 wide) runs over n - 4 rows, the consumer is at (80, 10), the easy producer at (110, 150), ``nh`` hard producers behind the wall."""
+    def mk():
+        g = blank(n, n)
+        water(g, 38, 46, 0, n - 4)
+        return g
+    specs = [(GEAR, (80, 10), {"utilisation": 0.2}), (FURNACE, (110, 150))]
+    spots = sorted([(x, y) for y in range(2, n - 10, 8) for x in (2, 10, 18, 26) if abs(x - 80) + abs(y - 10) < n], key=lambda s: abs(s[0] - 80) + abs(s[1] - 10))
+    placed = 0
+    for s in spots:
+        if placed >= nh:
+            break
+        try:
+            build(kit, mk(), specs + [(FURNACE, s)])
+            specs.append((FURNACE, s))
+            placed += 1
+        except Exception:
+            continue
+    return build(kit, mk(), specs), placed
+
+
+@pytest.mark.parametrize("n,nh", [(512, 5), (384, 5), (1024, 2), (256, 20)])
+def test_hard_producers_on_a_big_grid_do_not_starve_the_easy_one_and_the_searches_spend_at_most_the_budget(kit, monkeypatch, n, nh):
+    """10-R1 (tenth review): a flood fill per search (W x H / 20 units, charged in full to the plan's list) took 54 948 of the 50 000 mask units in 3 searches on 512 x 512 with five hard
+    producers ahead of an easy one: ``search_cap`` where e74ec1b and 0d8dd60 plan it (384 x 384 with five, 1024 x 1024 with two the same; 256 x 256 with twenty was fine).  The plan labels the
+    ground once (``_components``) and its searches run without a gate: the target is planned, and the searches together spend at most the budget (+ the router's 1 unit)."""
+    w, placed = big_wall_world(kit, n, nh)
+    assert placed == nh
+    spent = []
+    real = C.find_route
+
+    def spy(*a, **k):
+        b = k["max_nodes"]
+        b0 = b[0]
+        try:
+            return real(*a, **k)
+        finally:
+            spent.append(b0 - b[0])
+    monkeypatch.setattr(C, "find_route", spy)
+    m = connect_masks(w, ["iron-plate"])
+    assert m.ok[0], (m.codes, spent)
+    assert len(spent) > nh and sum(spent) <= C.MASK_BUDGET + 1, (len(spent), sum(spent))
