@@ -125,6 +125,26 @@ def _box_tiles(box) -> set:
             for y in range(int(math.floor(box[1] + 1e-7)), int(math.ceil(box[3] - 1e-7)))}
 
 
+def own_small_boxes(grid, gd) -> dict:
+    """``{tile: (x0, y0, x1, y1)}`` in grid coordinates of the tiles an own entity of ONE tile that closes to the character (a pole, a chest, an inserter, a pipe) fills in
+    the grid, with the entity's true collision box about the tile's centre (the data file's: a pole 0.3 wide).  The grid blocks the whole tile (nothing may be placed on it),
+    the character walks up to the box.  Machines of several tiles are not here: their tiles stay blocked as a whole."""
+    out: dict = {}
+    if grid is None or getattr(grid, "own", None) is None:
+        return out
+    import numpy as np
+    from .grid import Own, Terrain
+    hard = [int(t) for t in (Terrain.WATER, Terrain.CLIFF, Terrain.ROCK, Terrain.FOREIGN, Terrain.ENEMY, Terrain.UNEXPLORED)]
+    mask = np.isin(grid.own, [int(o) for o in (Own.PIPE, Own.PIPE_UG, Own.POLE, Own.OTHER)]) & ~np.isin(grid.terrain, hard)
+    for y, x in zip(*np.nonzero(mask)):
+        nm = grid.proto_name(int(x), int(y))
+        b = solid_box(nm, gd) if nm else None
+        if b is None or tuple(gd.tile_sizes.get(nm) or gd.footprints.get(nm, (1, 1))) != (1, 1):
+            continue
+        out[(int(x), int(y))] = (int(x) + 0.5 + b[0], int(y) + 0.5 + b[1], int(x) + 0.5 + b[2], int(y) + 0.5 + b[3])
+    return out
+
+
 def solid_box(entity: str, gd, direction=None) -> Optional[tuple]:
     """The box (x0, y0, x1, y1 about its centre) a placed ``entity`` closes to the character, or None where the character walks over it.  Both come from the dump
     through ``GameData``: ``collision_boxes`` (a chest 0.7 wide, an inserter 0.3, a furnace 1.4 ...) and ``blocks_character`` (the collision mask of the prototype or the
@@ -173,12 +193,13 @@ def step_off(tl, entity: str, x: float, y: float, gd, later=(), direction=None) 
         return
     hw = float(gd.character["collision_half_width"])
     tol = 3e-6                                               # the walks treat a tangent as blocked
+    arr = float(getattr(getattr(tl, "params", None), "arrival_tol", 0.0))      # the executor's walk ends up to this far short of its end (macro_builder.lua tol_end): the stand is kept that far outside the box
 
     def enlarged(ent, ex, ey, ed=None):
         bx = solid_box(ent, gd, ed)
         if bx is None:
             return None
-        return (ex + bx[0] - hw - tol, ey + bx[1] - hw - tol, ex + bx[2] + hw + tol, ey + bx[3] + hw + tol)
+        return (ex + bx[0] - hw - tol - arr, ey + bx[1] - hw - tol - arr, ex + bx[2] + hw + tol + arr, ey + bx[3] + hw + tol + arr)
 
     def inside(q, B) -> bool:
         return B[0] < q[0] < B[2] and B[1] < q[1] < B[3]
@@ -671,7 +692,7 @@ class _Planner:
         start = job.start if job.start is not None else job.home
         check_start = getattr(self.metric, "check_start", None)
         if check_start is not None:
-            check_start(start)          # T5: a start outside the grid or on blocked ground is refused, not walked straight
+            check_start(start, own_small=own_small_boxes(self.grid, gd))          # T5: a start outside the grid or on blocked ground is refused, not walked straight
         tl = Timeline(p, self.metric, start)
         works = [_Work(s, i, gd, p, job.reorder, self.stores[0]["store"].tile, self.grid) for i, s in enumerate(job.stops)]
         demand: dict = {}

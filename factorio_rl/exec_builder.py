@@ -80,6 +80,7 @@ class RealBuilder:
             over["place_ticks"] = int(self.cfg.place_ticks)
         self.params = sv["Params"].load(self.gd, **over)
         self.mine_mod = 0.0
+        self.arrival_tol = None
         self.base_params = self.params   # the data file's mining speed; ``params`` is this with the force's mining bonus of the last prepare
         self.lua_tol: dict = {}      # the mod's tolerances in force, from the first prepare
         self.logs: dict = {}         # per env: one dict per prepared BUILD of the env's running episode (reset(env) empties it), what was planned or why not
@@ -96,6 +97,15 @@ class RealBuilder:
             bills[k.name] = {sp.items[i]: float(row[i]) for i in range(len(row)) if row[i] > 0}
         return {"bills": bills, **self.cfg.lua}
 
+    def _set_arrival_tol(self, tol_end: float) -> None:
+        """Tell the planner how far from its end a walk of the mod stops (``tol_end``, from the first prepare): ``Params.arrival_tol``, where the planner has that field
+        (``step_off`` then keeps its stands outside the placement's box enlarged by it; solvers/trips.py and steps.py are another slice's files: no field, no effect)."""
+        from dataclasses import fields, replace
+        if "arrival_tol" in {f.name for f in fields(self.params)}:
+            self.params = replace(self.params, arrival_tol=tol_end)
+            self.base_params = replace(self.base_params, arrival_tol=tol_end)
+        self.arrival_tol = tol_end
+
     def _set_mine_mod(self, mod: float) -> None:
         """Plan mining at the force's real speed: ``manual_mining_speed_modifier`` (LuaForce; the speed is multiplied by 1 + it) read by the mod in each prepare.
         A technology (steel-axe, researched by trigger after 50 steel plates) raises it; ``Params.mining_speed`` and the trees' ``clear_info`` ticks follow, and
@@ -107,6 +117,15 @@ class RealBuilder:
         info = {n: (mine_ticks(self.gd, n, p), yields_of(self.gd, n), p.reach_of(n, "tree")) for n, c in self.gd.clearables.items() if c["kind"] == "tree"}
         self.params = replace(p, clear_info=info)
         self.mine_mod = mod
+
+    def derived_reach_margin(self, tol_end: float) -> float:
+        """The smallest margin a mine stop can have and still be inside the game's reach after a walk that ends up to ``tol_end`` short: the game reaches a resource to the
+        nearest point of its collision box up to ``reach_resource_distance`` (2.7, the dump's own number; probed: yes at 2.699, no at 2.703); a stop is planned at the
+        planner's reach less its box's shortest half side from the box; so ``margin >= tol_end - (limit - worst stop)``, plus one step of the 1/256 position lattice."""
+        limit = float(self.gd.character["reach_resource_distance"])
+        p = self.base_params
+        worst = max(p.reach_of(n, c["kind"]) - float(p.box_half[n][0]) for n, c in self.gd.clearables.items() if n in p.box_half)
+        return tol_end - (limit - worst) + 1.0 / 256.0
 
     def bill_items(self, kind: str) -> list:
         from .spec import BILL_ITEMS
@@ -172,6 +191,7 @@ class RealBuilder:
             return rec
         if prep.get("tol") and not self.lua_tol:
             self.lua_tol = dict(prep["tol"])
+            self._set_arrival_tol(float(self.lua_tol["tol_end"]))
         if prep.get("ok"):
             self._set_mine_mod(float(prep.get("mine_mod") or 0.0))
             rec["mine_mod"] = self.mine_mod

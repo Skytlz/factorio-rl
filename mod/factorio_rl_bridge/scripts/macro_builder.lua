@@ -281,7 +281,9 @@ local function own_boxes(S, J)
       if p and stops_char(S, p.collision_mask) then
         local cb = p.collision_box
         local a, b, c, d = cb.left_top.x, cb.left_top.y, cb.right_bottom.x, cb.right_bottom.y
-        if p.supports_direction and st.d and st.d % 2 == 1 then a, b, c, d = b, a, d, c end -- a quarter turn swaps the sides
+        if p.supports_direction and st.d and st.d >= 0 then -- st.d quarter turns clockwise, each (x, y) -> (-y, x): a box that is off centre moves, not only swaps its sides
+          for _ = 1, st.d % 4 do a, b, c, d = -d, a, -b, c end
+        end
         out[#out + 1] = { st.x + a + x0, st.y + b + y0, st.x + c + x1, st.y + d + y1, i = i }
       end
     end
@@ -289,7 +291,9 @@ local function own_boxes(S, J)
   return out
 end
 
-local function in_box(b, x, y) return x > b[1] + 1e-6 and x < b[3] - 1e-6 and y > b[2] + 1e-6 and y < b[4] - 1e-6 end
+--- Inclusive: the game refuses a placement whose box only TOUCHES the character's box (measured on the 1/256 lattice: a chest at centre distance 0.546875 is
+--- refused, at 0.55078125 allowed), so a point on the enlarged box's edge is inside it.
+local function in_box(b, x, y) return x >= b[1] - 1e-6 and x <= b[3] + 1e-6 and y >= b[2] - 1e-6 and y <= b[4] + 1e-6 end
 
 --- Can the character stand at (x, y)?  Not inside a box of `boxes` (but those of the set `skip`), not overlapping a standing entity or a tile that stops it.
 local function can_stand(S, boxes, x, y, skip)
@@ -359,6 +363,37 @@ init_step = function(S, J, st)
     st.last = { p.x, p.y }
     st.limit = ceil((st.ticks or 0) * B.walk_slack + B.walk_slack_ticks)
     if not st.via or #st.via == 0 then return fail(S, J, "walk step " .. ex.i .. " has no path") end
+    if not st.side and not st.adjust and dist(p.x, p.y, st.via[1][1], st.via[1][2]) > B.tol_mid then
+      -- a planned walk that starts away from its path's first point: the character is not where the plan thinks it is (it was put off the plan by a side step, an
+      -- adjust, an arrival that missed its stand: a walk ends within tol_end of its end, never exactly).  The straight line to that first point may cross what was
+      -- placed since (the chest it stood beside): the walk heads for the first point of its path that a clear straight segment from where the character stands
+      -- reaches (the same test as the other walks of the mod: the own placements still to come, the standing entities); none: as before.
+      local boxes = own_boxes(S, J)
+      local skip = {}
+      for _, b in ipairs(boxes) do
+        if in_box(b, p.x, p.y) then skip[b] = true end
+      end
+      local joined = false
+      for k, w in ipairs(st.via) do
+        if can_stand(S, boxes, w[1], w[2]) and can_walk(S, boxes, { p.x, p.y }, w, skip) then
+          st.wp, joined = k, true
+          break
+        end
+      end
+      if not joined then
+        -- no straight line: one bend, at the nearest point (by the length of the two legs) from which both legs are clear
+        local w1 = st.via[1]
+        local ms = ring(p.x, p.y, { 0.8, 1.6, 2.4, 3.2, 4.0 })
+        table.sort(ms, function(u, v) return dist(u[1], u[2], p.x, p.y) + dist(u[1], u[2], w1[1], w1[2]) < dist(v[1], v[2], p.x, p.y) + dist(v[1], v[2], w1[1], w1[2]) end)
+        for _, m in ipairs(ms) do
+          if can_stand(S, boxes, m[1], m[2]) and can_walk(S, boxes, { p.x, p.y }, m, skip) and can_walk(S, boxes, m, w1, nil) then
+            table.insert(st.via, 1, m)
+            st.wp = 1
+            break
+          end
+        end
+      end
+    end
   elseif st.k == "mine" then
     local box = { { st.x - 0.6, st.y - 0.6 }, { st.x + 0.6, st.y + 0.6 } }
     local found = S.surface.find_entities_filtered{ area = box, name = st.name }
@@ -405,7 +440,8 @@ init_step = function(S, J, st)
       st.side = (st.side or 0) + 1
       if st.side > B.side_tries then return fail(S, J, "the character stands where the " .. st.name .. " goes and cannot step aside") end
       local cands = {}
-      for _, extra in ipairs({ 0.08, 0.5, 1.0, 1.6 }) do
+      -- the first ring lies beyond the arrival tolerance: a walk ends within tol_end of its end, so one that stops short is still outside the box
+      for _, extra in ipairs({ 1.5 * B.tol_end, 0.5, 1.0, 1.6 }) do
         for _, x in ipairs({ me[1] - extra, (me[1] + me[3]) / 2, me[3] + extra }) do
           for _, y in ipairs({ me[2] - extra, (me[2] + me[4]) / 2, me[4] + extra }) do
             if not in_box(me, x, y) then cands[#cands + 1] = { x, y } end
