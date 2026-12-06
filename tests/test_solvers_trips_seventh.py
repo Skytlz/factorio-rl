@@ -173,3 +173,21 @@ def test_v2_a_silo_named_as_a_pole_still_stands_on_the_trees_it_covers(gd):
     errs = validate_plan(forged, job=job, grid=g, gd=gd)
     assert has(errs, "the job places a rocket-silo there")
     assert has(errs, "stands on a tree that is still there")                 # judged by the silo's box, the job's entity
+
+
+# ------------------------------------------------------------------------------------------------------------------- 7-P1
+@pytest.mark.parametrize("name", ["tree-01", "dead-grey-trunk", "dry-tree"])
+def test_p1_the_routers_own_clearing_of_a_tree_on_a_grid_without_a_table_validates(gd, name):
+    """The reviewer's recipe (no seed): a text grid with no tree table holding one tree of ``name`` on tile (15, 4), a pipe placed there, the clearing list made by the
+    router's own helper.  The planner, ``clearings_in`` and the validator all name the tree by the grid's prototype (the rename to tree-01 was one model too many)."""
+    from factorio_rl.solvers import CostModel
+    from factorio_rl.solvers.router import _clearings
+    g = WorldGrid(np.zeros((9, 30), np.uint8), names=(name,))
+    g.terrain[4, 15] = int(Terrain.TREE)
+    g.proto[4, 15] = 0
+    cl = _clearings(g, CostModel.from_gamedata(gd), [(15, 4)])
+    assert [c.proto for c in cl] == [name]
+    job = JobSpec.build((15, 4), [Placement("pipe", 15.5, 4.5)], home=(2.5, 4.5), clearings=cl, kind="connect")
+    plan = plan_job(job, gd, grid=g)
+    assert validate_plan(plan, job=job, grid=g, gd=gd) == []
+    assert [s.entity for s in plan.steps if s.kind == "mine"] == [name]

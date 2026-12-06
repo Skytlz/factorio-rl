@@ -81,7 +81,7 @@ class _Ground:
             for y, x in zip(*np.nonzero(t == int(Terrain.TREE))):
                 eid = int(grid.entity_id[y, x])
                 nm = grid.proto_name(int(x), int(y))
-                rows.append((eid if eid > 0 else -(int(y) * grid.W + int(x) + 1), nm if (nm in boxes and all(abs(v) <= 0.5 + 1e-9 for v in boxes[nm][0] + boxes[nm][1])) else "tree-01", int(x) + 0.5, int(y) + 0.5))
+                rows.append((eid if eid > 0 else -(int(y) * grid.W + int(x) + 1), nm if nm in boxes else "tree-01", int(x) + 0.5, int(y) + 0.5))
         self.t_eid = [r[0] for r in rows]
         self.t_name = [r[1] for r in rows]
         self.t_pos = [(r[2], r[3]) for r in rows]
@@ -210,9 +210,8 @@ def _tile_size(gd, entity) -> tuple:
 
 
 def _text_tree(name, facts) -> str:
-    """The prototype of a tree of a grid with no table (one per tree tile, at its centre): its own when its box lies inside the tile, else ``tree-01`` (the planner's rule, written again here)."""
-    b = facts["collision_boxes"]["boxes"].get(name)
-    return name if b is not None and all(abs(v) <= 0.5 + 1e-9 for v in (*b[0], *b[1])) else "tree-01"
+    """The prototype of a tree of a grid with no table (one per tree tile, at its centre): the grid's own name, ``tree-01`` where the data file has no box for it."""
+    return name if name in facts["collision_boxes"]["boxes"] else "tree-01"
 
 
 def _box_of_entity(gd, entity, centre) -> tuple:
