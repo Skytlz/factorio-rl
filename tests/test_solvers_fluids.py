@@ -1130,19 +1130,20 @@ def test_a_candidate_that_never_finds_a_run_does_not_starve_a_later_one_that_the
 # (planner, budget) pairs that must read ``no_path`` on the 160 x 100 grid below.  Recorded on acbae1d, e995dd6 and this branch (units of ``FluidParams.search_budget``):
 #   pumpjacks      acbae1d no_path from 16 000, e995dd6 from 20 000, branch from 5 000
 #   fluid_machine  acbae1d no_path from 100 000, e995dd6 from 100 000, branch from 10 000
-#   oil_field      acbae1d no_path at 1 000 000 only, e995dd6 the same, branch from 100 000
+#   oil_field      acbae1d no_path at 1 000 000 only, e995dd6 the same, fifth-review branch from 100 000, now (7-R2: a site whose port cannot reach its sink reads no_path
+#                  from the component check, without a search) at every budget from 2 000
 # A plan with several candidates (the machine's port orders, the oil field's sites) spreads its budget over them, and a candidate that gets no search or too small a
 # share legitimately reads ``search_cap``: the pairs below are the budgets from which the branch gives the verdict, and every budget where acbae1d gave ``no_path`` is among
-# them or above them; the budgets under them (for the oil field everything below 100 000) are NOT guarded because ``search_cap`` is a right answer there.
+# them or above them; the budgets under them (for the pumpjacks and the machine) are NOT guarded because ``search_cap`` is a right answer there.
 _UNREACHABLE = [("pumpjacks", b) for b in (5_000, 16_000, 20_000, 50_000)] + [("fluid_machine", b) for b in (10_000, 16_000, 20_000, 50_000, 100_000)] + \
-               [("oil_field", b) for b in (100_000, 1_000_000)]
+               [("oil_field", b) for b in (2_000, 5_000, 10_000, 20_000, 50_000, 100_000, 1_000_000)]
 
 
 @pytest.mark.parametrize("planner,budget", _UNREACHABLE)
 def test_an_unreachable_goal_reads_no_path_from_the_recorded_budget_on_for_every_fluid_planner_on_a_big_grid(gd, data, planner, budget):
     """R1 (fifth review), the guard on a grid of 160 x 100: the verdict for a goal behind a 12-wide wall of water equals the recorded expectation, ``no_path``, at each of the
     budgets of ``_UNREACHABLE`` (see the table above it: which planners and budgets are guarded, and why the others are not).  Fails on e995dd6 for ``pumpjacks`` at 5 000
-    and 16 000, for ``fluid_machine`` at 10 000 to 50 000 and for ``oil_field`` at 100 000 (7 of the 11 cases)."""
+    and 16 000, for ``fluid_machine`` at 10 000 to 50 000 and for ``oil_field`` at 2 000 to 50 000 (7-R2: the planner has a component check of its own; 5 more cases)."""
     n, m = 160, 100
     g = WorldGrid.empty(n, m)
     g.terrain[:, 74:86] = int(Terrain.WATER)

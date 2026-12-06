@@ -33,7 +33,7 @@ from .. import paths
 from .costs import CostModel, Mover, raw_values
 from ..gamedata.model import GameData
 from .grid import DIRV, Own, Terrain, WorldGrid
-from .router import SEARCH_BUDGET, Clearing, NoRoute, Piece, Route, _clearings, fair_first_share, fair_later_set, find_route, validate_route
+from .router import SEARCH_BUDGET, Clearing, NoRoute, Piece, Route, _clearings, fair_first_share, fair_later_set, find_route, part_checker, validate_route
 
 Tile = tuple
 
@@ -1670,8 +1670,24 @@ def plan_oil_field(grid: WorldGrid, data: FluidProtos, gd, wells, entity: str, r
         sites = find_machine_sites(grid, data, gd, entity, recipe, centre, costs=costs, banned=banned, params=params, limit=params.site_candidates)
         if not sites:
             raise FluidError("no_site", f"no free site for {entity} with its port tiles")
-    res, errs, cut = _fair(params, sites, lambda st, p2: _oil_field_at(grid, data, gd, wells, entity, recipe, st, feeds, sinks, count, costs, stock, banned, p2, fluid_ids, pumpjack),
+    same = part_checker(grid, Mover.pipe(gd), costs)     # 7-R2: a site whose port cannot reach its feed or sink on the bare ground reads no_path without a search or a share of the budget
+    ends = {**{f: e for f, e in (feeds or {}).items()}, **{f: e for f, e in (sinks or {}).items()}}
+    dead = {}
+    for i, st in enumerate(sites):
+        m = Placed(entity, st[0], st[1], st[2], recipe, None, "machine")
+        for p in data.ports(entity, st[2], recipe):
+            e = ends.get(p.fluid) if p.fluid else None
+            if e is not None and not same(_port_end(m, p).tile, e.tile):
+                dead[i] = FluidError("no_path", f"{entity} at {st[:2]}: the {p.fluid} port cannot reach {tuple(e.tile)} (no ground connects them, hops included)")
+                break
+    live = [i for i in range(len(sites)) if i not in dead]
+    res, errs, cut = {}, dict(dead), {}
+    if live:
+        r2, e2, c2 = _fair(params, [sites[i] for i in live], lambda st, p2: _oil_field_at(grid, data, gd, wells, entity, recipe, st, feeds, sinks, count, costs, stock, banned, p2, fluid_ids, pumpjack),
                            first=True)
+        res.update({live[j]: v for j, v in r2.items()})
+        errs.update({live[j]: v for j, v in e2.items()})
+        cut = {live[j]: v for j, v in c2.items()}
     first = None
     for i in range(len(sites)):
         if i in res:
