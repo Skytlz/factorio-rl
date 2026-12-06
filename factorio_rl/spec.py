@@ -119,8 +119,19 @@ LOGISTICS_FIELDS = ("idle_cause", "flow_eta", "site_dist", "ore_dist", "water_di
 # is built with what the stock and the hand planner can cover, and any container item fills the chest role (bill+builder_jobs 9d267b85af4b of bill v2 is retired too).
 # bill 4 (fifth review, issue 43): that waiver ends while a standing cell makes the raw material the part lacks (it reads the standing machines), and the poles
 # are part of the joint choice, so that more stock never makes a legal BUILD illegal (bill+builder_jobs 1c4b6e11abcc of bill v3 is retired too).
-JOB_SETTINGS = {"remove": 1, "bill": 4, "builder_jobs": 1, "cliffs": 1, "caps_off": 1}
+# bill 5 (seventh review, 7-B1): a standing ELECTRIC cell counts as supplying only while the network has power (RawObs.power_sat > 0): an unpowered electric
+# furnace as the only iron cell left no plate furnace buildable (bill+builder_jobs 7d0531e1be5a of bill v4 is retired too).
+# RETIRED_BILL_FINGERPRINTS names the bill+builder_jobs fingerprints of the retired versions, so that a checkpoint or a trace of one is refused with its reason.
+JOB_SETTINGS = {"remove": 1, "bill": 5, "builder_jobs": 1, "cliffs": 1, "caps_off": 1}
 CONNECT_LAYOUT = 1
+RETIRED_BILL_FINGERPRINTS = {"8821ecb15967": "bill v1", "9d267b85af4b": "bill v2", "1c4b6e11abcc": "bill v3", "7d0531e1be5a": "bill v4"}  # bill+builder_jobs
+
+
+def retired_spec_reason(fingerprint: str) -> str:
+    """'' for a fingerprint that is not a retired bill spec, else a sentence for the refusal of a checkpoint or a trace made under it (the REMOVE, belts,
+    cliffs and caps_off variants of a retired bill version are not listed: their fingerprints differ, and a refusal there stays a plain mismatch)."""
+    v = RETIRED_BILL_FINGERPRINTS.get(fingerprint)
+    return f"{fingerprint} is the spec of {v}, which is retired (the bill rule changed, docs/MACRO_SPEC.md 10.3); nothing was trained on it; the current bill version is {JOB_SETTINGS['bill']}" if v else ""
 # The RawObs fields that these settings read (all default to "not reported", see RawObs.__post_init__).
 JOB_FIELDS = ("pending_job", "connect_ok", "connect_need")
 PENDING_NONE, PENDING_HOUSEKEEPING = -1, -2  # RawObs.pending_job: no job on the builder / a job the executor made itself
@@ -824,6 +835,8 @@ class MacroSpec:
         # bill v4: bill_supply[k, w, j]: a standing cell of kind j makes (kind_out) a raw material that the bootstrap part w of kind k lacks.  While one
         # stands, the part is charged in full: the cell is no longer how that supply starts (MacroCodec.bill_counts)
         self.bill_supply = np.zeros((K, len(self.bill_wcols), K), bool)
+        # bill v5: the kinds that run on the electric network (the game data's energy source), whose standing cell supplies only while the network has power
+        self.bill_electric = np.array([gd.machines[k.machine].energy_source == "electric" for k in self.kinds], bool)
         for w, i in enumerate(self.bill_wcols):
             roots = set().union(*(leaves(int(j), set()) for j in ([i] if not self.bill_w_chest[w] else self.bill_containers)))  # (the chest role: every container item)
             for k in self.kinds:
@@ -1087,6 +1100,7 @@ class MacroCodec:
         self.bill_wcols, self.bill_containers = t(s.bill_wcols, torch.long), t(s.bill_containers, torch.long)  # (bill v3)
         self.bill_w_chest, self.bill_bootstrap = t(s.bill_w_chest, torch.bool), t(s.bill_bootstrap, torch.bool)
         self.bill_supply = t(s.bill_supply, torch.bool)
+        self.bill_electric = t(s.bill_electric, torch.bool)
         self.bill_boot_kinds = t(np.nonzero(s.bill_bootstrap.any(1))[0], torch.long)
         self._counts_memo = None  # bill_counts of the last inputs (a pure function of them), so that one step plans the waiver once
         W = len(s.bill_wcols)
@@ -1227,7 +1241,7 @@ class MacroCodec:
         need[:, :, self.bill_wcols[self.bill_w_chest]] += (n - take.sum(2)).unsqueeze(2)
         return need
 
-    def bill_counts(self, stock: torch.Tensor, tech_done: torch.Tensor, *, machines: torch.Tensor, pole_need: torch.Tensor) -> torch.Tensor:
+    def bill_counts(self, stock: torch.Tensor, tech_done: torch.Tensor, *, machines: torch.Tensor, pole_need: torch.Tensor, power_sat: torch.Tensor) -> torch.Tensor:
         """[B, K, W]: how many of each waivable part (``MacroSpec.bill_wcols``: the inserter and the chest) a BUILD of every kind is charged: THE
         waiver rule (bill v4) that the mask, :meth:`build_execute` and :meth:`bill_waived` (hence a REMOVE's refund) all read, on the same four
         inputs: the stock, the technologies, the standing machines [B, K] (``RawObs.machines``) and the poles the next placement takes
@@ -1238,7 +1252,7 @@ class MacroCodec:
         with the rest of the bill INCLUDING the poles, chosen jointly (every combination in one planner call), the larger count of the earlier part
         first (so a BUILD is legal exactly when some choice is covered, and more stock never makes a legal BUILD illegal); (3) everything else is charged
         in full.  A pure function of its inputs; the last result is kept (the simulator asks twice in a step, for the plan and for the waiver)."""
-        key = (stock, tech_done, machines, pole_need)
+        key = (stock, tech_done, machines, pole_need, power_sat)
         memo = self._counts_memo  # (torch.equal below is a host sync on CUDA; the compare is cheap next to the planner it saves)
         if memo is not None and all(x.shape == y.shape and x.dtype == y.dtype and torch.equal(x, y) for x, y in zip(memo[0], key)):
             return memo[1].clone()
@@ -1246,7 +1260,7 @@ class MacroCodec:
         self._counts_memo = (tuple(x.detach().clone() for x in key), out)
         return out.clone()
 
-    def _bill_counts(self, stock: torch.Tensor, tech_done: torch.Tensor, machines: torch.Tensor, pole_need: torch.Tensor) -> torch.Tensor:
+    def _bill_counts(self, stock: torch.Tensor, tech_done: torch.Tensor, machines: torch.Tensor, pole_need: torch.Tensor, power_sat: torch.Tensor) -> torch.Tensor:
         full = self.kind_bill[:, self.bill_wcols]  # [K, W]
         B, K, W = stock.shape[0], full.shape[0], full.shape[1]
         if W == 0:
@@ -1261,7 +1275,8 @@ class MacroCodec:
         if kb.numel():  # the bootstrap parts of a kind are chosen JOINTLY (a part's count depends on the others and on the poles)
             Ks, G = kb.shape[0], self.bill_grid.shape[0]
             supply = self.bill_supply[kb].reshape(Ks * W, K).float()  # [Ks*W, K]
-            supplied = ((machines.clamp(min=0) > 0).float() @ supply.T > 0).reshape(B, Ks, W)  # a standing cell makes the part's raw material
+            works = (machines.clamp(min=0) > 0) & (~self.bill_electric.unsqueeze(0) | (power_sat > 0).unsqueeze(1))  # [B, K] a cell that can work: an electric one needs power
+            supplied = (works.float() @ supply.T > 0).reshape(B, Ks, W)  # a working cell makes the part's raw material
             boot = self.bill_bootstrap[kb].unsqueeze(0) & ~supplied  # [B, Ks, W] the parts that may be waived now
             cap = counts[:, kb]  # [B, Ks, W] the most each part may be charged (rule 1)
             cand = torch.where(boot.unsqueeze(2), self.bill_grid.to(stock.dtype).view(1, 1, G, W), cap.unsqueeze(2))  # [B, Ks, G, W]
@@ -1274,13 +1289,13 @@ class MacroCodec:
             counts[:, kb] = torch.where(ok.any(-1, keepdim=True), pick, torch.where(boot, torch.zeros_like(cap), cap))
         return counts
 
-    def bill_need(self, stock: torch.Tensor, tech_done: torch.Tensor, *, machines: torch.Tensor, pole_need: torch.Tensor) -> torch.Tensor:
+    def bill_need(self, stock: torch.Tensor, tech_done: torch.Tensor, *, machines: torch.Tensor, pole_need: torch.Tensor, power_sat: torch.Tensor) -> torch.Tensor:
         """[B, K, I]: what a BUILD of every kind takes: the bill with the waiver of :meth:`bill_counts` (bill v4), plus the electric poles its next
         placement takes (``RawObs.pole_need``: small poles; never waived: the kind's own unlock and the site decide those)."""
         K = self.kind_bill.shape[0]
-        return self._counts_need(stock, torch.arange(K, device=stock.device), self.bill_counts(stock, tech_done, machines=machines, pole_need=pole_need), pole_need)
+        return self._counts_need(stock, torch.arange(K, device=stock.device), self.bill_counts(stock, tech_done, machines=machines, pole_need=pole_need, power_sat=power_sat), pole_need)
 
-    def bill_waived(self, stock: torch.Tensor, tech_done: torch.Tensor, kind: torch.Tensor, *, pole_need: torch.Tensor, machines: torch.Tensor):
+    def bill_waived(self, stock: torch.Tensor, tech_done: torch.Tensor, kind: torch.Tensor, *, pole_need: torch.Tensor, machines: torch.Tensor, power_sat: torch.Tensor):
         """[B, I]: the parts of the bill of ``kind`` [B] that a BUILD on this stock is NOT charged (bill v4): the bill less :meth:`bill_counts`, in the
         item of the part (a chest that a container of another kind filled is not waived).  Called with the arguments of the :meth:`build_execute` of
         that BUILD, it is the charge's other half.  A backend that returns parts on a REMOVE keeps this per standing cell, so that it returns what was
@@ -1288,12 +1303,12 @@ class MacroCodec:
         out = torch.zeros(stock.shape[0], self.kind_bill.shape[1], device=stock.device)
         if self.bill_wcols.numel():
             rows = torch.arange(stock.shape[0], device=stock.device)
-            out[:, self.bill_wcols] = self.kind_bill[kind][:, self.bill_wcols] - self.bill_counts(stock, tech_done, machines=machines, pole_need=pole_need)[rows, kind]
+            out[:, self.bill_wcols] = self.kind_bill[kind][:, self.bill_wcols] - self.bill_counts(stock, tech_done, machines=machines, pole_need=pole_need, power_sat=power_sat)[rows, kind]
         return out
 
-    def bill_feasible(self, stock: torch.Tensor, tech_done: torch.Tensor, *, machines: torch.Tensor, pole_need: torch.Tensor) -> torch.Tensor:
+    def bill_feasible(self, stock: torch.Tensor, tech_done: torch.Tensor, *, machines: torch.Tensor, pole_need: torch.Tensor, power_sat: torch.Tensor) -> torch.Tensor:
         """[B, K] bool: the bill of the kind (machine, inserters, chests, poles) is in stock or hand-craftable, planned by :meth:`hand_plan`."""
-        return self._bill_plan(stock, tech_done, self.bill_need(stock, tech_done, machines=machines, pole_need=pole_need), False)[0]
+        return self._bill_plan(stock, tech_done, self.bill_need(stock, tech_done, machines=machines, pole_need=pole_need, power_sat=power_sat), False)[0]
 
     def connect_execute(self, stock: torch.Tensor, tech_done: torch.Tensor, target: torch.Tensor, need: torch.Tensor):
         """Plan the minimum run of one CONNECT to ``target`` [B] (``need`` [B, C]: the pieces of each target's mover, as ``RawObs.connect_need``)
@@ -1306,12 +1321,12 @@ class MacroCodec:
         ok, consume, extra, seconds = self._bill_plan(stock, tech_done, full, True)
         return ok[:, 0], consume[:, 0], extra[:, 0], seconds[:, 0]
 
-    def build_execute(self, stock: torch.Tensor, tech_done: torch.Tensor, kind: torch.Tensor, *, pole_need: torch.Tensor, machines: torch.Tensor):
+    def build_execute(self, stock: torch.Tensor, tech_done: torch.Tensor, kind: torch.Tensor, *, pole_need: torch.Tensor, machines: torch.Tensor, power_sat: torch.Tensor):
         """Plan the bill of one BUILD of ``kind`` [B] under ``bill``.  -> (ok [B], consume [B, I], gain [B, I], seconds [B]): what leaves
         the stockpile now, the surplus intermediates that return when the hand crafts finish, and the hand-craft seconds (the executor
         crafts what is missing from stock while it walks).  The same planner as the mask, so mask and execution cannot disagree; ``machines``
         [B, K] is the standing machines at the moment of the BUILD (the waiver of the charge, :meth:`bill_counts`)."""
-        need = self.bill_need(stock, tech_done, machines=machines, pole_need=pole_need)[torch.arange(kind.shape[0], device=kind.device), kind].unsqueeze(1)
+        need = self.bill_need(stock, tech_done, machines=machines, pole_need=pole_need, power_sat=power_sat)[torch.arange(kind.shape[0], device=kind.device), kind].unsqueeze(1)
         ok, consume, extra, seconds = self._bill_plan(stock, tech_done, need, True)
         return ok[:, 0], consume[:, 0], extra[:, 0], seconds[:, 0]
 
@@ -1348,7 +1363,7 @@ class MacroCodec:
             makes = self.hand_out > 0  # [H, I]
             mask[:, s.craft_slice] &= ~(makes.unsqueeze(0) & ~below.unsqueeze(1)).any(-1)
         if s.bill:  # the bill of the cell (machine, inserters, chests, poles) in stock or hand-craftable replaces the three stock clauses
-            build = self.kinds_unlocked(raw.tech_done) & raw.site_ok & self.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)
+            build = self.kinds_unlocked(raw.tech_done) & raw.site_ok & self.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)
         else:
             have_item = raw.stock[:, self.kind_item] >= 1.0
             poles = raw.stock[:, self.pole_idx]  # [B, n_pole_types]
