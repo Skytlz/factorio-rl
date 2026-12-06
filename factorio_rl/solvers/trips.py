@@ -173,12 +173,13 @@ def step_off(tl, entity: str, x: float, y: float, gd, later=(), direction=None) 
         return
     hw = float(gd.character["collision_half_width"])
     tol = 3e-6                                               # the walks treat a tangent as blocked
+    arr = float(getattr(getattr(tl, "params", None), "arrival_tol", 0.0))      # the executor's walk ends up to this far short of its end (macro_builder.lua tol_end): the stand is kept that far outside the box
 
     def enlarged(ent, ex, ey, ed=None):
         bx = solid_box(ent, gd, ed)
         if bx is None:
             return None
-        return (ex + bx[0] - hw - tol, ey + bx[1] - hw - tol, ex + bx[2] + hw + tol, ey + bx[3] + hw + tol)
+        return (ex + bx[0] - hw - tol - arr, ey + bx[1] - hw - tol - arr, ex + bx[2] + hw + tol + arr, ey + bx[3] + hw + tol + arr)
 
     def inside(q, B) -> bool:
         return B[0] < q[0] < B[2] and B[1] < q[1] < B[3]

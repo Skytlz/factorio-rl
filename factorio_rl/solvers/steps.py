@@ -97,6 +97,7 @@ class Params:
     ore_extra_ticks: int = 0                              # measured ore ticks per unit minus the derived ones (121 - 120)
     facts_hash: str = ""                                  # first 12 hex digits of the sha256 of the data file
     reach_margin: float = 0.0                             # **[designed]** a walk stops this far inside the reach (data file; 0 only for a Params built by hand)
+    arrival_tol: float = 0.0                              # **[measured]** how far from its end the executor's walk stops (the mod's tol_end, 0.2, sent by the real builder); ``step_off`` keeps a stand outside a placement's box enlarged by it (0: a Params built by hand; the validator checks the true geometry only and never learns it)
     reach_margin_fallback: tuple = ()                    # **[designed]** smaller margins a walk tries, in order, when no stand exists at ``reach_margin`` (a tight spot is walked to, not refused)
     char_half_width: float = 0.0                          # GameData: half the character's collision box; a walk ends at least this far from blocked ground
     box_half: Mapping = field(default_factory=dict)       # tree or rock prototype -> (shortest, longest) half side of its collision box (data file, from the dump)

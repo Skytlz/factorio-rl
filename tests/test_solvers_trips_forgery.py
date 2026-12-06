@@ -285,7 +285,7 @@ def test_a_job_clearing_relabelled_a_tree_in_the_way_still_has_to_deliver_its_wo
     rng = np.random.default_rng(3)
     py = __import__("random").Random(3)
     forged = relabelled = 0
-    for k in range(200):
+    for k in range(800):                       # the 0.15 margin of the data file gives fewer way-mines per world: more worlds, the bar (30 and 5) is the same
         g = fg.world(rng, [0.05, 0.15, 0.3][k % 3])
         for name, job in fg.jobs_for(rng, g, 4 if k % 2 else 0):
             try:

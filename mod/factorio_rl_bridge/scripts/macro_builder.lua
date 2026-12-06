@@ -363,6 +363,37 @@ init_step = function(S, J, st)
     st.last = { p.x, p.y }
     st.limit = ceil((st.ticks or 0) * B.walk_slack + B.walk_slack_ticks)
     if not st.via or #st.via == 0 then return fail(S, J, "walk step " .. ex.i .. " has no path") end
+    if not st.side and not st.adjust and dist(p.x, p.y, st.via[1][1], st.via[1][2]) > B.tol_mid then
+      -- a planned walk that starts away from its path's first point: the character is not where the plan thinks it is (it was put off the plan by a side step, an
+      -- adjust, an arrival that missed its stand: a walk ends within tol_end of its end, never exactly).  The straight line to that first point may cross what was
+      -- placed since (the chest it stood beside): the walk heads for the first point of its path that a clear straight segment from where the character stands
+      -- reaches (the same test as the other walks of the mod: the own placements still to come, the standing entities); none: as before.
+      local boxes = own_boxes(S, J)
+      local skip = {}
+      for _, b in ipairs(boxes) do
+        if in_box(b, p.x, p.y) then skip[b] = true end
+      end
+      local joined = false
+      for k, w in ipairs(st.via) do
+        if can_stand(S, boxes, w[1], w[2]) and can_walk(S, boxes, { p.x, p.y }, w, skip) then
+          st.wp, joined = k, true
+          break
+        end
+      end
+      if not joined then
+        -- no straight line: one bend, at the nearest point (by the length of the two legs) from which both legs are clear
+        local w1 = st.via[1]
+        local ms = ring(p.x, p.y, { 0.8, 1.6, 2.4, 3.2, 4.0 })
+        table.sort(ms, function(u, v) return dist(u[1], u[2], p.x, p.y) + dist(u[1], u[2], w1[1], w1[2]) < dist(v[1], v[2], p.x, p.y) + dist(v[1], v[2], w1[1], w1[2]) end)
+        for _, m in ipairs(ms) do
+          if can_stand(S, boxes, m[1], m[2]) and can_walk(S, boxes, { p.x, p.y }, m, skip) and can_walk(S, boxes, m, w1, nil) then
+            table.insert(st.via, 1, m)
+            st.wp = 1
+            break
+          end
+        end
+      end
+    end
   elseif st.k == "mine" then
     local box = { { st.x - 0.6, st.y - 0.6 }, { st.x + 0.6, st.y + 0.6 } }
     local found = S.surface.find_entities_filtered{ area = box, name = st.name }
