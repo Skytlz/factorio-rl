@@ -11,7 +11,7 @@ from factorio_rl.solvers.clearing import clearings_in
 from factorio_rl.solvers.steps import GridMetric, Params, Unreachable
 from factorio_rl.solvers.trips import JobSpec, Placement, Stop, charges_of, plan_job, step_off, validate_plan
 
-MARGIN = 0.10
+MARGIN = 0.15      # derived (9-E2): see test_the_margin_is_derived_from_tol_end_and_the_true_reach
 
 
 @pytest.fixture(scope="module")
@@ -23,6 +23,23 @@ def gd():
 
 def test_the_data_file_keeps_the_margin(gd):
     assert Params.load(gd).reach_margin >= MARGIN
+
+
+def test_the_margin_is_derived_from_tol_end_and_the_true_reach(gd):
+    """9-E2: the game reaches a resource to the nearest point of its box up to ``reach_resource_distance``; the mod's walks end up to ``tol_end`` short.  The margin of
+    the data file is at least ``RealBuilder.derived_reach_margin`` (tol_end read from the mod's own DEFAULTS) and is its next 0.05 step."""
+    import re
+    from factorio_rl.exec_builder import RealBuilder
+    from factorio_rl.spec import MacroSpec
+
+    from pathlib import Path
+    lua = (Path(__file__).resolve().parents[1] / "mod" / "factorio_rl_bridge" / "scripts" / "macro_builder.lua").read_text(encoding="utf-8")
+    tol_end = float(re.search(r"tol_end\s*=\s*([0-9.]+)", lua).group(1))
+    b = RealBuilder(MacroSpec(logistics="inserters"))
+    need = b.derived_reach_margin(tol_end)
+    assert 0.1 < need < 0.15, need                                   # 0.10 has no spare (one lattice step short), 0.15 has
+    assert b.params.reach_margin >= need
+    assert b.params.reach_margin == pytest.approx(math.ceil(need / 0.05 - 1e-9) * 0.05)
 
 
 def test_every_work_stop_is_a_margin_inside_the_reach(gd):
