@@ -1731,6 +1731,7 @@ bridge.register("macro_test_lose_fluid_machine", function(req)
     if K.name == req.kind then
       for _, m in ipairs(K.recs) do
         if m.e and m.e.valid and not m.dead then
+          if req.how == "peek" then return { lost = false, exists = true } end
           if req.amount and req.amount > 0 then m.e.insert_fluid{ name = req.fluid, amount = req.amount } end
           if req.how == "remove" then
             unregister(S, m, false)

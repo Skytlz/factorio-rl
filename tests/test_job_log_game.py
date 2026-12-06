@@ -40,7 +40,7 @@ def test_a_real_builder_game_logs_the_start_the_end_and_the_skill_of_every_job_a
         jobs = be.job_records[0]
         assert jobs and jobs[0].get("executor") == "e3", "the real builder ran the job"
         recs, problems = T.parse_modlog(be._read_modlog(0))
-        assert not problems and recs[0]["v"] == T.MODLOG_FORMAT == 5
+        assert not problems and recs[0]["v"] == T.MODLOG_FORMAT == 6
         for j in jobs:
             kinds = [r["k"] for r in recs if r.get("job") == j["job"]]
             assert kinds.count("job_start") == 1 and kinds.count("job") == 1 and kinds.count("job_skill") == 1, (j["job"], kinds)
