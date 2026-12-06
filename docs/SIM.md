@@ -1115,9 +1115,9 @@ as invalid if they are forced, rather than playing them as no-ops.
   (whole items, floored; machine, inserters, chests; poles stay in the world), and a drill's reach loses its share of what is left in it: 1 / the drills of the kind
   (the reach is pooled per kind, so two drills with 100 ore left in reach leave 50 after one is removed, the same rule as `threat.py`'s
   destroyed drill; it took one whole slot's worth capped by what was left, so a pair that had mined its patch down lost all of it).  **Without `bill`** a BUILD takes the machine's item (and a chest, poles) and no inserters, so the refund is the share of
-  the machine's item alone: the bill is returned only where it was taken (an inserter would otherwise be minted by a build and a remove).  **Under `bill` (v4)** a BUILD is not charged a part that
-  cannot be obtained yet or that a bootstrap cell (a plate furnace) is not charged while no standing cell makes the plate it lacks (`MacroCodec.bill_counts(stock, tech_done, *, machines, pole_need)`,
-  MACRO_SPEC 10.3; `MacroCodec.bill_waived` is what it leaves out).  The simulator reads the machine counts of its own state, `self.machines`, and the poles of `_pole_need()` at the moment of the
+  the machine's item alone: the bill is returned only where it was taken (an inserter would otherwise be minted by a build and a remove).  **Under `bill` (v5)** a BUILD is not charged a part that
+  cannot be obtained yet or that a bootstrap cell (a plate furnace) is not charged while no standing cell makes the plate it lacks (`MacroCodec.bill_counts(stock, tech_done, *, machines, pole_need, power_sat)`,
+  MACRO_SPEC 10.3; `MacroCodec.bill_waived` is what it leaves out).  The simulator reads the machine counts of its own state, `self.machines`, the power satisfaction `self.p_sat` (bill v5: an electric cell that stands with no power does not end the waiver) and the poles of `_pole_need()` at the moment of the
   BUILD in `_apply_actions`, the same two tensors for `build_execute` (the charge) and `bill_waived` (what is not charged), after the last step's events (an attack, a REMOVE that finished) and before this
   step changes anything, so the mask a policy saw (computed from `RawObs.machines` at the end of the last step) and the execution see the same counts; if a state is set by hand between them, the charge
   follows the execution-time counts, `bill_waived` reads the same ones, and what was charged plus what was waived is the bill (`tests/test_bill_v2.py`).  The REMOVE returns its share of what
@@ -1416,7 +1416,7 @@ about the geometry is simulated; two numbers are produced, in the form slice N's
 
 ### 14.13 The bill of a BUILD under `bill`
 
-With `MacroSpec(bill=True)` a BUILD takes `codec.build_execute(stock, tech_done, kind, pole_need)`: the whole bill of the kind
+With `MacroSpec(bill=True)` a BUILD takes `codec.build_execute(stock, tech_done, kind, pole_need=, machines=, power_sat=)`: the whole bill of the kind
 (`spec.kind_bill`: the machine, its inserters, a chest for a drill, the poles) is charged, with what the stock lacks hand-crafted by the
 codec's planner (`consume`: raw items to take now; `gain`: surplus intermediates; `seconds`: hand-crafting time).
 
