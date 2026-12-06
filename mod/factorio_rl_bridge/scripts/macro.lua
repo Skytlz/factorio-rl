@@ -751,6 +751,7 @@ end
 --- business).  With `free`, its site can be built on again.
 local function unregister(S, m, free)
   local K = S.kinds[m.k]
+  skill.note_fluid_loss(S, m, K) -- the fluid in the machine goes with it (every way out of the registry: lost, removed, undone, picked up): the evidence's `lost_fluid` (review 8, A1)
   if m.cell then skill.bank_real(S, m) end
   m.dead = true -- the daemon drops the record after its current run
   S.compact = true
@@ -1720,6 +1721,32 @@ bridge.register("macro_test_lose_consumer", function(req)
   return { lost = false }
 end)
 
+--- Test op (state-changing: logged as an op, the audit refuses the game; needs test_ops): fill the first registered machine of kind `kind` with `amount` of fluid `fluid`, then take it out of the game
+--- the way `how` says: "die" (enemies: ``lose_machine``, the entity is destroyed by the registry), "remove" (a skill job's REMOVE / undo / pick-up: ``unregister``, then the entity is destroyed).  Eighth review, 8-A1.
+bridge.register("macro_test_lose_fluid_machine", function(req)
+  local S = state()
+  if not S.test_ops then error("macro_test_lose_fluid_machine is a test-only op: macro_reset must be given test_ops") end
+  note_op(S, "macro_test_lose_fluid_machine", { kind = req.kind, how = req.how })
+  for _, K in ipairs(S.kinds) do
+    if K.name == req.kind then
+      for _, m in ipairs(K.recs) do
+        if m.e and m.e.valid and not m.dead then
+          if req.how == "peek" then return { lost = false, exists = true } end
+          if req.amount and req.amount > 0 then m.e.insert_fluid{ name = req.fluid, amount = req.amount } end
+          if req.how == "remove" then
+            unregister(S, m, false)
+            m.e.destroy()
+          else
+            lose_machine(S, m, nil, nil)
+          end
+          return { lost = true }
+        end
+      end
+    end
+  end
+  return { lost = false }
+end)
+
 --- READ-ONLY (a test op): the same scan over the machines standing within 1 tile of these positions (tests place two machines with joined fluid boxes by script and read what the evidence would say).
 bridge.register("macro_direct_scan", function(req)
   local ents = {}
@@ -1732,7 +1759,23 @@ bridge.register("macro_direct_scan", function(req)
   return { direct = direct, direct_unmeasured = un }
 end)
 
-local EVIDENCE_VERSION = 5 -- 5: `direct` never falls (the highest value of each consumer is kept, also across the loss of a consumer or of its maker); 4: `direct` / `direct_unmeasured` (the fluid that machines joined directly could pass, review of issue 40 fix 3: no `links`); 3 had `links` (fluid segment ids: unusable for machines); 2 had none
+--- READ-ONLY (a test op; changes nothing, logs nothing): for each pair {a, b} a job record whose numbers are made of a / b in the game (so the doubles are the game's own), the canonical text the mod would hash
+--- (``canon_job``, the text of the job line's ``rc``), its SHA-256, and the record as the game's JSON printer writes it (the path of a real record to X.jobs.jsonl).  tests/test_canon_probe_real.py.
+bridge.register("macro_canon_probe", function(req)
+  local out = {}
+  for _, ab in ipairs(req.pairs or {}) do
+    local a, b = ab[1], ab[2]
+    local x = a / b
+    local rec = { job = a, kind = "stone-furnace", status = "connected", t_start = x * 7, t_end = x * 7 + b / 3, ticks = 600, anchor = { x, -x }, anchor_dist = x * 3, store_dist = b / a,
+      machines_at_start = 2, walk_ticks = 50, walk_tiles = x * 11, trips = 1, placements = 4, removed = 0, invalid = 0, items_spent = { ["iron-plate"] = x, ["copper-plate"] = b / 7 },
+      clearing = { trees = 1, rocks = 0 }, flow = x, window_s = a / 3, actions = 4, machine_status = { working = x / 5, idle = 1 / 3 }, executor = "e3" }
+    local text = skill.canon_job(rec)
+    out[#out + 1] = { text, mlog.sha256(text), helpers.table_to_json(rec) }
+  end
+  return out
+end)
+
+local EVIDENCE_VERSION = 7 -- 7: `lost_items` (the items in the output slots and chests of machines that left the game); 6: `lost_fluid` / `lost_blind` (the fluid that left with machines that were destroyed or taken away); 5: `direct` never falls (the highest value of each consumer is kept, also across the loss of a consumer or of its maker); 4: `direct` / `direct_unmeasured` (the fluid that machines joined directly could pass, review of issue 40 fix 3: no `links`); 3 had `links` (fluid segment ids: unusable for machines); 2 had none
 bridge.register("macro_evidence", function(req)
   local S = state()
   local held, held_fluid, n_m = {}, {}, 0
@@ -1761,7 +1804,7 @@ bridge.register("macro_evidence", function(req)
     for name, n in pairs(real_out) do real[name] = (real[name] or 0) + n end
   end
   local direct, direct_unmeasured = direct_scan(ents, S)
-  local res = { lua_version = EVIDENCE_VERSION, t = (game.tick - S.tick0) / 60, held = held, held_fluid = held_fluid, real = real, real_in = real_in, real_out = real_out, machines = n_m, direct = direct, direct_unmeasured = direct_unmeasured }
+  local res = { lua_version = EVIDENCE_VERSION, t = (game.tick - S.tick0) / 60, held = held, held_fluid = held_fluid, real = real, real_in = real_in, real_out = real_out, machines = n_m, direct = direct, direct_unmeasured = direct_unmeasured, lost_fluid = S.lost_fluid or {}, lost_blind = S.lost_blind or {}, lost_items = S.lost_items or {} }
   if S.mlog then
     local rec = { k = "evidence" }
     for k, v in pairs(res) do rec[k] = v end
@@ -1772,6 +1815,10 @@ end)
 --- Write the mod's waiting log lines to the file (called by the Python side before it reads the log at the end of a game; changes nothing in the game).
 bridge.register("macro_log_flush", function(req)
   local S = state()
+  if S.mlog and req.final and not S.mlog.ended then -- the game ends: the last line says how many lines the log has (log format 6), so a prefix or a log with its last lines dropped is no complete log
+    S.mlog.ended = true
+    mlog.write(S, S.mlog, { k = "end", n = S.mlog.n })
+  end
   if S.mlog then mlog.flush(S.mlog) end
   return { lines = S.mlog and S.mlog.n or 0 }
 end)

@@ -498,8 +498,8 @@ def evaluate_trace(tr: Trace, spec: MacroSpec | None = None, *, settings: dict |
         "rules_version": rules_version(tr),
         "jobs_witnessed": _jobs_state(spec, tr, counters, counters_file, ex, jobs, final_forced, marker, modlog, caps_off, audit_status)[0],  # A3: the job log is the mod's own record (log format 2)
         "job_credit_unwitnessed": _jobs_state(spec, tr, counters, counters_file, ex, jobs, final_forced, marker, modlog, caps_off, audit_status)[1],  # A3: the audit passes only because of cells an unwitnessed job log lists
-        "evidence_log_consistent": evidence_log_consistent(spec, tr, modlog),  # version 3: the mod's unsigned log of the game exists and agrees with the trace
-        "fluid_note": (fluid_hiding_note(spec, tr, bool(evidence_log_consistent(spec, tr, modlog))) if counters else None),  # seventh review, 7-A2/7-A3: what the fluid rules leave open; a game with it is never reported as plainly audited
+        "evidence_log_consistent": evidence_log_consistent(spec, tr, modlog, jobs),  # version 3: the mod's unsigned log of the game exists and agrees with the trace
+        "fluid_note": (fluid_hiding_note(spec, tr, bool(evidence_log_consistent(spec, tr, modlog, jobs))) if counters else None),  # seventh review, 7-A2/7-A3: what the fluid rules leave open; a game with it is never reported as plainly audited
         "modlog_out_of_process": bool(modlog_out_of_process),  # the log was collected by a process other than the recorder's: nothing sets it today (docs/LOGI_EVAL.md 5.6); without it the version 2 residual thresholds apply
         "audit_revision": trace_audit_revision(tr),  # the revision the trace was RECORDED under (absent: 1), not the reader's constant
         "audit": audit_status(spec, tr, counters, counters_file, ex["executor_step"], jobs=jobs, final_forced=final_forced, marker=marker, modlog=modlog,
@@ -1215,7 +1215,7 @@ def run_set(a: argparse.Namespace, missing: list[str] | None = None) -> list[Pat
             t0 = time.time()
             killed = "not needed"
             with open(ROOT / "runs" / "play" / f"{name}.log", "w") as log:
-                proc = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=(os.name != "nt"))
+                proc = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=(os.name != "nt"), env={**os.environ, "FRL_LOG_HELD": "1"})  # (play.py then leaves this open X.log where it is)
                 try:
                     code = proc.wait(timeout=a.wall_limit_min * 60)
                 except subprocess.TimeoutExpired:

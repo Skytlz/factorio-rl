@@ -124,7 +124,7 @@ def test_the_direct_fluid_of_a_consumer_that_crafts_is_kept_when_it_is_destroyed
         assert d1["direct"]["sulfuric-acid"] >= banked + (fin1 + 1) * 20, (banked, fin1, d1)  # the old amount plus the new machine's own: not the new one's alone
         assert d1["direct"]["sulfuric-acid"] > (fin1 + 1) * 20
         ev = inst.call("macro_evidence")  # the report the audit reads carries the banked amount too (the plants are not in the registry: the kept peaks)
-        assert ev["direct"]["sulfuric-acid"] >= banked and ev["lua_version"] == 5
+        assert ev["direct"]["sulfuric-acid"] >= banked and ev["lua_version"] == 7
     finally:
         be.close() if hasattr(be, "close") else None
 
@@ -231,3 +231,33 @@ rcon.print("{}")""", timeout=60)
         assert all(b >= a for a, b in zip(seq, seq[1:])), seq  # never falls
     finally:
         be.close() if hasattr(be, "close") else None
+
+
+def _lose(kind, how, fluid, amount):
+    """A live game: BUILD one machine of ``kind`` (a boiler, an offshore pump, a steam engine), fill its boxes, take it out of the game as ``how`` says, read the evidence."""
+    spec = MacroSpec()
+    be = RealBackend(spec, 1, instance_ids=[21], seed=1234, cfg=RealConfig(reseed=False, record_log=True, test_ops=True))
+    try:
+        be.reset()
+        inst = be.instances[0]
+        be.cheat(0, techs=["electronics", "steam-power", "automation-science-pack"], items={"offshore-pump": 1, "boiler": 1, "steam-engine": 1, "small-electric-pole": 30, "coal": 300})  # (the macro tests' way to a power plant; the audit refuses such a game, this one is not audited)
+        be.do(0, "build", kind)
+        assert inst.call("macro_test_lose_fluid_machine", kind=kind, how="peek").get("exists"), "the machine stands"
+        before = inst.call("macro_evidence")
+        assert before["lua_version"] == 7 and not before["lost_fluid"], before
+        assert inst.call("macro_test_lose_fluid_machine", kind=kind, how=how, fluid=fluid, amount=amount)["lost"]
+        return inst.call("macro_evidence"), before
+    finally:
+        be.close() if hasattr(be, "close") else None
+
+
+@pytest.mark.parametrize("kind,fluid,amount", [("boiler", "water", 150.0), ("offshore-pump", "water", 90.0), ("steam-engine", "steam", 120.0)])
+@pytest.mark.parametrize("how", ["die", "remove"])
+def test_8a1_the_fluid_of_a_machine_that_dies_or_is_removed_is_counted_as_lost(kind, how, fluid, amount):
+    """Eighth review, 8-A1: the fluid inside a machine that biters destroy (``die``: ``lose_machine``) or that a job removes, undoes or picks up (``remove``: ``unregister``) is neither consumed nor
+    held, so the mod notes it in ``lost_fluid``.  Boiler, offshore pump and steam engine: the fluid kinds of the game with boxes of their own.  Pipes and tanks are no registered machines:
+    their fluid is in no ``held_fluid`` either, so nothing is owed for them."""
+    ev, before = _lose(kind, how, fluid, amount)
+    assert ev["lost_fluid"].get(fluid, 0.0) >= amount - 0.5, ev["lost_fluid"]
+    assert not ev["lost_blind"], ev["lost_blind"]
+    assert ev["held_fluid"].get(fluid, 0.0) < before["held_fluid"].get(fluid, 0.0) + amount, "the machine no longer holds it"
