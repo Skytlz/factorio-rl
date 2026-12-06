@@ -30,7 +30,7 @@ def test_the_mods_text_and_hash_agree_with_python_on_every_awkward_double():
                 n += 1
                 bad_hash += hashlib.sha256(text.encode("utf-8")).hexdigest() != h
                 bad_text += T.job_text_problem(rec, text) is not None
-                old_fail += T.job_canon(rec) != text
+                old_fail += T.job_canon(rec, executor=True) != text
     finally:
         be.close() if hasattr(be, "close") else None
     print(f"canon probe: {n} records, text mismatches {bad_text}, hash mismatches {bad_hash}, the old re-rendering differs on {old_fail}")
