@@ -912,6 +912,15 @@ def test_g3_the_aalen_johansen_masses_of_a_censored_sample():
     assert sum(m[0][1]) + sum(m[1][1]) == pytest.approx(1.0) and sum(m[0][1]) == pytest.approx(1 / 3) and sum(m[1][1]) == pytest.approx(2 / 3)
 
 
+def test_g3_the_survival_left_beyond_the_last_observation_is_shared_between_the_causes_as_their_masses():
+    """Two failures-to-connect at 1, one other at 3, three jobs cut at 10: the estimate cannot see past 10, so the half of the jobs that
+    survive it goes to the causes in the proportions of what they hold so far (2/3 and 1/3), not all to one of them (the reviewer's mutant)."""
+    m = D._cause_masses([(1.0, 0), (1.0, 0), (3.0, 1)], [10.0, 10.0, 10.0], 2)
+    assert m[0][0] == [1.0, 10.0] and m[1][0] == [3.0, 10.0]
+    assert m[0][1] == pytest.approx([1 / 3, 1 / 3]) and m[1][1] == pytest.approx([1 / 6, 1 / 6])
+    assert sum(m[0][1]) + sum(m[1][1]) == pytest.approx(1.0)
+
+
 def censored_log(game, sigma=0.5, med=2000.0, n=3000, seed=0, p_ok=0.9):
     g = np.random.default_rng(seed)
     out = []
@@ -1003,6 +1012,20 @@ def test_g4_a_table_is_refused_with_one_exception_type_whatever_is_wrong_with_it
     del d["rows"]["*"]["n_timeout"]  # a measured format 2 row without a count would bind as a prior
     d["hash"] = content_hash(d)
     with pytest.raises(DurationError, match="lacks"):
+        DurationTable.from_dict(d)
+    nb = len(base["bucket_edges"]) + 1
+    for field, v, why in (("timeout_ticks", [0.5] * nb, "under 1 tick"), ("n_jobs", [10 ** 12] * nb, "MAX_COUNT"), ("n_timeout", [10 ** 12] * nb, "MAX_COUNT"),
+                          ("placements_mean", [1e12] * nb, "MAX_PER_JOB")):
+        d = copy.deepcopy(base)
+        d["rows"]["*"][field] = v  # absurd or sub-tick numbers that are finite: they used to bind (a half-tick timeout was played)
+        d["hash"] = content_hash(d)
+        with pytest.raises(DurationError, match=why):
+            DurationTable.from_dict(d)
+    d = copy.deepcopy(base)
+    it = next(iter(d["rows"]["*"]["items_mean"]))
+    d["rows"]["*"]["items_mean"][it] = [1e12] * nb
+    d["hash"] = content_hash(d)
+    with pytest.raises(DurationError, match="MAX_PER_JOB"):
         DurationTable.from_dict(d)
 
 

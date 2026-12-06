@@ -48,6 +48,8 @@ FORMAT = "factorio-durations/1"  # the shipped prior's, and the meaning of every
 FORMAT_V2 = "factorio-durations/2"  # the timeouts are failures too: ``n_timeout`` and ``timeout_ticks`` per bucket, drawn at their ticks (issue 41)
 FORMATS = {FORMAT: 1, FORMAT_V2: 2}
 NQ = 33  # knots of every quantile function
+MAX_COUNT = 10 ** 9  # [designed] the most jobs a count may hold: a log of a billion records is some 100 GB, far more than a game ever writes
+MAX_PER_JOB = 10 ** 6  # [designed] the most placements (or items of one kind) one job may mean: the largest planned job places some thousands
 JOB_CLASSES = ("connect", "remove", "haul", "refuel", "rebuild")  # rows after the K build rows of a bound table
 HOUSEKEEPING = ("haul", "refuel", "rebuild")  # created by the executor, not chosen by the strategist
 LABELS = ("prior", "measured")
@@ -199,6 +201,14 @@ class Row:
                         ("timeout_ticks", self.timeout_ticks)):
             if v is not None and (np.shape(v) != (nb,) or not np.isfinite(np.asarray(v, np.float64)).all() or (np.asarray(v) < 0).any()):
                 raise DurationError(f"{where}: {name} needs one finite value >= 0 per bucket, not {np.shape(v)}")
+        for name, v in (("n_jobs", self.n_jobs), ("n_ticks", self.n_ticks), ("n_timeout", self.n_timeout), ("max_kind", self.max_kind)):
+            if v is not None and (np.asarray(v) > MAX_COUNT).any():
+                raise DurationError(f"{where}: {name} holds more than {MAX_COUNT} jobs (MAX_COUNT: no log is that long)")
+        for name, v in (("placements_mean", self.placements_mean), *self.items_mean.items()):
+            if (np.asarray(v, np.float64) > MAX_PER_JOB).any():
+                raise DurationError(f"{where}: {name} is above {MAX_PER_JOB} per job (MAX_PER_JOB)")
+        if self.timeout_ticks is not None and ((np.asarray(self.timeout_ticks) > 0) & (np.asarray(self.timeout_ticks) < 1.0)).any():
+            raise DurationError(f"{where}: timeout_ticks holds a timeout of under 1 tick (a job costs a tick at least)")
         if self.timeout_ticks is not None and (np.asarray(self.timeout_ticks) > MAX_TICKS).any():
             raise DurationError(f"{where}: timeout_ticks holds a duration above {MAX_TICKS} ticks (MAX_TICKS)")
         if v2 and self.n_timeout is not None and (np.asarray(self.n_timeout) > 0).any():  # a timeout costs ticks: the table says how many
