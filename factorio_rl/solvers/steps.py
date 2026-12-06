@@ -97,6 +97,7 @@ class Params:
     ore_extra_ticks: int = 0                              # measured ore ticks per unit minus the derived ones (121 - 120)
     facts_hash: str = ""                                  # first 12 hex digits of the sha256 of the data file
     reach_margin: float = 0.0                             # **[designed]** a walk stops this far inside the reach (data file; 0 only for a Params built by hand)
+    reach_margin_fallback: tuple = ()                    # **[designed]** smaller margins a walk tries, in order, when no stand exists at ``reach_margin`` (a tight spot is walked to, not refused)
     char_half_width: float = 0.0                          # GameData: half the character's collision box; a walk ends at least this far from blocked ground
     box_half: Mapping = field(default_factory=dict)       # tree or rock prototype -> (shortest, longest) half side of its collision box (data file, from the dump)
     probe_half: Mapping = field(default_factory=dict)     # reach class -> longest half side of the entity its measured reach was probed with (data file reach_probe)
@@ -128,7 +129,7 @@ class Params:
                 source=f"{Path(path or DATA_FILE).name}: {m['source']}", rock_class=dict(d["rock_reach_class"]),
                 ore_extra_ticks=int(m["mining_ticks"]["ore_per_unit"]) - _probe_ore_ticks(gd, m, float(ch["mining_speed"])),
                 facts_hash=hashlib.sha256(Path(path or DATA_FILE).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12],
-                reach_margin=float(d["reach_margin"]), char_half_width=float(ch.get("collision_half_width", 0.0)),
+                reach_margin=float(d["reach_margin"]), reach_margin_fallback=tuple(float(v) for v in d.get("reach_margin_fallback", ())), char_half_width=float(ch.get("collision_half_width", 0.0)),
                 box_half={n: _box_sides(b) for n, b in f.get("collision_boxes", {}).get("boxes", {}).items()},
                 probe_half={c: _box_sides(f["collision_boxes"]["boxes"][n])[1] for c, n in f.get("reach_probe", {}).get("probed", {}).items()},
                 reach_rule=str(d.get("reach_rule", "both")))
@@ -985,8 +986,15 @@ class Timeline:
         if approach is not None:
             if reach <= 0.0:
                 raise ValueError("walk_to on a grid needs a positive reach (the target tile is blocked or occupied); pass the reach of the work, or leave it out for the build reach")
-            m = self.params.reach_margin
-            walk, new = approach(self.pos, (tx, ty), reach - m if reach > 2 * m else reach, self.params.char_half_width)
+            m0 = self.params.reach_margin
+            tried = [m0] + [v for v in self.params.reach_margin_fallback if v < m0]
+            for k, m in enumerate(tried):
+                try:
+                    walk, new = approach(self.pos, (tx, ty), reach - m if reach > 2 * m else reach, self.params.char_half_width)
+                    break
+                except Unreachable:      # no stand within the reach less this margin: the next smaller one (the margin is a preference, the reach is the rule)
+                    if k == len(tried) - 1:
+                        raise
             new = (float(new[0]), float(new[1]))
             via = tuple((float(x), float(y)) for x, y in self.metric.last_via)
             if walk <= 1e-9:
