@@ -453,12 +453,14 @@ class GridMetric:
         x, y = float(a[0]), float(a[1])
         if not (math.isfinite(x) and math.isfinite(y)) or x < 0.0 or y < 0.0 or x > g.W or y > g.H:
             raise Unreachable(f"the start {(x, y)} is outside the grid (0..{g.W} by 0..{g.H})")
+        hw = float(self.params.char_half_width)
+        for tx in range(int(math.floor(x - hw)), int(math.floor(x + hw)) + 1):          # the tiles the character's box touches: an own one-tile entity on any of them
+            for ty in range(int(math.floor(y - hw)), int(math.floor(y + hw)) + 1):      # (a chest on the neighbouring tile too) is judged by its true box
+                box = self.own_small.get((tx, ty))
+                if box is not None and x - hw < box[2] - 1e-7 and x + hw > box[0] + 1e-7 and y - hw < box[3] - 1e-7 and y + hw > box[1] + 1e-7:
+                    raise Unreachable(f"the start {(x, y)} is inside the box of an own entity (tile {(tx, ty)}, box {tuple(round(v, 3) for v in box)})")
         ta = self._start_tile(a)
-        box = self.own_small.get(ta) if not math.isfinite(self.cost[ta[1], ta[0]]) else None
-        if box is not None:
-            hw = float(self.params.char_half_width)
-            if x - hw < box[2] - 1e-7 and x + hw > box[0] + 1e-7 and y - hw < box[3] - 1e-7 and y + hw > box[1] + 1e-7:
-                raise Unreachable(f"the start {(x, y)} is inside the box of an own entity (tile {ta}, box {tuple(round(v, 3) for v in box)})")
+        if ta in self.own_small and not math.isfinite(self.cost[ta[1], ta[0]]):
             return
         if not math.isfinite(self.cost[ta[1], ta[0]]):
             raise Unreachable(f"the start {(x, y)} is on blocked ground (tile {ta}: water, cliff, rock, a foreign structure or one of our own pipes, poles or machines)")

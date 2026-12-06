@@ -228,18 +228,13 @@ def _edge_force(where, inset):
     return force
 
 
-def test_an_off_centre_arrival_on_the_box_edge_is_never_refused_and_the_stalls_are_counted():
+def test_an_off_centre_arrival_on_the_box_edge_connects():
     """The reviewer's stress test (9-E1, docs/EXECUTOR.md 15.10): 16 jobs in one game, the walk before the first placement ends 0.12, 0.06, 0 tiles inside the edge of that
-    placement's enlarged box or 1/256 outside it, on each of the four sides.  The character then stands inside the box or on its edge.  What 9-E1 was is asserted away: the placement
-    is accepted, a side step runs where one is needed, and no job ends with "refuses" or "cannot step aside".
-
-    What this test does NOT claim: that every job connects.  The NEXT planned walk starts at a point of the plan the character is no longer at; the straight line to the first point
-    of that walk can run into the entity just placed, and then the walk stalls (``stuck ... 0 tiles into a walk``).  A rejoin of the walk's path from where the character stands was
-    tried and removed (docs/EXECUTOR.md 15.10: no better on the reviewer's own 40-job stress set, 33 against 34 connected).  The stalls are counted here and printed; the bound is the
-    number this build has (3 of 16, the west side), so a build that stalls more is seen."""
+    placement's enlarged box or 1/256 outside it, on each of the four sides.  The character then stands inside the box or on its edge: a side step must run (or none is
+    needed), the placement is accepted, and the NEXT planned walk, which starts at a point of the plan the character is no longer at, must not stall.  Every job connects."""
     forces = [_edge_force(w, d) for w in ("west", "east", "north", "south") for d in (0.12, 0.06, 0.0, -1.0 / 256.0)]
     res = _session(forces)
-    bad, sides, refused = [], 0, []
+    bad, sides = [], 0
     for n, (rec, log) in enumerate(res):
         where = (n, log.get("why"))
         assert log.get("ok") is True, where
@@ -247,11 +242,6 @@ def test_an_off_centre_arrival_on_the_box_edge_is_never_refused_and_the_stalls_a
         sides += rec.get("side_steps", 0) or 0
         if rec["status"] != "connected":
             bad.append((n // 4, n % 4, rec["status"], rec.get("fail_reason"), rec.get("stuck_near"), log.get("hint")))
-            why = str(rec.get("fail_reason"))
-            if "refuses" in why or "cannot step aside" in why or "refused" in why:
-                refused.append(bad[-1])
-    print("STRESS side steps", sides, "not connected", len(bad), bad)
-    assert not refused, refused                      # the 9-E1 symptoms
-    assert all("stuck" in str(b[3]) for b in bad), bad   # whatever else does not connect is a stall of a later walk, not a refusal of the placement
-    assert len(bad) <= 3, bad
+    print("STRESS side steps", sides, "failed", bad)
+    assert not bad, bad
     assert sides >= 4, "the stress test made no side step: it tests nothing"

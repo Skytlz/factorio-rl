@@ -130,3 +130,27 @@ def test_a_start_beside_a_pole_plans_with_trees_on_the_grid_too(gd):
         job = job_from(st)
         plan = plan_job(job, gd, grid=g)
         assert validate_plan(plan, job=job, grid=g, gd=gd) == [], st
+
+
+def chest_grid():
+    g = grid_with(".")
+    g.names = tuple(g.names) + ("wooden-chest",)
+    g.own[10, 20] = 6                                  # Own.OTHER
+    g.proto[10, 20] = len(g.names) - 1
+    return g
+
+
+def test_a_start_whose_box_overlaps_a_chest_on_the_neighbouring_tile_is_refused_by_the_planner(gd):
+    g = chest_grid()                                   # the chest's true box: x 20.15 to 20.85 on tile (20, 10)
+    with pytest.raises(Unreachable, match="inside the box of an own entity"):
+        plan_job(job_from((21.0, 10.5)), gd, grid=g)   # the character's box 20.8 to 21.2, in tile (21, 10): overlaps by 0.05
+    job = job_from((21.05, 10.5))                      # touching, in the neighbouring tile: plans and validates
+    plan = plan_job(job, gd, grid=g)
+    assert validate_plan(plan, job=job, grid=g, gd=gd) == []
+
+
+def test_the_validator_also_refuses_a_start_that_overlaps_a_chest_on_the_neighbouring_tile(gd):
+    g = chest_grid()
+    plan = plan_job(job_from((21.05, 10.5)), gd, grid=g)
+    errs = validate_plan(plan, job=job_from((21.0, 10.5)), grid=g, gd=gd)
+    assert any("inside the box of the own wooden-chest" in e for e in errs), errs

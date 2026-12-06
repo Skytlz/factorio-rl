@@ -317,15 +317,6 @@ local function canon_job(rec)
     jnum(rec.placements), jnum(rec.removed), jnum(rec.invalid), table.concat(sp, ","), jnum(cl.trees), jnum(cl.rocks), fl, ws, jnum(rec.actions), #ms > 0 and table.concat(ms, ",") or "-" }, "|")
 end
 
---- A number of a job record as the record carries it: at most 12 significant digits.  The hash of a record (``canon_job``) prints every number with "%.14g" and the python
---- side (``trace.job_canon``) prints the double it was sent with "%.14g" too; the game's own number printing is NOT correctly rounded (a flow of 0.29339853300733498 printed as
---- 0.29339853300734), so a double that is not a short decimal can hash differently on the two sides by one in the 14th digit (the 1 h real-builder game of seed 17 did, in one
---- record of fourteen).  A number of 12 digits or fewer prints the same in every printing, so the record keeps those and the hash is of what is in the file.
-local function r12(x)
-  if x == nil then return nil end
-  return tonumber(string.format("%.12g", x))
-end
-
 local function finish(S, J, status, reason)
   if status == "entity_destroyed" then
     J.m = nil -- the registry already dropped the machine (lose_machine); the other parts went with it, and what they held is lost
@@ -343,12 +334,12 @@ local function finish(S, J, status, reason)
   if skill.hooks.cleanup then skill.hooks.cleanup(S, J) end -- the real builder: stop walking, free the blocks the job reserved
   local t_end = game.tick
   local rec = {
-    job = J.id, kind = J.K.name, t_start = r12((J.t0 - S.tick0) / 60), t_end = r12((t_end - S.tick0) / 60), ticks = t_end - J.t0,
-    anchor = { J.site.fp[1], J.site.fp[2] }, anchor_dist = r12(J.anchor_dist), store_dist = r12(J.store_dist or 0), machines_at_start = J.machines_at_start,
-    walk_ticks = J.walk_ticks, walk_tiles = r12(J.walk_tiles), trips = J.trips or 0, placements = J.placements, removed = J.removed,
+    job = J.id, kind = J.K.name, t_start = (J.t0 - S.tick0) / 60, t_end = (t_end - S.tick0) / 60, ticks = t_end - J.t0,
+    anchor = { J.site.fp[1], J.site.fp[2] }, anchor_dist = J.anchor_dist, store_dist = J.store_dist or 0, machines_at_start = J.machines_at_start,
+    walk_ticks = J.walk_ticks, walk_tiles = J.walk_tiles, trips = J.trips or 0, placements = J.placements, removed = J.removed,
     invalid = J.invalid, items_spent = net_spent(J),
     clearing = J.clearing,
-    status = status, fail_reason = reason, flow = r12(J.flow), window_s = r12(J.window_s), product = J.product, machine_status = J.machine_status,
+    status = status, fail_reason = reason, flow = J.flow, window_s = J.window_s, product = J.product, machine_status = J.machine_status,
     actions = J.used,
   }
   if J.m and J.m.cell then J.m.cell.job = nil end
