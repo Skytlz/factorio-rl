@@ -120,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
                                                          "durations from the shipped prior)"), file=sys.stderr)
             return 2
         if t.header.get("game_end_aborts"):
-            print(f"left out of the fit: {t.header['game_end_aborts']} job(s) cut by the end of the game (censored, not failures)")
+            print(f"{t.header['game_end_aborts']} job(s) cut by the end of the game, fitted as right-censored observations (Aalen-Johansen), not as failures")
         print("binds to " + ", ".join(a.specs) + ":\n" + "\n".join(lines))
     print(f"{t.label} table {t.save(out)} -> {out}  ({t.n_buckets} buckets, rows: {', '.join(sorted(t.rows))})")
     return 0
