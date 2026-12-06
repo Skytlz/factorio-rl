@@ -304,7 +304,8 @@ def _data(gd, facts) -> dict:
             "slots": int(ch["inventory_size"]) - int(d["reserve_slots"]), "rule": str(d.get("reach_rule", "both")),
             # the physical floor of a walk: the fastest speed measured (straight or diagonal) and the low end of the measured follow range
             "v_fast": max(float(m["walk_tiles_per_tick_straight"]), float(m.get("walk_tiles_per_tick_diagonal", 0.0))),
-            "follow_lo": float(min(m.get("follow_path_ticks_over_path_per_speed", [d["follow_factor"]])))}
+            "follow_lo": float(min(m.get("follow_path_ticks_over_path_per_speed", [d["follow_factor"]]))),
+            "craft_extra": int(m["handcraft_extra_ticks_per_queue"])}
 
 
 CHARGE_KEYS = ("walk_speed", "follow_factor", "place_ticks", "transfer_ticks", "throw_settle_ticks", "throw_cooldown_ticks", "mining_speed")
@@ -358,6 +359,85 @@ def _replay(steps, gd, slots: int) -> tuple:
                     errs.append(f"replaying the plan in time order: step {k} uses {n:g} {item} but the character holds {have:g}")
                 held[item] = max(0.0, have - n)
     return errs, {i: n for i, n in held.items() if n > 1e-6}
+
+
+class _BadCraft(Exception):
+    pass
+
+
+def _hand_recipes(gd) -> dict:
+    """{product: [recipe]} of the recipes the character crafts by hand: a category the character has and no fluid among ingredients or products."""
+    cats = set(gd.character.get("crafting_categories") or ())
+    fluids = set(getattr(gd, "fluids", None) or ())
+
+    def fl(n):
+        it = gd.items.get(n)
+        return n in fluids or (it is not None and bool(it.is_fluid))
+    recs = gd.recipes.values() if isinstance(gd.recipes, dict) else gd.recipes
+    by: dict = {}
+    for r in recs:
+        if cats & set(r.categories) and not any(fl(n) for n in list(r.ingredients) + list(r.products)):
+            for p in r.products:
+                by.setdefault(p, []).append(r)
+    return by
+
+
+def _craft_errors(i: int, s, gd, D: dict, by: dict) -> list:
+    """The validator's own derivation of one hand-craft entry (issue 42, 7-V1): crafting the product the step names with the recipes of the game data, from
+    the ingredients it consumes (stock first, then crafted), must use up exactly ``consume``, leave exactly ``gain`` and take the ticks the recipes need."""
+    pool = {str(k): float(n) for k, n in s.consume}
+    gain = {str(k): float(n) for k, n in s.gain}
+    if any(not (n >= 0) for n in list(pool.values()) + list(gain.values())):
+        return [f"step {i} (craft): a negative or undefined amount"]
+    have: dict = {}
+    secs = [0.0]
+
+    def recipe(item):
+        c = by.get(item)
+        return sorted(c, key=lambda r: (r.main_product != item, r.name != item, r.name))[0] if c else None
+
+    def make(r, k, depth):
+        for ing, a in r.ingredients.items():
+            need(ing, k * a, depth + 1)
+        for p, a in r.products.items():
+            have[p] = have.get(p, 0.0) + k * a
+        secs[0] += k * float(r.time)
+
+    def need(item, n, depth):
+        use = min(pool.get(item, 0.0), n)
+        pool[item] = pool.get(item, 0.0) - use
+        n -= use
+        use = min(have.get(item, 0.0), n)
+        have[item] = have.get(item, 0.0) - use
+        n -= use
+        if n <= 1e-9:
+            return
+        r = recipe(item)
+        if r is None or depth > 12:
+            raise _BadCraft(f"{item} is not among the ingredients the craft consumes and has no hand recipe")
+        make(r, int(math.ceil(n / float(r.products[item]) - 1e-9)), depth)
+        have[item] = have.get(item, 0.0) - n
+    r0 = recipe(s.item) if s.item else None
+    if r0 is None:
+        return [f"step {i} (craft): {s.item!r} has no hand recipe in the game data"]
+    kt = gain.get(s.item, 0.0) / float(r0.products[s.item])
+    if kt < 1 - 1e-6 or abs(kt - round(kt)) > 1e-6:
+        return [f"step {i} (craft): the craft gains {gain.get(s.item, 0.0):g} {s.item}, not a whole number of crafts of its recipe"]
+    try:
+        make(r0, int(round(kt)), 0)
+    except _BadCraft as e:
+        return [f"step {i} (craft of {s.item}): {e}"]
+    errs = []
+    left = {k: v for k, v in pool.items() if v > 1e-6}
+    if left:
+        errs.append(f"step {i} (craft of {s.item}): consumes {sorted(left.items())} that its recipes do not use")
+    made = {k: v for k, v in have.items() if v > 1e-6}
+    if set(made) != {k for k, v in gain.items() if v > 1e-6} or any(abs(made[k] - gain[k]) > 1e-6 for k in made):
+        errs.append(f"step {i} (craft of {s.item}): gains {sorted(gain.items())}, its recipes make {sorted(made.items())}")
+    least = int(math.ceil(secs[0] * 60.0 - 1e-9)) + D["craft_extra"]
+    if s.ticks < least:
+        errs.append(f"step {i} (craft of {s.item}): charged {s.ticks} ticks, the recipes need {least}")
+    return errs
 
 
 def _half_sides(box) -> tuple:
@@ -415,7 +495,7 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
 
     # ---- what the job asks for, derived from the job and the world
     start = tuple(float(v) for v in (job.start if job.start is not None else job.home))
-    placements = [(pl.item, (float(pl.x), float(pl.y))) for st in job.stops for pl in st.placements]
+    placements = [(pl.item, (float(pl.x), float(pl.y)), pl.entity or pl.item) for st in job.stops for pl in st.placements]
     clears = []
     for st in job.stops:
         for c in st.clearings:
@@ -543,12 +623,17 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
                 errs.append(f"step {i} ({s.kind}): charged {s.ticks} ticks, the data file charges {D['place_ticks']} for a placement")
             if s.kind != kind_pl:
                 errs.append(f"step {i}: a {s.kind} in a {job.kind} job")
-            m = next((k for k, (item, pt) in enumerate(left_pl) if item == s.item and _dist(pt, s.to) <= tol), None)
+            m = next((k for k, (item, pt, _) in enumerate(left_pl) if item == s.item and _dist(pt, s.to) <= tol), None)
+            ent = getattr(s, "entity", None) or s.item
             if m is None:
                 errs.append(f"step {i} ({s.kind}): {s.item} at {s.to} is not (or no longer) a placement of the job")
             else:
-                left_pl.pop(m)
-            ent = getattr(s, "entity", None) or s.item
+                ent_job = left_pl.pop(m)[2]                        # the entity is the job's, whatever the step says (issue 42, 7-V2)
+                if ent != ent_job:
+                    errs.append(f"step {i} ({s.kind}): the step names the entity {ent} at {s.to}, the job places a {ent_job} there")
+                ent = ent_job
+            if s.count != 1:
+                errs.append(f"step {i} ({s.kind}): {s.count!r} of {s.item} for one entity; a {s.kind} moves exactly one")
             fw, fh = _tile_size(gd, ent)
             ftiles = {(a, b) for a in range(int(math.floor(s.to[0] - fw / 2 + 1e-7)), int(math.ceil(s.to[0] + fw / 2 - 1e-7)))
                       for b in range(int(math.floor(s.to[1] - fh / 2 + 1e-7)), int(math.ceil(s.to[1] + fh / 2 - 1e-7)))}
@@ -577,6 +662,8 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
             if _dist(cur, s.to) > need + tol:
                 errs.append(f"step {i} ({s.kind}): done from {_dist(cur, s.to):.3f} tiles from {s.to}, the reach is {need}")
         elif s.kind in ("take", "give"):
+            if not (s.count >= 0):
+                errs.append(f"step {i} ({s.kind}): a count of {s.count!r}")
             same_visit = prev is not None and prev.kind in ("take", "give") and prev.to is not None and _dist(prev.to, s.to) <= tol
             if not same_visit and s.ticks < D["transfer_ticks"]:
                 errs.append(f"step {i} ({s.kind}): the first transfer of a chest visit is charged {s.ticks} ticks, the data file charges {D['transfer_ticks']}")
@@ -658,7 +745,7 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
     errs += r_errs
     if t_end != plan.ticks and builder:
         errs.append(f"the builder's steps end at tick {t_end}, the plan says {plan.ticks}")
-    for item, pt in left_pl:
+    for item, pt, _ in left_pl:
         errs.append(f"the job's {item} at {pt} is never {'picked up' if kind_pl == 'pick' else 'placed'}")
     for proto, c, _ in left_cl:
         errs.append(f"the clearing of {proto} at {c} is never mined")
@@ -681,9 +768,18 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
         left = {item: n for item, n in held.items() if n > 1e-6}
         if left:
             errs.append(f"the job returns to the stockpile but ends holding {sorted(left.items())}")
+    by = None
     for i, s in enumerate(plan.steps):
-        if s.track != "builder" and s.ticks <= 0:
-            errs.append(f"step {i} ({s.kind}): charged {s.ticks} ticks")
+        if s.track != "builder":
+            if s.ticks <= 0:
+                errs.append(f"step {i} ({s.kind}): charged {s.ticks} ticks")
+            if s.kind not in ("craft", "wait"):                  # the hand's own queue holds crafts only: a take, a mine or a place there is an item from nowhere (issue 42, 7-V1)
+                errs.append(f"step {i}: a {s.kind} on the {s.track} track; only crafts and waits run there")
+        if s.kind == "craft":
+            if s.track == "builder":
+                errs.append(f"step {i}: a craft on the builder's track")
+            by = by if by is not None else _hand_recipes(gd)
+            errs += _craft_errors(i, s, gd, D, by)
     return errs
 
 

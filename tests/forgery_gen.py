@@ -267,11 +267,58 @@ def f_walk_through_placed(plan, job, rng):
     return out
 
 
+def f_take_on_hand_track(plan, job, rng):
+    """7-V1 class 1: the takes ride the hand's queue (nobody takes, the items appear)."""
+    st = [replace(s, track="hand") if s.kind == "take" else s for s in plan.steps]
+    return [retime(plan, st)] if any(s.kind == "take" for s in plan.steps) else []
+
+
+def f_mine_gains_bill(plan, job, rng):
+    """7-V1 class 2: the takes become mines on the hand track gaining the bill."""
+    st = [replace(s, kind="mine", track="hand", gain=((s.item, s.count),), entity="tree-01") if s.kind == "take" else s for s in plan.steps]
+    return [retime(plan, st)] if any(s.kind == "take" for s in plan.steps) else []
+
+
+def f_craft_without_ingredients(plan, job, rng):
+    """7-V1 class 3: the takes become hand crafts consuming nothing."""
+    st = [replace(s, kind="craft", track="hand", consume=(), gain=((s.item, s.count),), ticks=1) if s.kind == "take" else s for s in plan.steps]
+    return [retime(plan, st)] if any(s.kind == "take" for s in plan.steps) else []
+
+
+def f_place_count_zero(plan, job, rng):
+    """7-V1 class 4: no take at all, every place consumes count 0."""
+    st = [replace(s, count=0) if s.kind in ("place", "pick") else s for s in plan.steps if s.kind != "take"]
+    return [retime(plan, st)] if any(s.kind == "place" for s in plan.steps) else []
+
+
+def f_pickup_counted_many(plan, job, rng):
+    """7-V1 class 5: a pick-up of one entity counted 21."""
+    st = list(plan.steps)
+    idx = [i for i, s in enumerate(st) if s.kind == "pick"]
+    out = []
+    for i in rng.sample(idx, min(1, len(idx))):
+        s2 = st[:i] + [replace(st[i], count=21)] + st[i + 1:]
+        gi = [k for k, s in enumerate(s2) if s.kind == "give" and s.item == st[i].item]
+        if gi:                                              # the 20 extra are dumped at home, so the books balance
+            s2[gi[-1]] = replace(s2[gi[-1]], count=s2[gi[-1]].count + 20)
+        out.append(retime(plan, s2))
+    return out
+
+
+def f_entity_renamed(plan, job, rng):
+    """7-V2: a place step names a one-tile belt where the job places something larger (or a larger one where it places a belt)."""
+    st = [replace(s, entity="transport-belt") if s.kind == "place" and (s.entity or s.item) != "transport-belt" else s for s in plan.steps]
+    return [retime(plan, st)] if any(s.kind == "place" and (s.entity or s.item) != "transport-belt" for s in plan.steps) else []
+
+
 CLASSES = [("take dropped", f_drop_take), ("no store visited (every take dropped)", f_all_takes), ("take from a store that lacks it", f_wrong_store),
            ("refuel without deliveries", f_no_deliveries), ("one delivery dropped", f_one_delivery), ("haul without pick-ups", f_no_pickup),
            ("return to the stockpile dropped", f_drop_return), ("placements charged 0", f_place_free), ("a placement charged 1 short", f_place_one_short),
            ("mine yields doubled", f_double_yield), ("mining charged 1 tick", f_mine_free), ("placed before the tree is mined", f_place_before_mine),
-           ("a walk 1 tick short", f_walk_short1), ("walk through a placed entity", f_walk_through_placed)]
+           ("a walk 1 tick short", f_walk_short1), ("walk through a placed entity", f_walk_through_placed),
+           ("7-V1 take on the hand track", f_take_on_hand_track), ("7-V1 mine on the hand track gaining the bill", f_mine_gains_bill),
+           ("7-V1 craft without ingredients", f_craft_without_ingredients), ("7-V1 place count 0, no take", f_place_count_zero),
+           ("7-V1 pick-up counted 21", f_pickup_counted_many), ("7-V2 place entity renamed to a belt", f_entity_renamed)]
 
 
 def run(n, seed):
