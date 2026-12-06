@@ -2549,3 +2549,83 @@ def test_the_harness_sees_a_constrained_labelling_that_ignores_what_the_stock_or
             mp.setattr(R.PartChecker, "constrained", lambda self, a, b, *, hops=True, cliffs=True, fluid=None: orig(self, a, b, hops=hops, cliffs=cliffs, fluid=-1))
     wrong, _, _ = _constrained_errors(monkeypatch, gd, unit, belt, 700, mutant)
     assert wrong > 0
+
+
+def test_the_labelling_of_the_bare_grid_gives_no_wrong_stock_on_a_later_grid_with_blasted_cliffs_and_other_pipes(gd, unit, belt):
+    """Opus fix 1 (second round): the fluid labelling is built from the plan's BARE grid, but a later run of the plan sees a grid on which earlier runs have blasted cliffs (terrain freed) and stamped
+    other pipes.  ``cap_ok`` is False on such a grid when no cliff is left, which closed the cliffs of the labelling: a wrong ``stock`` (13 in 595 realistic cases).  The flag now comes from the
+    stock of explosives, and from the cliffs of the call grid against those of the bare grid.  Labelling from the bare grid, route on the later grid, against ``gate=True``: 0 wrong."""
+    from factorio_rl.solvers.router import part_checker
+    pipe = Mover.pipe(gd)
+    rng = random.Random(33)
+    wrong = checked = 0
+    for it in range(500):
+        W, H = rng.randint(7, 13), rng.randint(7, 13)
+        bare = WorldGrid.empty(W, H)
+        t = np.array(bare.terrain)
+        rnd = np.random.default_rng(it).random((H, W))
+        t[rnd < 0.2] = int(Terrain.WATER)
+        t[(rnd >= 0.2) & (rnd < 0.45)] = int(Terrain.CLIFF)
+        bare.terrain[:, :] = t
+        later = bare.copy()
+        cl = np.argwhere(np.array(later.terrain) == int(Terrain.CLIFF))
+        for y, x in cl[np.array([rng.random() < rng.choice([0.5, 1.0]) for _ in range(len(cl))], bool)] if len(cl) else []:
+            later.terrain[y, x] = int(Terrain.FREE)                     # blasted by an earlier run
+        is_pipe = rng.random() < 0.5
+        mv = pipe if is_pipe else belt
+        if is_pipe:
+            for _ in range(rng.randint(0, 4)):
+                x, y = rng.randrange(W), rng.randrange(H)
+                if later.terrain[y, x] == 0:
+                    later.own[y, x], later.own_fluid[y, x] = int(Own.PIPE), 7
+        free = [(x, y) for y in range(H) for x in range(W) if later.terrain[y, x] == 0 and later.own[y, x] == 0]
+        if len(free) < 2:
+            continue
+        a, b = rng.sample(free, 2)
+        st = {EXPL: rng.choice([1, 3, 50])}
+        if rng.random() < 0.5:
+            st[mv.hop_entity] = rng.choice([0, 2, 50])
+
+        def run(gate):
+            try:
+                r = find_route(later, mv, a, b, costs=unit, stock=st, fluid=1, gate=gate)
+                return ("ok", round(r.cost, 6))
+            except NoRoute as e:
+                return (e.code, None)
+        checked += 1
+        wrong += run(part_checker(bare, mv, unit)) != run(True)
+    assert checked > 300
+    assert wrong == 0
+    for mv in (belt, pipe):                      # the plain case: a wall of cliffs wider than any hop, blasted by an earlier run of the plan
+        bare = WorldGrid.empty(40, 12)
+        bare.terrain[:, 16:28] = int(Terrain.CLIFF)
+        later = bare.copy()
+        later.terrain[:, 16:28] = int(Terrain.FREE)
+        r = find_route(later, mv, (3, 5), (36, 6), costs=unit, stock={EXPL: 3}, gate=part_checker(bare, mv, unit))
+        assert r.cost == find_route(later, mv, (3, 5), (36, 6), costs=unit, stock={EXPL: 3}).cost
+
+
+@pytest.mark.parametrize("kind", ["belt", "pipe"])
+def test_a_hop_of_exactly_the_maximum_length_is_in_the_forced_labelling_oracle(gd, unit, belt, monkeypatch, kind):
+    """Opus fix 2 (second round): a labelling whose hop reach is one too short passed every test.  A full-height water wall of ``reach - 1`` tiles can be crossed only by a pair of exactly the
+    maximum displacement (``Mover.hop_reach``: the belt's and the pipe-to-ground's own lengths): the labelling must join the two parts, the route must be found (``ok``, not ``stock``, not
+    ``no_path``), at every budget; the mutant labelling (reach - 1) must be seen."""
+    import factorio_rl.solvers.router as R
+    mv = belt if kind == "belt" else Mover.pipe(gd)
+    reach = mv.hop_reach
+    assert reach >= 2
+    for height in (6, 40):
+        g = WorldGrid.empty(2 * reach + 12, height)
+        g.terrain[:, reach + 4:reach + 4 + reach - 1] = int(Terrain.WATER)
+        a, b = (reach + 2, height // 2), (reach + 4 + reach - 1 + 2, height // 2)
+        ref = find_route(g, mv, a, b, costs=unit, gate=False)
+        assert any(p.role in ("input", "output") for p in ref.pieces)          # it crosses by a pair
+        got = find_route(g, mv, a, b, costs=unit, gate=R.part_checker(g, mv, unit))
+        assert got.cost == ref.cost
+        real = R._parts
+        monkeypatch.setattr(R, "_parts", lambda surch, W, H, rr: real(surch, W, H, max(rr - 1, 0)))
+        try:
+            with pytest.raises(NoRoute):
+                find_route(g, mv, a, b, costs=unit, gate=R.part_checker(g, mv, unit))
+        finally:
+            monkeypatch.setattr(R, "_parts", real)

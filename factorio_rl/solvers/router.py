@@ -945,8 +945,12 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
         return e
     cons = getattr(gate, "constrained", None) if callable(gate) else None
     fl = fluid if mover.kind == "pipe" else None
+    # the cliffs are closed for the labelling only when the stock holds no explosives AND the grid of the call still has the cliffs the plan's bare grid had (a plan that blasted some earlier
+    # leaves a call grid with more ground than the labelling's: ``cap_ok`` is False there only because no cliff is left, not because the stock lacks explosives)
+    bare_cliff = getattr(gate, "cliff", None) if cons is not None else None
+    cl_flag = (bool(costs.explosive) and stock[costs.explosive] >= 1) or (bare_cliff is not None and not np.array_equal(bare_cliff, cliff))
     res = None
-    if cons is None or cons(src, dst, hops=hop_name is not None, cliffs=cap_ok, fluid=fl):     # False: no run with THIS stock and THESE neighbours, no search needed to know it
+    if cons is None or cons(src, dst, hops=hop_name is not None, cliffs=cl_flag, fluid=fl):     # False: no run with THIS stock and THESE neighbours, no search needed to know it
         try:
             res = _solve_end(W, H, surch_l, cliff_l, bad, pc, nogap, src, dst, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop,
                              own_belt, forced, bud, gate_on)

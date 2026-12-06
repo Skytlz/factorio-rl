@@ -1030,3 +1030,14 @@ def test_a_target_that_needs_undergrounds_or_explosives_the_stock_lacks_reads_st
         with pytest.raises(NoConnect) as e:
             plan_connect(world, "iron-plate", stock={UG: 0}, budget=b)
         assert e.value.code == want, (n, wall, w, b, e.value.code)
+
+
+def test_a_hop_of_exactly_the_maximum_length_is_planned_with_the_stock_labelling(kit, monkeypatch):
+    """Opus fix 2 (second round): the stock labelling (``_components(world, cliffs, hops)``) must join two parts across a gap of ``hop_reach - 1`` tiles; a labelling one tile short read ``stock`` for a
+    target that the plan can reach with the undergrounds it holds."""
+    reach = kit.belt_mover.hop_reach
+    g = blank(80, 24)
+    water(g, 40, 40 + reach - 1, 0, 24)
+    world = build(kit, g, [(GEAR, (50 + reach, 4), {"utilisation": 0.2}), (FURNACE, (24, 4))])
+    pl = plan_connect(world, "iron-plate", stock={UG: 6})
+    assert any(p.entity == UG for p in pl.pieces)
