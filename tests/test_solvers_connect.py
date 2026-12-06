@@ -944,3 +944,25 @@ def test_a_cheaper_re_plan_that_needs_fewer_belts_but_more_of_another_item_is_no
     same = dataclasses.replace(fewer, bill={**fewer.bill, ug: mp.bill.get(ug, 0)})              # the same re-plan with no more undergrounds IS taken
     monkeypatch.setattr(C, "_plan_belt", lambda *a, **k: same)
     assert plan_connect(w, t, masks=m) is same
+
+
+def test_a_candidate_that_overspends_its_share_is_charged_in_full_to_the_shared_budget(kit, monkeypatch):
+    """Opus fix (seventh review): the router's connectivity check is charged after the search, so a candidate's list may end below 0; ``_plan_belt`` used to take at most
+    the candidate's share from the plan's budget (``min(used0, used0 - sub[0])``) and dropped the overspend.  The first search below is made to end at -5 000: the next
+    candidate must see the budget less ALL it spent (``used0 + 5 000``), not less its share."""
+    seen = []
+    real = C.find_route
+
+    def wrap(*a, **k):
+        sub = k["max_nodes"]
+        seen.append(sub[0])
+        try:
+            return real(*a, **k)
+        finally:
+            if len(seen) == 1:
+                sub[0] = -5_000
+    monkeypatch.setattr(C, "find_route", wrap)
+    plan_connect(two_cells(kit), "iron-plate", budget=20_000)
+    assert len(seen) >= 2, seen
+    assert seen[1] == 20_000 - seen[0] - 5_000, seen
+
