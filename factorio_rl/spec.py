@@ -1277,7 +1277,8 @@ class MacroCodec:
             supply = self.bill_supply[kb].reshape(Ks * W, K).float()  # [Ks*W, K]
             works = (machines.clamp(min=0) > 0) & (~self.bill_electric.unsqueeze(0) | (power_sat > 0).unsqueeze(1))  # [B, K] a cell that can work: an electric one needs power
             supplied = (works.float() @ supply.T > 0).reshape(B, Ks, W)  # a working cell makes the part's raw material
-            boot = self.bill_bootstrap[kb].unsqueeze(0) & ~supplied  # [B, Ks, W] the parts that may be waived now
+            dark = (power_sat <= 0).unsqueeze(1) & self.bill_electric[kb].unsqueeze(0)  # [B, Ks] no power: an electric kind cannot restart the supply (a pole and an engine need plates), only a burner one can: it is not waived
+            boot = self.bill_bootstrap[kb].unsqueeze(0) & ~supplied & ~dark.unsqueeze(2)  # [B, Ks, W] the parts that may be waived now
             cap = counts[:, kb]  # [B, Ks, W] the most each part may be charged (rule 1)
             cand = torch.where(boot.unsqueeze(2), self.bill_grid.to(stock.dtype).view(1, 1, G, W), cap.unsqueeze(2))  # [B, Ks, G, W]
             valid = (cand <= cap.unsqueeze(2)).all(-1)

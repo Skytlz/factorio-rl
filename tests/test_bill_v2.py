@@ -765,8 +765,11 @@ def test_power_coming_on_can_turn_a_legal_build_illegal_and_power_going_off_the_
     for sat in (0.0, 0.5, 1.0):
         raw.power_sat[:] = sat
         legal[sat] = codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)
-    assert not (legal[1.0] & ~legal[0.0]).any() and not (legal[0.5] & ~legal[0.0]).any()
-    assert (legal[0.0] & ~legal[1.0]).any()  # and power does matter
+    burner = torch.tensor([not bspec.bill_electric[k] for k in range(K)])  # power off waives the BURNER plate furnaces (v5, review fix) and never an electric one
+    assert not (legal[1.0] & ~legal[0.0])[:, burner].any() and not (legal[0.5] & ~legal[0.0])[:, burner].any()
+    assert (legal[0.0] & ~legal[1.0])[:, burner].any()  # and power does matter
+    el = ~burner
+    assert not (legal[0.0] & ~legal[1.0])[:, el].any()  # an electric kind is never waived while the power is off: legal only if legal at full power
     assert torch.equal(legal[0.5], legal[1.0])  # any power: the cell works
 
 
@@ -930,3 +933,23 @@ def test_7_b1_the_only_iron_cell_is_an_unpowered_electric_furnace_and_the_plate_
         _, mask, _, _, _ = env.step(torch.full((4,), a if bool(mask[:, a].all()) else bspec.A_WAIT, dtype=torch.long))
     assert float(sim.machines[:, bspec.kind_index[IRON_CELL]].min()) >= 1
     assert float(sim.produced[:, bspec.item_index["iron-plate"]].min()) > before
+
+
+def test_power_off_never_waives_an_electric_plate_furnace_six_in_a_row_are_refused(bspec):
+    """Review fix of bill v5: an electric furnace stands with no power plant (the simulator reports ``power_sat`` 0 once an electric machine draws), no
+    plates: only a BURNER plate furnace can restart the supply, so only it is waived.  v5 as first built waived every further electric plate furnace
+    (6 built in a row, each saving 2 inserters and 2 chests); now each is charged in full and refused, and the burner furnace is still legal."""
+    codec_, sim, env, mask = make_game(bspec, 2, 11, None, None, 60)
+    sim.set_state(stock={"electric-furnace": 6.0, "stone-furnace": 1.0, "iron-plate": 0.0, "copper-plate": 20.0, "small-electric-pole": 10.0, "wood": 40.0, "stone": 50.0},
+                  techs=list(bspec.techs), machines={EF_IRON: 1})
+    env._raw = sim.raw(); env._state = codec_.init_state(env._raw)
+    _, mask, _, _, _ = env.step(torch.full((2,), bspec.A_WAIT, dtype=torch.long))
+    assert float(env.raw.power_sat.max()) == 0.0
+    for name in (EF_IRON, "electric-furnace:copper-plate"):
+        assert not bool(mask[:, bspec.encode_action("build", name)].any()), name
+    assert bool(mask[:, bspec.encode_action("build", IRON_CELL)].all())  # the burner furnace restarts it
+    built = 0
+    for _ in range(6):
+        sim.step(torch.full((2,), bspec.encode_action("build", EF_IRON)))
+        built += int(sim.last_valid.sum())
+    assert built == 0 and float(sim.machines[:, bspec.kind_index[EF_IRON]].max()) == 1

@@ -1254,6 +1254,8 @@ def reference_flags(sp, k, machines_row, power):
         return (False, False)
     standing = any(float(machines_row[j]) > 0 and sp.kinds[j].name.split(":")[-1] == plate and (power > 0 or not sp.kinds[j].machine.startswith("electric"))
                    for j in range(sp.n_kinds))  # (bill v5: an electric cell works only while the network has power; the electric ones are the machines named electric-*)
+    if power <= 0 and sp.kinds[k].machine.startswith("electric"):  # (bill v5, review fix: with no power only a burner plate furnace is waived)
+        return (False, False)
     return (not standing, not standing and plate == "iron-plate")
 
 
