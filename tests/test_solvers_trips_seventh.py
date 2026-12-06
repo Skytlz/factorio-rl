@@ -193,6 +193,18 @@ def test_p1_the_routers_own_clearing_of_a_tree_on_a_grid_without_a_table_validat
     assert [s.entity for s in plan.steps if s.kind == "mine"] == [name]
 
 
+def test_p1_tree_list_and_clearings_in_keep_the_grids_prototype_and_its_true_box(gd):
+    from factorio_rl.solvers.clearing import clearings_in
+    from factorio_rl.solvers.trees import box_of, tree_list
+    for name in ("dead-grey-trunk", "dry-tree"):
+        g = WorldGrid(np.zeros((9, 30), np.uint8), names=(name,))
+        g.terrain[4, 15] = int(Terrain.TREE)
+        g.proto[4, 15] = 0
+        assert [(n, x, y) for _, n, x, y in tree_list(g)] == [(name, 15.5, 4.5)]
+        assert [c.proto for c in clearings_in(g, [(15, 4)], gd, Params.load(gd))] == [name]
+        assert max(abs(v) for v in box_of(name)) > 0.5                                         # a box that leaves its tile: the case the rename was for
+
+
 # ------------------------------------------------------------------------------------------------------------------- 7-V3, 7-V4, 7-P2
 def mines_of(plan):
     return [s for s in plan.steps if s.kind == "mine"]
@@ -354,10 +366,13 @@ def test_v5_the_plans_tick_total(gd):
 
 
 def test_v5_negative_ticks(gd):
-    job = chests_job()
+    """The second transfer of a chest visit is charged 0, so no other check prices it: a step of -1 ticks is the generic check's."""
+    job = JobSpec.build((30.5, 10.5), [Placement("wooden-chest", 30.5, 10.5), Placement("stone-furnace", 33.0, 10.0)], home=(5, 10))
     plan = plan_of(job, gd)
-    forged = replace(plan, steps=tuple(replace(s, ticks=-1) if s.kind == "place" else s for s in plan.steps))
-    assert has(validate_plan(forged, job=job, grid=None, gd=gd), "charged -1 ticks")
+    takes = [i for i, s in enumerate(plan.steps) if s.kind == "take"]
+    assert plan.steps[takes[1]].ticks == 0
+    forged = replace(plan, steps=tuple(replace(s, ticks=-1) if i == takes[1] else s for i, s in enumerate(plan.steps)))
+    assert has(validate_plan(forged, job=job, grid=None, gd=gd), "(take): charged -1 ticks")
 
 
 def test_v5_the_recorded_tiles_of_a_walk(gd):
