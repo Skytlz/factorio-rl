@@ -957,6 +957,7 @@ def test_8a1_without_lost_fluid_in_the_evidence_the_held_fluid_stops_at_the_firs
     assert _balance(_floors(spec, tr, lie, log_machines=flat)), "a faked ``losses`` gains nothing: the log's machine count did not fall"
     fall = _log_counts(tr, {i: float(sum(tr.start["machines"].values())) - 1 for i in range(1, n)})
     assert _balance(_floors(spec, tr, lie, log_machines=fall)) == [], "after the logged fall: master's volume (the game data's boxes of the machines that stood)"
+    assert _balance(_floors(spec, tr, lie, log_machines={})) == [], "a log without machine counts is no witness: the game data's volume holds"
     old = copy.deepcopy(tr)
     for s in _snaps(old):
         s["evidence"]["lost_fluid"] = {"water": 1e12}  # a lua_version 5 mod never wrote it: ignored
@@ -1017,6 +1018,19 @@ def test_8a5_lost_items_never_fall_and_must_agree_with_the_mods_log(dflt):
             s["evidence"]["lost_items"] = dict(edit)
         probs = T.audit_modlog(spec, forged, log, None, True)
         assert probs, f"K9: lost_items {edit} in the snapshots against the log's is refused"
+
+def test_8a5_no_rule_caps_inserted_items_against_consumed_so_lost_inputs_need_no_evidence(dflt):
+    """Confirmation review, item 4.  Ingredients and fuel inside a machine that biters destroy leave ``daemon_inserted`` above ``consumed``.  No rule bounds an insert by the consumption plus what the machines
+    hold (docs/LOGI_EVAL.md 5.1: depot chests are filled ahead of use, so such a bound is impossible), so a game with a loaded furnace or assembler lost is not refused for it; the fluid inputs are in the
+    fluid balance, which the lost_fluid of the machine's boxes (inputs included) covers.  The test puts 5 000 plates more into the ingredients than the machines consumed, machines gone."""
+    spec, tr = _lost_trace(dflt, gone=2)
+    honest = _honest(tr, spec)
+    extra = copy.deepcopy(honest)
+    for r in extra:
+        r["path"]["iron-plate"]["daemon_inserted"] += 5000.0
+        r["moved"]["ingredients"]["inserted"]["iron-plate"] = r["moved"]["ingredients"]["inserted"].get("iron-plate", 0.0) + 5000.0
+    probs = _floors(spec, tr, extra)
+    assert not [p for p in probs if "iron-plate" in p and ("put in" in p or "inserted" in p)], probs
 
 def test_8a1_the_lost_fluid_tables_are_validated(dflt):
     spec, tr = _lost_trace(dflt, lost={"water": 1.0})

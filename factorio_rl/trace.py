@@ -1991,9 +1991,9 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
 
     # The first loss is read from what the mod LOGGED: the evidence's ``machines`` (the registry's machine count, a line of the hash-chained log, ``log_machines``) falling from one snapshot to the next.  The
     # snapshot field ``losses`` is not in the log: a forger who writes one early loss into it would move the whole game to master's volume and hide a few percent of every fluid (review, finding 1).  Without
-    # the log there is no witness and the game data's volume holds from the start (the floors apply only beside the log anyway).
-    first_fall_t = float("inf") if log_machines is not None else 0.0
-    if log_machines is not None:
+    # the log (a unit test that sets ``direct_trusted`` by hand) nothing falls; a log whose evidence lines carry no ``machines`` is no witness of the loss, and the game data's volume holds from the start.
+    first_fall_t = 0.0 if log_machines == {} else float("inf")
+    if log_machines:
         top = None
         for s_ in sorted((s for s in snaps if isinstance(s.get("evidence"), dict)), key=lambda s: float(s["t"])):
             m_ = log_machines.get(round(float(s_["evidence"].get("t", s_["t"])), 2))
