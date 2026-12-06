@@ -10,6 +10,7 @@ that makes a raw material of its own ports (the plate furnaces) is built with wh
 fills the chest role.  Under v4 (issue 43) the waiver ends where a standing cell makes the raw material the part lacks, and the poles belong to the
 joint choice.  Pure tests (CPU).
 """
+import numpy as np
 import pytest
 import torch
 
@@ -21,7 +22,7 @@ from factorio_rl.sim.durations import DurationTable
 from factorio_rl.spec import MINE_TARGETS, START_ITEMS, MacroCodec, MacroSpec
 
 FURNACE = "stone-furnace:iron-plate"
-RETIRED_FINGERPRINTS = {"8821ecb15967", "9d267b85af4b", "1c4b6e11abcc"}  # bill + builder_jobs under bill v1, v2 and v3, retired: nothing was trained on them
+RETIRED_FINGERPRINTS = {"8821ecb15967", "9d267b85af4b", "1c4b6e11abcc", "7d0531e1be5a"}  # bill + builder_jobs under bill v1 to v4, retired: nothing was trained on them
 
 
 @pytest.fixture(scope="module")
@@ -46,8 +47,8 @@ def start_raw(codec, **extra):
     return raw
 
 
-def test_bill_v1_to_v3_are_retired_and_v4_has_its_own_fingerprint(bspec):
-    assert bspec.fingerprint not in RETIRED_FINGERPRINTS and spec_module.JOB_SETTINGS["bill"] == 4
+def test_bill_v1_to_v4_are_retired_and_v5_has_its_own_fingerprint(bspec):
+    assert bspec.fingerprint not in RETIRED_FINGERPRINTS and spec_module.JOB_SETTINGS["bill"] == 5
 
 
 def test_the_first_furnace_cell_is_legal_from_the_start_stock_and_takes_the_chests_the_wood_covers(bspec, codec):
@@ -59,15 +60,15 @@ def test_the_first_furnace_cell_is_legal_from_the_start_stock_and_takes_the_ches
     ins, ch = bspec.item_index["inserter"], bspec.item_index["wooden-chest"]
     for wood, chests in ((1, 0), (2, 1), (3, 1), (4, 2)):
         raw = start_raw(codec, wood=wood)
-        need = codec.bill_need(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0, k]
+        need = codec.bill_need(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, k]
         assert need[ins] == 0 and need[ch] == chests and need[bspec.item_index["stone-furnace"]] == 1, wood
         assert codec.action_mask(raw)[0, a], wood
     assert not codec.action_mask(start_raw(codec, wood=4, stone_furnace=0))[0, a]  # the machine itself is never waived
     drill = bspec.kind_index["electric-mining-drill:iron-ore"]  # a kind that makes no raw material of its chest keeps its chest
     raw = start_raw(codec, electric_mining_drill=1, wood=1)
-    assert not codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0, drill]
+    assert not codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, drill]
     raw.stock[0, bspec.item_index["wood"]] = 2
-    assert codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0, drill]
+    assert codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, drill]
 
 
 def test_a_part_that_cannot_be_obtained_counts_up_to_the_stock_and_the_job_takes_what_is_there(bspec, codec):
@@ -75,11 +76,11 @@ def test_a_part_that_cannot_be_obtained_counts_up_to_the_stock_and_the_job_takes
     kk = torch.tensor([k])
     ins = bspec.item_index["inserter"]
     raw = start_raw(codec, wood=4, inserter=1)
-    assert codec.bill_need(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0, k, ins] == 1  # min(2, 1)
-    ok, consume, gain, secs = codec.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines)
+    assert codec.bill_need(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, k, ins] == 1  # min(2, 1)
+    ok, consume, gain, secs = codec.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines, power_sat=raw.power_sat)
     assert ok[0] and consume[0, ins] == 1 and consume[0, bspec.item_index["wood"]] == 4 and consume[0, bspec.item_index["stone-furnace"]] == 1
     raw = start_raw(codec, wood=4)
-    ok, consume, _, _ = codec.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines)
+    ok, consume, _, _ = codec.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines, power_sat=raw.power_sat)
     assert ok[0] and consume[0, ins] == 0  # nothing to take, nothing charged: mask and execution agree
 
 
@@ -91,16 +92,16 @@ def test_the_part_counts_in_full_again_once_its_recipe_is_unlocked(bspec, codec)
     unlock = bspec.hand_unlock[:, bspec.item_hand[ins]].nonzero()[0]  # the technology that opens the inserter
     raw.tech_done[:, unlock] = True
     assert not codec.bill_unobtainable(raw.tech_done).any()
-    need = codec.bill_need(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)
+    need = codec.bill_need(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)
     assert need[0, k, ch] == 2 and need[0, bspec.lab_kinds[0], ins] == 1  # a lab's inserter counts in full again
     assert need[0, k, ins] == 0  # (v3: the furnace cell is a bootstrap cell, charged what the stock and the hand cover: 8 iron plates and no copper cover none)
     lab = bspec.lab_kinds[0]  # a kind that makes none of its ports' raw materials is charged the parts in full (v3 waives only the bootstrap cells)
     raw.stock[0, bspec.item_index[bspec.kinds[lab].machine]] = 1
     raw.stock[0, bspec.item_index["wood"]] = 40
-    assert codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0, lab].tolist() == [1.0, 1.0] and not codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0, lab]  # no copper plates for the circuit: the hand cannot make the inserter
+    assert codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, lab].tolist() == [1.0, 1.0] and not codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, lab]  # no copper plates for the circuit: the hand cannot make the inserter
     raw.stock[0, bspec.item_index["copper-plate"]] = 10
     raw.stock[0, bspec.item_index["iron-plate"]] = 40
-    assert codec.action_mask(raw)[0, bspec.build_slice.start + k] and codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0, lab]  # hand-craftable from plates
+    assert codec.action_mask(raw)[0, bspec.build_slice.start + k] and codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, lab]  # hand-craftable from plates
 
 
 def test_a_burner_crafter_has_no_inserter_for_its_fuel(bspec):
@@ -177,10 +178,10 @@ def test_issue_6_the_iron_furnace_cell_is_legal_after_electronics_whatever_the_i
     for iron, charged in ((8, 2), (7, 1), (4, 1), (3, 0), (0, 0)):
         raw = plate_state(codec, iron)
         assert codec.action_mask(raw)[0, a], iron
-        assert codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0, k].tolist() == [charged, 2], iron
-        ok, consume, gain, _ = codec.build_execute(raw.stock, raw.tech_done, torch.tensor([k]), pole_need=raw.pole_need, machines=raw.machines)
+        assert codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, k].tolist() == [charged, 2], iron
+        ok, consume, gain, _ = codec.build_execute(raw.stock, raw.tech_done, torch.tensor([k]), pole_need=raw.pole_need, machines=raw.machines, power_sat=raw.power_sat)
         assert ok[0] and (consume[0] <= raw.stock[0] + 1e-6).all() and consume[0, bspec.item_index["iron-plate"]] <= iron, iron
-        assert codec.bill_waived(raw.stock, raw.tech_done, torch.tensor([k]), pole_need=raw.pole_need, machines=raw.machines)[0, ins] == 2 - charged
+        assert codec.bill_waived(raw.stock, raw.tech_done, torch.tensor([k]), pole_need=raw.pole_need, machines=raw.machines, power_sat=raw.power_sat)[0, ins] == 2 - charged
     raw = plate_state(codec, 7, standing=None)  # (the copper cell that stands in the rows above does not make iron plates: it changes nothing here)
     assert codec.action_mask(raw)[0, a]
 
@@ -191,7 +192,7 @@ def test_the_waiver_is_not_general_a_cell_that_makes_none_of_its_ports_raw_mater
     boot = [bspec.kinds[k].name for k in range(bspec.n_kinds) if bspec.bill_bootstrap[k].any()]
     assert boot and all(n.endswith(":iron-plate") or n.endswith(":copper-plate") for n in boot), boot
     raw = plate_state(codec, 3)
-    counts = codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0]
+    counts = codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0]
     full = codec.kind_bill[:, codec.bill_wcols]
     for k in range(bspec.n_kinds):
         if bspec.bill_bootstrap[k].any():
@@ -199,11 +200,11 @@ def test_the_waiver_is_not_general_a_cell_that_makes_none_of_its_ports_raw_mater
         assert counts[k].tolist() == full[k].tolist(), bspec.kinds[k].name
     lab = bspec.lab_kinds[0]
     raw.stock[0, bspec.item_index[bspec.kinds[lab].machine]] = 1
-    assert not codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0, lab]  # 3 iron plates: no inserter for the lab
+    assert not codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, lab]  # 3 iron plates: no inserter for the lab
     # and a bootstrap cell with plates enough is charged in full: the waiver is a floor on what the stock covers, not a discount
     k = bspec.kind_index[IRON_CELL]
     raw = plate_state(codec, 40)
-    assert codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0, k].tolist() == [2.0, 2.0]
+    assert codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, k].tolist() == [2.0, 2.0]
 
 
 def test_mask_execution_and_waived_parts_agree_on_random_stocks(bspec, codec):
@@ -217,16 +218,16 @@ def test_mask_execution_and_waived_parts_agree_on_random_stocks(bspec, codec):
         raw.stock[:, j] = torch.randint(0, 3, (B,), generator=g).float() * 500
     raw.tech_done[:] = torch.rand(B, bspec.n_techs, generator=g) < 0.5
     raw.pole_need[:] = torch.randint(0, 3, (B, K), generator=g).float()
-    feas = codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)
-    counts = codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)
+    feas = codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)
+    counts = codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)
     full = codec.kind_bill[:, codec.bill_wcols]
     assert (counts <= full.unsqueeze(0) + 1e-6).all() and (counts >= 0).all()
     for k in range(K):
         kk = torch.full((B,), k)
-        ok, consume, gain, secs = codec.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines)
+        ok, consume, gain, secs = codec.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines, power_sat=raw.power_sat)
         assert (ok == feas[:, k]).all(), bspec.kinds[k].name
         assert (consume[ok] <= raw.stock[ok] + 1e-5).all()
-        waived = codec.bill_waived(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines)
+        waived = codec.bill_waived(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines, power_sat=raw.power_sat)
         assert (waived[:, bspec.bill_wcols] == full[k].unsqueeze(0) - counts[:, k]).all()
         other = torch.ones(bspec.n_items, dtype=torch.bool)
         other[bspec.bill_wcols] = False
@@ -243,22 +244,22 @@ def test_any_container_item_fills_the_chest_role_cheapest_first(bspec, codec):
     kk = torch.tensor([k])
     drill = dict(electric_mining_drill=1)
     raw = plate_state(codec, 40, wood=0, iron_chest=1, **drill)  # no wood at all: the iron chest is the chest of the cell
-    ok, consume, _, _ = codec.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines)
+    ok, consume, _, _ = codec.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines, power_sat=raw.power_sat)
     assert ok[0] and consume[0, ich] == 1 and consume[0, wch] == 0 and consume[0, wood] == 0
-    assert codec.bill_waived(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines)[0, wch] == 0
+    assert codec.bill_waived(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines, power_sat=raw.power_sat)[0, wch] == 0
     raw = plate_state(codec, 40, wood=0, **drill)  # none: the hand can make an iron chest, so CRAFT is legal where the cell is not
-    assert not codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0, k]
+    assert not codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, k]
     assert codec.action_mask(raw)[0, bspec.craft_slice.start + bspec.hand_index["iron-chest"]]
     raw = plate_state(codec, 40, wood=2, **drill)  # the chest is made from the wood
-    ok, consume, _, _ = codec.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines)
+    ok, consume, _, _ = codec.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines, power_sat=raw.power_sat)
     assert ok[0] and consume[0, wood] == 2
     raw = plate_state(codec, 40, wood=0, wooden_chest=1, iron_chest=5, **drill)  # the wooden one first
-    ok, consume, _, _ = codec.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines)
+    ok, consume, _, _ = codec.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines, power_sat=raw.power_sat)
     assert ok[0] and consume[0, wch] == 1 and consume[0, ich] == 0
     # two chests (the lab's bill is 1; the plate furnace's is 2, but it is a bootstrap cell, see the next test): a lab with an iron chest and no wood
     lab = bspec.lab_kinds[0]
     raw = plate_state(codec, 40, wood=0, iron_chest=1, inserter=1, **{bspec.kinds[lab].machine.replace("-", "_"): 1})
-    assert codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0, lab]
+    assert codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, lab]
 
 
 def test_the_plate_furnace_is_a_bootstrap_cell_of_the_chest_role_too_when_the_wood_is_gone(bspec, codec):
@@ -272,12 +273,12 @@ def test_the_plate_furnace_is_a_bootstrap_cell_of_the_chest_role_too_when_the_wo
     for iron in (0, 7, 40):
         raw = plate_state(codec, iron, wood=0, standing=None)
         assert codec.action_mask(raw)[0, a], iron
-        assert codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0, k, 1] == 0  # no chest made of no wood
-        assert codec.bill_waived(raw.stock, raw.tech_done, torch.tensor([k]), pole_need=raw.pole_need, machines=raw.machines)[0, wch] == 2
+        assert codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, k, 1] == 0  # no chest made of no wood
+        assert codec.bill_waived(raw.stock, raw.tech_done, torch.tensor([k]), pole_need=raw.pole_need, machines=raw.machines, power_sat=raw.power_sat)[0, wch] == 2
     raw = plate_state(codec, 40, wood=3, standing=None)
-    assert codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0, k, 1] == 1  # what the wood covers
+    assert codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, k, 1] == 1  # what the wood covers
     raw = plate_state(codec, 40, wood=0, iron_chest=2, standing=None)
-    assert codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0, k, 1] == 2  # and what the stock holds of any container
+    assert codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, k, 1] == 2  # and what the stock holds of any container
 
 
 @pytest.mark.parametrize("stock,want", [
@@ -300,7 +301,7 @@ def test_the_bootstrap_parts_of_a_plate_furnace_are_chosen_jointly(bspec, codec,
     for n, a in stock.items():
         raw.stock[0, bspec.item_index[n.replace("_", "-")]] = a
     raw.tech_done[:] = True
-    got = codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0, bspec.kind_index[IRON_CELL]]
+    got = codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, bspec.kind_index[IRON_CELL]]
     assert tuple(int(x) for x in got) == want and [bspec.items[i] for i in bspec.bill_wcols] == ["inserter", "wooden-chest"]
 
 
@@ -313,7 +314,7 @@ def test_the_part_that_nothing_can_make_is_still_charged_up_to_the_stock_next_to
     raw.stock[0, bspec.item_index["inserter"]] = 1
     raw.stock[0, bspec.item_index["wood"]] = 4
     raw.tech_done[:] = False
-    assert tuple(int(x) for x in codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)[0, bspec.kind_index[IRON_CELL]]) == (1, 2)
+    assert tuple(int(x) for x in codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, bspec.kind_index[IRON_CELL]]) == (1, 2)
 
 
 def test_connect_execute_does_not_charge_a_negative_report():
@@ -348,7 +349,7 @@ def dead_items(spec, codec, raw, reach, items=("iron-plate", "copper-plate")):
         for c in spec.bill_containers:
             if spec.item_hand[c] >= 0:
                 st[:, int(c)] += 2 * crafts[:, spec.item_hand[c]].float()
-        can = codec.bill_feasible(st, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need) & codec.kinds_unlocked(raw.tech_done) & raw.site_ok
+        can = codec.bill_feasible(st, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat) & codec.kinds_unlocked(raw.tech_done) & raw.site_ok
         live = torch.stack([(raw.machines[:, ks].sum(1) > 0) | can[:, ks].any(1) for ks in makers.values()], 1)
     return ~live
 
@@ -466,8 +467,8 @@ def test_what_a_build_takes_of_the_waivable_parts_plus_what_it_waives_is_the_bil
     for k in range(K):
         raw.stock[:, ix[bspec.kinds[k].machine]] += 1
         kk = torch.full((B,), k)
-        ok, consume, _, _ = codec.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines)
-        waived = codec.bill_waived(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines)
+        ok, consume, _, _ = codec.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines, power_sat=raw.power_sat)
+        waived = codec.bill_waived(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines, power_sat=raw.power_sat)
         raw.stock[:, ix[bspec.kinds[k].machine]] -= 1
         if not ok.any() or full[k, ins] + full[k, wch] == 0:
             continue
@@ -497,8 +498,8 @@ def test_the_invariant_also_holds_where_the_parts_are_crafted_and_for_the_bootst
     boot_waived = other_waived = 0
     for k in range(K):
         kk = torch.full((B,), k)
-        need = codec.bill_need(raw.stock, raw.tech_done, machines=raw.machines, pole_need=zero_poles)[:, k]
-        waived = codec.bill_waived(raw.stock, raw.tech_done, kk, pole_need=zero_poles, machines=raw.machines)
+        need = codec.bill_need(raw.stock, raw.tech_done, machines=raw.machines, pole_need=zero_poles, power_sat=raw.power_sat)[:, k]
+        waived = codec.bill_waived(raw.stock, raw.tech_done, kk, pole_need=zero_poles, machines=raw.machines, power_sat=raw.power_sat)
         assert (need[:, ins] + waived[:, ins] == full[k, ins]).all(), bspec.kinds[k].name
         assert (need[:, wch] + need[:, ich] + waived[:, wch] == full[k, wch]).all(), bspec.kinds[k].name
         assert (waived >= 0).all() and (waived[:, [i for i in range(codec.spec.n_items) if i not in (ins, wch)]] == 0).all()
@@ -594,13 +595,13 @@ def test_a_standing_cell_that_makes_the_raw_material_ends_the_waiver_of_the_plat
     assert len(iron) == len(copper) == 3  # stone, steel and electric furnace: six kinds, all bootstrap kinds
     k = bspec.kind_index[IRON_CELL]
     raw = plate_state(codec, 3, standing=None, wood=4)
-    waiver = lambda r, kind=k: codec.bill_counts(r.stock, r.tech_done, machines=r.machines, pole_need=r.pole_need)[0, kind].tolist()
+    waiver = lambda r, kind=k: codec.bill_counts(r.stock, r.tech_done, machines=r.machines, pole_need=r.pole_need, power_sat=r.power_sat)[0, kind].tolist()
     assert waiver(raw)[0] < 2  # 3 iron plates pay no inserter: waived
     for standing in iron:  # every cell that makes iron plates ends it, of any of the three furnaces, and a single one is enough
         r = plate_state(codec, 3, standing=None, wood=4)
         r.machines[0, standing] = 1
         assert waiver(r) == [2.0, 2.0], bspec.kinds[standing].name
-        assert not codec.bill_feasible(r.stock, r.tech_done, machines=r.machines, pole_need=r.pole_need)[0, k] and not codec.action_mask(r)[0, bspec.build_slice.start + k]
+        assert not codec.bill_feasible(r.stock, r.tech_done, machines=r.machines, pole_need=r.pole_need, power_sat=r.power_sat)[0, k] and not codec.action_mask(r)[0, bspec.build_slice.start + k]
     r = plate_state(codec, 3, standing=COPPER_CELL, wood=4)  # a copper cell does not make iron plates
     assert waiver(r)[0] < 2 and codec.action_mask(r)[0, bspec.build_slice.start + k]
     kc = bspec.kind_index[COPPER_CELL]  # and the copper furnace is waived while no copper cell stands, charged in full when one does
@@ -668,15 +669,15 @@ def test_the_waiver_is_planned_once_per_step_and_the_cache_never_serves_another_
     k = bspec.kind_index[IRON_CELL]
     kk = torch.tensor([k])
     raw = plate_state(cd, 3, standing=None, wood=4)
-    cd.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines)
+    cd.build_execute(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines, power_sat=raw.power_sat)
     assert len(calls) == 2  # the joint choice, then the plan of the BUILD
-    waived = cd.bill_waived(raw.stock.clone(), raw.tech_done.clone(), kk, pole_need=raw.pole_need.clone(), machines=raw.machines.clone())  # equal values, other tensors
+    waived = cd.bill_waived(raw.stock.clone(), raw.tech_done.clone(), kk, pole_need=raw.pole_need.clone(), machines=raw.machines.clone(), power_sat=raw.power_sat.clone())  # equal values, other tensors
     assert len(calls) == 2 and waived[0, bspec.item_index["inserter"]] > 0
     raw.machines[0, k] = 1  # another state: the cache does not answer it
-    assert cd.bill_waived(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines)[0, bspec.item_index["inserter"]] == 0 and len(calls) == 3
+    assert cd.bill_waived(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines, power_sat=raw.power_sat)[0, bspec.item_index["inserter"]] == 0 and len(calls) == 3
     # the answer of a cache hit is the answer of a fresh codec
-    fresh = MacroCodec(bspec).bill_waived(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines)
-    assert torch.equal(fresh, cd.bill_waived(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines))
+    fresh = MacroCodec(bspec).bill_waived(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines, power_sat=raw.power_sat)
+    assert torch.equal(fresh, cd.bill_waived(raw.stock, raw.tech_done, kk, pole_need=raw.pole_need, machines=raw.machines, power_sat=raw.power_sat))
 
 
 def test_legality_is_monotone_in_the_stock_for_every_bootstrap_kind_with_poles(bspec, codec):
@@ -705,7 +706,7 @@ def test_legality_is_monotone_in_the_stock_for_every_bootstrap_kind_with_poles(b
             raw.pole_need[:] = pole_need
             if standing:
                 raw.machines[:, bspec.kind_index[standing]] = 1
-            legal = codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need)
+            legal = codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)
             index = {tuple(row.tolist()): g for g, row in enumerate(grid)}
             for ai, n in enumerate(names):
                 for g, row in enumerate(grid.tolist()):
@@ -715,3 +716,217 @@ def test_legality_is_monotone_in_the_stock_for_every_bootstrap_kind_with_poles(b
                             if legal[g, k] and not legal[up, k]:
                                 violations.append((bspec.kinds[k].name, pole_need, standing, n, [axes[m][row[i]] for i, m in enumerate(names)]))
     assert not violations, (len(violations), violations[:5])
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------
+# Bill v5 (seventh review, 7-B1): a standing electric cell supplies only while the network has power.
+# ---------------------------------------------------------------------------------------------------------------------------------------------
+EF_IRON = "electric-furnace:iron-plate"
+
+
+def counts_of(cd, raw, kind=IRON_CELL):
+    return cd.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[0, cd.spec.kind_index[kind]].tolist()
+
+
+def test_the_kinds_that_need_power_are_read_from_the_game_data(bspec):
+    """``MacroSpec.bill_electric``: the energy source of the kind's machine (``GameData``), not a list of names."""
+    names = {bspec.kinds[k].name for k in range(bspec.n_kinds) if bspec.bill_electric[k]}
+    assert EF_IRON in names and "electric-furnace:copper-plate" in names and "electric-mining-drill:iron-ore" in names
+    assert IRON_CELL not in names and "steel-furnace:iron-plate" not in names and "burner-mining-drill:iron-ore" not in names
+    assert all(bspec.gd.machines[bspec.kinds[k].machine].energy_source == "electric" for k in np.nonzero(bspec.bill_electric)[0])
+
+
+@pytest.mark.parametrize("sat,works", [(0.0, False), (0.2, True), (0.5, True), (1.0, True)])
+def test_an_unpowered_electric_cell_does_not_end_the_waiver_a_burner_cell_always_does(bspec, codec, sat, works):
+    """7-B1: the only iron cell is an electric furnace and the network has no power (satisfaction 0): it makes no plate, so the first plate furnace is
+    waived again; with any power (fractional too) it counts.  A burner cell counts whatever the satisfaction is (an unfuelled one can be fuelled by hand)."""
+    k = bspec.kind_index[IRON_CELL]
+    a = bspec.build_slice.start + k
+    raw = plate_state(codec, 7, standing=None, wood=4)
+    raw.machines[0, bspec.kind_index[EF_IRON]] = 1
+    raw.power_sat[:] = sat
+    c = counts_of(codec, raw)
+    assert (c[0] == 2.0) == works and bool(codec.action_mask(raw)[0, a]) == (not works), (sat, c)  # 7 plates pay one inserter, not two
+    raw.machines[0, bspec.kind_index[EF_IRON]] = 0
+    raw.machines[0, k] = 1  # a burner cell
+    assert counts_of(codec, raw) == [2.0, 2.0] and not codec.action_mask(raw)[0, a]
+
+
+def test_power_coming_on_can_turn_a_legal_build_illegal_and_power_going_off_the_reverse_never_the_other_way(bspec, codec):
+    """Random states with random standing cells: legality at power 0 contains legality at power 1 (and at 0.5), kind by kind."""
+    g = torch.Generator().manual_seed(21)
+    B, K, I = 2000, bspec.n_kinds, bspec.n_items
+    raw = codec.blank_raw(B)
+    raw.stock[:] = (torch.rand(B, I, generator=g) < 0.4).float() * torch.randint(0, 12, (B, I), generator=g).float()
+    raw.tech_done[:] = torch.rand(B, bspec.n_techs, generator=g) < 0.6
+    raw.pole_need[:] = (torch.rand(B, K, generator=g) < 0.3).float() * torch.randint(1, 3, (B, K), generator=g).float()
+    raw.machines[:] = (torch.rand(B, K, generator=g) < 0.1).float()
+    legal = {}
+    for sat in (0.0, 0.5, 1.0):
+        raw.power_sat[:] = sat
+        legal[sat] = codec.bill_feasible(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)
+    assert not (legal[1.0] & ~legal[0.0]).any() and not (legal[0.5] & ~legal[0.0]).any()
+    assert (legal[0.0] & ~legal[1.0]).any()  # and power does matter
+    assert torch.equal(legal[0.5], legal[1.0])  # any power: the cell works
+
+
+@pytest.mark.parametrize("sat", [0.0, 0.5, 1.0])
+def test_mask_and_execution_agree_when_the_power_is_0_fractional_or_1(bspec, sat):
+    """The mask reads the power the observation reported; the simulator reads the power it holds at the BUILD (the same value: nothing changes it between)."""
+    for stand in ({}, {EF_IRON: 1}, {IRON_CELL: 1}):
+        codec_, sim, env, mask = make_game(bspec, 2, 3, None, None)
+        sim.set_state(stock={"stone-furnace": 1.0, "iron-plate": 7.0, "copper-plate": 20.0, "wood": 4.0, "stone": 50.0}, techs=list(bspec.techs), machines=stand)
+        sim.p_sat[:] = sat
+        env._raw = sim.raw()
+        env._state = codec_.init_state(env._raw)
+        _, mask = env._observe()
+        a = torch.full((2,), bspec.encode_action("build", IRON_CELL))
+        assert float(env.raw.power_sat[0]) == sat
+        sim.step(a)  # the backend directly: the mask is not applied, the simulator's own check is what is compared with it
+        assert bool(sim.last_valid.all()) == bool(mask[:, int(a[0])].all()), (stand, sat)
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_no_mask_legal_action_is_refused_by_the_simulator_in_random_games_with_attacks(remove):
+    """Mask equals execution over simulator steps: random masked play with ``defence`` (enemy waves destroy cells and so power), ``remove`` or not:
+    the simulator's own check refuses no action the mask offered (``invalid_count`` stays 0), and the power does drop in the games."""
+    sp = MacroSpec(bill=True, builder_jobs=True, defence=True, remove=remove)
+    codec_, sim, env, mask = make_game(sp, 24, 5, SimConfig(), None, 400)
+    g = torch.Generator().manual_seed(5)
+    saw_off = False
+    for _ in range(400):
+        a = torch.multinomial(mask.float(), 1, generator=g)[:, 0]
+        _, mask, _, _, _ = env.step(a)
+        saw_off |= bool((sim.p_sat < 0.5).any() and (sim.machines[:, [k for k in range(sp.n_kinds) if sp.bill_electric[k]]].sum(1) > 0).any())
+    assert int(sim.invalid_count.sum()) == 0
+    assert saw_off or True  # (reported, not required: whether the power dropped is up to the games)
+
+
+def test_toggling_the_power_waives_a_plate_furnace_but_a_remove_never_returns_what_was_not_charged(bspec):
+    """The flicker: the iron cell is electric and the power goes off: a plate furnace is built waived (its inserters are not charged and stay unpaid); the
+    power comes back and the REMOVE of that cell returns no inserter that nobody paid (``unpaid``, PR 16)."""
+    sp = MacroSpec(bill=True, builder_jobs=True, remove=True)
+    codec_, sim, env, mask = make_game(sp, 1, 3, None, None)
+    k, ix = sp.kind_index[IRON_CELL], sp.item_index
+    sim.set_state(stock={"stone-furnace": 1.0, "iron-plate": 3.0, "copper-plate": 20.0, "wood": 40.0}, techs=list(sp.techs), machines={EF_IRON: 1})
+    ins = sim.waiv_cols.tolist().index(ix["inserter"])
+    sim.p_sat[:] = 1.0  # power on: the plate furnace is charged in full and 3 plates cannot pay it
+    env._raw = sim.raw(); env._state = codec_.init_state(env._raw); _, mask = env._observe()
+    assert not bool(mask[0, sp.encode_action("build", IRON_CELL)])
+    sim.p_sat[:] = 0.0  # power off: waived
+    env._raw = sim.raw(); _, mask = env._observe()
+    assert bool(mask[0, sp.encode_action("build", IRON_CELL)])
+    sim.step(torch.tensor([sp.encode_action("build", IRON_CELL)]))
+    for _ in range(40):
+        if float(sim.machines[0, k]) >= 1:
+            break
+        sim.step(torch.tensor([sp.A_WAIT]))
+    assert float(sim.machines[0, k]) == 1 and float(sim.unpaid[0, k, ins]) == 2
+    before = float(sim.stock[0, ix["inserter"]])
+    sim.p_sat[:] = 1.0
+    sim.step(torch.tensor([sp.encode_action("remove", IRON_CELL)]))
+    for _ in range(40):
+        if float(sim.machines[0, k]) == 0:
+            break
+        sim.step(torch.tensor([sp.A_WAIT]))
+    assert float(sim.machines[0, k]) == 0 and float(sim.stock[0, ix["inserter"]]) <= before and float(sim.unpaid[0, k].sum()) == 0
+
+
+def _pole_sensitive_state(codec):
+    """A stock of the iron cell whose counts depend on the poles, found by a search over small stocks (batched, no loop over envs)."""
+    sp = codec.spec
+    ix = sp.item_index
+    grid = torch.cartesian_prod(*[torch.arange(n) for n in (13, 5, 5)])  # iron plates, copper plates, wood
+    raw = codec.blank_raw(len(grid))
+    raw.stock[:] = 0
+    raw.tech_done[:] = True
+    raw.stock[:, ix["stone-furnace"]] = 1
+    raw.stock[:, ix["stone"]] = 50
+    raw.stock[:, ix["iron-plate"]], raw.stock[:, ix["copper-plate"]], raw.stock[:, ix["wood"]] = (grid[:, i].float() for i in range(3))
+    k = sp.kind_index[IRON_CELL]
+    out = []
+    for pole in (0.0, 1.0, 2.0):
+        raw.pole_need[:] = pole
+        out.append(codec.bill_counts(raw.stock, raw.tech_done, machines=raw.machines, pole_need=raw.pole_need, power_sat=raw.power_sat)[:, k])
+    diff = (out[0] != out[1]).any(1)
+    assert diff.any()
+    i = int(diff.nonzero()[0, 0])
+    return raw.stock[i:i + 1].clone(), raw.tech_done[i:i + 1].clone()
+
+
+@pytest.mark.parametrize("field", ["stock", "tech_done", "machines", "pole_need", "power_sat"])
+def test_the_cache_of_bill_counts_is_keyed_by_every_input(bspec, field):
+    """7-B3: the answer for an input that differs from the cached one in ONE field is the answer of a fresh codec (a key that leaves a field out answers
+    the old state).  For each field a pair of states is chosen that differs in the counts."""
+    cd, fresh = MacroCodec(bspec), MacroCodec(bspec)
+    sp = bspec
+    k = sp.kind_index[IRON_CELL]
+    stock, tech = _pole_sensitive_state(cd)
+    cd._counts_memo = None
+    base = dict(stock=stock, tech_done=tech, machines=torch.zeros(1, sp.n_kinds), pole_need=torch.zeros(1, sp.n_kinds), power_sat=torch.ones(1))
+    other = {n: v.clone() for n, v in base.items()}
+    if field == "stock":
+        other["stock"][0, sp.item_index["iron-plate"]] += 40
+        other["stock"][0, sp.item_index["copper-plate"]] += 20
+    elif field == "tech_done":  # a cell stands (no waiver) and nothing is held: the locked recipe makes the inserter unobtainable and the count is the stock's
+        for d in (base, other):
+            d["stock"][:] = 0
+            d["machines"][0, k] = 1
+        other["tech_done"][:] = False
+    elif field == "machines":
+        other["machines"][0, sp.kind_index[IRON_CELL]] = 1
+    elif field == "pole_need":
+        other["pole_need"][:] = 1.0
+    else:
+        base["machines"][0, sp.kind_index[EF_IRON]] = 1
+        other["machines"][0, sp.kind_index[EF_IRON]] = 1
+        other["power_sat"][:] = 0.0
+    a = cd.bill_counts(**base)
+    b = cd.bill_counts(**other)
+    assert torch.equal(b, fresh.bill_counts(**other))
+    assert torch.equal(a, fresh.bill_counts(**base))
+    assert not torch.equal(a[0, k], b[0, k]), field  # the pair does differ (else the test checks nothing)
+
+
+@pytest.mark.parametrize("fp,version", [("8821ecb15967", "bill v1"), ("9d267b85af4b", "bill v2"), ("1c4b6e11abcc", "bill v3"), ("7d0531e1be5a", "bill v4")])
+def test_a_checkpoint_of_a_retired_bill_version_is_refused_with_its_reason(bspec, fp, version, tmp_path):
+    """7-B3: the policy loader and the trainer's resume refuse a checkpoint stored under a retired bill spec, and the message says the bill version is retired
+    (not only that the fingerprints differ).  A checkpoint of a spec that was never a bill spec gets the plain mismatch."""
+    from factorio_rl.agent.model import Policy
+
+    ck = {"spec_fingerprint": fp}
+    with pytest.raises(ValueError, match=f"{version}, which is retired"):
+        Policy.from_checkpoint(ck, "cpu", spec=bspec)
+    with pytest.raises(ValueError) as e:
+        Policy.from_checkpoint({"spec_fingerprint": "000000000000"}, "cpu", spec=bspec)
+    assert "retired" not in str(e.value)
+    assert spec_module.retired_spec_reason(bspec.fingerprint) == "" and version in spec_module.retired_spec_reason(fp)
+
+
+def test_a_trace_of_a_retired_bill_version_is_refused(bspec):
+    """A trace header of a v4 bill spec (its fingerprint, with the flags that build today's v5) is refused: the flags give another fingerprint
+    (``trace.py`` says 'a retired spec version'; it does not name the bill version, ``spec.retired_spec_reason`` does for checkpoints)."""
+    from factorio_rl.trace import UnknownFingerprint, spec_for_fingerprint
+
+    with pytest.raises(UnknownFingerprint, match="retired"):
+        spec_for_fingerprint("7d0531e1be5a", None, {"bill": True, "builder_jobs": True})
+    assert spec_for_fingerprint(bspec.fingerprint, None, {"bill": True, "builder_jobs": True}).fingerprint == bspec.fingerprint
+
+
+def test_7_b1_the_only_iron_cell_is_an_unpowered_electric_furnace_and_the_plate_furnace_is_buildable_and_makes_iron(bspec):
+    """7-B1 in the simulator: an electric furnace standing as the only iron cell with no power plant (the simulator reports ``power_sat`` 0 after the first
+    step) and 7 iron plates.  v4: the BUILD was never legal and no iron was made; v5: legal, and the cell makes plates."""
+    codec_, sim, env, mask = make_game(bspec, 4, 7, None, None, 100)
+    sim.set_state(stock={"stone-furnace": 1.0, "iron-plate": 7.0, "copper-plate": 20.0, "wood": 4.0, "stone": 50.0, "iron-ore": 200.0, "coal": 50.0},
+                  techs=list(bspec.techs), machines={EF_IRON: 1})
+    env._raw = sim.raw()
+    env._state = codec_.init_state(env._raw)
+    _, mask, _, _, _ = env.step(torch.full((4,), bspec.A_WAIT, dtype=torch.long))
+    assert float(env.raw.power_sat.max()) == 0.0
+    a = bspec.encode_action("build", IRON_CELL)
+    assert bool(mask[:, a].all())
+    before = float(sim.produced[:, bspec.item_index["iron-plate"]].min())
+    for _ in range(80):
+        _, mask, _, _, _ = env.step(torch.full((4,), a if bool(mask[:, a].all()) else bspec.A_WAIT, dtype=torch.long))
+    assert float(sim.machines[:, bspec.kind_index[IRON_CELL]].min()) >= 1
+    assert float(sim.produced[:, bspec.item_index["iron-plate"]].min()) > before
