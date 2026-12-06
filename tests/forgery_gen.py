@@ -67,7 +67,7 @@ def jobs_for(rng, g, k):
         return []
     home = (a[0], a[1])
     out = []
-    kind = k % 6
+    kind = k % 7
     if kind == 0:
         try:
             route = find_route(g, belt, a, b, costs=cm, stock={"underground-belt": 0})
@@ -124,10 +124,15 @@ def jobs_for(rng, g, k):
             for c in cl:
                 lines.append(Clearing(entity_id=c.entity_id, x=int(math.floor(c.x)), y=int(math.floor(c.y)), proto=c.proto, seconds=c.ticks / 60.0, yields=c.yields))
             out.append(("build_clearing", JobSpec.build((b[0] + 0.5, b[1] + 0.5), pls, home=home, clearings=tuple(lines))))
-    else:               # remove
+    elif kind == 5:     # remove
         pls = [Placement("wooden-chest", b[0] + 0.5 + i, b[1] + 0.5) for i in range(int(rng.integers(1, 6)))]
         if all(g.terrain[b[1], b[0] + i] == 0 for i in range(len(pls))):
             out.append(("remove", JobSpec.build((b[0] + 0.5, b[1] + 0.5), pls, kind="remove", home=home)))
+    else:               # hand crafts on the way (two items, so the hand queue holds two crafts)
+        pls = [Placement(it, b[0] + 0.5 + i, b[1] + 0.5 + dy) for i in range(4) for it, dy in (("iron-chest", 0), ("inserter", 2))
+               if g.in_bounds(b[0] + i, b[1] + dy) and g.terrain[b[1] + dy, b[0] + i] == 0]
+        if len(pls) == 8:
+            out.append(("handcraft", JobSpec.build((b[0] + 0.5, b[1] + 0.5), pls, home=home, handcraft={"iron-chest": 4, "inserter": 4})))
     return out
 
 
@@ -311,6 +316,29 @@ def f_entity_renamed(plan, job, rng):
     return [retime(plan, st)] if any(s.kind == "place" and (s.entity or s.item) != "transport-belt" for s in plan.steps) else []
 
 
+def _hand(plan):
+    return [i for i, s in enumerate(plan.steps) if s.kind == "craft"]
+
+
+def f_parallel_crafts(plan, job, rng):
+    """Opus review of 0a5afb2, item 1: every craft starts when it is queued (the hand crafts in parallel) and the builder's waits shrink to match."""
+    S = list(plan.steps)
+    if len(_hand(plan)) < 2:
+        return []
+    T = [replace(s, t0=max(0, s.queued)) if s.kind == "craft" else s for s in S]
+    cut = max(s.end for s in S if s.kind == "craft") - max(s.end for s in T if s.kind == "craft")
+    return [retime(plan, [replace(s, ticks=max(1, s.ticks - cut)) if (s.kind == "wait" and s.track == "builder") else s for s in T])]
+
+
+def f_crafts_early(plan, job, rng):
+    """The crafts start 60 ticks before they are queued and the waits shrink by 60."""
+    S = list(plan.steps)
+    if not _hand(plan):
+        return []
+    T = [replace(s, t0=max(0, s.t0 - 60)) if s.kind == "craft" else s for s in S]
+    return [retime(plan, [replace(s, ticks=max(1, s.ticks - 60)) if (s.kind == "wait" and s.track == "builder") else s for s in T])]
+
+
 CLASSES = [("take dropped", f_drop_take), ("no store visited (every take dropped)", f_all_takes), ("take from a store that lacks it", f_wrong_store),
            ("refuel without deliveries", f_no_deliveries), ("one delivery dropped", f_one_delivery), ("haul without pick-ups", f_no_pickup),
            ("return to the stockpile dropped", f_drop_return), ("placements charged 0", f_place_free), ("a placement charged 1 short", f_place_one_short),
@@ -318,7 +346,8 @@ CLASSES = [("take dropped", f_drop_take), ("no store visited (every take dropped
            ("a walk 1 tick short", f_walk_short1), ("walk through a placed entity", f_walk_through_placed),
            ("7-V1 take on the hand track", f_take_on_hand_track), ("7-V1 mine on the hand track gaining the bill", f_mine_gains_bill),
            ("7-V1 craft without ingredients", f_craft_without_ingredients), ("7-V1 place count 0, no take", f_place_count_zero),
-           ("7-V1 pick-up counted 21", f_pickup_counted_many), ("7-V2 place entity renamed to a belt", f_entity_renamed)]
+           ("7-V1 pick-up counted 21", f_pickup_counted_many), ("7-V2 place entity renamed to a belt", f_entity_renamed),
+           ("hand crafts in parallel", f_parallel_crafts), ("hand crafts 60 ticks early", f_crafts_early)]
 
 
 def run(n, seed):

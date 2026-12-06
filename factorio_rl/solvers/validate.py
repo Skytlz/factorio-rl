@@ -385,13 +385,13 @@ def _replay(steps, gd, slots: int) -> tuple:
         if s.kind in ("take", "pick"):
             ev.append((s.end, k, +1, ((s.item, s.count),)))
         elif s.kind in ("give", "place", "throw"):
-            ev.append((s.end, k, -1, ((s.item, s.count),)))
+            ev.append((s.t0, k, -1, ((s.item, s.count),)))        # what is placed, given or thrown must be held when the step STARTS (a craft's product ready at its end, 7-V1 timing)
         elif s.kind == "mine":
             ev.append((s.end, k, +1, tuple(s.gain)))
         elif s.kind == "craft":
             ev.append((s.queued, k, -1, tuple(s.consume)))
             ev.append((s.end, k, +1, tuple(s.gain)))
-    ev.sort(key=lambda e: (e[0], e[1], e[2]))
+    ev.sort(key=lambda e: (e[0], -e[2], e[1]))                   # at one tick what arrives comes before what is used
 
     def used(extra=None):
         tot = dict(held)
@@ -717,6 +717,10 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
                     bad = next((t for t in sorted(ftiles) if 0 <= t[0] < g.W and 0 <= t[1] < g.H and ground.blocked[t[1], t[0]]), None)
                     if bad is not None:
                         errs.append(f"step {i} (place): {s.item} at {s.to} stands on tile {bad}, which is blocked ground (water, cliff, a rock still there, a foreign or own structure)")
+                    beside = _tiles_of(_box_of_entity(gd, ent, s.to, dirn)) - ftiles          # tiles the box covers beyond the footprint (the offshore pump's): water may lie there, nothing that blocks the land may
+                    bad2 = next((t for t in sorted(beside) if 0 <= t[0] < g.W and 0 <= t[1] < g.H and ground.blocked[t[1], t[0]] and int(g.terrain[t[1], t[0]]) != int(Terrain.WATER)), None)
+                    if bad2 is not None:
+                        errs.append(f"step {i} (place): the box of {s.item} at {s.to} covers tile {bad2} beside its footprint, which is blocked ground that is not water (cliff, rock, a foreign or own structure)")
                     if ground.on_box(_box_of_entity(gd, ent, s.to, dirn)):
                         errs.append(f"step {i} (place): {s.item} at {s.to} stands on a tree that is still there")
             if s.kind == "place" and ground is not None:       # what is placed is a box the character may not stand in nor walk through from now on
@@ -852,6 +856,14 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
         left = {item: n for item, n in held.items() if n > 1e-6}
         if left:
             errs.append(f"the job returns to the stockpile but ends holding {sorted(left.items())}")
+    crafts = sorted(((i, s) for i, s in enumerate(plan.steps) if s.kind == "craft"), key=lambda e: (e[1].t0, e[0]))
+    for n, (i, s) in enumerate(crafts):                      # ONE hand queue: each craft starts when it is queued and the craft before it is done (issue 42, timing of the hand)
+        if s.queued < 0 or s.t0 < s.queued:
+            errs.append(f"step {i} (craft of {s.item}): starts at tick {s.t0}, before it is queued at tick {s.queued}")
+        if n and s.t0 < crafts[n - 1][1].end:
+            errs.append(f"step {i} (craft of {s.item}): starts at tick {s.t0} while the craft before it runs until tick {crafts[n - 1][1].end}: the hand crafts one thing at a time")
+        if n and s.queued < crafts[n - 1][1].queued:
+            errs.append(f"step {i} (craft of {s.item}): queued at tick {s.queued}, before the craft that starts ahead of it (queued at {crafts[n - 1][1].queued}): the queue is first in, first out")
     by = None
     for i, s in enumerate(plan.steps):
         if s.track != "builder":

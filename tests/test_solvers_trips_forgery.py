@@ -255,7 +255,7 @@ def test_no_mining_stand_is_beyond_2_7_of_the_box_trees_and_rocks_at_true_positi
             if s.kind == "mine":
                 assert _box_distance(s.at, "huge-rock", (rx, ry), gd) <= rr + 1e-6
                 seen["rock"] += 1
-    for k in range(4, 80, 6):                               # trees, on worlds with trees at 30 % density
+    for k in range(4, 140, 6):                              # trees, on worlds with trees at 30 % density
         g = fg.world(rng, 0.3)
         pos = {(round(t[2], 6), round(t[3], 6)): t[1] for t in g.trees}
         for name, job in fg.jobs_for(rng, g, k):

@@ -207,9 +207,11 @@ def step_off(tl, entity: str, x: float, y: float, gd, later=(), direction=None) 
     nxt = [bb for bb in (enlarged(t[0], t[1], t[2], t[3] if len(t) > 3 else None) for t in later) if bb is not None]
     stand = getattr(tl.metric, "can_stand", None)
     for others in (nxt, []):                                 # outside the placements to come as well first, then this one's box only
-        for extra in (0.08, 0.5, 1.0, 1.6):                  # nearest first: just outside the box, then a step further out
+        for extra in (0.08, 0.5, 1.0, 1.6, 2.4, 3.4):        # nearest first: just outside the box, then a step further out (7-P3: a ring of trees leaves few stands)
             xs, ys = (X0 - extra, x, X1 + extra), (Y0 - extra, y, Y1 + extra)
-            for c in sorted(((a, b) for a in xs for b in ys if (a, b) != (x, y)), key=lambda q: math.hypot(q[0] - px, q[1] - py)):
+            ring = {(X0 - extra + (X1 - X0 + 2 * extra) * f, Y0 - extra + (Y1 - Y0 + 2 * extra) * g_) for f in (0, .125, .25, .375, .5, .625, .75, .875, 1)
+                    for g_ in (0, .125, .25, .375, .5, .625, .75, .875, 1) if f in (0, 1) or g_ in (0, 1)}      # the whole boundary, not the corners and the middles only
+            for c in sorted(({(a, b) for a in xs for b in ys if (a, b) != (x, y)} | ring), key=lambda q: math.hypot(q[0] - px, q[1] - py)):
                 if cut_off(c, mine) or any(cut_off(c, bb) for bb in others) or (stand is not None and not stand(c[0], c[1], hw)):
                     continue
                 try:

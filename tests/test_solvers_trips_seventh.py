@@ -539,3 +539,153 @@ def test_p4_a_clearing_with_the_id_minus_one_listed_twice_is_mined_once(gd, P):
     g2.terrain[10, 20] = int(Terrain.TREE)
     plan2 = plan_job(job, gd, grid=g2)
     assert len(mines_of(plan2)) == 1 and validate_plan(plan2, job=job, grid=g2, gd=gd) == []
+
+
+# ------------------------------------------------------------------------------------------------------------------- the hand's one queue (opus review of 0a5afb2, item 1)
+def two_craft_job():
+    x, y = 12.5, 10.5
+    pl = [Placement("iron-chest", x + i, y) for i in range(4)] + [Placement("inserter", x + i, y + 2) for i in range(4)]
+    return JobSpec.build((x, y), pl, home=(5, 10), handcraft={"iron-chest": 4, "inserter": 4})
+
+
+def shortened_waits(steps, by):
+    return [replace(s, ticks=max(1, s.ticks - by)) if (s.kind == "wait" and s.track == "builder") else s for s in steps]
+
+
+def test_q1_honest_two_craft_plan_is_accepted_and_runs_one_queue(gd):
+    job = two_craft_job()
+    plan = plan_of(job, gd)
+    cr = [s for s in plan.steps if s.kind == "craft"]
+    assert len(cr) == 2 and cr[1].t0 >= cr[0].end and all(c.t0 >= c.queued for c in cr)
+
+
+def test_q1_parallel_hand_crafts_are_refused(gd):
+    job = two_craft_job()
+    plan = plan_of(job, gd)
+    S = list(plan.steps)
+    T = [replace(s, t0=max(0, s.queued)) if s.kind == "craft" else s for s in S]
+    cut = max(s.end for s in S if s.kind == "craft") - max(s.end for s in T if s.kind == "craft")
+    forged = retimed(plan, shortened_waits(T, cut))
+    assert forged.ticks < plan.ticks
+    assert has(validate_plan(forged, job=job, grid=None, gd=gd), "the hand crafts one thing at a time")
+
+
+def test_q1_a_craft_that_starts_before_it_is_queued_is_refused(gd):
+    job = two_craft_job()
+    plan = plan_of(job, gd)
+    T = [replace(s, t0=max(0, s.t0 - 60)) if s.kind == "craft" else s for s in plan.steps]
+    forged = retimed(plan, shortened_waits(T, 60))
+    assert has(validate_plan(forged, job=job, grid=None, gd=gd), "before it is queued")
+
+
+def test_q1_a_product_is_not_used_before_its_craft_ends(gd):
+    """The builder's wait is cut so the first placement of a crafted item starts before the craft is done."""
+    job = two_craft_job()
+    plan = plan_of(job, gd)
+    forged = retimed(plan, shortened_waits(plan.steps, 5))
+    errs = validate_plan(forged, job=job, grid=None, gd=gd)
+    assert has(errs, "but the character holds")
+
+
+def test_q1_the_queue_is_first_in_first_out(gd):
+    job = two_craft_job()
+    plan = plan_of(job, gd)
+    cr = [i for i, s in enumerate(plan.steps) if s.kind == "craft"]
+    st = list(plan.steps)
+    st[cr[0]], st[cr[1]] = replace(st[cr[0]], queued=st[cr[1]].queued + 1), st[cr[1]]
+    assert has(validate_plan(replace(plan, steps=tuple(st)), job=job, grid=None, gd=gd), "first in, first out")
+
+
+# ------------------------------------------------------------------------------------------------------------------- 7-P3 (the reviewer's ring.py, seed 5)
+def _ring_case(it, gd):
+    """Jobs 40, 73 and 138 of the reviewer's ``ring.py 300 5``: a boiler, heat exchanger or storage tank at (26.5, 26.0) inside 1 to 3 rings of trees (radius 2.5 to 6) with a few trees
+    inside and a forest around.  Same generator and random streams as his script (one ``Random(5 * 7919 + it)`` a job)."""
+    import json
+    import math
+    import random
+    from factorio_rl.solvers.trees import overlapped_tiles
+    trees = sorted(json.load(open(paths.GAMEDATA_CACHE / "data-raw-dump.json"))["tree"])
+    rng = random.Random(5 * 7919 + it)
+    W = H = 50
+    g = WorldGrid(np.zeros((H, W), np.uint8), names=("tree-01", "big-rock", "huge-rock"))
+    sz = {"boiler": (3, 2), "heat-exchanger": (3, 2), "storage-tank": (3, 3)}
+    ent = rng.choice(list(sz))
+    w, h = sz[ent]
+    cx, cy = 25 + w / 2.0, 25 + h / 2.0
+    rows, e = [], 4000
+    r0, thick, step = rng.uniform(2.5, 6.0), rng.choice([1, 2, 3]), rng.uniform(0.6, 1.0)
+    for k in range(thick):
+        r = r0 + 0.9 * k
+        n = int(2 * math.pi * r / step)
+        for j in range(n):
+            a = 2 * math.pi * j / n + rng.uniform(-0.05, 0.05)
+            e += 1
+            rows.append((e, rng.choice(trees), cx + r * math.cos(a), cy + r * math.sin(a)))
+    for _ in range(rng.randint(0, 12)):
+        e += 1
+        rows.append((e, rng.choice(trees), cx + rng.uniform(-r0 + 0.5, r0 - 0.5), cy + rng.uniform(-r0 + 0.5, r0 - 0.5)))
+    for _ in range(int(rng.choice([0, 0.1, 0.3]) * W * H)):
+        e += 1
+        rows.append((e, rng.choice(trees), rng.uniform(1, W - 1), rng.uniform(1, H - 1)))
+    for ee, n, x, y in rows:
+        for tx, ty in overlapped_tiles(x, y, n):
+            if 0 <= tx < W and 0 <= ty < H:
+                g.terrain[ty, tx] = int(Terrain.TREE)
+                if g.entity_id[ty, tx] == 0:
+                    g.entity_id[ty, tx] = ee
+    g.trees = tuple(rows)
+    home = (rng.choice([2, 46]), rng.randint(2, 46))
+    g.terrain[home[1], home[0]] = 0
+    d = rng.choice([None, None, 0, 1, 2, 3])
+    if d is not None and d % 2:
+        cx, cy = 25 + h / 2.0, 25 + w / 2.0
+    job = JobSpec.build((cx, cy), [Placement(ent, cx, cy, entity=ent, direction=d)], home=home)
+    return job, g
+
+
+@pytest.mark.parametrize("it", [40, 73, 138])
+def test_p3_a_machine_in_a_ring_of_trees_is_planned_and_the_builder_leaves_its_box(gd, it):
+    """The builder had mined its way to the tree under the machine and stood inside the machine's box when it placed it: ``step_off`` found no stand among the nine
+    points it tried and went on silently.  It now tries the whole boundary and wider."""
+    job, g = _ring_case(it, gd)
+    plan = plan_job(job, gd, grid=g)
+    assert validate_plan(plan, job=job, grid=g, gd=gd) == []
+
+
+# ------------------------------------------------------------------------------------------------------------------- three checks no test pinned (opus review of 0a5afb2, item 3)
+def test_v5_a_hauls_pickup_is_taken(gd):
+    job = housekeeping_job("haul", [], takes=[((30, 10), {"iron-plate": 120})], home=(5, 10))
+    plan = plan_of(job, gd)
+    far_takes = [i for i, s in enumerate(plan.steps) if s.kind == "take" and s.to is not None and abs(s.to[0] - 5.5) > 1.0]
+    assert far_takes
+    forged = retimed(plan, [s for i, s in enumerate(plan.steps) if i not in far_takes])
+    assert has(validate_plan(forged, job=job, grid=None, gd=gd), "of the pick-up at the chest at")
+
+
+def test_v5_a_job_that_returns_to_the_stockpile_ends_within_reach_of_it(gd):
+    job = chests_job()
+    plan = plan_of(job, gd)
+    last = max(i for i, s in enumerate(plan.steps) if s.kind == "walk" and s.note == "to the stockpile")
+    forged = retimed(plan, [s for i, s in enumerate(plan.steps) if i != last])
+    assert has(validate_plan(forged, job=job, grid=None, gd=gd), "the job returns to the stockpile but ends at")
+
+
+def test_v5_a_throw_outside_the_grid_is_refused(gd):
+    job = cliff_job(gd)
+    plan = plan_of(job, gd)
+    g = open_grid(60, 10)
+    forged = replace(plan, steps=tuple(replace(s, to=(-3.0, 3.0)) if s.kind == "throw" else s for s in plan.steps))
+    assert has(validate_plan(forged, job=job, grid=g, gd=gd), "outside the grid")
+
+
+def test_v4_an_offshore_pump_whose_box_covers_a_cliff_or_rock_beside_its_footprint_is_refused(gd):
+    """The pump's box runs 1.05 north of its centre: the tile above is under it.  Water there is the pump's business; a cliff or a rock is not."""
+    job = JobSpec.build((20.5, 10.5), [Placement("offshore-pump", 20.5, 10.5)], home=(5, 10))
+    plan = plan_of(job, gd, open_grid())
+    water = open_grid()
+    water.terrain[9, 20] = int(Terrain.WATER)
+    assert validate_plan(plan, job=job, grid=water, gd=gd) == []
+    for what in (Terrain.CLIFF, Terrain.ROCK):
+        g = open_grid()
+        g.terrain[9, 20] = int(what)
+        assert has(validate_plan(plan, job=job, grid=g, gd=gd), "beside its footprint")
