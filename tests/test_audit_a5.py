@@ -390,6 +390,91 @@ def test_fix2_every_edit_of_a_job_record_that_the_credit_rests_on_is_refused(log
     assert T.modlog_jobs_problems(T.parse_modlog(log)[0], [{**jobs[0], "ideal": 0.999, "job_eta": 0.25 / 0.999}] + jobs[1:], spec)
 
 
+def _log8(spec, tr, jobs, text=None, v=8):
+    """The mod's log of format 8: the job line carries ``rc``, the canonical text the mod built, and ``rh``, its hash (``text`` replaces the text of a job, as the game prints it)."""
+    import hashlib
+    v3, log = _log3(spec, tr, jobs, v=6)
+    recs = T.parse_modlog(log)[0]
+    recs[0]["v"] = v
+    for r in recs:
+        if r.get("k") == "job":
+            rc = (text or {}).get(r["job"]) or T.job_canon(next(j for j in jobs if j["job"] == r["job"]), machine_status=True, executor=True)
+            r["rc"], r["rh"] = rc, hashlib.sha256(rc.encode("utf-8")).hexdigest()
+    return v3, _chain(recs)
+
+
+def test_9_the_hash_covers_a_text_the_mod_logs_and_every_field_of_it_is_checked_against_the_record(logi):
+    """Log format 8: python never re-renders a float.  The 30 fields of the record that the text holds (kind, status, fail_reason, executor, the numbers, the items and the machine status by name and
+    value) are each altered in the record in turn: every alteration is refused, and the noise of the game's JSON (1e-13 of a number) is not."""
+    spec, tr = logi
+    jobs = [dict(j, executor="e3", machine_status={"working": 0.5, "idle": 0.25}, fail_reason=None, clearing={"trees": 2, "rocks": 1}) for j in _full_jobs(spec)]
+    v3, log = _log8(spec, tr, jobs)
+    recs = T.parse_modlog(log)[0]
+    assert T.modlog_jobs_problems(recs, jobs, spec) == [] and T.jobs_witness(v3, jobs, log, spec)[0]
+    text = next(r["rc"] for r in recs if r.get("k") == "job" and r["job"] == jobs[0]["job"])
+    assert T.job_text_problem(jobs[0], text) is None
+    num = lambda k: (lambda j: {**j, k: float(j[k]) + 0.001})  # noqa: E731  (far above the tolerance, far below MODLOG_JOB_TOL_S for the times)
+    edits = {
+        "kind": lambda j: {**j, "kind": "stone-furnace" if j["kind"] != "stone-furnace" else "boiler"}, "status": lambda j: {**j, "status": "failed"},
+        "fail_reason": lambda j: {**j, "fail_reason": "walked into a lake"}, "executor": lambda j: {**j, "executor": "e1"},
+        "job": lambda j: {**j, "job": j["job"] + 1}, "anchor0": lambda j: {**j, "anchor": [j["anchor"][0] + 0.5, j["anchor"][1]]}, "anchor1": lambda j: {**j, "anchor": [j["anchor"][0], j["anchor"][1] + 0.5]},
+        "items_spent value": lambda j: {**j, "items_spent": {k: v * 50 for k, v in j["items_spent"].items()}}, "items_spent key": lambda j: {**j, "items_spent": {**j["items_spent"], "coal": 1.0}},
+        "items_spent dropped": lambda j: {**j, "items_spent": {}}, "clearing.trees": lambda j: {**j, "clearing": {**j["clearing"], "trees": 9}},
+        "clearing.rocks": lambda j: {**j, "clearing": {**j["clearing"], "rocks": 9}}, "flow": lambda j: {**j, "flow": 0.5}, "flow dropped": lambda j: {**j, "flow": None},
+        "window_s": lambda j: {**j, "window_s": 99.0}, "actions": lambda j: {**j, "actions": 9}, "machine_status value": lambda j: {**j, "machine_status": {"working": 0.9, "idle": 0.25}},
+        "machine_status key": lambda j: {**j, "machine_status": {"working": 0.5, "idle": 0.25, "blocked": 0.0}}, "machine_status dropped": lambda j: {**j, "machine_status": {}},
+        "t_start": num("t_start"), "t_end": num("t_end"),
+        **{k: num(k) for k in ("ticks", "anchor_dist", "store_dist", "machines_at_start", "walk_ticks", "walk_tiles", "trips", "placements", "removed", "invalid")},
+    }
+    assert len(edits) >= 30, len(edits)
+    for what, edit in edits.items():
+        forged = [edit(jobs[0])] + jobs[1:]
+        assert T.job_text_problem(forged[0], text), what
+        assert any("job record 0" in p for p in T.modlog_jobs_problems(recs, forged, spec)), what
+    noisy = {**jobs[0], **{k: float(jobs[0][k]) * (1 + 1e-13) for k in ("t_start", "t_end", "anchor_dist", "walk_tiles")}, "flow": jobs[0]["flow"] * (1 - 1e-13), "items_spent": {k: v * (1 + 1e-13) for k, v in jobs[0]["items_spent"].items()}}
+    assert T.job_text_problem(noisy, text) is None, "the game's JSON differs from its text by about 1e-14: not a finding"
+    assert T.job_text_problem({**jobs[0], "flow": jobs[0]["flow"] * (1 + 1e-7)}, text), "a number 1e-7 off is refused: the tolerance lets through changes under 1e-9 of the number"
+
+
+def test_9_a_text_the_game_prints_otherwise_than_python_does_is_no_chance_refusal_of_an_honest_record(logi):
+    """The game's ``%.14g`` of 1/179 is 0.005586592178771 where python's is 0.0055865921787709.  Format 7 hashes a text python re-renders, so an honest record with that number is refused (the chance
+    refusal, about 1 % of honest job records); format 8 hashes and logs the game's own text and the same record verifies."""
+    import hashlib
+    spec, tr = logi
+    jobs = [dict(j, flow=1 / 179, job_eta=None, ideal=None) for j in _full_jobs(spec)]
+    game_text = T.job_canon(jobs[0], machine_status=True, executor=True).replace("0.0055865921787709", "0.005586592178771")
+    assert "0.005586592178771" in game_text, game_text
+    v3, log8 = _log8(spec, tr, jobs, text={jobs[0]["job"]: game_text})
+    assert T.modlog_jobs_problems(T.parse_modlog(log8)[0], jobs, spec) == [], "format 8: the record equals the text within the tolerance"
+    recs7 = T.parse_modlog(log8)[0]
+    recs7[0]["v"] = 7
+    for r in recs7:
+        if r.get("k") == "job":
+            r.pop("rc")
+            r["rh"] = hashlib.sha256(game_text.encode("utf-8")).hexdigest() if r["job"] == jobs[0]["job"] else r["rh"]
+    probs = T.modlog_jobs_problems(recs7, jobs, spec)
+    assert any("hash the mod logged" in p and "1 %" in p for p in probs), "format 7 still has the chance refusal, and says so"
+
+
+def test_9_the_text_is_part_of_the_format_a_log_cannot_be_relabelled_around(logi):
+    spec, tr = logi
+    jobs = _full_jobs(spec)
+    v3, log = _log8(spec, tr, jobs)
+    recs = T.parse_modlog(log)[0]
+    assert T.modlog_format_problems(recs) == []
+    old = copy.deepcopy(recs)
+    old[0]["v"] = 7  # relabelled to the format that re-renders: the lines carry rc
+    assert any("relabelled" in p and "rc" in p for p in T.modlog_format_problems(old))
+    stripped = copy.deepcopy(recs)
+    for r in stripped:
+        r.pop("rc", None)
+    assert any("no rc" in p for p in T.modlog_format_problems(stripped)) and T.modlog_jobs_problems(stripped, jobs, spec)
+    wrong = copy.deepcopy(recs)
+    for r in wrong:
+        if r.get("k") == "job":
+            r["rc"] = r["rc"].replace("|connected|", "|failed|") if "|connected|" in r["rc"] else r["rc"] + "x"
+    assert any("no text whose hash" in p for p in T.modlog_jobs_problems(wrong, jobs, spec)), "rc is not the text rh hashes"
+
 def test_fix2_a_log_of_format_2_still_witnesses_kind_status_and_times_only(logi):
     spec, tr = logi
     jobs = _full_jobs(spec)

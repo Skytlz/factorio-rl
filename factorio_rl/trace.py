@@ -1030,9 +1030,10 @@ def rules_version(tr: "Trace") -> int:
 
 
 # ------------------------------------------------------------------------------------------------ the mod's own log (snapshot version 3)
-MODLOG_FORMAT = 7  # 7: the evidence of lua_version 7 (``lost_items``: the items in the output slots and chests of the machines that left); 6: the evidence of lua_version 6 (``lost_fluid``, ``lost_blind``: fluid that left with machines destroyed or taken away, eighth review 8-A1); the first line of the mod's log says which format it is (scripts/macro_log.lua); 2 adds the job_start / job lines (fifth review, A3); 3 the hash of the whole job record; 4 the hash also covers machine_status, job_skill carries window and level (confirmation review of issue 40)
+MODLOG_FORMAT = 8  # 8: the job line carries ``rc``, the exact canonical text of the record that ``rh`` hashes (no float is re-rendered by python: the game's "%.14g" is not correctly rounded, so a re-rendering fails on about 1 % of honest job records); 7: the evidence of lua_version 7 (``lost_items``: the items in the output slots and chests of the machines that left); 6: the evidence of lua_version 6 (``lost_fluid``, ``lost_blind``: fluid that left with machines destroyed or taken away, eighth review 8-A1); the first line of the mod's log says which format it is (scripts/macro_log.lua); 2 adds the job_start / job lines (fifth review, A3); 3 the hash of the whole job record; 4 the hash also covers machine_status, job_skill carries window and level (confirmation review of issue 40)
 #   (``rh`` of the job line, ``job_canon``) and the job_skill lines (review of issue 40, fix 2)
-MODLOG_FORMATS = (1, 2, 3, 4, 5, 6, 7)
+MODLOG_FORMATS = (1, 2, 3, 4, 5, 6, 7, 8)
+JOB_TEXT_TOL = 1e-9  # a number of the record against the number the mod logged in ``rc`` (relative to max(1, |logged|)): the record went through the game's JSON printer (about 15 digits) and the log text has 14, so honest differences are below 1e-13; a forged value hides behind it only if it changes the number by less than 1e-9 of itself (a flow of 0.5 by 5e-10, a time of 5000 s by 5e-6 s, a count by under 1e-9)
 MODLOG_MIN_FORMAT = {4: 4, 5: 5, 6: 6, 7: 7}  # the log format a mod writes when its evidence is of this lua_version: evidence of a version above the log's format means the log was relabelled
 DIRECT_MEASURED_LUA = 5  # the evidence lua_version from which `direct` is monotone and measured (4: a consumer lost and rebuilt restarted the count): older evidence keeps the flat floor
 MODLOG_JOB_TOL_S = 0.05  # a job record's t_start / t_end against the mod's job line (both are tick / 60: the same number)
@@ -1084,6 +1085,57 @@ def job_canon(j: dict, machine_status: bool = True, executor: bool = False) -> s
                     + ([str(j.get("executor") or "-")] if executor else []))  # log format 6 (seventh review 7-A4): the executor of the record is part of what the mod vouches for
 
 
+def job_text_problem(j: dict, text: str, machine_status: bool = True, executor: bool = True) -> str | None:
+    """Log format 8: the record ``j`` of ``X.jobs.jsonl`` against ``text``, the canonical text the mod built itself, hashed (``rh``) and logged (``rc``).  Python never re-renders a float to
+    match bytes: the text is split into its fields (the order of ``canon_job`` in ``macro_skill.lua``), the words (kind, status, fail_reason, executor, the item and status names) must be equal,
+    and every number of the record must lie within ``JOB_TEXT_TOL`` of the number logged.  None when they agree, else what differs."""
+    parts = text.split("|")
+    if len(parts) != 24 + (1 if machine_status else 0) + (1 if executor else 0):
+        return f"the logged text has {len(parts)} fields, not the {24 + (1 if machine_status else 0) + (1 if executor else 0)} of a job record"
+
+    def close(logged: str, value) -> bool:
+        x, y = float(logged), float(value)
+        return x == y or abs(x - y) <= JOB_TEXT_TOL * max(1.0, abs(x))
+
+    def table(s: str) -> dict:
+        return {} if s in ("", "-") else {k: v for k, v in (p.rsplit(":", 1) for p in s.split(","))}
+
+    def same_table(s: str, d) -> bool:
+        a, b = table(s), dict(d or {})
+        return set(a) == {str(k) for k in b} and all(close(a[str(k)], v) for k, v in b.items())
+
+    an, cl = j.get("anchor") or [0, 0], j.get("clearing") or {}
+    nums = [("job", j["job"]), ("t_start", j["t_start"]), ("t_end", j["t_end"]), ("ticks", j["ticks"]), ("anchor[0]", an[0]), ("anchor[1]", an[1]), ("anchor_dist", j["anchor_dist"]),
+            ("store_dist", j["store_dist"]), ("machines_at_start", j["machines_at_start"]), ("walk_ticks", j["walk_ticks"]), ("walk_tiles", j["walk_tiles"]), ("trips", j["trips"]),
+            ("placements", j["placements"]), ("removed", j["removed"]), ("invalid", j["invalid"])]
+    at = {"job": 0, "t_start": 4, "t_end": 5, "ticks": 6, "anchor[0]": 7, "anchor[1]": 8, "anchor_dist": 9, "store_dist": 10, "machines_at_start": 11, "walk_ticks": 12, "walk_tiles": 13, "trips": 14,
+          "placements": 15, "removed": 16, "invalid": 17}
+    for name, v in nums:
+        if not close(parts[at[name]], v):
+            return f"{name} is {v!r}, the mod logged {parts[at[name]]}"
+    for pos, name in ((1, "kind"), (2, "status")):
+        if parts[pos] != str(j[name]):
+            return f"{name} is {j[name]!r}, the mod logged {parts[pos]!r}"
+    if parts[3] != str(j.get("fail_reason") or ""):
+        return f"fail_reason is {j.get('fail_reason')!r}, the mod logged {parts[3]!r}"
+    if not same_table(parts[18], j.get("items_spent")):
+        return f"items_spent is {j.get('items_spent')!r}, the mod logged {parts[18]!r}"
+    for pos, name, val in ((19, "clearing.trees", cl.get("trees", 0)), (20, "clearing.rocks", cl.get("rocks", 0)), (23, "actions", j.get("actions") or 0)):
+        if not close(parts[pos], val):
+            return f"{name} is {val!r}, the mod logged {parts[pos]}"
+    for pos, name in ((21, "flow"), (22, "window_s")):
+        if (parts[pos] == "-") != (j.get(name) is None) or (j.get(name) is not None and not close(parts[pos], j[name])):
+            return f"{name} is {j.get(name)!r}, the mod logged {parts[pos]}"
+    k = 24
+    if machine_status:
+        if not same_table(parts[k], j.get("machine_status")):
+            return f"machine_status is {j.get('machine_status')!r}, the mod logged {parts[k]!r}"
+        k += 1
+    if executor and parts[k] != str(j.get("executor") or "-"):
+        return f"executor is {j.get('executor')!r}, the mod logged {parts[k]!r}"
+    return None
+
+
 def modlog_jobs_problems(recs: list[dict], jobs: list[dict], spec: "MacroSpec | None" = None) -> list[str]:
     """The job log (X.jobs.jsonl) against the job lines of the mod's log (fifth review A3; whole record from log format 3): every record of the file is the job, kind, status and
     times the mod logged when that job ended, and began with a job_start line.  The file may hold FEWER jobs than the log (a job that ended after the last collection), never
@@ -1124,8 +1176,18 @@ def modlog_jobs_problems(recs: list[dict], jobs: list[dict], spec: "MacroSpec | 
         why = None
         try:
             sk = skills.get(j.get("job"))
-            if hashlib.sha256(job_canon(j, machine_status=ver >= 4, executor=ver >= 6).encode("utf-8")).hexdigest() != ln.get("rh"):
-                why = "its content (items_spent, placements, flow, ... ) is not the record whose hash the mod logged"
+            if ver >= 8:  # the mod logs the text it hashed: the hash is checked over that text, the record against the text (no float is re-rendered)
+                rc = ln.get("rc")
+                if not isinstance(rc, str) or hashlib.sha256(rc.encode("utf-8")).hexdigest() != ln.get("rh"):
+                    why = "the job line of the mod's log carries no text whose hash is its rh"
+                else:
+                    diff = job_text_problem(j, rc)
+                    if diff:
+                        why = f"its content is not the record whose hash the mod logged ({diff})"
+            elif hashlib.sha256(job_canon(j, machine_status=ver >= 4, executor=ver >= 6).encode("utf-8")).hexdigest() != ln.get("rh"):
+                why = "its content (items_spent, placements, flow, ... ) is not the record whose hash the mod logged (log formats up to 7 hash a text python re-renders with %.14g, which the game prints differently for about 1 % of honest records: docs/LOGI_EVAL.md 5.13)"
+            if why:
+                pass
             elif ver >= 6 and j.get("job_type") not in (None, "build"):  # the mod writes build jobs only (the python side stamps "build" on every record of the mod, skills/jobs.py): any other type is an edited file (seventh review 7-A4)
                 why = f"its job_type {j.get('job_type')!r} is not 'build': the mod logs build jobs only"
             elif sk is None or sk.get("skill_hash") != j.get("skill_hash"):
@@ -1179,6 +1241,10 @@ def modlog_format_problems(recs: list[dict]) -> list[str]:
         return []
     v = recs[0].get("v", 0)
     out = []
+    if v < 8 and any(r.get("k") == "job" and "rc" in r for r in recs):
+        out.append(f"the mod's log is labelled format {v} but its job lines carry rc, the text the record's hash covers (format 8): a log relabelled to an older format")
+    if v >= 8 and any(r.get("k") == "job" and not isinstance(r.get("rc"), str) for r in recs):
+        out.append(f"the mod's log is labelled format {v} but a job line carries no rc (the text its hash covers, which a log of format 8 has on every job line): the line was edited or the format relabelled")
     if v < 3 and any(r.get("k") == "job" and "rh" in r for r in recs):
         out.append(f"the mod's log is labelled format {v} but its job lines carry rh, the hash of the whole job record (format 3): a log relabelled to an older format")
     for r in recs:

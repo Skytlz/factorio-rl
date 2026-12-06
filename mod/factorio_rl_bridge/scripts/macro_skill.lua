@@ -373,10 +373,12 @@ local function finish(S, J, status, reason)
     mlog.write(S, S.mlog, { k = "job_start", job = J.id, kind = J.K.name, late = true }) -- `late`: written at the END of the job (the audit says it is no evidence of when the job started)
     J.start_logged = true
   end
-  if S.mlog then mlog.write(S, S.mlog, { k = "job", job = rec.job, kind = rec.kind, status = rec.status, t_start = rec.t_start, t_end = rec.t_end, rh = mlog.sha256(canon_job(rec)) }) end -- the mod's own witness of the job log (fifth review, A3)
+  local rc = S.mlog and canon_job(rec) -- (log format 8: the text is logged WITH its hash, so python verifies the hash over the exact bytes and compares the numbers; the game's "%.14g" is not correctly rounded and python cannot re-render it)
+  if S.mlog then mlog.write(S, S.mlog, { k = "job", job = rec.job, kind = rec.kind, status = rec.status, t_start = rec.t_start, t_end = rec.t_end, rh = mlog.sha256(rc), rc = rc }) end -- the mod's own witness of the job log (fifth review, A3)
   S.job = nil
 end
 skill.finish = finish
+skill.canon_job = canon_job -- (read by the probe op macro_canon_probe: the live test of log format 8)
 
 --- Log the start of a job (a `job_start` line) when it begins.  `start_job` does it itself; a dispatch that starts jobs another way (the real builder, macro_builder.lua) calls this right after `S.job = J`.
 function skill.log_start(S, J)

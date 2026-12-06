@@ -1759,6 +1759,22 @@ bridge.register("macro_direct_scan", function(req)
   return { direct = direct, direct_unmeasured = un }
 end)
 
+--- READ-ONLY (a test op; changes nothing, logs nothing): for each pair {a, b} a job record whose numbers are made of a / b in the game (so the doubles are the game's own), the canonical text the mod would hash
+--- (``canon_job``, the text of the job line's ``rc``), its SHA-256, and the record as the game's JSON printer writes it (the path of a real record to X.jobs.jsonl).  tests/test_canon_probe_real.py.
+bridge.register("macro_canon_probe", function(req)
+  local out = {}
+  for _, ab in ipairs(req.pairs or {}) do
+    local a, b = ab[1], ab[2]
+    local x = a / b
+    local rec = { job = a, kind = "stone-furnace", status = "connected", t_start = x * 7, t_end = x * 7 + b / 3, ticks = 600, anchor = { x, -x }, anchor_dist = x * 3, store_dist = b / a,
+      machines_at_start = 2, walk_ticks = 50, walk_tiles = x * 11, trips = 1, placements = 4, removed = 0, invalid = 0, items_spent = { ["iron-plate"] = x, ["copper-plate"] = b / 7 },
+      clearing = { trees = 1, rocks = 0 }, flow = x, window_s = a / 3, actions = 4, machine_status = { working = x / 5, idle = 1 / 3 }, executor = "e3" }
+    local text = skill.canon_job(rec)
+    out[#out + 1] = { text, mlog.sha256(text), helpers.table_to_json(rec) }
+  end
+  return out
+end)
+
 local EVIDENCE_VERSION = 7 -- 7: `lost_items` (the items in the output slots and chests of machines that left the game); 6: `lost_fluid` / `lost_blind` (the fluid that left with machines that were destroyed or taken away); 5: `direct` never falls (the highest value of each consumer is kept, also across the loss of a consumer or of its maker); 4: `direct` / `direct_unmeasured` (the fluid that machines joined directly could pass, review of issue 40 fix 3: no `links`); 3 had `links` (fluid segment ids: unusable for machines); 2 had none
 bridge.register("macro_evidence", function(req)
   local S = state()
