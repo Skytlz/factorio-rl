@@ -70,7 +70,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.spec import START_ITEMS  # noqa: E402
-from factorio_rl.trace import (Trace, UnknownFingerprint, audit_counters, check_trace_numbers, jobs_evidence_missing, rules_version, counters_state, describe_variant, final_report_is_forced,  # noqa: E402
+from factorio_rl.envs.micro_levels import SCENERY_CHEST  # noqa: E402
+from factorio_rl.trace import (audit_modlog, fluid_hiding_note, jobs_witness, Trace, UnknownFingerprint, audit_counters, check_trace_numbers, jobs_evidence_missing, rules_version, evidence_log_consistent, counters_state, describe_variant, final_report_is_forced,  # noqa: E402
                                load_counters, load_final_report_marker, load_jobs, marker_hides_jobs, marker_text, run_settings, sidecar_path,
                                spec_for_trace, spec_variants, terminal_is_stale, AUDIT_REVISION)
 
@@ -133,9 +134,15 @@ def main() -> int:
                 if ent in NON_MACHINE_ENTITIES:
                     placed[ent] += n
         excess = []
+        grants = 0  # the job protocol's free depot chests (docs/EXECUTOR.md 14.3: the executor grants, at every job, a chest of the level's scenery type, which stands in the cell): not produced by anything
+        jpath0 = sidecar_path(path, ".jobs.jsonl")
+        if spec.logistics and jpath0.exists():
+            grants = sum(1 for ln in jpath0.read_text(encoding="utf-8").splitlines() if ln.strip())
         for item in spec.items:
             got = START_ITEMS.get(item, 0) + end["produced"].get(item, 0.0)
             used = end["stock"].get(item, 0.0) + placed.get(item, 0.0)
+            if item == SCENERY_CHEST:
+                got += grants  # (a game with 10 jobs has up to 10 such chests that no machine made: review of issue 40, fix 7; the free-chest excess was reported on every --job-materials game)
             if used > got + 1e-6:
                 excess.append((item, used, got))
         done = set(final.get("techs", []))  # a trace without the key is not a traceback: the job-log rules then call it UNAUDITED (jobs_evidence_missing)
@@ -145,7 +152,7 @@ def main() -> int:
         short = {p: (made[p], need[p]) for p in need if made[p] + 1e-6 < need[p]}
         print(f"{path.name}: {len(tr.steps)} decisions, {final['t'] / 3600:.2f} game hours, launched={final['launched']}, "
               f"{len(done)}/{spec.n_techs} technologies, invalid actions {sum(1 for s in tr.steps if not s['valid'])}")
-        print(f"  items owned or placed beyond start + produced: {excess if excess else 'none'}"
+        print(f"  items owned or placed beyond start + produced: {excess if excess else 'none'}" + (f" (the {SCENERY_CHEST} count allows the {grants} depot chests the job protocol granted, one per job)" if grants else "")
               + ("" if have_counts else "   (no .counts.json: chests and poles on the map not included)"))
         print(f"  science packs produced vs needed for the completed research: "
               + ", ".join(f"{p.replace('-science-pack', '')} {int(made[p])}/{int(need[p])}" for p in need)
@@ -156,6 +163,14 @@ def main() -> int:
               + " | rocket inputs: " + ", ".join(f"{i} {int(end['produced'].get(i, 0))}" for i in ("processing-unit", "low-density-structure", "rocket-fuel")))
         g = tr.meta.get("ground_ore") or {}
         bad_ground = False
+        import math as _math
+        _ground_vals = [v for k in ("start", "end") for v in (g.get(k) if isinstance(g.get(k), dict) else {}).values()] if isinstance(g, dict) else []
+        _ground_keys = [r for r in ("iron-ore", "copper-ore", "coal", "stone")]
+        _ground_short = isinstance(g, dict) and "start" in g and "end" in g and isinstance(g["start"], dict) and isinstance(g["end"], dict) and any(r not in g[k] for k in ("start", "end") for r in _ground_keys)  # seventh review, 7-A7: a missing key was a KeyError
+        if not isinstance(g, dict) or _ground_short or any(not isinstance(v, (int, float)) or isinstance(v, bool) or not _math.isfinite(v) for v in _ground_vals) or any(k in g and not isinstance(g[k], dict) for k in ("start", "end")):
+            print("  ground truth: REFUSED: meta.ground_ore is not a table of finite numbers for iron-ore, copper-ore, coal and stone, start and end (NaN, infinity, text or a missing key): the header was edited")  # fifth review, A7: a NaN used to end in a traceback; seventh review, 7-A7: so did a string or a missing key
+            worst = bump(worst, 2)
+            g = {}
         if "start" in g and "end" in g:
             # executor-independent: what left the ground (the game's resource entities) vs what the agent says it mined
             rows = []
@@ -185,7 +200,9 @@ def main() -> int:
             jpath = sidecar_path(path, ".jobs.jsonl")
             try:
                 jobs = load_jobs(jpath, spec.items, spec.kind_index) if jpath.exists() else None  # the cells the real_moves and the conservation checks rest on
-                scope_problems = audit_counters(spec, tr, counters, ex["executor_step"], jobs=jobs, final_forced=forced, final_marked=bool(marker),
+                mpath = sidecar_path(path, ".modlog.jsonl")
+                modlog = mpath.read_text(encoding="utf-8") if mpath.exists() else None  # the mod's own chained log (version 3 traces)
+                scope_problems = audit_counters(spec, tr, counters, ex["executor_step"], jobs=jobs, final_forced=forced, final_marked=bool(marker), modlog=modlog,
                                                 caps_off=ex["caps_off"], no_repairs=ex["no_repairs"], skill_checkpoint=ex["skill_checkpoint"])
             except (ValueError, UnicodeDecodeError) as e:  # a step that does not fit the spec (R1 or later with the default MDP, R0 with a logistics variant)
                 print(f"  daemon scopes: REFUSED: {e}")
@@ -200,7 +217,20 @@ def main() -> int:
             if ex["no_repairs"]:
                 print("  note: no repairs (an operator label until the executor writes it: the game is labelled so, the audit relaxes `repairs` at R5 on it)")
             rv = rules_version(tr)
-            print(f"  audit rule set: snapshot version {rv}, revision {AUDIT_REVISION} (" + ("the game's own consumption statistic bounds consumption, fuel and fluids included" if rv >= 2 else "the recipe floor; fuel and fluids unbounded: a game recorded before `consumed`, weaker evidence") + ")")
+            _stamp = (tr.meta or {}).get("snapshot_version")
+            _stamped = f"{_stamp} (stamped; the content is of version {rv}: a finding)" if isinstance(_stamp, int) and not isinstance(_stamp, bool) and _stamp != rv else str(rv)  # fix 4: a stamp finding names the STAMP
+            print(f"  audit rule set: snapshot version {_stamped}, revision {AUDIT_REVISION} (" + ("the game's own consumption statistic bounds consumption, fuel and fluids included" + ("; the mod's measured output-slot and fluid-box contents bound the removals and the fluid balance" if rv >= 3 else "") if rv >= 2 else "the recipe floor; fuel and fluids unbounded: a game recorded before `consumed`, weaker evidence") + ")")
+            _fn = fluid_hiding_note(spec, tr, bool(modlog is not None and rv >= 3 and not audit_modlog(spec, tr, modlog, jobs)))
+            if _fn:  # review of issue 40, fix 3: say what the fluid rules leave open
+                print("  fluids: " + _fn)
+            if jobs is not None:  # fifth review, A3: what the job log can be trusted for
+                _w, _why = jobs_witness(tr, jobs, modlog, spec)
+                print("  job log: " + ("witnessed by the mod's own log (job_start / job lines agree with X.jobs.jsonl): " + _why if _w else f"job log not independently witnessed ({_why}); "
+                                       + ("the cells it lists are credited for real_moves only as before, and the residual of the virtual share covers it" if tr.backend == "real" else "no cell is credited from it")))
+            if rv >= 3:
+                print("  evidence: " + ("consistent with the mod's unsigned log (X.modlog.jsonl): the trace's decisions and evidence agree with it; the log is not signed and was collected by the recorder's own process, so the version 2 residual thresholds apply (docs/LOGI_EVAL.md 5.6)" if evidence_log_consistent(spec, tr, modlog)
+                                        else ("NOT LOG-CONSISTENT: there is no mod log (X.modlog.jsonl) to compare the trace's evidence with" if modlog is None else "NOT LOG-CONSISTENT: the mod's log disagrees with the trace (the findings above)")
+                                        + "; the version 2 residual thresholds apply"))
             if rv < 2:
                 print("  audited under version 1 rules (weaker): " + ("the findings below stand" if scope_problems else "no finding, but the version-1 rules bound neither fuel nor fluids and the consumption statistic is not there to hold the counters to") + (" (exit 0 under --allow-v1)" if allow_v1 else " (exit 4; --allow-v1 makes it 0)"))
                 v1_pass = not scope_problems

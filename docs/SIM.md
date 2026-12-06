@@ -898,7 +898,8 @@ A NaN passed every `< 0` / `> 1` test before.
 
 ### 14.2 The table: data with a hash
 
-`factorio_rl/sim/durations.py`; file format `factorio-durations/1` (JSON, `hash` = the first 12 hex digits of the sha256 of the
+`factorio_rl/sim/durations.py`; file format `factorio-durations/2` (a file of `factorio-durations/1` is read with its old meaning, see **Timeouts cost
+what they cost** below; the shipped prior stays format 1, so its hash `812b17de7b3c` and its bound arrays do not change) (JSON, `hash` = the first 12 hex digits of the sha256 of the
 canonical JSON without the key; a file edited by hand fails to load).  Header: where it came from (`jobs_hash`, executor commit,
 executor parameters, piece table, job count); `label` is `prior` or `measured` and is printed with the hash.  Per row and bucket:
 `ticks_q` (33 knots, minimum to maximum), `p_success` (share of jobs that ended `connected`), `placements_mean`, `items_mean` per item,
@@ -914,9 +915,9 @@ seeded (`tests/test_durations_table.py`), counting the buckets that hold a finis
 | 50 % | 4 of 6 | 6 (of 8) |
 | 80 % | 2 of 6 | 6 (of 8) |
 
-**Statuses in the fit.**  A job that `timeout`s has no duration in the table (its ticks are the cap) and no placements or items; it is
-counted in `n_timeout`, it counts against `p_success` and `p_partial` (it did not connect: a row that mostly times out is not reliable),
-and it is an arrival of a housekeeping rate.  Jobs that ended `connected` give `ticks_q`; the others (`partial`, `failed`,
+**Statuses in the fit.**  A job that `timeout`s has no placements or items; it is counted in `n_timeout`, it counts against `p_success` and
+`p_partial` (it did not connect: a row that mostly times out is not reliable), it is an arrival of a housekeeping rate, and (format 2) it is a
+FAILURE of the ticks its record says (the cap of the game that logged it, not a number of this code): see **Timeouts cost what they cost**.  Jobs that ended `connected` give `ticks_q`; the others (`partial`, `failed`,
 `entity_destroyed`, `character_died`) give `ticks_q_fail`, because a failed job is not a short successful one; a job draws from the failed
 quantiles when its success draw fails.  `p_success` = connected / (all jobs of the bucket, the timed-out ones too).  `n_jobs` counts the
 jobs that did not time out, `n_ticks` those that connected (behind `ticks_q`; `n_jobs - n_ticks` are behind `ticks_q_fail`).  A bucket with no job of
@@ -932,8 +933,9 @@ looks like one and would pull the pole count down, and a failed or partial run s
 come from connected runs alone.  The proper fix is for the `logi-job`
 record of a `connect` job to carry its target (a `target` field: the CONNECT target name, an item or `power`, as `MacroSpec.connect_items`
 names it; `trace.py`, the mod and `fit_table` would read it); until then the class is inferred from the bill.  `partial` is kept as `p_partial` and the simulator counts it as not
-connected (its bill returns); a partial machine is not modelled.  Open: the cap as a (censored) failed duration was tried and left out,
-it makes the top knot of every failed quantile function the cap itself; the owner decides.  In the `connect` row `items_mean[item]` is
+connected (its bill returns); a partial machine is not modelled.  (The cap as a failed duration was left out in
+format 1 for the reason that it makes the top knot of the failure durations the cap; format 2 puts it in, because leaving it out made a timed-out job
+cost the simulator a fraction of what it cost the game, see below.)  In the `connect` row `items_mean[item]` is
 the mean over the runs that USE the item (180 belt runs and 20 pipe runs of 20 pipes fit `pipe = 20`; the mean over all 200 jobs was 2).
 
 **Three populations (issue 24).**  Every quantity of a bucket stands on the count of the jobs that produced it, needs `min_jobs` of that count,
@@ -943,11 +945,39 @@ pooled `*` row of the builds (never for the items of a class row: the bills of b
 
 | quantity | stands on (per bucket) | borrows from |
 |---|---|---|
-| `p_success`, `p_partial` | every job: `n_jobs + n_timeout` | the nearest bucket of the row with `min_jobs` of it (the lower on a tie), else the pool's |
+| `p_success`, `p_partial` | every job: `n_jobs + n_timeout` (the POOLED row for other kinds: only where `min_jobs` finished jobs `n_jobs` stand behind it, so one kind's timeouts set no pooled rate) | the nearest bucket of the row with `min_jobs` of it (the lower on a tie), else the pool's |
 | success durations `ticks_q` | the jobs that connected: `n_ticks` | the nearest bucket of the row with `min_jobs` that CONNECTED, else the pool's; never a failure duration |
-| failure durations `ticks_q_fail` | the jobs that ended without connecting: `n_jobs - n_ticks` | the nearest bucket of the row with `min_jobs` failures, else the pool's; with none anywhere, the success durations that the success rule picked (counted as borrowed) |
+| failure durations `ticks_q_fail` | the jobs that ended without connecting and did not time out: `n_jobs - n_ticks`; stands on `min_fail` (default 5, in the file's header), not on `min_jobs` | see the tier list below |
 | placements `placements_mean`, items `items_mean` | the jobs that ended: `n_jobs` (a timeout has none) | as the rate; a class row without such a bucket has no items (the simulator then draws the run, 14.12) |
 | `rate_per_machine_hour`, `return_share` | the row itself | never |
+
+**The failure durations, tier by tier** (issue 41, `BoundDurations._failq`; a failure is rare in a row that mostly succeeds, so it has a smaller floor `min_fail` than `min_jobs`; 5, chosen by measurement: with 8 a log of 5 failures per bucket that grow x1, x3, x9 over three buckets bound 3.5 to 4.6 times the mean of the first bucket, with 5 it binds 0.8 to 1.1).  A bucket of a kind or class row reads, in this order, the first that exists:
+1. its OWN failures, if it has at least `min_fail`;
+2. the nearest bucket of the same row with at least `min_fail` (the lower on a tie);
+3. the row's own failures of ALL its buckets mixed (quantile functions weighted by their failure counts), if it has ANY (1 to `min_fail - 1` in all, or `min_fail` and more spread so thin that no bucket has them; a row that is not the pool; counted as borrowed).  The first version of the review fixes sent such a row to the pool: 80 to 120 removes with 1 to 4 failures in all bound the pool's 9000-tick failures (1.00 to 1.92 and 1.01 to 2.38 of the law; acbae1d 0.95 to 1.07).  Shrinking the row's failures toward the pool by `n / min_fail` was measured and is worse (0.95 to 1.28; the row's own failures alone 0.95 to 1.02), so the row's own stand without a weight;
+4. the pooled row's nearest bucket with at least `min_fail`, for a row with NO failure of its own that can still fail (a hand-built table: a fitted row with `p_success` below 1 has failures or timeouts); the cell is counted as borrowed (`borrowed` marks every cell that reads another bucket of its row, the row's mixture or the pool; tier 1 alone is not borrowed);
+5. the success durations that the success rule picked (counted as borrowed), where there is no failure anywhere.
+(The tier "the nearest own bucket with `min_jobs`" of the first version of this fix could not happen for a kind row, and the order was wrong: a pool of 3000-tick failures made a kind with 400 removes bind 1.4 to 2.5 times its own mean.)  The pooled row itself has tiers 1, 2 and 4.  A small log: a bucket with 5 to 29 failures stands on them, a bucket with fewer reads its nearest own bucket with 5, the row's own failures mixed, the pool, in that order; only a row with no failure at all that can fail borrows from the pool.  Measured with the simulator in the loop (`FactorySim.step` starting the jobs, mean `pend_due` over the log's mean, 5 seeds; `tests/test_durations_table.py::test_f1_*` pin the order and the mixture): mean ticks over the log's, lowest to highest across the 5 seeds (removes: 3 buckets, 5 % fail at 450 ticks next to a pool whose failures take 3000 / 9000), `acbae1d` / master `e995dd6` / `a1309c5` (the first review fixes) / this fix:
+
+| case | `acbae1d` | `e995dd6` | `a1309c5` | fix |
+|---|---|---|---|---|
+| 400 removes, pool 3000 / 9000 | 0.98-1.02 | 1.23-1.53 / 1.76-2.72 | 0.98-1.02 | 0.98-1.02 |
+| 120 removes (4 to 6 failures in all), pool 3000 / 9000 | 0.96-1.02 | 1.13-1.70 / 1.40-3.23 | 0.96-1.13 / 0.96-1.40 | 0.96-1.02 |
+| 80 removes (about 4 failures), pool 3000 / 9000 | 0.95-1.01 | 0.95-1.79 / 0.95-3.53 | 0.95-1.49 / 0.95-2.64 | 0.95-1.01 |
+| failures x1, x3, x9 over 3 buckets, 20 each (per bucket) | 0.90-0.99 / 0.89-1.02 / 0.93-1.08 | 1.11-1.17 / 0.42 / 0.17-0.19 | same as acbae1d | same as acbae1d |
+| the same, 5 each | 0.83-1.02 / 0.80-1.11 / 0.73-1.05 | 1.08-1.21 / 0.38-0.40 / 0.13-0.16 | same as acbae1d | same as acbae1d |
+
+(`acbae1d` and the fix agree because both bind a bucket's own failures when it has enough of them.)
+
+**Binding rules.**  A table file keeps its hash whatever rules bind it, so a format 1 measured file fitted by `acbae1d` kept its meta (and its checkpoint warning) after the rules changed.  `durations.BIND_RULES` (2 for issue 41; 1 = `acbae1d` / `e995dd6`) is now in `DurationTable.meta()` as `binding_rules` for every table except the shipped prior (which binds as it always did and carries none), and `mismatch_warnings` / `warn_on_mismatch` warn when a saved meta and the current one differ in it ("the same table file binds some of its cells differently").  Nothing in the repo calls `warn_on_mismatch` on a resume today (`train_macro.py` does not read `job_meta()`), so a resume does not warn until it does; the hunk for that file is proposed in the review thread, not made here.
+
+**The abort string is pinned.**  `fit_table` leaves out a `timeout` record by the `fail_reason` that the mod writes (`mod/factorio_rl_bridge/scripts/macro_skill.lua`, `skill.abort()`); `tests/test_durations_table.py::test_f8_the_abort_string_of_the_mod_...` reads the Lua file and fails if its string and `durations.GAME_END_REASON` differ, so a reworded string cannot silently turn aborts into failures at the cut ticks.
+
+**Known limits.**  (1) The end knots are mean-preserving for samples of some size, not for every sample: a lognormal of sigma 1.5 has the trapezoid mean of its knots 10.6 % under the sample's at n = 20 and 5.3 % under at n = 100 (3000 jobs and more: within 3 %), and a log of 95 % short jobs (1 to 3 ticks) and 5 % long ones comes out 4 to 49 % under.  The knots are 33; a heavy tail in a small sample lives in the one end cell.  (2) The pooled rate is still dominated by the pool's largest kind where the jobs outside it stand (`max_kind`): 1000 timeouts of one kind and 30 successes of another bind a pooled success share of 0.17 to every kind without a row.
+
+**Jobs cut by the end of the game are left out.**  `skill.abort()` records a job as `timeout` with ticks cut where the game ended and `fail_reason` "the game ended while the job was running".  That is censoring, not a cap: such a record is dropped by `fit_table` before any count (rate, durations, edges), `header["game_end_aborts"]` holds how many were dropped and `scripts/fit_durations.py` prints it; a log of nothing else is refused.
+
+**The pooled rate with timeouts of several kinds.**  The pooled row's rate and failure populations (what the kinds without a row of their own bind) stand where finished jobs stand behind them (`min_jobs`), or where the jobs OUTSIDE the pool's largest single kind (`Row.max_kind`, stored on the pooled row only) number at least `min_jobs`: so when every logged kind times out at 600 and 900 machines, the kinds without a row bind 0 there (the evidence is two kinds or more), while 160 timeouts of ONE kind still give the others the rate of the other buckets (0.6 to 0.67 in the test).
 
 A table is refused at binding when the pool has no bucket with `min_jobs` jobs that connected (there is no success duration to lend), unless it
 was fitted in the **degraded mode** (`fit_table(prior_successes=True)`, `scripts/fit_durations.py --prior-successes`, for the first real logs, which
@@ -957,18 +987,54 @@ measured buckets (any job); its failure durations follow the normal `min_jobs` r
 (the prior's).  Every draw that used any of it is counted as borrowed, `report["prior_successes"]` names the hash, and `DurationTable.meta()` (so
 `FactorySim.job_meta()` and the checkpoints) carries `pool_successes_from_prior` for such a table and for no other: the meta of the prior and of every
 other table is unchanged.  Where the pool has
-a bucket of successes the field is inert.  The fit script binds the table to the job specs (`--specs`, default inserters, full, belts) BEFORE it writes
+a bucket of successes the flag is inert and the fit does not even mark the table: `--prior-successes` marks a table degraded only when something is
+borrowed from the prior.  The fit script binds the table to the job specs (`--specs`, default inserters, full, belts) BEFORE it writes
 it, prints what each borrows, and fails with the bind error (exit 2, no file) where training would refuse it.  **Old table files** are read without a
 version bump: `n_ticks` counts the jobs behind `ticks_q` and, in a file fitted before this rule (where it held the failed jobs' ticks if none
-connected), the successes are `n_ticks` where `p_success > 0` and 0 where it is 0; a row without `n_ticks` uses `n_jobs` for both durations.  The only
-bindings that change are the ones that were the bug (a bucket that borrowed success durations from a neighbour that never connected, failure durations
-borrowed on the success count, a row of timeouts bound to the pool's rate); a table whose buckets were all populated binds as before.  The report
+connected), the successes are `n_ticks` where `p_success > 0` and 0 where it is 0; a row without `n_ticks` uses `n_jobs` for both durations.  Bound
+again, a file fitted by `acbae1d` (format 1) differs from its binding on `acbae1d` in the cells of these classes and nowhere else (checked array by array,
+`compat2.py` of the fix, three seeded kind-rich logs of 26 kinds and 5 classes, 6 buckets, 762 cells = 127 rows x 6 buckets, a table fitted by `acbae1d`
+bound on `acbae1d` and on this branch).  `acbae1d` read the failure durations from the bucket its SUCCESS durations came from (the nearest bucket with
+`min_jobs` jobs that connected); a cell changes where this reads another bucket or another row.  The classes, with the counts of the three files:
+(a) `tqf`, bucket with at least `min_fail` failures and fewer than `min_jobs` finished jobs, read another bucket or row before, now its own: 11, 6, 9;
+(b) the same with `min_jobs` finished jobs or more (the successes were too few, the failures were not): 7, 6, 2;
+(c) `tqf`, a bucket with fewer than `min_fail` failures and fewer than `min_jobs` finished jobs: another bucket or row before, another bucket or row now (the nearest own bucket with
+`min_fail` failures, or the row's own failures mixed, instead of the success bucket's): 77, 72, 76;
+(c') the same, where the row's own failures mixed are the bucket's own (all the row's failures are in that bucket): 3, 4, 2;
+(d) (c) with `min_jobs` finished jobs or more: 4, 4, 2;
+(e) `tqf`, a bucket with fewer than `min_fail` failures and `min_jobs` finished jobs or more, its own bucket before, another bucket or row now: 29, 35, 34
+(the old rule bound a thin own bucket of 1 to 4 failures; this binds a measured neighbour or the row's mixture);
+(f) the `borrowed` flag follows the failure source: 107, 102, 116 of these cells (every one has one of (a) to (e) in `tqf`);
+(g) the housekeeping rows (`haul`, `refuel`, `rebuild`) with `p_success` below 1: `tq`, `tqf`, `mean_ticks` and `borrowed` are the mixture of all outcomes (3 rows x 6 buckets = 18 cells, the cost of the timeouts, issue 41).
+The union of every array is 167, 157 and 161 of 762 cells; `pok`, `plc`, `items`, `ppart`, `rate`, `ret` and the success durations of every non-housekeeping
+row are byte-identical.  Rows with fewer than `min_jobs` failures IN ALL are in (c) to (e): a table fitted by `acbae1d` read them from the success bucket or the pool; this reads the pool by tier 4 where nothing of the row's own stands.  The co-owner's count of 51 changed cells on his file is of these kinds (a
+file with a bucket grid of 127 rows x 6 buckets has 762 cells; one cell is one row and one bucket).  Master `e995dd6` read the POOLED failure durations for every thin row (the regression of the fifth review).  The report
 of a bound table says, per quantity, how many (row, bucket) cells read another bucket or another row (`report["borrowed"]`), which rows read a quantity
 wholly from the pool (`report["row_fallbacks_by"]`; `row_fallbacks` is their union) and `borrowed_by[q]` the cells as tensors; a success duration counts as
 borrowed only where a job can connect (`p_success > 0`) and a failure duration only where it can fail (`p_success < 1`), and the union is what
 `borrowed_draws` counts per draw.  A kind with no row of its own at all is bound to the pool by design and is not a borrower (it is listed in
 `report["pooled_rows"]`); a row that exists and is too thin to stand is.  The prior counts nothing: every quantity is populated, nothing is borrowed, and it
-binds bit for bit as before (every bound array of three job specs compared with master `acbae1d`; the digest is pinned by a test).
+binds as before: every bound array of three job specs was compared array by array with master `e995dd6` (and `acbae1d`) and is identical; a test
+compares the bound arrays with the table's own rows BY VALUE (no pinned digest).
+
+**Timeouts cost what they cost (issue 41).**  A job that times out takes the cap of the game that logged it, and the simulator must charge it.
+Format 2 keeps the timeouts as an exact POINT MASS at the cap: a bucket stores `timeout_ticks` (the mean cap of its timeouts) and `n_timeout`;
+`ticks_q_fail` holds the other failures only.  A failure draws the cap with probability `s = n_timeout / (failures + n_timeout)` and the quantile
+function of the other failures otherwise (`BoundDurations.ticks`, the top `s` of the uniform draw is the cap; `tshare` and `tcap` are bound tensors); the
+draw is still `ok = u < p_success`, and `factory_sim.py` is unchanged.  (A first version put the timeouts among the 33 knots: 33 knots drew 3.1 % at the cap where 5 % of the failures timed out, 0 % where 0.3 % did.)  Share of the failures that timed out, drawn share at the cap, drawn mean over the log's mean (5 seeds): 0.3 %: 0.0028 against 0.0028, mean 1.001; 5 %: 0.0481 against 0.0480, mean 1.001; 50 %: 0.5003 against 0.4987, mean 1.003.  The old value (the branch of 4e32c22): 0.0, 0.031, 0.491.  Housekeeping arrivals draw only from `tq` and
+`mean_ticks`: for a housekeeping row with `p_success < 1` the bound `tq` and `tqf` are the mixture of the two by `p_success`, so a haul that
+times out one time in five costs a fifth of the cap on average.  A mixture of quantile functions is taken on a fine grid (2048 points) and read
+at 33 knots; a housekeeping row is drawn from `tq` alone (`factory_sim.py` reads its 33 knots), so there the cap is a run of top knots: `BoundDurations._hk_knots` sets `round(share * 32) + 1` of them to the cap (the drawn share at the cap is a multiple of 1/32, never `0.156` for `0.187`) and the knot just below carries the mixture's exact mean where it can; where it cannot, the share nearest to the log's that costs least in mean is taken.  A haul with 5 / 20 / 50 % timeouts, bound mean over the log's mean: 1.000 / 1.012 / 1.000 (4e32c22: 0.966 / 1.012 / 0.995); drawn share at the cap 0.031 / 0.188 / 0.469 for 0.05 / 0.2 / 0.5 in the log (the grid of 1/32; 4e32c22: 0.031 / 0.188 / 0.469).  Mean ticks per job, simulator over the log's own mean (`tests/test_durations_table.py`, generator with a known
+law, 3 seeds): timeouts only 0.177 -> 1.000, 30 % timeouts 0.31 -> 0.97 to 1.06, 50 % censored 0.23 -> 0.97 to 1.03, a haul with 20 % timeouts
+(ticks per machine-hour) 0.16 -> 1.01.  **Format 1 files are read as they were** (timeouts not in the failure durations, the failure count
+without them); the table's `version` is 2 for a fitted file, 1 for the prior and old files, and a file of an unknown format is refused.  The end knots of a
+quantile function are MEAN-PRESERVING, not clipped: each end knot is twice the mean of its end cell minus its neighbour, held between the neighbour and the
+sample extreme, so the trapezoid mean of the knots is the sample mean and a heavy tail is not cut (the first version clipped at 0.5 % / 99.5 %, which
+took 1.5 % off the mean at sigma 1.0 and 3.5 to 5 % at sigma 1.5 of a log-normal).  The mean of a fitted function does not grow with the size of the log.  Drawn
+mean over the sample mean (over the true mean), log-normal successes, 300 / 3000 / 30000 jobs: sigma 0.5: 0.997 (0.993), 1.000 (0.995), 1.001 (1.001);
+sigma 1.0: 0.985 (0.983), 1.001 (0.987), 1.004 (1.001); sigma 1.5: 0.957 (0.964), 0.997 (0.966), 1.006 (0.999).  The old clip, sigma 1.5: 0.963, 0.989, 0.976
+against a true mean 0.958 to 0.969 (the old drawn mean fell below the sample mean by the clipped tail).  A knot of 0 ticks in a bucket that holds jobs of that population is refused (zeros stand only for buckets without
+them).
 
 **One executor per table.**  A job record may carry `executor` (absent = `standin`, the stand-in executor's); the real builder's durations (real
 walking and mining) are not the stand-in's, so `scripts/fit_durations.py` fits the records of ONE value (`select_executor`), refuses a log with more
@@ -1051,8 +1117,12 @@ as invalid if they are forced, rather than playing them as no-ops.
   (whole items, floored; machine, inserters, chests; poles stay in the world), and a drill's reach loses its share of what is left in it: 1 / the drills of the kind
   (the reach is pooled per kind, so two drills with 100 ore left in reach leave 50 after one is removed, the same rule as `threat.py`'s
   destroyed drill; it took one whole slot's worth capped by what was left, so a pair that had mined its patch down lost all of it).  **Without `bill`** a BUILD takes the machine's item (and a chest, poles) and no inserters, so the refund is the share of
-  the machine's item alone: the bill is returned only where it was taken (an inserter would otherwise be minted by a build and a remove).  **Under `bill` (v3)** a BUILD is not charged a part that
-  cannot be obtained yet or that a bootstrap cell is not charged (`MacroCodec.bill_counts`, MACRO_SPEC 10.3; `MacroCodec.bill_waived` is what it leaves out), and the REMOVE returns its share of what
+  the machine's item alone: the bill is returned only where it was taken (an inserter would otherwise be minted by a build and a remove).  **Under `bill` (v4)** a BUILD is not charged a part that
+  cannot be obtained yet or that a bootstrap cell (a plate furnace) is not charged while no standing cell makes the plate it lacks (`MacroCodec.bill_counts(stock, tech_done, *, machines, pole_need)`,
+  MACRO_SPEC 10.3; `MacroCodec.bill_waived` is what it leaves out).  The simulator reads the machine counts of its own state, `self.machines`, and the poles of `_pole_need()` at the moment of the
+  BUILD in `_apply_actions`, the same two tensors for `build_execute` (the charge) and `bill_waived` (what is not charged), after the last step's events (an attack, a REMOVE that finished) and before this
+  step changes anything, so the mask a policy saw (computed from `RawObs.machines` at the end of the last step) and the execution see the same counts; if a state is set by hand between them, the charge
+  follows the execution-time counts, `bill_waived` reads the same ones, and what was charged plus what was waived is the bill (`tests/test_bill_v2.py`).  The REMOVE returns its share of what
   was charged: `unpaid [B, K, W]` holds, for the W items a bill can waive, the parts the standing cells of each kind were not charged (added when a build
   succeeds, `pend_waived`), and a REMOVE leaves `min(bill, unpaid)` of them out of its refund and takes them off the record when it succeeds, so the
   uncharged cells of a kind go first.  The technologies at the time of the REMOVE play no part.  The record is clamped to what the standing cells can hold
@@ -1071,7 +1141,8 @@ as invalid if they are forced, rather than playing them as no-ops.
 * `SimConfig.skill_alpha` (0.25, **[designed]**): the record `skill_record[env, kind] = (success, placements, items, ticks, jobs)` of
   the finished builds is an exponential average with this weight on the newest job (the first sets it), jobs a count.  `placements` is
   the table's mean for the bucket, `items` the sum of the bill, `ticks` the drawn job time.
-* `FactorySim.job_meta()` is what a checkpoint or a result header records: the table's `hash`, `label`, `format`, `min_jobs`, the
+* `FactorySim.job_meta()` is what a checkpoint or a result header SHOULD record (master stores it nowhere; the branch `train-job-settings`
+  stores it in `run.json` and `eval.json` and is not merged): the table's `hash`, `label`, `format`, `min_jobs`, the
   bucket count, the ranges, `flat_build_time`.  **The table is not part of `MacroSpec.fingerprint`** (ruling of
   `docs/SCRIPTED_EXECUTOR.md` section 10.1: it is simulator data; the semantics, BUILD returning at issue and the builder-busy mask, are
   the variant's and belong to its fingerprint, slice N).  `durations.mismatch_warnings(saved, current)` and `warn_on_mismatch` give the
@@ -1290,7 +1361,7 @@ The actions mix differs between the columns (the mask changes what is played), s
 * CONNECT changes nothing but the stock and a counter (14.12); a REMOVE returns whole items of its share of the bill (14.4).  The hand
   crafts of a bill or a run (14.13) are not counted in `produced` / `consumed` (a BUILD moves items out of the stockpile without
   "consuming" them, as in the default); a failed job undoes them (the whole consumption comes back).
-* A partial job is a failed one; a timeout counts against `p_success` but has no duration in the table (14.2).
+* A partial job is a failed one; a timeout counts against `p_success` and, in a format 2 table, is a failure that lasts the ticks its record says (14.2).
 * No comparison with the real executor exists yet (the calibration loop of `docs/LEARNED_LOGISTICS.md` section 5.3 needs real logs).
 
 ### 14.10 Tests

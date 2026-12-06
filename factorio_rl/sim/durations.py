@@ -44,16 +44,22 @@ import torch
 
 from ..spec import BILL_ITEMS, DUR_BUILD, MacroSpec
 
-FORMAT = "factorio-durations/1"
+FORMAT = "factorio-durations/1"  # the shipped prior's, and the meaning of every file written before the timeouts were failures
+FORMAT_V2 = "factorio-durations/2"  # the timeouts are failures too: ``n_timeout`` and ``timeout_ticks`` per bucket, drawn at their ticks (issue 41)
+FORMATS = {FORMAT: 1, FORMAT_V2: 2}
 NQ = 33  # knots of every quantile function
 JOB_CLASSES = ("connect", "remove", "haul", "refuel", "rebuild")  # rows after the K build rows of a bound table
 HOUSEKEEPING = ("haul", "refuel", "rebuild")  # created by the executor, not chosen by the strategist
 LABELS = ("prior", "measured")
 POOLED = "*"
 DEFAULT_MIN_JOBS = 30  # [designed] floor under which a bucket borrows (the parameter of SCRIPTED_EXECUTOR.md section 6)
+BIND_RULES = 2  # the version of the rules that bind a table (which source a bucket's quantity is read from): 1 = acbae1d / e995dd6, 2 = issue 41.
+# A table file keeps its hash whatever rules bind it, so ``meta()`` carries the version (the prior binds as it always did and carries none).
+DEFAULT_MIN_FAIL = 5  # [measured, docs/SIM.md 14.2] failures a bucket needs to stand on its own FAILURE durations (a failure is rare in a row that mostly succeeds)
 MAX_TICKS = 10 ** 9  # [designed] the longest job a table may hold (193 days of game time; the longest game here is 2e6 ticks).  Above ~9.2e18 the
 # float32 -> int64 conversion of the simulator wraps to the smallest integer and ``clamp(min=1)`` made such a job last ONE tick (issue 24, D8)
 PRIOR_FILE = Path(__file__).with_name("data") / "duration_prior.json"
+GAME_END_REASON = "the game ended while the job was running"  # fail_reason of a job cut by the end of the game (mod skill.abort)
 PRIOR_SUCCESSES_KEY = "pool_successes_from_prior"  # header field of a table fitted with ``prior_successes``: the hash of the prior it may read
 
 
@@ -83,13 +89,16 @@ class Row:
     p_partial: np.ndarray | None = None  # [B] share of the jobs that ended partial (the simulator counts them as not connected)
     n_timeout: np.ndarray | None = None  # [B] jobs that timed out (they count against p_success and p_partial and have no duration, see fit_table)
     n_ticks: np.ndarray | None = None  # [B] jobs behind ticks_q = the jobs that connected (n_jobs - n_ticks: those behind ticks_q_fail); None: n_jobs
+    timeout_ticks: np.ndarray | None = None  # [B] format 2: the ticks a timed-out job of the bucket cost (the cap its records carry); 0 where none timed out
+    max_kind: np.ndarray | None = None  # [B] format 2, pooled row: the jobs of the kind with the most jobs in the bucket (how many kinds stand behind it)
 
-    def counts(self) -> dict | None:
+    def counts(self, v2: bool = False) -> dict | None:
         """The jobs behind each quantity of a bucket (docs/SIM.md section 14.2): ``rate`` every job (the timed-out ones too: ``p_success``,
         ``p_partial``), ``succ`` those that connected (``ticks_q``), ``fail`` those that ended without connecting (``ticks_q_fail``), ``plc`` those
         that ended at all (placements, items).  ``None`` for a prior, which counts nothing.  A row without ``n_ticks`` has one count for both
         durations; a row fitted before ``n_ticks`` meant the connected jobs alone (it held the failed ones where none connected) has no success
-        durations where its ``p_success`` is 0."""
+        durations where its ``p_success`` is 0.  ``v2`` (format 2): the jobs that timed out are behind ``ticks_q_fail`` too, at the ticks
+        they cost, and ``fail`` counts them."""
         if self.n_jobs is None:
             return None
         nj = np.asarray(self.n_jobs, np.int64)
@@ -99,7 +108,10 @@ class Row:
         else:
             succ = np.where(np.asarray(self.p_success, np.float64) > 0.0, np.asarray(self.n_ticks, np.int64), 0)
             fail = nj - succ
-        return {"rate": nj + nto, "succ": succ, "fail": fail, "plc": nj}
+        failnt = fail  # the failed jobs that did not time out: the ones behind ``ticks_q_fail`` (format 2 keeps the timeouts apart, as a point mass)
+        if v2:
+            fail = fail + nto
+        return {"rate": nj + nto, "succ": succ, "fail": fail, "failnt": failnt, "plc": nj}
 
     def to_dict(self) -> dict:
         d = {"ticks_q": np.asarray(self.ticks_q, float).tolist(), "p_success": np.asarray(self.p_success, float).tolist(),
@@ -108,14 +120,14 @@ class Row:
              "n_jobs": None if self.n_jobs is None else [int(x) for x in self.n_jobs],
              "eta_q": None if self.eta_q is None else np.asarray(self.eta_q, float).tolist(),
              "rate_per_machine_hour": self.rate_per_machine_hour, "return_share": self.return_share, "source": self.source}
-        for key in ("ticks_q_fail", "p_partial", "n_timeout", "n_ticks"):  # only when present: a prior's file keeps its hash
+        for key in ("ticks_q_fail", "p_partial", "n_timeout", "n_ticks", "timeout_ticks", "max_kind"):  # only when present: a prior's file keeps its hash
             v = getattr(self, key)
             if v is not None:
-                d[key] = np.asarray(v, float).tolist() if key not in ("n_timeout", "n_ticks") else [int(x) for x in v]
+                d[key] = np.asarray(v, float).tolist() if key not in ("n_timeout", "n_ticks", "max_kind") else [int(x) for x in v]
         return d
 
     @classmethod
-    def from_dict(cls, d: dict, nb: int, where: str) -> "Row":
+    def from_dict(cls, d: dict, nb: int, where: str, v2: bool = False) -> "Row":
         tq = np.asarray(d["ticks_q"], np.float64)
         if tq.shape != (nb, NQ):
             raise DurationError(f"{where}: ticks_q has shape {tq.shape}, expected {(nb, NQ)}")
@@ -140,10 +152,13 @@ class Row:
         arr = lambda k: None if d.get(k) is None else np.asarray(d[k], np.float64 if k == "p_partial" else np.int64)
         row = cls(tq, ps, pm, items, nj, None if eq is None else np.asarray(eq, np.float64), d.get("rate_per_machine_hour"),
                   d.get("return_share"), d.get("source", ""), tf, arr("p_partial"), arr("n_timeout"), arr("n_ticks"))
-        row.validate(nb, where)
+        for key, dt in (("timeout_ticks", np.float64), ("max_kind", np.int64)):
+            if d.get(key) is not None:
+                setattr(row, key, np.asarray(d[key], dt))
+        row.validate(nb, where, v2)
         return row
 
-    def validate(self, nb: int, where: str) -> None:
+    def validate(self, nb: int, where: str, v2: bool = False) -> None:
         """What a number of the row must be for the simulator to run on it.  ``from_dict`` calls it (a file) and so does the binding of
         a table to a simulator (a table built in memory): a NaN passes every ``< 0`` / ``> 1`` comparison, a negative arrival rate
         crashes the first Poisson draw of ``step``, and a return share above 1 would mint items."""
@@ -168,9 +183,16 @@ class Row:
         for name, v in self.items_mean.items():
             if np.shape(v) != (nb,) or (np.asarray(v, np.float64) < 0).any():
                 raise DurationError(f"{where}: items_mean[{name!r}] needs one value >= 0 per bucket")
-        for name, v in (("n_jobs", self.n_jobs), ("n_ticks", self.n_ticks), ("n_timeout", self.n_timeout)):
-            if v is not None and (np.shape(v) != (nb,) or (np.asarray(v) < 0).any()):
-                raise DurationError(f"{where}: {name} needs one value >= 0 per bucket, not {np.shape(v)}")
+        for name, v in (("n_jobs", self.n_jobs), ("n_ticks", self.n_ticks), ("n_timeout", self.n_timeout), ("max_kind", self.max_kind),
+                        ("timeout_ticks", self.timeout_ticks)):
+            if v is not None and (np.shape(v) != (nb,) or not np.isfinite(np.asarray(v, np.float64)).all() or (np.asarray(v) < 0).any()):
+                raise DurationError(f"{where}: {name} needs one finite value >= 0 per bucket, not {np.shape(v)}")
+        if self.timeout_ticks is not None and (np.asarray(self.timeout_ticks) > MAX_TICKS).any():
+            raise DurationError(f"{where}: timeout_ticks holds a duration above {MAX_TICKS} ticks (MAX_TICKS)")
+        if v2 and self.n_timeout is not None and (np.asarray(self.n_timeout) > 0).any():  # a timeout costs ticks: the table says how many
+            tt = None if self.timeout_ticks is None else np.asarray(self.timeout_ticks, np.float64)
+            if tt is None or (tt[np.asarray(self.n_timeout) > 0] <= 0.0).any():
+                raise DurationError(f"{where}: a bucket with timed-out jobs needs timeout_ticks > 0 there (format 2)")
         if self.p_partial is not None and (((self.p_partial < 0) | (self.p_partial > 1)).any() or np.shape(self.p_partial) != (nb,)):
             raise DurationError(f"{where}: p_partial needs one value in [0, 1] per bucket")
         if self.p_partial is not None and (ps + self.p_partial > 1.0 + 1e-9).any():  # the jobs that connected and those that ended partial are disjoint
@@ -182,6 +204,12 @@ class Row:
             raise DurationError(f"{where}: rate_per_machine_hour must be finite and >= 0, not {r!r}")
         if s is not None and not (math.isfinite(s) and 0.0 <= s <= 1.0):
             raise DurationError(f"{where}: return_share must be in [0, 1], not {s!r}")
+        c = self.counts(v2)  # a bucket that holds jobs has durations: a job lasts a tick at least, a quantile function of zeros is no measurement
+        for name, q, key in (("ticks_q", self.ticks_q, "succ"), ("ticks_q_fail", self.ticks_q_fail, "failnt")):
+            if q is not None:
+                held = np.ones(nb, bool) if c is None else np.asarray(c[key]) > 0
+                if (np.asarray(q, np.float64)[held] <= 0.0).any():
+                    raise DurationError(f"{where}: {name} has a knot of 0 ticks in a bucket that holds jobs (a job lasts a tick at least)")
 
 
 _GAME_NAMES: dict = {}
@@ -205,13 +233,15 @@ class DurationTable:
     rows: dict  # name -> Row
     min_jobs: int = DEFAULT_MIN_JOBS
     hash: str = ""
+    version: int = 1  # the format: 1 = ``FORMAT`` (the prior, files before the timeouts were failures), 2 = ``FORMAT_V2``
+    min_fail: int = DEFAULT_MIN_FAIL  # failures that let a bucket stand on its own failure durations (format 2: in the file; format 1: this default)
 
     @property
     def n_buckets(self) -> int:
         return len(self.bucket_edges) + 1
 
     @staticmethod
-    def check_header(edges, min_jobs) -> None:
+    def check_header(edges, min_jobs, min_fail=DEFAULT_MIN_FAIL) -> None:
         """What the bucket edges and ``min_jobs`` must be: finite and strictly ascending machine counts, a whole ``min_jobs`` >= 1
         (with 0 every bucket would count as populated, empty ones too)."""
         try:
@@ -224,14 +254,16 @@ class DurationTable:
             raise DurationError("bucket_edges must be strictly ascending")
         if isinstance(min_jobs, bool) or not isinstance(min_jobs, (int, np.integer)) or min_jobs < 1:
             raise DurationError(f"min_jobs must be a whole number >= 1, not {min_jobs!r}")
+        if isinstance(min_fail, bool) or not isinstance(min_fail, (int, np.integer)) or min_fail < 1:
+            raise DurationError(f"min_fail must be a whole number >= 1, not {min_fail!r}")
 
     def validate(self) -> None:
         """Everything the simulator needs of a table, for one built in memory as for one read from a file."""
-        self.check_header(self.bucket_edges, self.min_jobs)
+        self.check_header(self.bucket_edges, self.min_jobs, self.min_fail)
         if POOLED not in self.rows:
             raise DurationError(f"the pooled row {POOLED!r} (every build) is missing")
         for name, row in self.rows.items():
-            row.validate(self.n_buckets, f"row {name!r}")
+            row.validate(self.n_buckets, f"row {name!r}", self.version >= 2)
 
     def check_names(self, spec) -> list[str]:
         """A row names the pooled row, a job class, or a kind or ``role:<role>`` of the GAME DATA (the kinds of every variant of the spec: a
@@ -245,27 +277,32 @@ class DurationTable:
         return sorted(set(self.rows) - mine)
 
     def to_dict(self) -> dict:
-        d = {"format": FORMAT, "label": self.label, "header": self.header, "min_jobs": int(self.min_jobs), "n_quantiles": NQ,
+        d = {"format": FORMAT_V2 if self.version >= 2 else FORMAT, "label": self.label, "header": self.header, "min_jobs": int(self.min_jobs), "n_quantiles": NQ,
              "bucket_edges": [float(x) for x in self.bucket_edges], "rows": {k: r.to_dict() for k, r in sorted(self.rows.items())}}
+        if self.version >= 2:
+            d["min_fail"] = int(self.min_fail)  # (not in a format 1 file: the prior keeps its hash)
         d["hash"] = content_hash(d)
         return d
 
     @classmethod
     def from_dict(cls, d: dict, verify: bool = True) -> "DurationTable":
-        if d.get("format") != FORMAT:
-            raise DurationError(f"format {d.get('format')!r}, expected {FORMAT!r}")
+        if d.get("format") not in FORMATS:
+            raise DurationError(f"format {d.get('format')!r}, expected one of {sorted(FORMATS)}")
         if verify and d.get("hash") != content_hash(d):
             raise DurationError(f"the hash of the table ({d.get('hash')}) is not that of its content ({content_hash(d)}): edited by hand?")
         if d.get("label") not in LABELS or d.get("n_quantiles") != NQ:
             raise DurationError(f"label must be one of {LABELS} and n_quantiles {NQ}")
         edges = d.get("bucket_edges")
-        cls.check_header(edges, d.get("min_jobs", DEFAULT_MIN_JOBS))  # (a scalar, a string, nothing: a DurationError)
+        version = FORMATS[d["format"]]
+        min_fail = d.get("min_fail", DEFAULT_MIN_FAIL) if version >= 2 else DEFAULT_MIN_FAIL
+        cls.check_header(edges, d.get("min_jobs", DEFAULT_MIN_JOBS), min_fail)  # (a scalar, a string, nothing: a DurationError)
         edges = np.asarray(edges, np.float64)
         nb = len(edges) + 1
-        rows = {k: Row.from_dict(v, nb, f"row {k!r}") for k, v in d["rows"].items()}
+        rows = {k: Row.from_dict(v, nb, f"row {k!r}", version >= 2) for k, v in d["rows"].items()}
         if POOLED not in rows:
             raise DurationError(f"the pooled row {POOLED!r} (every build) is missing")
-        return cls(d["label"], d.get("header", {}), edges, rows, int(d.get("min_jobs", DEFAULT_MIN_JOBS)), d.get("hash", content_hash(d)))
+        return cls(d["label"], d.get("header", {}), edges, rows, int(d.get("min_jobs", DEFAULT_MIN_JOBS)), d.get("hash", content_hash(d)),
+                   version, int(min_fail))
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> "DurationTable":
@@ -283,8 +320,12 @@ class DurationTable:
         return d["hash"]
 
     def meta(self) -> dict:
-        m = {"hash": self.hash or content_hash(self.to_dict()), "label": self.label, "format": FORMAT, "min_jobs": self.min_jobs,
+        m = {"hash": self.hash or content_hash(self.to_dict()), "label": self.label, "format": FORMAT_V2 if self.version >= 2 else FORMAT, "min_jobs": self.min_jobs,
              "n_buckets": self.n_buckets}
+        if self.version >= 2:
+            m["min_fail"] = int(self.min_fail)
+        if self.label != "prior":
+            m["binding_rules"] = BIND_RULES  # (a format 1 measured file bound under the rules of issue 41 is no longer the table it was bound as before)
         if self.header.get(PRIOR_SUCCESSES_KEY) is not None:  # a degraded table says so downstream (checkpoints, result headers); no other meta has the key
             m[PRIOR_SUCCESSES_KEY] = self.header[PRIOR_SUCCESSES_KEY]
         return m
@@ -390,7 +431,7 @@ def select_executor(records: list[dict], executor: str | None = None) -> tuple[l
 
 
 def fit_table(records: list[dict], *, n_buckets: int = 6, min_jobs: int = DEFAULT_MIN_JOBS, machine_hours: float | None = None,
-              header: dict | None = None, prior_successes: bool = False) -> DurationTable:
+              header: dict | None = None, prior_successes: bool = False, min_fail: int = DEFAULT_MIN_FAIL) -> DurationTable:
     """Fit a measured table from parsed ``logi-job/2`` records (``trace.load_jobs``).  A record may carry ``job_type`` (one of
     ``JOB_CLASSES``; absent = ``build``).  ``machine_hours``: machine-hours of the games behind the log, the exposure that turns
     the housekeeping job counts into arrival rates (without it those rates stay ``None``, and the simulator draws no housekeeping).
@@ -399,16 +440,24 @@ def fit_table(records: list[dict], *, n_buckets: int = 6, min_jobs: int = DEFAUL
     ``min_jobs`` jobs that connected; the success durations of the pool are then the shipped prior's, and the header names the prior's hash
     (``PRIOR_SUCCESSES_KEY``).  Without it such a table is refused at binding.
 
-    Statuses: ``ticks_q`` is the quantile function of the jobs that ended ``connected``, ``ticks_q_fail`` that of the others
-    (``partial``, ``failed``, ``entity_destroyed``, ``character_died``), because a failed job is not a short successful one.  A bucket
-    with no job of one kind has NO measured quantile function of it: the knots are zeros there and the counts (``n_ticks`` = the jobs that
-    connected, ``n_jobs - n_ticks`` = the others) say so, so that a bucket never reads the durations of a population that is not there.  A job
-    that ``timeout``s has no duration in the quantiles (its ticks are the cap) and no placements or items, but it did not connect:
-    ``p_success`` = connected / (all jobs of the bucket, the timed-out ones too), ``p_partial`` is the share of the ``partial`` ones (which the
-    simulator counts as not connected; its bill comes back), and a housekeeping rate counts every arrival.  A kind or class whose jobs ALL
-    timed out has a row too (``p_success`` 0, ``n_timeout`` its jobs, no durations: it borrows them).  ``n_jobs`` counts the jobs that did not
-    time out, ``n_timeout`` those that did, ``n_ticks`` the jobs behind ``ticks_q``: the three populations of docs/SIM.md section 14.2 (rates
-    on every job, success durations on the connected ones, failure durations on the others) each need ``min_jobs`` of their own.  In the
+    Statuses: ``ticks_q`` is the quantile function of the jobs that ended ``connected``, ``ticks_q_fail`` that of the others that did
+    not time out (``partial``, ``failed``, ``entity_destroyed``, ``character_died``), because a failed job is not a short successful one.
+    The jobs that ``timeout``ed are failures too, a point mass: ``n_timeout`` of them in the bucket and ``timeout_ticks`` the ticks they cost
+    (the cap their records carry: read from the log, never typed here); the binding draws the failure durations from the mixture of the two,
+    so the mass at the cap is as large as the log says, however small (docs/SIM.md 14.2).  A timeout whose ``fail_reason`` says the GAME
+    ENDED while the job ran (the mod's ``skill.abort``: its ticks are cut by the end of the game and its parts stay) is a censored
+    observation, neither a failure nor an arrival: it is left out of every number and counted in ``header["game_end_aborts"]``.  A bucket
+    with no job of one kind has NO measured quantile function of it: the knots are zeros there and the counts say so, so that a bucket
+    never reads the durations of a population that is not there.  The knots are the quantiles at i / 32 with the two end knots set so that the
+    mean of the function (the trapezoid of the knots) is the mean of the sample (``sample_knots``): no knot is a sample extreme, which would
+    grow with the size of the log, and no tail mass is cut.  A timed-out job has no placements or items, and
+    it did not connect: ``p_success`` = connected / (all jobs of the bucket, the timed-out ones too), ``p_partial`` is the share of the
+    ``partial`` ones (which the simulator counts as not connected; its bill comes back), and a housekeeping rate counts every arrival.  A kind or
+    class whose jobs ALL timed out has a row too (``p_success`` 0, ``n_timeout`` its jobs, its failure durations the timeouts').  ``n_jobs``
+    counts the jobs that did not time out, ``n_timeout`` those that did, ``n_ticks`` the jobs behind ``ticks_q``: the three populations of
+    docs/SIM.md section 14.2 (rates on every job, success durations on the connected ones, failure durations on the others) each need
+    ``min_jobs`` of their own (the failure durations ``min_fail``, a floor of their own: a row that mostly succeeds has few failures).  The
+    table is written in format 2 (``FORMAT_V2``); format 1 files keep their meaning (no timeouts there).  In the
     ``connect`` row ``items_mean`` is the mean pieces of the CONNECTED runs of the item's own target class that use it (belt runs for belts,
     pipe runs for pipes, runs that spent only poles for poles)."""
     if not records:
@@ -417,6 +466,11 @@ def fit_table(records: list[dict], *, n_buckets: int = 6, min_jobs: int = DEFAUL
     bad = {typ(r) for r in records} - {"build", *JOB_CLASSES}
     if bad:
         raise DurationError(f"unknown job types {sorted(bad)}")
+    aborted = [r for r in records if r["status"] == "timeout" and str(r.get("fail_reason") or "").startswith(GAME_END_REASON)]
+    if aborted:  # censored by the end of the game: not a failure, not an arrival (docs/SIM.md 14.2)
+        records = [r for r in records if not (r["status"] == "timeout" and str(r.get("fail_reason") or "").startswith(GAME_END_REASON))]
+        if not records:
+            raise DurationError("every job was cut by the end of the game")
     if all(r["status"] == "timeout" for r in records):
         raise DurationError("every job timed out")
     # the buckets are quantiles of the machine counts of the jobs that FINISHED (timeouts at far larger counts would crowd the duration buckets:
@@ -429,7 +483,6 @@ def fit_table(records: list[dict], *, n_buckets: int = 6, min_jobs: int = DEFAUL
     if len(above):
         edges = np.unique(np.concatenate([edges, [above.min(), np.median(above)]]))
     nb = len(edges) + 1
-    qs = np.linspace(0.0, 1.0, NQ)
     bucket_of = lambda recs: np.searchsorted(edges, [r["machines_at_start"] for r in recs], side="right")
 
     def make(recs: list[dict], cls: str | None) -> Row:
@@ -437,6 +490,7 @@ def fit_table(records: list[dict], *, n_buckets: int = 6, min_jobs: int = DEFAUL
         timed_out = [r for r in recs if r["status"] == "timeout"]
         bk, bk_to = bucket_of(out), bucket_of(timed_out)
         tq, tf, ps, pp, pm = np.zeros((nb, NQ)), np.zeros((nb, NQ)), np.zeros(nb), np.zeros(nb), np.zeros(nb)
+        tto = np.zeros(nb)
         nj, nto, eq, items = np.zeros(nb, np.int64), np.bincount(bk_to, minlength=nb).astype(np.int64), np.zeros((nb, NQ)), {}
         ntk = np.zeros(nb, np.int64)
         have_eta = False
@@ -451,10 +505,12 @@ def fit_table(records: list[dict], *, n_buckets: int = 6, min_jobs: int = DEFAUL
                 continue
             good = [r["ticks"] for r in sel if r["status"] == "connected"]
             bad_ = [r["ticks"] for r in sel if r["status"] != "connected"]
+            if cut:
+                tto[b] = float(np.mean([r["ticks"] for r in cut]))  # the timeouts cost what the log says (the cap of the executor)
             if good:  # no connected job: no success durations (the zeros are a placeholder that ``n_ticks`` = 0 keeps from being read)
-                tq[b] = np.quantile(good, qs)
+                tq[b] = sample_knots(good)
             if bad_:
-                tf[b] = np.quantile(bad_, qs)
+                tf[b] = sample_knots(bad_)
             ntk[b] = len(good)  # the jobs behind ticks_q: min_jobs has to be met by these, not by every job of the bucket
             ps[b] = len(good) / (len(sel) + len(cut))
             pp[b] = sum(r["status"] == "partial" for r in sel) / (len(sel) + len(cut))
@@ -463,7 +519,7 @@ def fit_table(records: list[dict], *, n_buckets: int = 6, min_jobs: int = DEFAUL
             pm[b] = np.mean([r["placements"] for r in sel])
             etas = [r["job_eta"] for r in sel if r.get("job_eta") is not None]
             if etas:
-                eq[b], have_eta = np.quantile(etas, qs), True
+                eq[b], have_eta = sample_knots(etas), True
             for r in sel:
                 for it in r["items_spent"]:
                     items.setdefault(it, np.zeros(nb))
@@ -481,7 +537,8 @@ def fit_table(records: list[dict], *, n_buckets: int = 6, min_jobs: int = DEFAUL
         rate = None
         if cls in HOUSEKEEPING and machine_hours:
             rate = len(recs) / float(machine_hours)  # every arrival, the timed-out ones too
-        return Row(tq, ps, pm, items, nj, eq if have_eta else None, rate, ticks_q_fail=tf, p_partial=pp, n_timeout=nto, n_ticks=ntk)
+        return Row(tq, ps, pm, items, nj, eq if have_eta else None, rate, ticks_q_fail=tf, p_partial=pp, n_timeout=nto, n_ticks=ntk,
+                   timeout_ticks=tto)
 
     builds = [r for r in records if typ(r) == "build"]
     rows = {}
@@ -495,10 +552,16 @@ def fit_table(records: list[dict], *, n_buckets: int = 6, min_jobs: int = DEFAUL
             rows[cls] = make(sel, cls)
     if POOLED not in rows:
         raise DurationError("the log has no build job that finished: the pooled row cannot be fitted")
-    hdr = dict(header or {})
-    if prior_successes:
-        hdr[PRIOR_SUCCESSES_KEY] = DurationTable.load().hash
-    t = DurationTable("measured", hdr, edges, rows, min_jobs)
+    kinds = sorted({r["kind"] for r in builds})  # how many kinds stand behind a bucket of the pooled row: the largest one's jobs (D3)
+    per_kind = np.zeros((len(kinds), nb), np.int64)
+    for r, b in zip(builds, bucket_of(builds)):
+        per_kind[kinds.index(r["kind"]), b] += 1
+    rows[POOLED].max_kind = per_kind.max(0)
+    t = DurationTable("measured", dict(header or {}), edges, rows, min_jobs, version=2, min_fail=min_fail)
+    if aborted:
+        t.header["game_end_aborts"] = len(aborted)
+    if prior_successes and not BoundDurations._populated(rows[POOLED], min_jobs, True).any():  # marked only where something is borrowed
+        t.header[PRIOR_SUCCESSES_KEY] = DurationTable.load().hash
     t.hash = t.to_dict()["hash"]
     return t
 
@@ -513,16 +576,64 @@ def quantile_at(q: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
     return q.gather(1, i0)[:, 0] * (1.0 - frac) + q.gather(1, i0 + 1)[:, 0] * frac
 
 
+def sample_knots(x) -> np.ndarray:
+    """The ``NQ`` knots of the quantile function of a sample: the quantiles at i / (NQ - 1) inside, and the two end knots set so that the
+    trapezoid mean of the knots equals the mean of the sample's (interpolated) quantile function: each end knot is twice the mean of its
+    end cell minus its neighbour, kept between that neighbour and the sample's extreme.  No knot is a sample extreme unless the cell
+    mean asks for it, so the function does not grow with the size of the log (a sample maximum would), and no tail mass is cut (a clip at
+    the 99.5 % quantile loses it: 1.5 % of the mean of a lognormal of sigma 1, 4 % at sigma 1.5)."""
+    x = np.asarray(x, np.float64)
+    k = np.quantile(x, np.arange(NQ) / (NQ - 1))
+    h = 1.0 / (NQ - 1)
+    g = (np.arange(512) + 0.5) / 512
+    mt, mb = np.quantile(x, 1.0 - h + h * g).mean(), np.quantile(x, h * g).mean()
+    k[-1] = min(max(2.0 * mt - k[-2], k[-2]), x.max())
+    k[0] = max(min(2.0 * mb - k[1], k[1]), x.min())
+    return k
+
+
+def mix_quantiles(qs: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """The quantile function (``NQ`` knots) of the mixture of the quantile functions ``qs`` [m, NQ] with the weights ``w`` [m] (a share of
+    the jobs each): the quantile function of the pooled jobs of several buckets, or of all the outcomes of a job.  Each function is read on
+    a fine grid and the weighted values are ordered, so a point mass (the cap of the jobs that timed out) stays a point mass."""
+    qs, w = np.asarray(qs, np.float64), np.asarray(w, np.float64)
+    keep = w > 0.0
+    qs, w = qs[keep], w[keep]
+    if len(w) == 1:
+        return qs[0].copy()
+    G = 2048
+    u = (np.arange(G) + 0.5) / G * (NQ - 1)
+    vals = np.concatenate([np.interp(u, np.arange(NQ), q) for q in qs])
+    wt = np.repeat(w / w.sum() / G, G)
+    order = np.argsort(vals, kind="stable")
+    vals, wt = vals[order], wt[order]
+    mid = np.cumsum(wt) - wt / 2.0
+    out = np.interp(np.arange(NQ) / (NQ - 1), mid, vals)
+    h = 1.0 / (NQ - 1)  # the end knots carry the means of the end cells, so the trapezoid mean of the knots is the mixture's mean (see sample_knots)
+    top, bot = mid >= 1.0 - h, mid <= h
+    if top.any() and bot.any():
+        out[-1] = min(max(2.0 * np.average(vals[top], weights=wt[top]) - out[-2], out[-2]), vals[-1])
+        out[0] = max(min(2.0 * np.average(vals[bot], weights=wt[bot]) - out[1], out[1]), vals[0])
+    return out
+
+
 class BoundDurations:
     """A table resolved against one spec and device: dense tensors with one row per spec kind (BUILD) followed by the
     ``JOB_CLASSES`` rows, borrowing done, no Python loop left for the simulator.
 
     Borrowing is per quantity (``QUANTITIES``), each on its own count (docs/SIM.md section 14.2): a bucket whose count of a quantity is
     below ``min_jobs`` reads it from the nearest bucket of its own row that has ``min_jobs`` of that count (the lower on a tie), a row
-    with no such bucket from the pooled row's.  ``borrowed_by[q]`` [R, nb] says where a quantity is borrowed (and where it matters: success
-    durations only where a job can connect, failure durations only where it can fail), ``borrowed`` is their union, which the simulator
-    counts per draw (``FactorySim.borrowed_draws``); ``report["borrowed"]`` counts the (row, bucket) cells per quantity and
-    ``report["row_fallbacks_by"]`` names the rows that read a quantity wholly from the pooled row."""
+    with no such bucket from the pooled row's.  The failure durations have a floor of their own, ``min_fail`` (a row that mostly succeeds
+    has few failures), and four steps in this order, the first that applies: (1) the bucket's own failures if it has ``min_fail``; (2) the
+    nearest bucket of the row that has ``min_fail``; (3) the row's own failures of every bucket mixed (``mix_quantiles``) if it has any (1 to
+    ``min_fail - 1`` in all: measured, docs/SIM.md 14.2, better than the pool and than shrinking toward it); (4) the pooled row's nearest bucket that has them, counted as borrowed; (5) none anywhere: the success durations, counted as
+    borrowed.  The timeouts of a bucket are part of its failures, a point mass at their ticks.  The pooled row stands for the other kinds
+    only where finished jobs, or the jobs of kinds other than its largest, stand behind it (the timeouts of ONE kind say nothing about them).  ``borrowed_by[q]`` [R, nb] says where a quantity is borrowed
+    (and where it matters: success durations only where a job can connect, failure durations only where it can fail), ``borrowed`` is
+    their union, which the simulator counts per draw (``FactorySim.borrowed_draws``); ``report["borrowed"]`` counts the (row, bucket)
+    cells per quantity and ``report["row_fallbacks_by"]`` names the rows that read a quantity wholly from the pooled row.  The
+    housekeeping rows draw every arrival from ``tq`` alone (the simulator does not draw their outcome), so their bound ``tq`` is the
+    mixture of all their outcomes: the successes, the failures and the timeouts at the cap."""
 
     QUANTITIES = ("rate", "success_ticks", "failure_ticks", "placements", "items")
 
@@ -536,9 +647,12 @@ class BoundDurations:
                        "borrowed_buckets": 0, "return_share_assumed": False, "housekeeping_rate_missing": [],
                        "borrowed": {q: 0 for q in self.QUANTITIES}, "row_fallbacks_by": {q: [] for q in self.QUANTITIES},
                        "unused_rows": unused, "prior_successes": None}
-        pooled, mj = table.rows[POOLED], table.min_jobs
+        pooled, mj, v2 = table.rows[POOLED], table.min_jobs, table.version >= 2
+        # a population is read with the table's version (v2: the timeouts are failures) and, of the pooled row, only where finished jobs stand
+        pop = lambda f: (lambda row, m, ev=None: f(row, m, v2, row is pooled, mj if ev is None else ev))
+        mf = table.min_fail
         prior_ns = None  # the degraded mode: the pool has no bucket of successes and the table says it may read the prior's (fit_table)
-        if table.header.get(PRIOR_SUCCESSES_KEY) is not None and not self._populated(pooled, mj).any():
+        if table.header.get(PRIOR_SUCCESSES_KEY) is not None and not self._populated(pooled, mj, v2).any():
             prior = DurationTable.load()
             if prior.hash != table.header[PRIOR_SUCCESSES_KEY]:
                 raise DurationError(f"the table reads the success durations of the prior {table.header[PRIOR_SUCCESSES_KEY]!r}, the shipped one is {prior.hash}")
@@ -565,6 +679,7 @@ class BoundDurations:
                 (self.report["housekeeping_rate_missing"] if cls in HOUSEKEEPING else self.report["class_rows_missing"]).append(cls)
         tq, pok, plc, ppart = np.zeros((R, nb, NQ)), np.zeros((R, nb)), np.zeros((R, nb)), np.zeros((R, nb))
         tqf = np.zeros((R, nb, NQ))
+        tsh, tcp = np.zeros((R, nb)), np.zeros((R, nb))  # of the failures: the share that timed out and the ticks a timeout costs (a point mass)
         items, rate, ret = np.zeros((R, nb, I)), np.zeros(R), np.ones(R)
         by = {q: np.zeros((R, nb), bool) for q in self.QUANTITIES}
         ar = np.arange(nb)
@@ -582,13 +697,13 @@ class BoundDurations:
                 if p is not None and p.any():
                     return pooled, self._nearest(p), True
                 if thin and prior_ns is not None:
-                    p = pop_of(pooled, 1)
+                    p = pop_of(pooled, 1, 1)
                     if p is not None and p.any():
                         return pooled, self._nearest(p), True
                 return None
 
             cell = lambda s: s[2] | (s[1] != ar)  # the buckets of a source that read another bucket or another row
-            ss, rs, pl = source(self._populated), source(self._p_populated, True), source(self._plc_populated, True)
+            ss, rs, pl = source(pop(self._populated)), source(pop(self._p_populated), True), source(pop(self._plc_populated), True)
             if ss is None and prior_ns is not None:
                 ss = (prior_ns, ar, True)
             if ss is None or rs is None or pl is None:  # (the pooled row's success durations stand on the most jobs of a row: no source, no bucket)
@@ -598,18 +713,35 @@ class BoundDurations:
             tq[r], pok[r], plc[r] = ss[0].ticks_q[ss[1]], rs[0].p_success[rs[1]], pl[0].placements_mean[pl[1]]
             if rs[0].p_partial is not None:
                 ppart[r] = rs[0].p_partial[rs[1]]
+            # failure durations, the first that applies: its own bucket if it has ``min_fail`` failures; else the nearest bucket of the row
+            # that has them; else (a kind or class row) its own failures of every bucket mixed if it has any; else the nearest
+            # bucket of the pooled row that has them (borrowed); else (none measured anywhere) the success durations, counted as borrowed
+            ffl, from_pool = np.ones(nb, bool), np.zeros(nb, bool)
             if own.ticks_q_fail is None:  # a table without failure durations (the prior): a failed job takes as long as one that connected
-                tqf[r], fs = tq[r], None
+                tqf[r], ffl = tq[r], cell(ss)
             else:
-                fs = source(lambda row, m: None if row.ticks_q_fail is None else self._fail_populated(row, m))
-                if fs is None:  # no failure durations measured anywhere: a failed job draws the success durations, and says so
-                    tqf[r] = tq[r]
-                else:
-                    tqf[r] = fs[0].ticks_q_fail[fs[1]]
+                own_pop = pop(self._fail_populated)(own, mf)
+                cnt = own.counts(v2)
+                own_total = 0 if cnt is None else int(cnt["fail"].sum())
+                mixed = None
+                pf = None if same else pop(self._fail_populated)(pooled, mf) if pooled.ticks_q_fail is not None else None
+                for b in range(nb):
+                    if own_pop[b]:
+                        (tqf[r, b], tsh[r, b], tcp[r, b]), ffl[b] = self._failq(own, [b], v2), False
+                    elif own_pop.any():  # the nearest bucket of the row that has failures (another bucket of the same row)
+                        tqf[r, b], tsh[r, b], tcp[r, b] = self._failq(own, [self._nearest(own_pop)[b]], v2)
+                    elif not same and own_total >= 1:  # failures of its own, too few in every bucket (any number): all of them, counted as borrowed
+                        if mixed is None:
+                            mixed = self._failq(own, range(nb), v2)
+                        tqf[r, b], tsh[r, b], tcp[r, b] = mixed
+                    elif pf is not None and pf.any():
+                        (tqf[r, b], tsh[r, b], tcp[r, b]), from_pool[b] = self._failq(pooled, [self._nearest(pf)[b]], v2), True
+                    else:
+                        tqf[r, b] = tq[r, b]
+
             by["rate"][r] = cell(rs)
             by["success_ticks"][r] = cell(ss) & (pok[r] > 0.0)
-            by["failure_ticks"][r] = (np.ones(nb, bool) if own.ticks_q_fail is not None and fs is None else
-                                      cell(ss) if own.ticks_q_fail is None else cell(fs)) & (pok[r] < 1.0)
+            by["failure_ticks"][r] = ffl & (pok[r] < 1.0)
             by["placements"][r] = cell(pl)
             skip = r >= K and (pl[2] or same)  # the pieces of a run are the connect row's own: the pooled BUILD row's bills are no run
             for it, v in pl[0].items_mean.items():
@@ -619,7 +751,7 @@ class BoundDurations:
                     items[r, :, spec.item_index[it]] = v[pl[1]]
             by["items"][r] = cell(pl) & bool(pl[0].items_mean) & (not skip)
             wholly = {"rate": rs[2], "success_ticks": ss[2] and bool((pok[r] > 0.0).any()), "placements": pl[2],
-                      "failure_ticks": fs is not None and fs[2] and bool((pok[r] < 1.0).any()),
+                      "failure_ticks": bool((pok[r] < 1.0).any()) and bool(from_pool[pok[r] < 1.0].all()),
                       "items": pl[2] and bool(pl[0].items_mean) and not skip}
             for q, flag in wholly.items():
                 if flag:
@@ -632,6 +764,12 @@ class BoundDurations:
                 if own.rate_per_machine_hour is None:
                     self.report["housekeeping_rate_missing"].append(JOB_CLASSES[r - K])
                 rate[r] = own.rate_per_machine_hour or 0.0
+                for b in np.nonzero(pok[r] < 1.0)[0]:  # the simulator draws an arrival's duration from tq alone: tq is the duration of any outcome
+                    if tsh[r, b] <= 0.0:
+                        tq[r, b] = tqf[r, b] = mix_quantiles(np.stack([tq[r, b], tqf[r, b]]), np.array([pok[r, b], 1.0 - pok[r, b]]))
+                    else:
+                        tq[r, b] = tqf[r, b] = self._hk_knots(tq[r, b], tqf[r, b], float(pok[r, b]), float(tsh[r, b]), float(tcp[r, b]))
+                    tsh[r, b] = 0.0  # (the point mass is in tq now)
             if r >= K and JOB_CLASSES[r - K] == "remove":
                 if own.return_share is None:
                     self.report["return_share_assumed"] = True
@@ -644,6 +782,7 @@ class BoundDurations:
         t = lambda a, dtype=torch.float32: torch.as_tensor(np.asarray(a), device=device, dtype=dtype)
         self.edges = t(table.bucket_edges)
         self.tq, self.tqf, self.pok, self.plc, self.items = t(tq), t(tqf), t(pok), t(plc), t(items)
+        self.tshare, self.tcap = t(tsh), t(tcp)  # (zero for the prior and for a log without timeouts: ``ticks`` then reads ``tqf`` as it always did)
         self.ppart = t(ppart)  # share of the jobs that ended partial (carried for the evaluation; the simulator draws success only)
         # mean ticks of every (row, bucket): the trapezoid of the knots, which is the exact mean of the interpolated function
         self.mean_ticks = (self.tq[..., 0] + self.tq[..., -1]) / 2 / (NQ - 1) + self.tq[..., 1:-1].sum(-1) / (NQ - 1)
@@ -651,6 +790,56 @@ class BoundDurations:
         self.borrowed_by = {q: t(by[q], torch.bool) for q in self.QUANTITIES}
         self.hk_rows = torch.arange(K + JOB_CLASSES.index(HOUSEKEEPING[0]), K + JOB_CLASSES.index(HOUSEKEEPING[-1]) + 1, device=device)
         self.row_connect, self.row_remove = K + JOB_CLASSES.index("connect"), K + JOB_CLASSES.index("remove")
+
+    @staticmethod
+    def _hk_knots(ok_k: np.ndarray, fail_k: np.ndarray, p_ok: float, share: float, cap: float) -> np.ndarray:
+        """The knots a housekeeping arrival draws from when some of its jobs time out: the mixture of the successes, the other failures and the cap.
+        The simulator reads these 33 knots alone, so the point mass is the run of top knots at the cap (one more knot than ``round(pt * (NQ - 1))``: the
+        drawn share at the cap is a multiple of 1/32), and the one knot below it (the top end knot if there is none) is set so that the trapezoid mean of the
+        knots is the mixture's exact mean (a mixture sampled at the knots had the share 5/32 for 0.187 and the mean up to 5 % off)."""
+        mean = lambda k: (k[0] + k[-1]) / 2 / (NQ - 1) + k[1:-1].sum() / (NQ - 1)
+        pt = (1.0 - p_ok) * share  # the share of all arrivals that time out
+        target = p_ok * mean(ok_k) + (1.0 - p_ok) * ((1.0 - share) * mean(fail_k) + share * cap)
+        base = mix_quantiles(np.stack([ok_k, fail_k, np.full(NQ, cap)]), np.array([p_ok, (1.0 - p_ok) * (1.0 - share), pt]))
+        c0 = int(round(pt * (NQ - 1)))  # the share drawn at the cap, in 1/32: the cap knots after the one that reaches it
+
+        def build(c: int) -> tuple[np.ndarray, float]:
+            k = base.copy()
+            if c:
+                if c + 1 >= NQ:
+                    return np.full(NQ, cap), abs(cap - target)
+                k[NQ - c - 1:] = cap  # (the first knot at the cap ends the ramp: it is the draws at and above it that are the cap)
+            f = NQ - 1 - (c + 1 if c else 0)  # the free knot: just below the point mass
+            coef = (0.5 if f == NQ - 1 else 1.0) / (NQ - 1)
+            k[f] = min(max(k[f] + (target - mean(k)) / coef, k[f - 1]), cap)
+            return k, abs(mean(k) - target)
+
+        # the share nearest to the asked one (a multiple of 1/32); where the free knot cannot carry the mean then, the candidate whose relative
+        # errors of share and (3 times) mean are smallest together (one cap knot more or fewer)
+        best = min((build(c) for c in (c0, c0 - 1, c0 + 1) if 0 <= c <= NQ - 1),
+                   key=lambda kv: abs(float((kv[0] >= cap).sum() - 1 if (kv[0] >= cap).any() else 0) / (NQ - 1) - pt) / max(pt, 1e-12) + 3.0 * kv[1] / max(target, 1e-12))
+        return best[0]
+
+    @staticmethod
+    def _failq(row: Row, buckets, v2: bool) -> tuple[np.ndarray, float, float]:
+        """The failure durations of the given buckets of a row as ``(knots, share, cap)``: the quantile function (``NQ`` knots) of their failed
+        jobs that did not time out, mixed by their counts (one is read as it is), and, in format 2, the share of their failures that timed out and
+        the ticks a timeout costs: a point mass that ``ticks`` draws exactly, whatever its size (33 knots could not hold 0.3 % of a population)."""
+        c = row.counts(v2)
+        comps, w = [], []
+        if c is None:  # no counts (a table made by hand): every bucket is one failed sample
+            bl = list(buckets)
+            return mix_quantiles(np.stack([np.asarray(row.ticks_q_fail[b], np.float64) for b in bl]), np.ones(len(bl))), 0.0, 0.0
+        nto, cap = 0, 0.0
+        for b in buckets:
+            n = int(c["failnt"][b])
+            if n > 0:
+                comps.append(np.asarray(row.ticks_q_fail[b], np.float64)), w.append(n)
+            if v2 and row.n_timeout is not None and int(row.n_timeout[b]) > 0:
+                nto += int(row.n_timeout[b])
+                cap += int(row.n_timeout[b]) * float(row.timeout_ticks[b])
+        q = mix_quantiles(np.stack(comps), np.array(w, np.float64)) if comps else np.zeros(NQ)
+        return q, nto / (sum(w) + nto) if nto else 0.0, cap / nto if nto else 0.0
 
     @staticmethod
     def _nearest(populated: np.ndarray) -> np.ndarray:
@@ -661,32 +850,44 @@ class BoundDurations:
         return src
 
     @staticmethod
-    def _enough(row: Row, key: str, min_jobs: int) -> np.ndarray:
-        """Buckets with ``min_jobs`` of the count ``key`` (``Row.counts``).  A prior counts nothing and is populated everywhere."""
-        c = row.counts()
-        return np.ones(len(row.p_success), bool) if c is None else c[key] >= min_jobs
+    def _enough(row: Row, key: str, min_jobs: int, v2: bool = False, pooled: bool = False, evidence: int | None = None) -> np.ndarray:
+        """Buckets with ``min_jobs`` of the count ``key`` (``Row.counts``).  A prior counts nothing and is populated everywhere.  Of the
+        pooled row, the rate and the failure durations also need ``min_jobs`` FINISHED jobs: the pool stands for the other kinds, and a bucket
+        of the timeouts of one kind says nothing about them."""
+        c = row.counts(v2)
+        if c is None:
+            return np.ones(len(row.p_success), bool)
+        ok = c[key] >= min_jobs
+        if pooled and key in ("rate", "fail"):
+            ev = min_jobs if evidence is None else evidence
+            stands = c["plc"] >= ev  # finished jobs stand behind it, or the jobs of other kinds than its largest (timeouts of two kinds say something)
+            if row.max_kind is not None:
+                stands = stands | ((c["rate"] - np.asarray(row.max_kind, np.int64)) >= ev)
+            ok = ok & stands
+        return ok
 
     @staticmethod
-    def _p_populated(row: Row, min_jobs: int) -> np.ndarray:
+    def _p_populated(row: Row, min_jobs: int, v2: bool = False, pooled: bool = False, evidence: int | None = None) -> np.ndarray:
         """Buckets whose success shares (``p_success``, ``p_partial``) stand on ``min_jobs`` jobs: every job of the bucket counts, the
         timed-out ones too (a share is over all of them)."""
-        return BoundDurations._enough(row, "rate", min_jobs)
+        return BoundDurations._enough(row, "rate", min_jobs, v2, pooled, evidence)
 
     @staticmethod
-    def _populated(row: Row, min_jobs: int) -> np.ndarray:
+    def _populated(row: Row, min_jobs: int, v2: bool = False, pooled: bool = False, evidence: int | None = None) -> np.ndarray:
         """Buckets with ``min_jobs`` jobs that CONNECTED behind their success durations (a bucket of 100 jobs of which 3 connected has the
         success durations of 3: ``n_ticks``)."""
-        return BoundDurations._enough(row, "succ", min_jobs)
+        return BoundDurations._enough(row, "succ", min_jobs, v2, pooled, evidence)
 
     @staticmethod
-    def _fail_populated(row: Row, min_jobs: int) -> np.ndarray:
-        """Buckets with ``min_jobs`` jobs that ended without connecting (and did not time out) behind their failure durations."""
-        return BoundDurations._enough(row, "fail", min_jobs)
+    def _fail_populated(row: Row, min_jobs: int, v2: bool = False, pooled: bool = False, evidence: int | None = None) -> np.ndarray:
+        """Buckets with ``min_jobs`` jobs that did not connect behind their failure durations (version 2: the timed-out ones too, at the
+        ticks they cost)."""
+        return BoundDurations._enough(row, "fail", min_jobs, v2, pooled, evidence)
 
     @staticmethod
-    def _plc_populated(row: Row, min_jobs: int) -> np.ndarray:
+    def _plc_populated(row: Row, min_jobs: int, v2: bool = False, pooled: bool = False, evidence: int | None = None) -> np.ndarray:
         """Buckets with ``min_jobs`` jobs that ended (the timed-out ones have no placements or items) behind the placements and items."""
-        return BoundDurations._enough(row, "plc", min_jobs)
+        return BoundDurations._enough(row, "plc", min_jobs, v2, pooled, evidence)
 
     def bucket(self, machines: torch.Tensor) -> torch.Tensor:
         """[n] machines at the start of a job -> bucket index (the number of edges <= machines)."""
@@ -698,7 +899,11 @@ class BoundDurations:
         """[n] float ticks of a job of ``row`` in ``bucket`` at quantile level ``u``; with ``ok`` (the success draw) a job that does not
         connect draws from the row's failed-job quantiles (the same as the successful ones where the table has none)."""
         t = quantile_at(self.tq[row, bucket], u)
-        return t if ok is None else torch.where(ok, t, quantile_at(self.tqf[row, bucket], u))
+        if ok is None:
+            return t
+        s = self.tshare[row, bucket]  # a failed job timed out with probability ``s``: the top ``s`` of u is the cap exactly, the rest the failures
+        f = quantile_at(self.tqf[row, bucket], (u / (1.0 - s).clamp_min(1e-9)).clamp_(max=1.0))
+        return torch.where(ok, t, torch.where(u >= 1.0 - s, self.tcap[row, bucket], f))
 
 
 # ----------------------------------------------------------------------------- what a checkpoint or result header records
@@ -711,6 +916,9 @@ def mismatch_warnings(saved: dict | None, current: dict | None) -> list[str]:
         return out
     if (s or {}).get("hash") != (c or {}).get("hash"):
         out.append(f"duration table: trained with {_name(s)}, now {_name(c)}")
+    if (s or {}).get("binding_rules") != (c or {}).get("binding_rules") and s is not None and c is not None:
+        out.append(f"duration table binding rules: trained under rules {(s or {}).get('binding_rules', 1)}, now {(c or {}).get('binding_rules', 1)} "
+                   f"(the same table file {c.get('hash')} binds some of its cells differently)")
     if (saved or {}).get("ranges") != (current or {}).get("ranges"):
         out.append(f"duration ranges: trained with {(saved or {}).get('ranges')}, now {(current or {}).get('ranges')}")
     return out
