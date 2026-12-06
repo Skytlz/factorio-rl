@@ -835,7 +835,8 @@ bridge.register("macro_builder_prepare", function(req)
     if type(v) == "number" then tol[k] = v end -- the tolerances in force (DEFAULTS and cfg.builder overrides): the trace's meta records them
   end
   return { ok = true, hint = { fp[1], fp[2], fp[3], fp[4] }, home = B.home, char = { cp.x, cp.y }, stock = stock, tick = game.tick,
-           origin = { S.P.ox, S.P.oy }, reach = B.reach, tol = tol }
+           origin = { S.P.ox, S.P.oy }, reach = B.reach, tol = tol,
+           mine_mod = S.force.manual_mining_speed_modifier } -- the force's real manual mining speed bonus (a technology such as steel-axe sets it); the planner charges mining at base * (1 + mine_mod)
 end)
 
 --- The plan of the next BUILD (or the reason there is none): valid for the tick it was made in.

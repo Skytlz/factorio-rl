@@ -291,7 +291,7 @@ section 10.1) with `--builder-jobs`, `--remove`, `--bill`, `--cliffs` and `--cap
 `--no-...`) and the duration table of the builder with `--duration-table PATH` (default: the shipped prior
 `factorio_rl/sim/data/duration_prior.json`; an error without `--builder-jobs`).  They change the MDP, so
 they are never mask-only: each has its own fingerprint (builder jobs `ef49674aaae2`, with remove
-`c44ad37ce7cb`, with bill `7d0531e1be5a` (bill v4); the default stays `55897a13be6c`), they are stored in `run.json`
+`c44ad37ce7cb`, with bill `0ed9e29ef045` (bill v5); the default stays `55897a13be6c`), they are stored in `run.json`
 and inherited on resume, and a checkpoint of another setting is refused like any other spec mismatch.  The
 duration table is simulator data and not part of the fingerprint, so a table mismatch is a WARNING and not
 a refusal (the repo's `sim/durations.mismatch_warnings`): `run.json` records `FactorySim.job_meta()` under
