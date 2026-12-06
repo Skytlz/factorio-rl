@@ -71,7 +71,7 @@ class _Ground:
     each a box at its true position (issue 21, T7): the grid's table, or one tree at the centre of every tree tile of a grid with no table; the box is the
     data file's (the dump's) for the prototype."""
 
-    def __init__(self, grid, facts, hw: float):
+    def __init__(self, grid, facts, hw: float, gd=None):
         self.grid, self.hw = grid, float(hw)
         t, own = grid.terrain, grid.own
         self.blocked = np.isin(t, [int(x) for x in _HARD]) | np.isin(own, [int(x) for x in _OWN_HARD])
@@ -81,7 +81,7 @@ class _Ground:
             for y, x in zip(*np.nonzero(t == int(Terrain.TREE))):
                 eid = int(grid.entity_id[y, x])
                 nm = grid.proto_name(int(x), int(y))
-                rows.append((eid if eid > 0 else -(int(y) * grid.W + int(x) + 1), nm if (nm in boxes and all(abs(v) <= 0.5 + 1e-9 for v in boxes[nm][0] + boxes[nm][1])) else "tree-01", int(x) + 0.5, int(y) + 0.5))
+                rows.append((eid if eid > 0 else -(int(y) * grid.W + int(x) + 1), nm if nm in boxes else "tree-01", int(x) + 0.5, int(y) + 0.5))
         self.t_eid = [r[0] for r in rows]
         self.t_name = [r[1] for r in rows]
         self.t_pos = [(r[2], r[3]) for r in rows]
@@ -93,6 +93,18 @@ class _Ground:
             self.t_box.append((r[2] + bx0 - self.hw, r[3] + by0 - self.hw, r[2] + bx1 + self.hw, r[3] + by1 + self.hw))   # the box the character's centre may not enter
         self.standing = [True] * len(rows)
         self.n_trees = len(rows)                  # the entries after these are the plan's own placed entities (``solid``)
+        # An own entity of one tile (a pole, a chest, an inserter, a pipe) fills its tile in ``blocked`` (nothing is placed on it) but the character walks up to its
+        # true box, which the data file gives (a pole 0.3 wide): for walking such a tile is open ground and its box is a solid of its own.  ``small`` marks the tiles.
+        self.small = np.zeros_like(self.blocked)
+        if gd is not None and grid.own is not None:
+            for y, x in zip(*np.nonzero(np.isin(own, [int(o) for o in _OWN_HARD]) & ~np.isin(t, [int(h) for h in _HARD]))):
+                nm = grid.proto_name(int(x), int(y))
+                b = gd.collision_boxes.get(nm) if nm else None
+                if b is None or not gd.blocks_character(nm) or tuple(gd.tile_sizes.get(nm) or gd.footprints.get(nm, (1, 1))) != (1, 1):
+                    continue
+                self.small[y, x] = True
+                self.solid(nm, (int(x) + 0.5, int(y) + 0.5), (b[0][0], b[0][1], b[1][0], b[1][1]))
+        self.n_own = len(self.t_name) - self.n_trees    # the own entities of the grid, solids from the start
 
     def solid(self, name: str, centre, box) -> int:
         """An entity the plan placed stands at ``centre`` with the collision box ``box`` (x0, y0, x1, y1 about its centre): a box the character may not enter, never mined."""
@@ -182,9 +194,34 @@ class _Ground:
             for ty in (y0, y1):
                 inside = (tx >= 0) & (tx < g.W) & (ty >= 0) & (ty < g.H)
                 bad = ~inside
-                bad[inside] = self.blocked[ty[inside], tx[inside]]
+                bad[inside] = self.blocked[ty[inside], tx[inside]] & ~self.small[ty[inside], tx[inside]]
                 ok &= ~bad
         return ok
+
+    def seg_blocked(self, p, q, hw: float):
+        """The first blocked tile (or ``"edge"``) that the character's box, its centre going from p to q, passes through the open interior of: exact, the box
+        swept along the segment against each blocked tile enlarged by ``hw`` (no sampling: a water corner clipped by 0.01 is a hit).  None: clear."""
+        g = self.grid
+        xlo, xhi, ylo, yhi = min(p[0], q[0]) - hw, max(p[0], q[0]) + hw, min(p[1], q[1]) - hw, max(p[1], q[1]) + hw
+        if xlo < -_EPS or ylo < -_EPS or xhi > g.W + _EPS or yhi > g.H + _EPS:
+            return "edge"
+        tx0, ty0 = max(0, int(math.floor(xlo))), max(0, int(math.floor(ylo)))
+        tx1, ty1 = min(g.W - 1, int(math.floor(xhi))), min(g.H - 1, int(math.floor(yhi)))
+        for dy, dx in zip(*np.nonzero((self.blocked & ~self.small)[ty0:ty1 + 1, tx0:tx1 + 1])):
+            tx, ty = tx0 + int(dx), ty0 + int(dy)
+            if _seg_in_box(p, q, (tx - hw, ty - hw, tx + 1 + hw, ty + 1 + hw)):
+                return (tx, ty)
+        return None
+
+    def overlap_area(self, x: float, y: float, hw: float) -> float:
+        """The area of the character's box at (x, y) that lies on blocked tiles or outside the grid."""
+        g, area = self.grid, 0.0
+        for tx in range(int(math.floor(x - hw)), int(math.floor(x + hw)) + 1):
+            for ty in range(int(math.floor(y - hw)), int(math.floor(y + hw)) + 1):
+                ix, iy = min(x + hw, tx + 1) - max(x - hw, tx), min(y + hw, ty + 1) - max(y - hw, ty)
+                if ix > 0 and iy > 0 and (not (0 <= tx < g.W and 0 <= ty < g.H) or (self.blocked[ty, tx] and not self.small[ty, tx])):
+                    area += ix * iy
+        return area
 
     def start_ok(self, x: float, y: float) -> bool:
         """A start point: inside the closed grid and on (or, on a tile edge, beside) a walkable tile."""
@@ -194,7 +231,7 @@ class _Ground:
         ix, iy = int(math.floor(x + _EPS)), int(math.floor(y + _EPS))
         xs = [ix - 1, ix] if abs(x - round(x)) < 1e-9 else [ix]
         ys = [iy - 1, iy] if abs(y - round(y)) < 1e-9 else [iy]
-        return any(0 <= a < g.W and 0 <= b < g.H and not self.blocked[b, a] for a in xs for b in ys)
+        return any(0 <= a < g.W and 0 <= b < g.H and (not self.blocked[b, a] or self.small[b, a]) for a in xs for b in ys)
 
 
 def _tile_size(gd, entity) -> tuple:
@@ -209,20 +246,51 @@ def _tile_size(gd, entity) -> tuple:
     return gd.footprints.get(entity, (1, 1))
 
 
+def _quarter_turns(box, d) -> tuple:
+    """A box (x0, y0, x1, y1) about an entity's centre turned ``d`` quarter turns clockwise (d: 0 north, 1 east, 2 south, 3 west; None: as given)."""
+    x0, y0, x1, y1 = box
+    for _ in range(0 if d is None else int(d) % 4):
+        x0, y0, x1, y1 = -y1, x0, -y0, x1
+    return x0, y0, x1, y1
+
+
+def _turned_size(gd, entity, d) -> tuple:
+    """``_tile_size`` of the entity turned ``d`` quarter turns (an east or west heading swaps width and height)."""
+    w, h = _tile_size(gd, entity)
+    return (h, w) if d is not None and int(d) % 2 else (w, h)
+
+
+def _finite_step(s) -> bool:
+    """Every number a step carries that the checks compute with is a finite number (a NaN is a finding, not an exception)."""
+    try:
+        vals = [s.ticks, s.t0, s.tiles, *s.at]
+        if s.to is not None:
+            vals += list(s.to)
+        for pt in (s.via or ()):
+            vals += list(pt)
+        return all(math.isfinite(float(v)) for v in vals)
+    except (TypeError, ValueError):
+        return False
+
+
 def _text_tree(name, facts) -> str:
-    """The prototype of a tree of a grid with no table (one per tree tile, at its centre): its own when its box lies inside the tile, else ``tree-01`` (the planner's rule, written again here)."""
-    b = facts["collision_boxes"]["boxes"].get(name)
-    return name if b is not None and all(abs(v) <= 0.5 + 1e-9 for v in (*b[0], *b[1])) else "tree-01"
+    """The prototype of a tree of a grid with no table (one per tree tile, at its centre): the grid's own name, ``tree-01`` where the data file has no box for it."""
+    return name if name in facts["collision_boxes"]["boxes"] else "tree-01"
 
 
-def _box_of_entity(gd, entity, centre) -> tuple:
-    """What a placed entity closes to a tree: its collision box about ``centre`` as the data gives it, else its tile footprint."""
+def _box_of_entity(gd, entity, centre, d=None) -> tuple:
+    """What a placed entity closes to a tree: its collision box about ``centre`` as the data gives it (turned ``d`` quarter turns), else its tile footprint."""
     b = gd.collision_boxes.get(entity)
     if b is None:
-        w, h = _tile_size(gd, entity)
+        w, h = _turned_size(gd, entity, d)
         return (centre[0] - w / 2.0, centre[1] - h / 2.0, centre[0] + w / 2.0, centre[1] + h / 2.0)
-    (x0, y0), (x1, y1) = b                       # as the data gives it: the orientation of the footprint (w, h) used for the tiles
+    x0, y0, x1, y1 = _quarter_turns((b[0][0], b[0][1], b[1][0], b[1][1]), d)
     return (centre[0] + x0, centre[1] + y0, centre[0] + x1, centre[1] + y1)
+
+
+def _tiles_of(box) -> set:
+    """The tiles a box (x0, y0, x1, y1) overlaps with positive area."""
+    return {(a, b) for a in range(int(math.floor(box[0] + 1e-7)), int(math.ceil(box[2] - 1e-7))) for b in range(int(math.floor(box[1] + 1e-7)), int(math.ceil(box[3] - 1e-7)))}
 
 
 def footprint_centre(tile, entity, gd) -> tuple:
@@ -304,7 +372,8 @@ def _data(gd, facts) -> dict:
             "slots": int(ch["inventory_size"]) - int(d["reserve_slots"]), "rule": str(d.get("reach_rule", "both")),
             # the physical floor of a walk: the fastest speed measured (straight or diagonal) and the low end of the measured follow range
             "v_fast": max(float(m["walk_tiles_per_tick_straight"]), float(m.get("walk_tiles_per_tick_diagonal", 0.0))),
-            "follow_lo": float(min(m.get("follow_path_ticks_over_path_per_speed", [d["follow_factor"]])))}
+            "follow_lo": float(min(m.get("follow_path_ticks_over_path_per_speed", [d["follow_factor"]]))),
+            "craft_extra": int(m["handcraft_extra_ticks_per_queue"])}
 
 
 CHARGE_KEYS = ("walk_speed", "follow_factor", "place_ticks", "transfer_ticks", "throw_settle_ticks", "throw_cooldown_ticks", "mining_speed")
@@ -328,13 +397,13 @@ def _replay(steps, gd, slots: int) -> tuple:
         if s.kind in ("take", "pick"):
             ev.append((s.end, k, +1, ((s.item, s.count),)))
         elif s.kind in ("give", "place", "throw"):
-            ev.append((s.end, k, -1, ((s.item, s.count),)))
+            ev.append((s.t0, k, -1, ((s.item, s.count),)))        # what is placed, given or thrown must be held when the step STARTS (a craft's product ready at its end, 7-V1 timing)
         elif s.kind == "mine":
             ev.append((s.end, k, +1, tuple(s.gain)))
         elif s.kind == "craft":
             ev.append((s.queued, k, -1, tuple(s.consume)))
             ev.append((s.end, k, +1, tuple(s.gain)))
-    ev.sort(key=lambda e: (e[0], e[1], e[2]))
+    ev.sort(key=lambda e: (e[0], -e[2], e[1]))                   # at one tick what arrives comes before what is used
 
     def used(extra=None):
         tot = dict(held)
@@ -358,6 +427,89 @@ def _replay(steps, gd, slots: int) -> tuple:
                     errs.append(f"replaying the plan in time order: step {k} uses {n:g} {item} but the character holds {have:g}")
                 held[item] = max(0.0, have - n)
     return errs, {i: n for i, n in held.items() if n > 1e-6}
+
+
+class _BadCraft(Exception):
+    pass
+
+
+def _hand_recipes(gd) -> dict:
+    """{product: [recipe]} of the recipes the character crafts by hand: a category the character has and no fluid among ingredients or products."""
+    cats = set(gd.character.get("crafting_categories") or ())
+    fluids = set(getattr(gd, "fluids", None) or ())
+
+    def fl(n):
+        it = gd.items.get(n)
+        return n in fluids or (it is not None and bool(it.is_fluid))
+    recs = gd.recipes.values() if isinstance(gd.recipes, dict) else gd.recipes
+    by: dict = {}
+    for r in recs:
+        if cats & set(r.categories) and not any(fl(n) for n in list(r.ingredients) + list(r.products)):
+            for p in r.products:
+                by.setdefault(p, []).append(r)
+    return by
+
+
+def _craft_errors(i: int, s, gd, D: dict, by: dict) -> list:
+    """The validator's own derivation of one hand-craft entry (issue 42, 7-V1): crafting the product the step names with the recipes of the game data, from
+    the ingredients it consumes (stock first, then crafted), must use up exactly ``consume``, leave exactly ``gain`` and take the ticks the recipes need."""
+    pool = {str(k): float(n) for k, n in s.consume}
+    gain = {str(k): float(n) for k, n in s.gain}
+    if any(not (n >= 0) for n in list(pool.values()) + list(gain.values())):
+        return [f"step {i} (craft): a negative or undefined amount"]
+    have: dict = {}
+    secs = [0.0]
+
+    def recipe(item):
+        c = by.get(item)
+        return sorted(c, key=lambda r: (r.main_product != item, r.name != item, r.name))[0] if c else None
+
+    def make(r, k, depth):
+        for ing, a in r.ingredients.items():
+            need(ing, k * a, depth + 1)
+        for p, a in r.products.items():
+            have[p] = have.get(p, 0.0) + k * a
+        secs[0] += k * float(r.time)
+
+    def need(item, n, depth):
+        use = min(pool.get(item, 0.0), n)
+        pool[item] = pool.get(item, 0.0) - use
+        n -= use
+        use = min(have.get(item, 0.0), n)
+        have[item] = have.get(item, 0.0) - use
+        n -= use
+        if n <= 1e-9:
+            return
+        r = recipe(item)
+        if r is None or depth > 12:
+            raise _BadCraft(f"{item} is not among the ingredients the craft consumes and has no hand recipe")
+        make(r, int(math.ceil(n / float(r.products[item]) - 1e-9)), depth)
+        have[item] = have.get(item, 0.0) - n
+    r0 = recipe(s.item) if s.item else None
+    if r0 is None:
+        return [f"step {i} (craft): {s.item!r} has no hand recipe in the game data"]
+    kt = gain.get(s.item, 0.0) / float(r0.products[s.item])
+    if kt < 1 - 1e-6 or abs(kt - round(kt)) > 1e-6:
+        return [f"step {i} (craft): the craft gains {gain.get(s.item, 0.0):g} {s.item}, not a whole number of crafts of its recipe"]
+    try:
+        make(r0, int(round(kt)), 0)
+    except _BadCraft as e:
+        return [f"step {i} (craft of {s.item}): {e}"]
+    errs = []
+    left = {k: v for k, v in pool.items() if v > 1e-6}
+    if left:
+        errs.append(f"step {i} (craft of {s.item}): consumes {sorted(left.items())} that its recipes do not use")
+    made = {k: v for k, v in have.items() if v > 1e-6}
+    if set(made) != {k for k, v in gain.items() if v > 1e-6} or any(abs(made[k] - gain[k]) > 1e-6 for k in made):
+        errs.append(f"step {i} (craft of {s.item}): gains {sorted(gain.items())}, its recipes make {sorted(made.items())}")
+    least = int(math.ceil(secs[0] * 60.0 - 1e-9)) + D["craft_extra"]
+    if s.ticks < least:
+        errs.append(f"step {i} (craft of {s.item}): charged {s.ticks} ticks, the recipes need {least}")
+    return errs
+
+
+def errs_nonfinite(builder) -> bool:
+    return any(not _finite_step(s) for _, s in builder)
 
 
 def _half_sides(box) -> tuple:
@@ -411,11 +563,11 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
     build_r, reach_r = D["build_r"], D["reach_r"]
     n_slots = D["slots"] if slots is None else min(D["slots"], int(slots))
     cliff = getattr(gd, "cliff", None) or {}
-    ground = _Ground(grid, facts, hw) if grid is not None else None
+    ground = _Ground(grid, facts, hw, gd) if grid is not None else None
 
     # ---- what the job asks for, derived from the job and the world
     start = tuple(float(v) for v in (job.start if job.start is not None else job.home))
-    placements = [(pl.item, (float(pl.x), float(pl.y))) for st in job.stops for pl in st.placements]
+    placements = [(pl.item, (float(pl.x), float(pl.y)), pl.entity or pl.item, getattr(pl, "direction", None)) for st in job.stops for pl in st.placements]
     clears = []
     for st in job.stops:
         for c in st.clearings:
@@ -439,7 +591,7 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
     if grid is not None:
         for st in job.stops:
             for pl in st.placements:
-                fw, fh = _tile_size(gd, pl.entity or pl.item)
+                fw, fh = _turned_size(gd, pl.entity or pl.item, getattr(pl, "direction", None))
                 needed_cliff |= {(a, b) for a in range(int(math.floor(pl.x - fw / 2 + 1e-7)), int(math.ceil(pl.x + fw / 2 - 1e-7)))
                                  for b in range(int(math.floor(pl.y - fh / 2 + 1e-7)), int(math.ceil(pl.y + fh / 2 - 1e-7)))
                                  if 0 <= a < grid.W and 0 <= b < grid.H and int(grid.terrain[b, a]) == int(Terrain.CLIFF)}
@@ -448,9 +600,11 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
     if ground is not None:
         for st in job.stops:
             for pl in st.placements:
-                fw, fh = _tile_size(gd, pl.entity or pl.item)
+                pe, pd = pl.entity or pl.item, getattr(pl, "direction", None)
+                fw, fh = _turned_size(gd, pe, pd)
                 under_job |= set(ground.on_tiles({(a, b) for a in range(int(math.floor(pl.x - fw / 2 + 1e-7)), int(math.ceil(pl.x + fw / 2 - 1e-7)))
-                                                  for b in range(int(math.floor(pl.y - fh / 2 + 1e-7)), int(math.ceil(pl.y + fh / 2 - 1e-7)))}))
+                                                  for b in range(int(math.floor(pl.y - fh / 2 + 1e-7)), int(math.ceil(pl.y + fh / 2 - 1e-7)))}
+                                                 | _tiles_of(_box_of_entity(gd, pe, (float(pl.x), float(pl.y)), pd))))
     holders = [{"c": footprint_centre(s.tile, getattr(s, "entity", None), gd), "left": None if s.contents is None else dict(s.contents), "must": False} for s in (job.stores or ())]
     if not job.stores:                                       # no store listed: the stockpile at home holds what is asked for
         holders.append({"c": home_c, "left": None, "must": False})
@@ -462,6 +616,10 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
     if ground is not None and not ground.start_ok(*start):
         errs.append(f"the job starts at {start}, which is outside the grid or on blocked ground")
     start_overlaps = ground is not None and not bool(ground.box_free(np.array([start[0]]), np.array([start[1]]), hw)[0])
+    if ground is not None:                                   # the character's box may not overlap the true box of an own entity: it could not stand there (touching is fine)
+        for i in ground.inside(start):
+            if i >= ground.n_trees:
+                errs.append(f"the job starts at {start}, inside the box of the own {ground.t_name[i]} at {ground.t_pos[i]}")
     if ground is not None:                                   # what the job clears and blasts must be there: trees and rocks, cliffs
         g = ground.grid
         for proto, c, tiles in clears:
@@ -477,6 +635,9 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
     cur, t_end, first_walk, prev = start, 0, True, None
     builder = [(i, s) for i, s in enumerate(plan.steps) if s.track == "builder"]
     for i, s in builder:
+        if not _finite_step(s):
+            errs.append(f"step {i} ({s.kind}): a time, length or position that is not a finite number")
+            continue
         if s.ticks < 0:
             errs.append(f"step {i} ({s.kind}): charged {s.ticks} ticks")
         if s.t0 != t_end:
@@ -501,17 +662,25 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
                 errs.append(f"step {i} ({s.note}): the walk is recorded as {s.tiles:.3f} tiles but its polyline is {length:.3f}")
             if ground is not None:
                 for k, (p, q) in enumerate(zip(pts, pts[1:])):
-                    n = max(1, int(math.ceil(_dist(p, q) / 0.05)))
-                    f = np.arange(n + 1) / n
-                    xs, ys = p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1])
-                    ok = ground.box_free(xs, ys, hw)
                     if first_walk and k == 0 and start_overlaps and _dist(pts[0], start) < tol:
-                        ok |= np.hypot(xs - p[0], ys - p[1]) <= 3.0 * hw      # the first step in from a start nearer blocked ground than the character is wide
-                    if not ok.all():
-                        j = int(np.argmin(ok))
-                        errs.append(f"step {i} ({s.note}): the character's box at ({xs[j]:.3f}, {ys[j]:.3f}) overlaps blocked ground or leaves the grid")
+                        # a start nearer blocked ground than the character is wide: the first step OUT of it (within 3 half widths, never onto more blocked ground than the start has)
+                        n = max(1, int(math.ceil(_dist(p, q) / 0.05)))
+                        f = np.arange(n + 1) / n
+                        xs, ys = p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1])
+                        ok = ground.box_free(xs, ys, hw)
+                        a0 = ground.overlap_area(start[0], start[1], hw)
+                        for j in np.nonzero(~ok & (np.hypot(xs - p[0], ys - p[1]) <= 3.0 * hw))[0]:
+                            ok[j] = ground.overlap_area(float(xs[j]), float(ys[j]), hw) <= a0 + 1e-9
+                        if not ok.all():
+                            j = int(np.argmin(ok))
+                            errs.append(f"step {i} ({s.note}): the character's box at ({xs[j]:.3f}, {ys[j]:.3f}) overlaps blocked ground or leaves the grid")
+                            break
+                        continue
+                    hit = ground.seg_blocked(p, q, hw)
+                    if hit is not None:
+                        errs.append(f"step {i} ({s.note}): the character's box on segment {k} of the walk overlaps blocked ground or leaves the grid ({'the edge of the grid' if hit == 'edge' else 'tile ' + str(hit)})")
                         break
-                skip = set(ground.inside(pts[0])) if first_walk and _dist(pts[0], start) < tol else set()      # a start inside a tree's box: that tree is not blamed
+                skip = {i for i in ground.inside(pts[0]) if i < ground.n_trees} if first_walk and _dist(pts[0], start) < tol else set()      # a start inside a tree's box: that tree is not blamed
                 for k, (p, q) in enumerate(zip(pts, pts[1:])):
                     hit = ground.crossings(p, q, skip)
                     if hit:
@@ -543,13 +712,19 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
                 errs.append(f"step {i} ({s.kind}): charged {s.ticks} ticks, the data file charges {D['place_ticks']} for a placement")
             if s.kind != kind_pl:
                 errs.append(f"step {i}: a {s.kind} in a {job.kind} job")
-            m = next((k for k, (item, pt) in enumerate(left_pl) if item == s.item and _dist(pt, s.to) <= tol), None)
+            m = next((k for k, (item, pt, _, _) in enumerate(left_pl) if item == s.item and _dist(pt, s.to) <= tol), None)
+            ent = getattr(s, "entity", None) or s.item
+            dirn = None
             if m is None:
                 errs.append(f"step {i} ({s.kind}): {s.item} at {s.to} is not (or no longer) a placement of the job")
             else:
-                left_pl.pop(m)
-            ent = getattr(s, "entity", None) or s.item
-            fw, fh = _tile_size(gd, ent)
+                _, _, ent_job, dirn = left_pl.pop(m)               # the entity and its heading are the job's, whatever the step says (issue 42, 7-V2)
+                if ent != ent_job:
+                    errs.append(f"step {i} ({s.kind}): the step names the entity {ent} at {s.to}, the job places a {ent_job} there")
+                ent = ent_job
+            if s.count != 1:
+                errs.append(f"step {i} ({s.kind}): {s.count!r} of {s.item} for one entity; a {s.kind} moves exactly one")
+            fw, fh = _turned_size(gd, ent, dirn)
             ftiles = {(a, b) for a in range(int(math.floor(s.to[0] - fw / 2 + 1e-7)), int(math.ceil(s.to[0] + fw / 2 - 1e-7)))
                       for b in range(int(math.floor(s.to[1] - fh / 2 + 1e-7)), int(math.ceil(s.to[1] + fh / 2 - 1e-7)))}
             if s.kind == "place":
@@ -558,7 +733,11 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
                     bad = next((t for t in sorted(ftiles) if 0 <= t[0] < g.W and 0 <= t[1] < g.H and ground.blocked[t[1], t[0]]), None)
                     if bad is not None:
                         errs.append(f"step {i} (place): {s.item} at {s.to} stands on tile {bad}, which is blocked ground (water, cliff, a rock still there, a foreign or own structure)")
-                    if ground.on_box(_box_of_entity(gd, ent, s.to)):
+                    beside = _tiles_of(_box_of_entity(gd, ent, s.to, dirn)) - ftiles          # tiles the box covers beyond the footprint (the offshore pump's): water may lie there, nothing that blocks the land may
+                    bad2 = next((t for t in sorted(beside) if 0 <= t[0] < g.W and 0 <= t[1] < g.H and ground.blocked[t[1], t[0]] and int(g.terrain[t[1], t[0]]) != int(Terrain.WATER)), None)
+                    if bad2 is not None:
+                        errs.append(f"step {i} (place): the box of {s.item} at {s.to} covers tile {bad2} beside its footprint, which is blocked ground that is not water (cliff, rock, a foreign or own structure)")
+                    if ground.on_box(_box_of_entity(gd, ent, s.to, dirn)):
                         errs.append(f"step {i} (place): {s.item} at {s.to} stands on a tree that is still there")
             if s.kind == "place" and ground is not None:       # what is placed is a box the character may not stand in nor walk through from now on
                 if gd.blocks_character(ent):
@@ -566,7 +745,9 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
                     if bx is None:
                         bx = ((-fw / 2.0, -fh / 2.0), (fw / 2.0, fh / 2.0))
                     (bx0, by0), (bx1, by1) = bx
-                    if abs((bx1 - bx0) - (by1 - by0)) > 1e-9:       # direction unknown to the plan: the square that holds the box turned either way
+                    if dirn is not None:                             # the job gives the heading: the box turned as it is
+                        bx0, by0, bx1, by1 = _quarter_turns((bx0, by0, bx1, by1), dirn)
+                    elif abs((bx1 - bx0) - (by1 - by0)) > 1e-9:      # heading unknown: the square that holds the box turned either way
                         r = max(abs(bx0), abs(by0), abs(bx1), abs(by1))
                         bx0 = by0 = -r
                         bx1 = by1 = r
@@ -577,6 +758,8 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
             if _dist(cur, s.to) > need + tol:
                 errs.append(f"step {i} ({s.kind}): done from {_dist(cur, s.to):.3f} tiles from {s.to}, the reach is {need}")
         elif s.kind in ("take", "give"):
+            if not (s.count >= 0):
+                errs.append(f"step {i} ({s.kind}): a count of {s.count!r}")
             same_visit = prev is not None and prev.kind in ("take", "give") and prev.to is not None and _dist(prev.to, s.to) <= tol
             if not same_visit and s.ticks < D["transfer_ticks"]:
                 errs.append(f"step {i} ({s.kind}): the first transfer of a chest visit is charged {s.ticks} ticks, the data file charges {D['transfer_ticks']}")
@@ -656,9 +839,17 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
             errs.append(f"step {j} (mine): the tree {ground.t_name[ti]} at {ground.t_pos[ti]} is neither a clearing of the job nor crossed by a later walk of the plan")
     r_errs, held = _replay(plan.steps, gd, n_slots)          # order and inventory: nothing is used before it is held, the slots are never exceeded
     errs += r_errs
+    if builder and not errs_nonfinite(builder) and _dist(cur, plan.end_pos) > tol:
+        errs.append(f"the plan says the character ends at {tuple(plan.end_pos)}, its last step ends at {cur}")
+    for tp in (plan.trips or ()):
+        if tp.peak_slots > n_slots:
+            errs.append(f"trip {tp.index} says it needs {tp.peak_slots} slots at most, the character has {n_slots}")
+        if tp.end < tp.t0:
+            errs.append(f"trip {tp.index} ends at tick {tp.end} before it starts at {tp.t0}")
+
     if t_end != plan.ticks and builder:
         errs.append(f"the builder's steps end at tick {t_end}, the plan says {plan.ticks}")
-    for item, pt in left_pl:
+    for item, pt, _, _ in left_pl:
         errs.append(f"the job's {item} at {pt} is never {'picked up' if kind_pl == 'pick' else 'placed'}")
     for proto, c, _ in left_cl:
         errs.append(f"the clearing of {proto} at {c} is never mined")
@@ -681,9 +872,26 @@ def validate_plan(plan, *, job, grid, gd, reach_rule: Optional[str] = None, slot
         left = {item: n for item, n in held.items() if n > 1e-6}
         if left:
             errs.append(f"the job returns to the stockpile but ends holding {sorted(left.items())}")
+    crafts = sorted(((i, s) for i, s in enumerate(plan.steps) if s.kind == "craft"), key=lambda e: (e[1].t0, e[0]))
+    for n, (i, s) in enumerate(crafts):                      # ONE hand queue: each craft starts when it is queued and the craft before it is done (issue 42, timing of the hand)
+        if s.queued < 0 or s.t0 < s.queued:
+            errs.append(f"step {i} (craft of {s.item}): starts at tick {s.t0}, before it is queued at tick {s.queued}")
+        if n and s.t0 < crafts[n - 1][1].end:
+            errs.append(f"step {i} (craft of {s.item}): starts at tick {s.t0} while the craft before it runs until tick {crafts[n - 1][1].end}: the hand crafts one thing at a time")
+        if n and s.queued < crafts[n - 1][1].queued:
+            errs.append(f"step {i} (craft of {s.item}): queued at tick {s.queued}, before the craft that starts ahead of it (queued at {crafts[n - 1][1].queued}): the queue is first in, first out")
+    by = None
     for i, s in enumerate(plan.steps):
-        if s.track != "builder" and s.ticks <= 0:
-            errs.append(f"step {i} ({s.kind}): charged {s.ticks} ticks")
+        if s.track != "builder":
+            if s.ticks <= 0:
+                errs.append(f"step {i} ({s.kind}): charged {s.ticks} ticks")
+            if s.kind not in ("craft", "wait"):                  # the hand's own queue holds crafts only: a take, a mine or a place there is an item from nowhere (issue 42, 7-V1)
+                errs.append(f"step {i}: a {s.kind} on the {s.track} track; only crafts and waits run there")
+        if s.kind == "craft":
+            if s.track == "builder":
+                errs.append(f"step {i}: a craft on the builder's track")
+            by = by if by is not None else _hand_recipes(gd)
+            errs += _craft_errors(i, s, gd, D, by)
     return errs
 
 

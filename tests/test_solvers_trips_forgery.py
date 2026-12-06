@@ -255,7 +255,7 @@ def test_no_mining_stand_is_beyond_2_7_of_the_box_trees_and_rocks_at_true_positi
             if s.kind == "mine":
                 assert _box_distance(s.at, "huge-rock", (rx, ry), gd) <= rr + 1e-6
                 seen["rock"] += 1
-    for k in range(4, 80, 6):                               # trees, on worlds with trees at 30 % density
+    for k in range(4, 140, 6):                              # trees, on worlds with trees at 30 % density
         g = fg.world(rng, 0.3)
         pos = {(round(t[2], 6), round(t[3], 6)): t[1] for t in g.trees}
         for name, job in fg.jobs_for(rng, g, k):
@@ -285,7 +285,7 @@ def test_a_job_clearing_relabelled_a_tree_in_the_way_still_has_to_deliver_its_wo
     rng = np.random.default_rng(3)
     py = __import__("random").Random(3)
     forged = relabelled = 0
-    for k in range(200):
+    for k in range(800):                       # the 0.15 margin of the data file gives fewer way-mines per world: more worlds, the bar (30 and 5) is the same
         g = fg.world(rng, [0.05, 0.15, 0.3][k % 3])
         for name, job in fg.jobs_for(rng, g, 4 if k % 2 else 0):
             try:
