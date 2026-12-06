@@ -265,6 +265,8 @@ def test_undo_returns_what_the_parts_held_counts_the_moves_and_the_record_is_tru
     assert jgame.stock("iron-ore") == before["iron-ore"] + 2 * 25  # everything the two chests held came back (the hook put 25 into each)
     after = be.counters_report(0, force=True)["moved"]["depot_hauling"]["removed"].get("iron-ore", 0)
     assert after - n0 >= 25
+    ev = be.instances[0].call("macro_evidence")  # tenth review: the 50 ore came back by a counted move, so the machine did not LOSE them (lost_items would add them to what the removal floor allows a second time)
+    assert not (ev.get("lost_items") or {}).get("iron-ore"), ev.get("lost_items")
 
 
 @pytest.mark.factorio
