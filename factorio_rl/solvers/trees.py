@@ -49,10 +49,10 @@ def box_of(name: str) -> tuple:
 
 
 def text_tree_name(name) -> str:
-    """The prototype a tree of a grid WITHOUT a table has (issue 42, P9): one tree stands at the centre of every ``Terrain.TREE`` tile, so its box must lie
-    inside that tile; a prototype whose box is wider (the 1.2 wide dead trees, the dry tree) is taken as ``tree-01``.  The validator has its own copy of this rule."""
-    b = tree_boxes().get(name)
-    return name if b is not None and all(abs(v) <= 0.5 + 1e-9 for v in b) else _DEFAULT_TREE
+    """The prototype a tree of a grid WITHOUT a table has: the grid's own, with its true box (issue 42, 7-P1: the first version renamed a tree whose box leaves its
+    tile to ``tree-01``, while the router's and the cells' clearing lists keep the grid's name, so the validator refused the router's own clearing).  Only a
+    name with no box in the data file (no prototype named, a rock) falls back to ``tree-01``."""
+    return name if name in tree_boxes() else _DEFAULT_TREE
 
 
 def tree_list(grid) -> list:
