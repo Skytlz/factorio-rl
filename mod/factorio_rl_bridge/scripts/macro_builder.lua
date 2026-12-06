@@ -244,6 +244,113 @@ local function half_extent(name, d)
   return w / 2, h / 2
 end
 
+-- ------------------------------------------------------------------ where the character may stand and walk
+-- Everything here is the game's own data (the character's collision box and mask, the prototypes' boxes and masks, the entities and tiles
+-- that are there), nothing hand-coded.  The planner's `step_off` (factorio_rl/solvers/trips.py) uses the same rule: the character is cut off
+-- by an entity when its point lies inside the entity's collision box enlarged by the character's half width.
+local function char_box(S)
+  local cb = S.char.prototype.collision_box
+  return cb.left_top.x, cb.left_top.y, cb.right_bottom.x, cb.right_bottom.y
+end
+
+local function char_layers(S)
+  local ok, l = pcall(function() return S.char.prototype.collision_mask.layers end)
+  return ok and l or { player = true }
+end
+
+--- Does a thing with this collision mask stop the character?  (an unreadable mask counts as solid)
+local function stops_char(S, mask)
+  local ok, layers = pcall(function() return mask.layers end)
+  if not ok or not layers then return true end
+  for l in pairs(char_layers(S)) do
+    if layers[l] then return true end
+  end
+  return false
+end
+
+--- The boxes (world coordinates, enlarged by the character's box) of the placements the job still has to make, from the current step on.
+--- The entity is not there yet, so the game does not show it: the plan does.  `i` is the step's index.
+local function own_boxes(S, J)
+  local x0, y0, x1, y1 = char_box(S)
+  local out = {}
+  local ex = J.ex
+  for i = max(ex.i, 1), #ex.steps do
+    local st = ex.steps[i]
+    if st.k == "place" then
+      local p = prototypes.entity[st.name]
+      if p and stops_char(S, p.collision_mask) then
+        local cb = p.collision_box
+        local a, b, c, d = cb.left_top.x, cb.left_top.y, cb.right_bottom.x, cb.right_bottom.y
+        if p.supports_direction and st.d and st.d % 2 == 1 then a, b, c, d = b, a, d, c end -- a quarter turn swaps the sides
+        out[#out + 1] = { st.x + a + x0, st.y + b + y0, st.x + c + x1, st.y + d + y1, i = i }
+      end
+    end
+  end
+  return out
+end
+
+local function in_box(b, x, y) return x > b[1] + 1e-6 and x < b[3] - 1e-6 and y > b[2] + 1e-6 and y < b[4] - 1e-6 end
+
+--- Can the character stand at (x, y)?  Not inside a box of `boxes` (but those of the set `skip`), not overlapping a standing entity or a tile that stops it.
+local function can_stand(S, boxes, x, y, skip)
+  for _, b in ipairs(boxes) do
+    if not (skip and skip[b]) and in_box(b, x, y) then return false end
+  end
+  local x0, y0, x1, y1 = char_box(S)
+  local area = { { x + x0, y + y0 }, { x + x1, y + y1 } }
+  for _, f in ipairs(S.surface.find_entities_filtered{ area = area }) do
+    if f ~= S.char and f.valid and f.type ~= "character" and f.type ~= "resource" and stops_char(S, f.prototype.collision_mask) then
+      local bb = f.bounding_box
+      if bb.left_top.x < x + x1 - 1e-6 and bb.right_bottom.x > x + x0 + 1e-6 and bb.left_top.y < y + y1 - 1e-6 and bb.right_bottom.y > y + y0 + 1e-6 then
+        return false
+      end
+    end
+  end
+  for _, q in ipairs({ { x + x0, y + y0 }, { x + x1, y + y0 }, { x + x0, y + y1 }, { x + x1, y + y1 } }) do
+    local t = S.surface.get_tile(floor(q[1]), floor(q[2]))
+    if t.valid and stops_char(S, t.prototype.collision_mask) then return false end
+  end
+  return true
+end
+
+--- The whole straight segment a to b, not its end only: every point 0.15 tiles along it (a clear end alone says nothing about what lies between).
+local function can_walk(S, boxes, a, b, skip)
+  local n = max(1, ceil(dist(a[1], a[2], b[1], b[2]) / 0.15))
+  for k = 1, n do
+    local t = k / n
+    if not can_stand(S, boxes, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, skip) then return false end
+  end
+  return true
+end
+
+--- The nearest of `cands` (points) to `p` that the character can walk to along a clear straight segment.  The boxes of the job's placements that
+--- contain `p` itself (the character stands inside them already: a later placement's box, or the one it is about to make) may be crossed on the way
+--- out, never at the end point.
+local function nearest_clear(S, J, p, cands)
+  local boxes = own_boxes(S, J)
+  local skip = {}
+  for _, b in ipairs(boxes) do
+    if in_box(b, p.x, p.y) then skip[b] = true end
+  end
+  table.sort(cands, function(u, v) return dist(u[1], u[2], p.x, p.y) < dist(v[1], v[2], p.x, p.y) end)
+  for _, q in ipairs(cands) do
+    if can_stand(S, boxes, q[1], q[2]) and can_walk(S, boxes, { p.x, p.y }, q, skip) then return q end
+  end
+  return nil
+end
+
+--- Points on rings round (cx, cy), 24 to a ring.
+local function ring(cx, cy, radii)
+  local out = {}
+  for _, r in ipairs(radii) do
+    for k = 0, 23 do
+      local a = k * math.pi / 12
+      out[#out + 1] = { cx + r * math.cos(a), cy + r * math.sin(a) }
+    end
+  end
+  return out
+end
+
 init_step = function(S, J, st)
   local c, B, ex = S.char, S.builder, J.ex
   local p = c.position
@@ -268,10 +375,13 @@ init_step = function(S, J, st)
     if not c.can_reach_entity(e) and (st.appr or 0) < 2 then
       -- the plan's walk ended where the solver's reach says (tile centres, a margin), the game's reach to this entity is not met: walk up to it
       st.appr = (st.appr or 0) + 1
-      local d = dist(p.x, p.y, e.position.x, e.position.y)
-      local f = max(0, (d - 1.8) / d)
-      table.insert(ex.steps, ex.i, { k = "walk", ph = "walk", ticks = 0, via = { { p.x, p.y }, { p.x + (e.position.x - p.x) * f, p.y + (e.position.y - p.y) * f } },
-                                     adjust = true })
+      -- to a point 1.8 tiles or nearer to it where the character's box clears every own placement and standing entity, along a segment that is
+      -- clear all the way (never straight through the cell's own placements)
+      local to = nearest_clear(S, J, p, ring(e.position.x, e.position.y, { 1.8, 1.4, 1.0 }))
+      if not to then
+        return fail(S, J, string.format("the character cannot reach the %s at (%.1f, %.1f) from (%.2f, %.2f) and no clear point near it is open", st.name, e.position.x, e.position.y, p.x, p.y))
+      end
+      table.insert(ex.steps, ex.i, { k = "walk", ph = "walk", ticks = 0, via = { { p.x, p.y }, to }, adjust = true })
       ex.i = ex.i - 1
       ex.cur = nil
       J.adjust_steps = (J.adjust_steps or 0) + 1
@@ -287,17 +397,24 @@ init_step = function(S, J, st)
     c.mining_state = { mining = true, position = e.position }
   elseif st.k == "place" then
     local hw, hh = half_extent(st.name, st.d)
-    -- the character standing where the entity goes: step aside first (a walk of its own, recorded as a side step)
-    if math.abs(p.x - st.x) < hw + 0.25 and math.abs(p.y - st.y) < hh + 0.25 then
+    -- the character standing where the entity goes: step aside first (a walk of its own, recorded as a side step).  The same rule as the planner's
+    -- `step_off`: cut off when the point lies inside the entity's collision box enlarged by the character's box (from the game's data).
+    local me
+    for _, bx in ipairs(own_boxes(S, J)) do if bx.i == ex.i then me = bx end end
+    if me and in_box(me, p.x, p.y) then
       st.side = (st.side or 0) + 1
       if st.side > B.side_tries then return fail(S, J, "the character stands where the " .. st.name .. " goes and cannot step aside") end
-      local dx, dy = p.x - st.x, p.y - st.y
-      local n = sqrt(dx * dx + dy * dy)
-      if n < 0.01 then dx, dy, n = 1, 0, 1 end
-      local r = max(hw, hh) + 1.3
-      local want = { st.x + dx / n * r, st.y + dy / n * r }
-      local to = S.surface.find_non_colliding_position("character", want, 3, 0.1) or want
-      table.insert(ex.steps, ex.i, { k = "walk", ph = "walk", ticks = 0, via = { { p.x, p.y }, { to.x or to[1], to.y or to[2] } }, side = true })
+      local cands = {}
+      for _, extra in ipairs({ 0.08, 0.5, 1.0, 1.6 }) do
+        for _, x in ipairs({ me[1] - extra, (me[1] + me[3]) / 2, me[3] + extra }) do
+          for _, y in ipairs({ me[2] - extra, (me[2] + me[4]) / 2, me[4] + extra }) do
+            if not in_box(me, x, y) then cands[#cands + 1] = { x, y } end
+          end
+        end
+      end
+      local to = nearest_clear(S, J, p, cands)
+      if not to then return fail(S, J, "the character stands where the " .. st.name .. " goes and no clear point beside it is open") end
+      table.insert(ex.steps, ex.i, { k = "walk", ph = "walk", ticks = 0, via = { { p.x, p.y }, to }, side = true })
       ex.i = ex.i - 1
       ex.cur = nil
       J.side_steps = (J.side_steps or 0) + 1
@@ -312,8 +429,10 @@ init_step = function(S, J, st)
       -- a short walk of its own (recorded as an adjust step, J.adjust_steps) only when the game itself refuses, a far one fails the job
       if d <= B.reach + B.adjust_max and (st.adj or 0) < 2 then
         st.adj = (st.adj or 0) + 1
-        local f = (d - (B.reach - 0.8)) / d
-        local to = { p.x + (st.x - p.x) * f, p.y + (st.y - p.y) * f }
+        local to = nearest_clear(S, J, p, ring(st.x, st.y, { B.reach - 0.8, B.reach - 1.6, B.reach - 2.4 }))
+        if not to then
+          return fail(S, J, string.format("out of the builder's reach: the %s at (%.1f, %.1f) is %.2f tiles from (%.2f, %.2f) and no clear point nearer is open", st.name, st.x, st.y, d, p.x, p.y))
+        end
         table.insert(ex.steps, ex.i, { k = "walk", ph = "walk", ticks = 0, via = { { p.x, p.y }, to }, adjust = true })
         ex.i = ex.i - 1
         ex.cur = nil
@@ -686,6 +805,7 @@ function builder.begin(S, K, k)
   J.ex = { steps = pl.steps, i = 0, cur = nil, left = left }
   J.lastpos = { cp.x, cp.y }
   S.job = J
+  skill.log_start(S, J) -- the job's start is logged when it starts (the audit reads it as on-time evidence)
   S.job_stats.started = S.job_stats.started + 1
   S.job_stats.builder = (S.job_stats.builder or 0) + 1
   register()
@@ -724,6 +844,17 @@ bridge.register("macro_builder_plan", function(req)
   if not S.builder then return { ok = false, why = "the real builder is off" } end
   S.builder_plan = { tick = game.tick, kind = req.kind, fail = req.fail, plan = req.plan }
   return { ok = true, tick = game.tick }
+end)
+
+--- Test hook (tests/test_exec_walks_game.py): the point the adjust and side-step walks would choose.  {pos = {x, y}, places = {{name, x, y, d}}, cands = {{x, y}}}:
+--- the nearest of `cands` that the character can walk to from `pos` when the job still has to place `places`.  Changes nothing in the game.
+bridge.register("macro_builder_clear_point", function(req)
+  local S = state()
+  local J = { ex = { i = 1, steps = {} } }
+  for _, pl in ipairs(req.places or {}) do
+    J.ex.steps[#J.ex.steps + 1] = { k = "place", name = pl.name, x = pl.x, y = pl.y, d = pl.d }
+  end
+  return { ok = true, to = nearest_clear(S, J, { x = req.pos[1], y = req.pos[2] }, req.cands) or false }
 end)
 
 return builder
