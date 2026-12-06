@@ -34,7 +34,7 @@ def _away(inst, kind, dx=30.0):
     return h["hint"], h["char"], (sx, sy)
 
 
-def test_a_cliff_wall_across_the_route_is_walked_around_or_refused_never_hung():
+def test_a_cliff_wall_across_the_route_is_refused_and_built_flat_never_hung():
     spec = MacroSpec(logistics="inserters")
     be = RealBackend(spec, 1, instance_ids=[94], seed=1234,
                      cfg=RealConfig(reseed=False, measure_logistics=True, builder=BuilderConfig(), map_gen={"cliffs": True}))
@@ -56,24 +56,17 @@ def test_a_cliff_wall_across_the_route_is_walked_around_or_refused_never_hung():
                                  "rcon.print(e and 1 or 0)" % (x, y)) or 0)
         assert made >= 8, "the cliff wall could not be built"
         seen = len(be.job_records[0])
+        flat0 = inst.call("macro_jobs", since=0)["flat"]
         be.do(0, "build", KIND)
         log = be._builder.log[-1]
         print("CLIFF made", made, "plan ok", log.get("ok"), "why", log.get("why"), "tiles", log.get("tiles"))
-        if log.get("ok"):
-            for _ in range(200):
-                if len(be.job_records[0]) > seen:
-                    break
-                be.do(0, "wait_long")
-            assert len(be.job_records[0]) > seen, "the job hung: no record after 200 polls"
-            rec = be.job_records[0][-1]
-            print("CLIFF job", rec["status"], rec.get("fail_reason"), rec["planned"]["ticks"], rec["builder_ticks"], rec.get("side_steps"), rec.get("adjust_steps"))
-            assert not rec.get("unstuck") and not rec.get("reactive"), (rec.get("unstuck"), rec.get("reactive"))
-            ph = rec["planned"]
-            assert ph["walk_tiles"] > 1.15 * ph["walk_straight_tiles"], ("the wall is no detour", ph["walk_tiles"], ph["walk_straight_tiles"])
-            assert rec["status"] in ("connected", "partial", "failed"), rec["status"]
-            if rec["status"] == "failed":
-                assert rec.get("fail_reason"), "a failed job says why"
-        else:
-            assert log.get("why"), "a refused plan says why"        # Unreachable / NoCell: the flat build, with the reason in the log and the job statistics
+        # the branch this wall takes (docs/EXECUTOR.md 15.9): no way round exists, so the planner refuses (Unreachable), the BUILD is the declared flat build
+        # with that reason, and no walking job starts (nothing hangs)
+        assert log.get("ok") is False and str(log.get("why", "")).startswith("Unreachable"), (log.get("ok"), log.get("why"))
+        assert inst.call("macro_jobs", since=0)["flat"] == flat0 + 1, "the BUILD was not counted as the flat build"
+        assert be.job_stats[0].get("flat_why") is not None
+        for _ in range(5):
+            be.do(0, "wait_long")
+        assert len(be.job_records[0]) == seen, "a walking job started in spite of the refusal"
     finally:
         be.close()

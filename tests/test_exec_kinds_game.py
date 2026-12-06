@@ -92,6 +92,7 @@ def test_a_rock_on_the_site_and_on_the_route():
             ok = int(inst.lua(f"local s = game.surfaces[1]; local e = s.create_entity{{name = '{rock}', position = {{{x}, {y}}}}}; rcon.print(e and 1 or 0)") or 0)
             made.append((x, y, ok))
         assert made[0][2], ("the rock could not be created on the site", made)
+        assert made[1][2], ("the rock could not be created on the route", made)
         seen = len(be.job_records[0])
         be.do(0, "build", mj.KIND)
         for _ in range(150):
@@ -106,6 +107,25 @@ def test_a_rock_on_the_site_and_on_the_route():
         sx0, sy0 = spots[0]
         left = int(inst.lua(f"rcon.print(game.surfaces[1].count_entities_filtered{{name = '{rock}', position = {{{sx0}, {sy0}}}, radius = 1.5}})") or 0)
         assert left == 0, "the rock on the site still stands"
+        rx, ry = spots[1]
+        on_route = int(inst.lua(f"rcon.print(game.surfaces[1].count_entities_filtered{{name = '{rock}', position = {{{rx}, {ry}}}, radius = 1.5}})") or 0)
+        assert on_route == 1, "the rock on the route was walked around (still stands), not mined"
+        assert rec["clearing"]["rocks"] == 1, rec["clearing"]      # only the rock on the site was mined
         assert rec["planned"]["phases"].get("walk", 0) > 100, "the way to the site was a real walk"
     finally:
         be.close()
+
+
+def test_clearing_is_planned_at_the_forces_real_mining_speed():
+    """steel-axe (a technology; in a normal game it researches itself by trigger after 50 steel plates) raises ``LuaForce.manual_mining_speed_modifier``: the mod
+    reports it in every prepare and the planner charges mining at base * (1 + it).  Researched through the game (the cheat finishes the technology, its effect is the
+    game's), planned and actual clearing ticks of a forest row agree within 3 % (before: 5468 planned against 4714 actual ticks per job)."""
+    kind = "stone-furnace:steel-plate"
+    lines = _mj().run(seed=5, jobs=4, density=0.40, instance=94, kind=kind, extra_techs=("steel-axe",))
+    _clean(lines, kind)
+    assert all(ln["plan"].get("mine_mod", 0) > 0 for ln in lines), [ln["plan"].get("mine_mod") for ln in lines]
+    planned = sum(ln["record"]["planned"]["phases"].get("clear", 0) for ln in lines)
+    actual = sum(ln["record"]["actual"].get("clear", 0) for ln in lines)
+    print("STEEL-AXE clear ticks planned", planned, "actual", actual, "mine_mod", lines[0]["plan"]["mine_mod"], "totals",
+          sum(ln["record"]["planned"]["ticks"] for ln in lines), sum(ln["record"]["builder_ticks"] for ln in lines))
+    assert planned > 0 and abs(planned - actual) <= 0.03 * actual, (planned, actual)

@@ -79,6 +79,8 @@ class RealBuilder:
         if self.cfg.place_ticks is not None:
             over["place_ticks"] = int(self.cfg.place_ticks)
         self.params = sv["Params"].load(self.gd, **over)
+        self.mine_mod = 0.0
+        self.base_params = self.params   # the data file's mining speed; ``params`` is this with the force's mining bonus of the last prepare
         self.lua_tol: dict = {}      # the mod's tolerances in force, from the first prepare
         self.logs: dict = {}         # per env: one dict per prepared BUILD of the env's running episode (reset(env) empties it), what was planned or why not
         self.counts = {"prepared": 0, "planned": 0, "refused": {}, "errors": {}}   # the same over the whole game (what the trace's meta reports); never reset
@@ -93,6 +95,18 @@ class RealBuilder:
             row = sp.kind_bill[k.index]
             bills[k.name] = {sp.items[i]: float(row[i]) for i in range(len(row)) if row[i] > 0}
         return {"bills": bills, **self.cfg.lua}
+
+    def _set_mine_mod(self, mod: float) -> None:
+        """Plan mining at the force's real speed: ``manual_mining_speed_modifier`` (LuaForce; the speed is multiplied by 1 + it) read by the mod in each prepare.
+        A technology (steel-axe, researched by trigger after 50 steel plates) raises it; ``Params.mining_speed`` and the trees' ``clear_info`` ticks follow, and
+        ``validate_plan`` is given the same value through ``charges_of(self.params)``."""
+        from dataclasses import replace
+        from .solvers.steps import mine_ticks
+        from .solvers.clearing import yields_of
+        p = replace(self.params, mining_speed=self.base_params.mining_speed * (1.0 + mod))   # only the mining speed: a caller's other charges (place_ticks...) stay
+        info = {n: (mine_ticks(self.gd, n, p), yields_of(self.gd, n), p.reach_of(n, "tree")) for n, c in self.gd.clearables.items() if c["kind"] == "tree"}
+        self.params = replace(p, clear_info=info)
+        self.mine_mod = mod
 
     def bill_items(self, kind: str) -> list:
         from .spec import BILL_ITEMS
@@ -158,6 +172,9 @@ class RealBuilder:
             return rec
         if prep.get("tol") and not self.lua_tol:
             self.lua_tol = dict(prep["tol"])
+        if prep.get("ok"):
+            self._set_mine_mod(float(prep.get("mine_mod") or 0.0))
+            rec["mine_mod"] = self.mine_mod
         if not prep.get("ok"):
             rec.update(ok=False, why=str(prep.get("why")), skipped=True)  # not a job kind / busy / no power: macro_step decides and says why
             return rec

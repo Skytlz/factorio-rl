@@ -72,7 +72,7 @@ def plant_forest(inst, seed: int, job: int, density: float, kind: str = KIND) ->
     return planted
 
 
-def run(seed: int, jobs: int = 10, density: float = 0.0, instance: int = 94, out: str | None = None, teleport: str = "", kind: str = KIND) -> list:
+def run(seed: int, jobs: int = 10, density: float = 0.0, instance: int = 94, out: str | None = None, teleport: str = "", kind: str = KIND, extra_techs: tuple = ()) -> list:
     """Run ``jobs`` BUILDs of one furnace cell on map ``seed`` (a forest of ``density`` planted round each site); -> one dict per job (the jsonl lines)."""
     path = Path(out) if out else None
     if path is not None:
@@ -83,7 +83,7 @@ def run(seed: int, jobs: int = 10, density: float = 0.0, instance: int = 94, out
     try:
         be.reset()
         tech = spec.gd.unlocking_tech(next(k for k in spec.kinds if k.name == kind).recipe)      # a furnace crafts only a recipe that is researched (steel: steel-processing)
-        be.cheat(0, techs=POWER_TECHS + ([tech] if tech and tech not in POWER_TECHS else []), items=POWER_ITEMS)
+        be.cheat(0, techs=POWER_TECHS + ([tech] if tech and tech not in POWER_TECHS else []) + list(extra_techs), items=POWER_ITEMS)
         for k in ("offshore-pump", "boiler", "steam-engine"):
             be.do(0, "build", k)
         inst = be.instances[0]
