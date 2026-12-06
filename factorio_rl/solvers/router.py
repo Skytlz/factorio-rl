@@ -193,15 +193,16 @@ class _Disconnected(Exception):
 
 
 class _Gate:
-    """One-shot trip wire of a ``_solve_run``: when its budget falls below ``trig`` (that much work done), ``_search`` charges ``cost`` and calls ``check``
-    (False: ``_Disconnected``), once."""
+    """One-shot trip wire of a ``_solve_run``: when its budget falls below ``trig`` (that much work done), ``_search`` calls ``check`` once
+    (False: ``_Disconnected``).  ``cost`` is what the check is worth in work units; ``_solve_run`` charges it AFTER the search (7-R1)."""
 
     def __init__(self, trig, check, cost):
         self.trig, self.check, self.cost, self.armed = trig, check, cost, True
 
     def fire(self, budget):
         self.armed = False
-        budget[0] -= self.cost         # may go below 0: a connected goal then ends in ``search_cap`` at the next unit, a disconnected one is ``no_path`` all the same
+        # the cost is NOT taken from the budget here: the search that carries the gate must not lose a run that fits its budget to the check (seventh review 7-R1);
+        # ``_solve_run`` charges it when that search is over, so the call (and the searches after this one) still pay for it
         if not self.check():
             raise _Disconnected()
 
@@ -270,10 +271,8 @@ def fair_later_set(left: int, gaves: list) -> list:
     return []
 
 
-def _same_part(surch, W: int, H: int, P: tuple, T: tuple, reach: int) -> bool:
-    """A cheap over-approximation of "a run can exist": are the tiles ``P`` and ``T`` in one part of the ground a belt or pipe may stand on (4-connected
-    tiles with a finite price), where two parts also join across a straight gap of 1 to ``reach - 1`` tiles?  The router needs more than this (the
-    gap rules, headings, the end rule), so True means "maybe" and False means surely no run."""
+def _parts(surch, W: int, H: int, reach: int):
+    """The labelling behind ``_same_part``: returns ``same(P, T)``, the answer for a pair of tiles, so one flood fill serves any number of pairs."""
     ok = np.asarray(surch, dtype=float).reshape(H, W) < INF
     flat = ok.ravel().tolist()
     N = W * H
@@ -306,8 +305,33 @@ def _same_part(surch, W: int, H: int, P: tuple, T: tuple, reach: int) -> bool:
                     ra, rb = find(pa), find(pb_)
                     if ra != rb:
                         parent[ra] = rb
-    lp, lt = int(L[P[1], P[0]]), int(L[T[1], T[0]])
-    return lp >= 0 and lt >= 0 and find(lp) == find(lt)
+
+    def same(P: tuple, T: tuple) -> bool:
+        lp, lt = int(L[P[1], P[0]]), int(L[T[1], T[0]])
+        return lp >= 0 and lt >= 0 and find(lp) == find(lt)
+    return same
+
+
+def _same_part(surch, W: int, H: int, P: tuple, T: tuple, reach: int) -> bool:
+    """A cheap over-approximation of "a run can exist": are the tiles ``P`` and ``T`` in one part of the ground a belt or pipe may stand on (4-connected
+    tiles with a finite price), where two parts also join across a straight gap of 1 to ``reach - 1`` tiles?  The router needs more than this (the
+    gap rules, headings, the end rule), so True means "maybe" and False means surely no run."""
+    return _parts(surch, W, H, reach)(P, T)
+
+
+def part_checker(grid: WorldGrid, mover: Mover, costs: CostModel):
+    """``same(src, dst) -> bool`` for the planners that run several routes (the fluid planners, issue 39 seventh review R2): False means SURELY no run between two
+    free tiles of ``grid`` (the over-approximation of ``_same_part``: only the terrain prices count, not the stock, the fed belts, other fluids or the banned
+    tiles, which can only remove ground, and the hop reach is the mover's whole reach), so a candidate with such a pair needs no search and no budget to
+    read ``no_path``.  A tile that is not free on the bare ground, or outside the grid, answers True (the router says why, ``blocked_endpoint``)."""
+    W, H = grid.W, grid.H
+    base = costs.tile_arrays(grid)[0]
+    reach = mover.hop_reach if mover.hop_entity and mover.hop_reach >= 2 else 0
+    same = _parts(base.ravel().tolist(), W, H, reach)
+
+    def free(t):
+        return 0 <= int(t[0]) < W and 0 <= int(t[1]) < H and np.isfinite(base[int(t[1]), int(t[0])])
+    return lambda a, b: not (free(a) and free(b)) or same((int(a[0]), int(a[1])), (int(b[0]), int(b[1])))
 
 
 def _search(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, max_u, max_k, start_heads=(0, 1, 2, 3),
@@ -555,8 +579,8 @@ def _closed_off(surch, W: int, H: int, A: tuple, B: tuple, reach: int, nogap, pc
 def _solve_run(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, budget):
     """``_solve_stages`` with a cheap exit for the goal that no run reaches: once the search has used ``trip = max(_STAGE1, budget // 8)`` units without a
     verdict (the first stage of the code before the fourth review, so a goal no run reaches reads ``no_path`` from a budget of 16 000 units on, on every grid, and
-    an ordinary search of the default budget, whose trip is 125 000 units, never pays for the check), the connectivity pre-check (``_same_part``, charged W x H / 20
-    units; the charge may take the budget below 0) says whether the goal can be reached at all, and the search goes on only if it can.  The same single search carries
+    an ordinary search of the default budget, whose trip is 125 000 units, never pays for the check), the connectivity pre-check (``_same_part``, W x H / 20
+    units, charged AFTER the search it served so that a run that fits the budget is never lost to it, seventh review 7-R1; the charge may take the budget below 0) says whether the goal can be reached at all, and the search goes on only if it can.  The same single search carries
     on (no restart) and the trip point never falls when the budget grows, so the verdict is monotone in the budget: a call that gives a verdict with ``max_nodes = n``
     gives the same one with every larger number."""
     total = budget[0]
@@ -572,6 +596,9 @@ def _solve_run(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, ca
         return _solve_stages(*args, 0, gate)
     except _Disconnected:
         return None
+    finally:
+        if gate is not None and not gate.armed:
+            budget[0] -= gate.cost            # the flood fill of the gate, charged after the search it served (it may take the budget below 0)
 
 
 def _solve_stages(W, H, surch, cliff, bad, pc, nogap, P, T, pb, pug, reach, tpc, cap_price, cap_ug, cap_k, starts, src_hop, dst_hop, budget, floor, gate=None):
@@ -864,6 +891,10 @@ def find_route(grid: WorldGrid, mover: Mover, src: Tile, dst: Tile, *, costs: Co
         cap_stock = bool(costs.explosive) and bool(cliff.any()) and ncaps != INF      # explosives matter only where there is a cliff
         if hop_stock or cap_stock:  # is there a run if stock were not a limit?  then say so (``max_hops`` is no stock: it still binds)
             full = mover.hop_reach >= 2 and mover.hop_entity is not None and (max_hops is None or max_hops >= 1)
+            if budget_n - bud[0] >= max(_STAGE1, budget_n // 8) and not _same_part(sl_on, W, H, src, dst, mover.hop_reach if full else 0):
+                # the search above ran past its trip, so the connectivity check was charged and the diagnosis below has little budget left (it could only say search_cap): but no run exists even with unlimited stock (the same
+                # over-approximation, on the ground with every cliff and every hop allowed), so the verdict is no_path (seventh review, Opus fix 2)
+                raise NoRoute("no_path", f"no {mover.kind} run from {src} to {dst} over this terrain, whatever the stock")
             try:
                 r2 = _solve_end(W, H, sl_on, cl_all, bad, pc, nogap, src, dst, pb, costs.piece_price(mover.hop_entity) if full else None,
                                 mover.hop_reach if full else 0, tpc, costs.capsule_price() if costs.explosive or costs.unit_prices else 0.0,

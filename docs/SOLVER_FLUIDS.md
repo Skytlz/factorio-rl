@@ -88,6 +88,7 @@ and is a bug).
 * `plan_oil_field` takes a site (or tries `find_machine_sites` in order), sizes the pumpjacks to the machine's crude need at crafting speed 1 (`crude / (recipe time / speed)`:
   20 / s for oil processing, two pumpjacks at 100 %), runs the crude from the first pumpjack's output tile to the machine's crude stub, joins the others to that trunk, and routes
   every other port.  Wells are given in grid tiles; the grid's `ORE` class under a well tile is allowed only for the pumpjack on it.
+  Component check (seventh review 7-R2): before the sites share the budget (`_fair`), every site whose port stub cannot reach the end given for its fluid (`feeds`, `sinks`) on the bare ground, hops of the pipe-to-ground included (`router.part_checker`, an over-approximation: it can only say "maybe" too often), is `no_path` at once, with no search and no share of the work budget; the other sites run as before.  Before, an unreachable sink read `search_cap` at every budget from 2 000 to 50 000 (the sites split the budget) and `no_path` from 100 000.  The crude port has no end given (the wells are chosen by the planner) and is not checked.
 
 ## 3. Game rules: verified from the dump, derived, unverified
 

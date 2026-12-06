@@ -879,7 +879,7 @@ def test_under_bill_a_build_takes_what_the_codec_plans_and_the_hand_crafts_lengt
         sim = lsim(sp, hand_table(ticks=(2000.0, 2000.0), p=p), codec=codec)
         sim.set_state(stock=stock, techs=list(sp.techs))
         assert bool(codec.action_mask(sim.raw())[0, sp.encode_action("build", FURNACE)])
-        ok, consume, gain, seconds = codec.build_execute(sim.whole_stock(), sim.tech_done, torch.tensor([k]), pole_need=sim._pole_need(), machines=sim.machines)
+        ok, consume, gain, seconds = codec.build_execute(sim.whole_stock(), sim.tech_done, torch.tensor([k]), pole_need=sim._pole_need(), machines=sim.machines, power_sat=sim.p_sat)
         assert bool(ok[0]) and float(seconds[0]) > 0 and float(consume[0, ix["iron-plate"]]) > 0 and float(consume[0, ix["wood"]]) > 0
         before = sim.stock.clone()
         step(sim, "build", FURNACE)
@@ -1106,8 +1106,8 @@ def test_randomized_games_conserve_items_exactly(fullspec):
                       cls=sim.pend_cls.clone(), k=sim.pend_k.clone(), gain=sim.pend_gain.clone(), machines=sim.machines.clone())
         kind = sim.act_kind[a]
         whole = sim.whole_stock()
-        ok, consume, gain, _ = codec.build_execute(whole, sim.tech_done, kind, pole_need=sim._pole_need(), machines=sim.machines)  # the plan, before the step
-        waived = codec.bill_waived(whole, sim.tech_done, kind, pole_need=sim._pole_need(), machines=sim.machines)
+        ok, consume, gain, _ = codec.build_execute(whole, sim.tech_done, kind, pole_need=sim._pole_need(), machines=sim.machines, power_sat=sim.p_sat)  # the plan, before the step
+        waived = codec.bill_waived(whole, sim.tech_done, kind, pole_need=sim._pole_need(), machines=sim.machines, power_sat=sim.p_sat)
         full = kind_bill[kind]
         skip = torch.minimum(full, torch.minimum(unpaid[rows, kind], sim.machines.gather(1, kind.unsqueeze(1)) * full))  # (what a remove would skip)
         held_old = held.clone()

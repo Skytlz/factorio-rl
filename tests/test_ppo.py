@@ -900,7 +900,7 @@ def test_train_macro_job_settings_are_options_of_the_run(tmp_path, monkeypatch, 
 
     assert env_of().spec.fingerprint == MacroSpec().fingerprint == "55897a13be6c"
     for flags, fp in (({"builder_jobs": True}, "ef49674aaae2"), ({"builder_jobs": True, "remove": True}, "c44ad37ce7cb"),
-                      ({"builder_jobs": True, "bill": True}, "7d0531e1be5a")):
+                      ({"builder_jobs": True, "bill": True}, "0ed9e29ef045")):
         env = env_of(**flags)
         assert env.spec.fingerprint == fp
         assert env.backend.duration_table.hash == DurationTable.load().hash  # the shipped prior

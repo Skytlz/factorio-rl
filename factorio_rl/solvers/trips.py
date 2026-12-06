@@ -105,18 +105,60 @@ def stack_size(gd, item: str) -> int:
 
 
 # ---------------------------------------------------------------------------------------------------------------- the job description
-def solid_box(entity: str, gd) -> Optional[tuple]:
+def _turn(box, direction) -> tuple:
+    """A box (x0, y0, x1, y1) about an entity's centre turned ``direction`` quarter turns clockwise (0 north, 1 east, 2 south, 3 west: the arena's headings); None: as given."""
+    x0, y0, x1, y1 = box
+    for _ in range(0 if direction is None else int(direction) % 4):
+        x0, y0, x1, y1 = -y1, x0, -y0, x1
+    return (x0, y0, x1, y1)
+
+
+def _footprint(entity: str, direction, gd) -> tuple:
+    """(w, h) tiles the entity covers, from the data file's sizes (north), swapped for an east or west heading."""
+    w, h = gd.tile_sizes.get(entity) or gd.footprints.get(entity, (1, 1))
+    return (h, w) if direction is not None and int(direction) % 2 else (w, h)
+
+
+def _box_tiles(box) -> set:
+    """The tiles whose area a box (x0, y0, x1, y1 in grid coordinates) overlaps with positive area."""
+    return {(x, y) for x in range(int(math.floor(box[0] + 1e-7)), int(math.ceil(box[2] - 1e-7)))
+            for y in range(int(math.floor(box[1] + 1e-7)), int(math.ceil(box[3] - 1e-7)))}
+
+
+def own_small_boxes(grid, gd) -> dict:
+    """``{tile: (x0, y0, x1, y1)}`` in grid coordinates of the tiles an own entity of ONE tile that closes to the character (a pole, a chest, an inserter, a pipe) fills in
+    the grid, with the entity's true collision box about the tile's centre (the data file's: a pole 0.3 wide).  The grid blocks the whole tile (nothing may be placed on it),
+    the character walks up to the box.  Machines of several tiles are not here: their tiles stay blocked as a whole."""
+    out: dict = {}
+    if grid is None or getattr(grid, "own", None) is None:
+        return out
+    import numpy as np
+    from .grid import Own, Terrain
+    hard = [int(t) for t in (Terrain.WATER, Terrain.CLIFF, Terrain.ROCK, Terrain.FOREIGN, Terrain.ENEMY, Terrain.UNEXPLORED)]
+    mask = np.isin(grid.own, [int(o) for o in (Own.PIPE, Own.PIPE_UG, Own.POLE, Own.OTHER)]) & ~np.isin(grid.terrain, hard)
+    for y, x in zip(*np.nonzero(mask)):
+        nm = grid.proto_name(int(x), int(y))
+        b = solid_box(nm, gd) if nm else None
+        if b is None or tuple(gd.tile_sizes.get(nm) or gd.footprints.get(nm, (1, 1))) != (1, 1):
+            continue
+        out[(int(x), int(y))] = (int(x) + 0.5 + b[0], int(y) + 0.5 + b[1], int(x) + 0.5 + b[2], int(y) + 0.5 + b[3])
+    return out
+
+
+def solid_box(entity: str, gd, direction=None) -> Optional[tuple]:
     """The box (x0, y0, x1, y1 about its centre) a placed ``entity`` closes to the character, or None where the character walks over it.  Both come from the dump
     through ``GameData``: ``collision_boxes`` (a chest 0.7 wide, an inserter 0.3, a furnace 1.4 ...) and ``blocks_character`` (the collision mask of the prototype or the
     default of its type; belts, splitters, pipes to ground are walked over).  The direction of a placement is not known here: a box that is not square is taken as the
-    square that holds it turned either way."""
+    square that holds it turned either way; given ``direction`` (0 to 3 quarter turns clockwise from north) the box is turned as the placement is (issue 42, 7-V3)."""
     if not gd.blocks_character(entity):
         return None
     b = gd.collision_boxes.get(entity)
     if b is None:
-        w, h = gd.tile_sizes.get(entity) or gd.footprints.get(entity, (1, 1))          # no box in the dump: the whole footprint
+        w, h = _footprint(entity, direction, gd)          # no box in the dump: the whole footprint
         return (-w / 2.0, -h / 2.0, w / 2.0, h / 2.0)
     (x0, y0), (x1, y1) = b
+    if direction is not None:
+        return _turn((x0, y0, x1, y1), direction)
     if abs((x1 - x0) - (y1 - y0)) > 1e-9:
         r = max(abs(x0), abs(y0), abs(x1), abs(y1))
         return (-r, -r, r, r)
@@ -128,9 +170,9 @@ def _placement_box(p, gd) -> tuple:
     ent = p.entity or p.item
     b = gd.collision_boxes.get(ent)
     if b is None:
-        w, h = gd.tile_sizes.get(ent) or gd.footprints.get(ent, (1, 1))
+        w, h = _footprint(ent, p.direction, gd)
         return (p.x - w / 2.0, p.y - h / 2.0, p.x + w / 2.0, p.y + h / 2.0)
-    (x0, y0), (x1, y1) = b                       # as the data gives it: the orientation the footprint (w, h) of the placement has
+    x0, y0, x1, y1 = _turn((b[0][0], b[0][1], b[1][0], b[1][1]), p.direction)          # as the data gives it, turned as the placement is
     return (p.x + x0, p.y + y0, p.x + x1, p.y + y1)
 
 
@@ -139,24 +181,25 @@ def _overlaps(tree_box, tree_xy, box) -> bool:
     return (tree_xy[0] + tx0 < box[2] - 1e-7 and tree_xy[0] + tx1 > box[0] + 1e-7 and tree_xy[1] + ty0 < box[3] - 1e-7 and tree_xy[1] + ty1 > box[1] + 1e-7)
 
 
-def step_off(tl, entity: str, x: float, y: float, gd, later=()) -> None:
+def step_off(tl, entity: str, x: float, y: float, gd, later=(), direction=None) -> None:
     """The builder stands where the entity goes, or where it would be cut off by it: the game refuses a placement on the character, and the character may not stay
     inside what it places.  The walks start from the character's point, step to the inside of its tile (``hw`` from the edges) and go on over tile centres, so the
     character is cut off when the entity's box (enlarged by the character's half width) holds the point, that inner point or the tile's centre, or lies across
     the first two moves.  Walk before the placement to the nearest point just outside the box that is not cut off and that the character can stand on; the character
-    clear of the box already, or an entity it can walk over: nothing to do.  ``later``: (entity, x, y) of the placements still to come in the job: the point is
+    clear of the box already, or an entity it can walk over: nothing to do.  ``later``: (entity, x, y[, direction]) of the placements still to come in the job: the point is
     chosen outside their boxes too when it can be (a stand beside the next placement only moves the same problem on), else outside this one's only."""
-    box = solid_box(entity, gd)
+    box = solid_box(entity, gd, direction)
     if box is None:
         return
     hw = float(gd.character["collision_half_width"])
     tol = 3e-6                                               # the walks treat a tangent as blocked
+    arr = float(getattr(getattr(tl, "params", None), "arrival_tol", 0.0))      # the executor's walk ends up to this far short of its end (macro_builder.lua tol_end): the stand is kept that far outside the box
 
-    def enlarged(ent, ex, ey):
-        bx = solid_box(ent, gd)
+    def enlarged(ent, ex, ey, ed=None):
+        bx = solid_box(ent, gd, ed)
         if bx is None:
             return None
-        return (ex + bx[0] - hw - tol, ey + bx[1] - hw - tol, ex + bx[2] + hw + tol, ey + bx[3] + hw + tol)
+        return (ex + bx[0] - hw - tol - arr, ey + bx[1] - hw - tol - arr, ex + bx[2] + hw + tol + arr, ey + bx[3] + hw + tol + arr)
 
     def inside(q, B) -> bool:
         return B[0] < q[0] < B[2] and B[1] < q[1] < B[3]
@@ -178,16 +221,18 @@ def step_off(tl, entity: str, x: float, y: float, gd, later=()) -> None:
         pts = [tuple(pt), inner, (tx + 0.5, ty + 0.5)]
         return any(inside(q, B) for q in pts) or any(across(a, b, B) for a, b in zip(pts, pts[1:]))
 
-    X0, Y0, X1, Y1 = mine = enlarged(entity, x, y)
+    X0, Y0, X1, Y1 = mine = enlarged(entity, x, y, direction)
     px, py = tl.pos
     if not cut_off((px, py), mine):
         return
-    nxt = [bb for bb in (enlarged(e, ex, ey) for e, ex, ey in later) if bb is not None]
+    nxt = [bb for bb in (enlarged(t[0], t[1], t[2], t[3] if len(t) > 3 else None) for t in later) if bb is not None]
     stand = getattr(tl.metric, "can_stand", None)
     for others in (nxt, []):                                 # outside the placements to come as well first, then this one's box only
-        for extra in (0.08, 0.5, 1.0, 1.6):                  # nearest first: just outside the box, then a step further out
+        for extra in (0.08, 0.5, 1.0, 1.6, 2.4, 3.4):        # nearest first: just outside the box, then a step further out (7-P3: a ring of trees leaves few stands)
             xs, ys = (X0 - extra, x, X1 + extra), (Y0 - extra, y, Y1 + extra)
-            for c in sorted(((a, b) for a in xs for b in ys if (a, b) != (x, y)), key=lambda q: math.hypot(q[0] - px, q[1] - py)):
+            ring = {(X0 - extra + (X1 - X0 + 2 * extra) * f, Y0 - extra + (Y1 - Y0 + 2 * extra) * g_) for f in (0, .125, .25, .375, .5, .625, .75, .875, 1)
+                    for g_ in (0, .125, .25, .375, .5, .625, .75, .875, 1) if f in (0, 1) or g_ in (0, 1)}      # the whole boundary, not the corners and the middles only
+            for c in sorted(({(a, b) for a in xs for b in ys if (a, b) != (x, y)} | ring), key=lambda q: math.hypot(q[0] - px, q[1] - py)):
                 if cut_off(c, mine) or any(cut_off(c, bb) for bb in others) or (stand is not None and not stand(c[0], c[1], hw)):
                     continue
                 try:
@@ -206,6 +251,7 @@ class Placement:
     x: float
     y: float
     entity: Optional[str] = None
+    direction: Optional[int] = None      # 0 north, 1 east, 2 south, 3 west (the arena's headings); None: not known, a box that is not square is taken as the square that holds it turned either way
 
 
 @dataclass(frozen=True)
@@ -426,22 +472,32 @@ class _Work:
         if table and stop.placements:                       # a tile can hold two trees, the grid keeps one id per tile: the table is the source (issue 21, T7)
             from .clearing import clearings_in
             have = {int(getattr(c, "entity_id", -1)) for c in self.clears}
+            no_id = {}                                       # the clearings the job lists with no id, by prototype and point: each stands for one tree of the table (7-P4)
+            for c in self.clears:
+                if int(getattr(c, "entity_id", -1)) <= 0:
+                    k = (c.proto, round(float(c.x), 6), round(float(c.y), 6))
+                    no_id[k] = no_id.get(k, 0) + 1
             tiles = set()
             for p in stop.placements:
-                w, h = (gd.tile_sizes.get(p.entity or p.item) or gd.footprints.get(p.entity or p.item, (1, 1)))
+                w, h = _footprint(p.entity or p.item, p.direction, gd)
                 tiles |= {(x, y) for x in range(int(math.floor(p.x - w / 2 + 1e-7)), int(math.ceil(p.x + w / 2 - 1e-7)))
                           for y in range(int(math.floor(p.y - h / 2 + 1e-7)), int(math.ceil(p.y + h / 2 - 1e-7)))}
+                tiles |= _box_tiles(_placement_box(p, gd))          # a box that leaves its footprint (the offshore pump's) touches trees on the tiles beside it (7-P2)
             from .trees import box_of
             boxes = [_placement_box(p, gd) for p in stop.placements]
             for c in clearings_in(grid, sorted(tiles), gd, params):
                 if c.kind == "tree" and not any(_overlaps(box_of(c.proto), (c.x, c.y), b) for b in boxes):
                     continue                                # the tree touches a tile of the footprint but not the machine's collision box: the game places over it (issue 42, sixth review)
+                k = (c.proto, round(float(c.x), 6), round(float(c.y), 6))
+                if no_id.get(k, 0) > 0 and int(c.entity_id) not in have:
+                    no_id[k] -= 1
+                    continue
                 if int(c.entity_id) not in have:
                     self.clears.append(c)
                     have.add(int(c.entity_id))
         foot = set()                                        # the cliff tiles under the placements must be blown too, however thick the wall (issue 42, T4)
         for p in stop.placements:
-            w, h = (gd.tile_sizes.get(p.entity or p.item) or gd.footprints.get(p.entity or p.item, (1, 1)))
+            w, h = _footprint(p.entity or p.item, p.direction, gd)
             foot |= {(x, y) for x in range(int(math.floor(p.x - w / 2 + 1e-7)), int(math.ceil(p.x + w / 2 - 1e-7)))
                      for y in range(int(math.floor(p.y - h / 2 + 1e-7)), int(math.ceil(p.y + h / 2 - 1e-7)))}
         self.caps = list(capsule_tiles_for(grid, stop.capsule_tiles, sorted(foot), float((getattr(gd, "cliff", None) or {}).get("radius", 0.0))))
@@ -636,7 +692,7 @@ class _Planner:
         start = job.start if job.start is not None else job.home
         check_start = getattr(self.metric, "check_start", None)
         if check_start is not None:
-            check_start(start)          # T5: a start outside the grid or on blocked ground is refused, not walked straight
+            check_start(start, own_small=own_small_boxes(self.grid, gd))          # T5: a start outside the grid or on blocked ground is refused, not walked straight
         tl = Timeline(p, self.metric, start)
         works = [_Work(s, i, gd, p, job.reorder, self.stores[0]["store"].tile, self.grid) for i, s in enumerate(job.stops)]
         demand: dict = {}
@@ -774,10 +830,10 @@ class _Planner:
                 else:
                     use_crafted(pl.item, 1.0)
                     ent = pl.entity or pl.item
-                    step_off(tl, ent, pl.x, pl.y, gd, later=[(q.entity or q.item, q.x, q.y) for q in a.pl[k + 1:]])
+                    step_off(tl, ent, pl.x, pl.y, gd, later=[(q.entity or q.item, q.x, q.y, q.direction) for q in a.pl[k + 1:]], direction=pl.direction)
                     tl.add("place", p.place_ticks, item=pl.item, count=1, entity=ent, to=(pl.x, pl.y), reach=p.build_reach)
                     shut = getattr(tl.metric, "solid", None)
-                    box = solid_box(ent, gd) if shut is not None else None
+                    box = solid_box(ent, gd, pl.direction) if shut is not None else None
                     if box is not None:            # what is placed stands in the way of the walks that follow, as its own box (issue 21, T7: the return walk went through a placed chest)
                         shut(ent, pl.x, pl.y, box)
             if a.give:
@@ -842,20 +898,20 @@ def plan_job(job: JobSpec, gd, *, params: Optional[Params] = None, metric=None, 
     try:
         plan = _Planner(job, gd, params, metric, codec, grid).run()
     except InventoryError as first:
-        # a walk that mines a tree in the way takes its wood (stacks of 100, 25 trees a slot) into the slots the loads filled: plan again with one to four slots
-        # left free for it.  Only a plan that really overflows pays for it; a map whose trees are all out of the way plans as it did without trees.  The wood goes
-        # to the stockpile with the rest of the yields (P8); a route that needs more than four slots of it is refused as ``Infeasible``, not left to a bare error.
+        # a walk that mines a tree in the way takes its wood (stacks of 100, 25 trees a slot) into the slots the loads filled: plan again with one to eight slots
+        # left free for it (7-P4: a belt through 100 trees with the slots full of the bill needs five or six).  Only a plan that really overflows pays for it; a map whose trees are all out of the way plans as it did without trees.  The wood goes
+        # to the stockpile with the rest of the yields (P8); a route that needs more than eight slots of it is refused as ``Infeasible``, not left to a bare error.
         if not getattr(getattr(metric, "trees", None), "n0", 0):
             raise
         plan = None
-        for reserve in (1, 2, 3, 4):
+        for reserve in range(1, 9):
             try:
                 plan = _Planner(job, gd, params, metric, codec, grid, reserve=reserve).run()
                 break
             except InventoryError:
                 continue
         if plan is None:
-            raise Infeasible("capacity", f"the wood of the trees the walks have to mine does not fit the four slots kept free for it ({first})")
+            raise Infeasible("capacity", f"the wood of the trees the walks have to mine does not fit the eight slots kept free for it ({first})")
     if os.environ.get(VALIDATE_ENV):
         _self_check(plan, params, job, grid, gd)
     return plan

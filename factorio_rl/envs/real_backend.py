@@ -466,7 +466,7 @@ class RealBackend:
             self.job_archive[i].append(self.job_records[i])
             self.final_report_archive[i].append(marker)
             if hasattr(self, "modlog_archive"):
-                self.modlog_archive[i].append(self._read_modlog(i))
+                self.modlog_archive[i].append(self._read_modlog(i, final=True))
         self._counters[i], self.job_records[i] = [], []
         self._jobs_seen[i], self._builder_busy[i], self._job_running[i] = 0, 0.0, False
         if getattr(self, "_builder", None) is not None:   # (a stub backend of a test has none)
@@ -604,12 +604,12 @@ class RealBackend:
             return list(self._counters[env])
         raise IndexError(f"env {env} has played {len(self.counter_archive[env])} finished games")
 
-    def _read_modlog(self, i: int) -> str | None:
+    def _read_modlog(self, i: int, final: bool = False) -> str | None:
         """The mod's chained log of the game in progress (``macro_log.jsonl`` in the instance's script-output, inside the repo's instance folder), when one is kept."""
         if not getattr(getattr(self, "cfg", None), "record_log", False):
             return None
         try:
-            self.instances[i].call("macro_log_flush")  # the mod writes its log in blocks: the lines that wait go to the file first
+            self.instances[i].call("macro_log_flush", final=final)  # the mod writes its log in blocks: the lines that wait go to the file first
         except Exception:  # the server is gone: what reached the file is all there is (the audit sees a log that ends early)
             pass
         p = self.instances[i].script_output / "macro_log.jsonl"
