@@ -104,12 +104,18 @@ def test_in_box_is_inclusive_a_touch_is_inside():
         assert r["to"] is False, ("a point on the edge of the enlarged box (touching) was called clear", r)
         r = inst.call("macro_builder_clear_point", pos=[cx, cy], places=places, cands=[[edge + 1.0 / 128.0, cy]])
         assert r["to"], ("a point one lattice step beyond the edge is clear", r)
+        # the stop point is checked against EVERY box of the job's placements still to come, also the ones the character started inside (those are only crossed on the
+        # way out): a second chest whose box holds the character too, a candidate that lies in that second box and outside the first
+        places2 = places + [{"name": "wooden-chest", "x": cx - 0.6, "y": cy, "d": 0}]
+        in_second = cx - 0.6 - CHEST_HW - HW + 0.05                      # inside the second enlarged box, left of the first one's box
+        r = inst.call("macro_builder_clear_point", pos=[cx, cy], places=places2, cands=[[in_second, cy]])
+        assert r["to"] is False, ("a stop point inside a box the character started in was called clear", r)
     finally:
         be.close()
 
 
-def test_a_side_step_runs_when_the_character_stands_where_the_chest_goes():
-    """9-E1 (b): the plan's walk before the first placement ends at that placement's centre: the character stands inside its box, the mod walks it out (a side step,
+def test_a_side_step_runs_when_the_character_stands_where_the_first_placement_goes():
+    """9-E1 (b): the plan's walk before the first placement (the cell's machine, a stone furnace) ends at that placement's centre: the character stands inside its box, the mod walks it out (a side step,
     its first ring of candidates beyond ``tol_end``), the character is outside by more than the touch distance (the game accepted the placement), the job connects."""
     def force(steps, reach, site, inst):
         j, i = _walk_before(steps, "place")
@@ -164,3 +170,78 @@ def test_a_place_adjust_runs_when_the_game_refuses_the_reach_to_a_placement():
     assert rec["status"] == "connected", (rec["status"], rec.get("fail_reason"))
     assert rec.get("adjust_steps", 0) >= 1, "the place adjust did not run"
     assert rec["clearing"]["trees"] == 0 and not rec.get("unstuck") and not rec.get("reactive"), rec["clearing"]
+
+
+def _session(forces):
+    """One game, one furnace-cell job per entry of ``forces`` (each job: the character 30 tiles east of its site, the plan changed by that force after validation);
+    -> the list of (job record, builder log entry)."""
+    mj = _mj()
+    spec, be = _backend()
+    out = []
+    try:
+        be.reset()
+        be.cheat(0, techs=mj.POWER_TECHS, items=mj.POWER_ITEMS)
+        for k in ("offshore-pump", "boiler", "steam-engine"):
+            be.do(0, "build", k)
+        inst = be.instances[0]
+        b = be._builder
+        orig = b._plan
+        for force in forces:
+            be.cheat(0, items=mj.cell_items(spec, mj.KIND))
+            h, (sx, sy) = _away(inst, mj.KIND)
+
+            def patched(inst_, kind, prep, force=force, sx=sx, sy=sy):
+                rec = orig(inst_, kind, prep)
+                if rec.get("ok"):
+                    force(rec["lua_plan"]["steps"], float(prep["reach"]), (sx, sy), inst_)
+                return rec
+
+            b._plan = patched
+            seen = len(be.job_records[0])
+            be.do(0, "build", mj.KIND)
+            for _ in range(150):
+                if len(be.job_records[0]) > seen:
+                    break
+                be.do(0, "wait_long")
+            out.append((be.job_records[0][-1] if len(be.job_records[0]) > seen else None, b.log[-1]))
+        return out
+    finally:
+        be.close()
+
+
+def _edge_force(where, inset):
+    """A walk from the stand the plan has before the first placement to a point ``inset`` tiles inside the edge of that placement's enlarged box (the box plus the character's), on its ``where`` side
+    (west, east, north, south): inset 0 touches, a negative one stands outside by that much.  The mod's walk ends within ``tol_end`` of that point, which is the off-centre
+    arrival of the reviewer's stress test."""
+    import json
+
+    def force(steps, reach, site, inst):
+        j, i = _walk_before(steps, "place")
+        st = steps[i]
+        c = json.loads(inst.lua("local c = prototypes.entity['%s'].collision_box; local h = prototypes.entity['character'].collision_box; "
+                                "rcon.print(helpers.table_to_json({math.max(-c.left_top.x, c.right_bottom.x), math.max(-c.left_top.y, c.right_bottom.y), h.right_bottom.x, h.right_bottom.y}))" % st["name"]))
+        ex, ey = c[0] + c[2], c[1] + c[3]
+        x, y = {"west": (st["x"] - ex + inset, st["y"]), "east": (st["x"] + ex - inset, st["y"]),
+                "north": (st["x"], st["y"] - ey + inset), "south": (st["x"], st["y"] + ey - inset)}[where]
+        ox, oy = steps[j]["via"][-1]                       # a walk of its own from the planned stand to that point: the approach path is the planner's
+        steps.insert(j + 1, {"k": "walk", "ph": "walk", "ticks": 30 + int(8 * ((x - ox) ** 2 + (y - oy) ** 2) ** 0.5), "via": [[ox, oy], [x, y]], "home": False})
+    return force
+
+
+def test_an_off_centre_arrival_on_the_box_edge_connects():
+    """The reviewer's stress test (9-E1, docs/EXECUTOR.md 15.10): 16 jobs in one game, the walk before the first placement ends 0.12, 0.06, 0 tiles inside the edge of that
+    placement's enlarged box or 1/256 outside it, on each of the four sides.  The character then stands inside the box or on its edge: a side step must run (or none is
+    needed), the placement is accepted, and the NEXT planned walk, which starts at a point of the plan the character is no longer at, must not stall.  Every job connects."""
+    forces = [_edge_force(w, d) for w in ("west", "east", "north", "south") for d in (0.12, 0.06, 0.0, -1.0 / 256.0)]
+    res = _session(forces)
+    bad, sides = [], 0
+    for n, (rec, log) in enumerate(res):
+        where = (n, log.get("why"))
+        assert log.get("ok") is True, where
+        assert rec is not None, ("the job did not end", where)
+        sides += rec.get("side_steps", 0) or 0
+        if rec["status"] != "connected":
+            bad.append((n // 4, n % 4, rec["status"], rec.get("fail_reason"), rec.get("stuck_near"), log.get("hint")))
+    print("STRESS side steps", sides, "failed", bad)
+    assert not bad, bad
+    assert sides >= 4, "the stress test made no side step: it tests nothing"
