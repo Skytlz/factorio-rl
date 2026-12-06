@@ -966,3 +966,78 @@ def test_a_candidate_that_overspends_its_share_is_charged_in_full_to_the_shared_
     assert len(seen) >= 2, seen
     assert seen[1] == 20_000 - seen[0] - 5_000, seen
 
+
+# ------------------------------------------------------------------------------------------------ tenth review (issue 39, 10-R1)
+def big_wall_world(kit, n, nh):
+    """``many_wall_world`` on an n x n grid: the wall (8 wide) runs over n - 4 rows, the consumer is at (80, 10), the easy producer at (110, 150), ``nh`` hard producers behind the wall."""
+    def mk():
+        g = blank(n, n)
+        water(g, 38, 46, 0, n - 4)
+        return g
+    specs = [(GEAR, (80, 10), {"utilisation": 0.2}), (FURNACE, (110, 150))]
+    spots = sorted([(x, y) for y in range(2, n - 10, 8) for x in (2, 10, 18, 26) if abs(x - 80) + abs(y - 10) < n], key=lambda s: abs(s[0] - 80) + abs(s[1] - 10))
+    placed = 0
+    for s in spots:
+        if placed >= nh:
+            break
+        try:
+            build(kit, mk(), specs + [(FURNACE, s)])
+            specs.append((FURNACE, s))
+            placed += 1
+        except Exception:
+            continue
+    return build(kit, mk(), specs), placed
+
+
+@pytest.mark.parametrize("n,nh", [(512, 5), (384, 5), (1024, 2), (256, 20)])
+def test_hard_producers_on_a_big_grid_do_not_starve_the_easy_one_and_the_searches_spend_at_most_the_budget(kit, monkeypatch, n, nh):
+    """10-R1 (tenth review): a flood fill per search (W x H / 20 units, charged in full to the plan's list) took 54 948 of the 50 000 mask units in 3 searches on 512 x 512 with five hard
+    producers ahead of an easy one: ``search_cap`` where e74ec1b and 0d8dd60 plan it (384 x 384 with five, 1024 x 1024 with two the same; 256 x 256 with twenty was fine).  The plan labels the
+    ground once (``_components``) and its searches run without a gate: the target is planned, and the searches together spend at most the budget (+ the router's 1 unit)."""
+    w, placed = big_wall_world(kit, n, nh)
+    assert placed == nh
+    spent = []
+    real = C.find_route
+
+    def spy(*a, **k):
+        b = k["max_nodes"]
+        b0 = b[0]
+        try:
+            return real(*a, **k)
+        finally:
+            spent.append(b0 - b[0])
+    monkeypatch.setattr(C, "find_route", spy)
+    m = connect_masks(w, ["iron-plate"])
+    assert m.ok[0], (m.codes, spent)
+    assert len(spent) > nh and sum(spent) <= C.MASK_BUDGET + 1, (len(spent), sum(spent))
+
+
+@pytest.mark.parametrize("n", [64, 256, 512])
+@pytest.mark.parametrize("wall,w,want", [("water", 3, "stock"), ("cliff", 4, "stock"), ("water", 12, "no_path")])
+def test_a_target_that_needs_undergrounds_or_explosives_the_stock_lacks_reads_stock_at_every_budget(kit, n, wall, w, want):
+    """Opus fix 1 (tenth review): with the searches run without a gate and ``_components`` blind to the stock, a target behind a 3-wide water wall (a 4-wide cliff wall) with no undergrounds in
+    stock exhausted the reachable ground: ``search_cap`` (up to 25 000 units on 512 x 512, and the codec lost the "craft this" answer) where c63f29e, e74ec1b and 0d8dd60 read ``stock`` from
+    5 000 to 25 000.  The plan's labelling with the call's stock (``_Labels``: no underground pair, no explosives) skips that search and the diagnosis finds the run with unlimited stock:
+    ``stock`` from 2 100 units on; a wall wider than any underground is ``no_path``."""
+    g = blank(n, n)
+    x0 = n // 2 - w // 2
+    if wall == "water":
+        water(g, x0, x0 + w, 0, n)
+    else:
+        g.terrain[:, x0:x0 + w] = int(Terrain.CLIFF)
+    world = build(kit, g, [(GEAR, (n // 2 + 20, 4), {"utilisation": 0.2}), (FURNACE, (n // 2 - 24, 4))])
+    for b in (2_100, 12_500, 50_000, 400_000):
+        with pytest.raises(NoConnect) as e:
+            plan_connect(world, "iron-plate", stock={UG: 0}, budget=b)
+        assert e.value.code == want, (n, wall, w, b, e.value.code)
+
+
+def test_a_hop_of_exactly_the_maximum_length_is_planned_with_the_stock_labelling(kit, monkeypatch):
+    """Opus fix 2 (second round): the stock labelling (``_components(world, cliffs, hops)``) must join two parts across a gap of ``hop_reach - 1`` tiles; a labelling one tile short read ``stock`` for a
+    target that the plan can reach with the undergrounds it holds."""
+    reach = kit.belt_mover.hop_reach
+    g = blank(80, 24)
+    water(g, 40, 40 + reach - 1, 0, 24)
+    world = build(kit, g, [(GEAR, (50 + reach, 4), {"utilisation": 0.2}), (FURNACE, (24, 4))])
+    pl = plan_connect(world, "iron-plate", stock={UG: 6})
+    assert any(p.entity == UG for p in pl.pieces)
