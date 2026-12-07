@@ -509,8 +509,9 @@ def test_a_well_the_pole_lattice_cannot_reach_across_water_is_not_a_well_the_exe
 
 def test_with_the_landfill_setting_a_pole_line_crosses_the_water_and_the_build_is_charged_the_tiles(spec):
     """Issue 36, the setting.  Seed 3068 has one well that water cuts off from the spawn's part of the pole lattice.  Under
-    ``MacroSpec(landfill=True)`` the survey keeps it (18 wells, none unreachable), its pumpjack reports the landfill its line takes, the
-    BUILD is masked until that is in stock, and it then lays the tiles under the poles and takes them from the stock."""
+    ``MacroSpec(landfill=True)`` the survey keeps it (18 wells, none unreachable) after the 17 that land reaches, its pumpjack reports
+    the landfill its line takes, the BUILD is masked until that is in stock, and it then lays the tiles under the poles and takes them
+    from the stock."""
     sp = MacroSpec(spec.gd, landfill=True)
     lcodec = MacroCodec(sp)
     be = RealBackend(sp, 1, instance_ids=[22], seed=3068, cfg=RealConfig(reseed=False))
@@ -520,7 +521,7 @@ def test_with_the_landfill_setting_a_pole_line_crosses_the_water_and_the_build_i
         info = be.reset_info[0]
         oil, fill = RESOURCES.index("crude-oil"), sp.item_index["landfill"]
         wells = int(game.raw.spots_free[0, oil])
-        assert (info["wells_found"], info["wells_unreachable"], info["wells"], wells) == (18, 0, 18, 18)
+        assert (info["wells_found"], info["wells_unreachable"], info["wells_across_water"], info["wells"], wells) == (18, 0, 1, 18, 18)
         assert game.raw.landfill_need.shape == (1, sp.n_kinds) and not game.raw.landfill_need.any()
         be.cheat(0, all_techs=True, items={"pumpjack": wells + 1, "small-electric-pole": 2000, "offshore-pump": 1, "boiler": 1,
                                            "steam-engine": 2, "coal": 200, "lab": 1})
@@ -535,13 +536,13 @@ def test_with_the_landfill_setting_a_pole_line_crosses_the_water_and_the_build_i
                 assert int((game.raw.landfill_need[0] > 0).sum()) == 1  # the pumpjack kind only
                 assert bool(game.raw.site_ok[0, k]) and not game.valid("build", kp)  # masked for want of landfill, nothing else
                 be.cheat(0, items={"landfill": need + 3})
-                crossings.append(need)
+                crossings.append((built, need))
             assert game.valid("build", kp)
             before = float(game.raw.stock[0, fill])
             game.build(kp)
             assert before - float(game.raw.stock[0, fill]) == need  # exactly the tiles of the line
             built += 1
-        assert crossings == [2] and float(game.raw.stock[0, fill]) == 3  # one line across the water, two tiles
+        assert crossings == [(17, 2)] and float(game.raw.stock[0, fill]) == 3  # one line across the water, two tiles, for the last well: those by land come first
         got = json.loads(be.instances[0].command("/sc __factorio_rl_bridge__ " + POLES_IN_WELLS, timeout=60))
         assert built == got["used"] == got["wells"] == wells == 18 and be.rejected_actions[0] == 0
         assert game.raw.spots_free[0, oil] == 0

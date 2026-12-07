@@ -286,6 +286,7 @@ local function reset(req)
   S.engine_w, S.boiler_w = 0, 0
   local P = plan.new(surface, force, S.origin)
   P.landfill = S.landfill -- before the survey: with it the wells across water are wells a pole line can reach
+  P.line_max = S.cap_base[S.pole_priority[1]] or P.line_max -- a line by land longer than the poles' stock cap could never be paid
   S.P = P
   for k, kd in ipairs(spec.kinds) do
     local w, h, ptype = entity_tiles(kd.machine)
@@ -395,7 +396,7 @@ local function refresh_plans(S)
           c.site = site
           break
         end
-        local extra = plan.site_plan(P, site.fp, overlay)
+        local extra = plan.site_plan(P, site.fp, overlay, site.rec and site.rec.across)
         if extra then
           c.site = site
           for _, p in ipairs(base) do c.poles[#c.poles + 1] = p end

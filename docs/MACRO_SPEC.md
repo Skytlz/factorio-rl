@@ -594,9 +594,9 @@ known to the executor in the default game (`docs/EXECUTOR.md` section 3).  With 
 * **Not combined yet.**  `builder_jobs` (and so `remove` and `bill`) and a `logistics` stage are refused with it: a builder job would have
   to return the tiles on a failed draw and a REMOVE its share, and the cells of a stage place their own poles.  `defence`, `research_switch`,
   `cliffs`, `caps_off` and the mask-only flags combine with it.
-* **Backends.**  Real: with the setting a lattice node on water is usable at the price of one tile, the path search prefers land (a tile
-  counts as 10 poles), the survey keeps the wells across water, and the observation string has one more section (`docs/EXECUTOR.md`
-  sections 3 and 5).  Simulator: `SimConfig.oil_fill_share` and `oil_fill_tiles` (`docs/SIM.md` section 5); with their defaults no field
+* **Backends.**  Real: with the setting a lattice node on water is usable at the price of one tile.  A line goes by land when land gives
+  one of at most 200 poles (the poles' stock cap) and crosses water otherwise; the survey keeps the default game's wells first and adds
+  the wells across water while there is room; the observation string has one more section (`docs/EXECUTOR.md` sections 3 and 5).  Simulator: `SimConfig.oil_fill_share` and `oil_fill_tiles` (`docs/SIM.md` section 5); with their defaults no field
   needs landfill and the setting is vocabulary only, as `cliffs` is.
 * **CLI.**  `--landfill` in `train_macro`, `scripts/play.py` (both backends) and `scripts/eval_real.py`.  The scripted strategist makes
   the landfill by hand when a placement needs it.

@@ -114,6 +114,7 @@ function plan.new(surface, force, origin)
     clear_cost = false, -- true once clearing is charged (game time or items); read by the executor's virtual_scope
     lattice = true, -- the pole lattice is the only wiring (pole_lattice_wiring)
     landfill = false, -- MacroSpec(landfill=True): a lattice node on water holds a pole on a landfill tile (set by the executor: the item's name)
+    line_max = 200, -- ... and a line by land longer than this many poles gives way to one across water (set by the executor: the poles' stock cap)
     stats = { searches = 0, expanded = 0, failed = 0 },
   }
   return P
@@ -203,7 +204,10 @@ local function node_usable(P, i, j)
   return ok
 end
 
--- A landfill tile costs 50 stone, a pole a fraction of that: the path search takes a crossing only when it saves this many poles a tile.
+-- Lines under the landfill setting (`ensure_cover`): by land when a land line exists and is no longer than `P.line_max` poles (the stock
+-- cap of the poles: a longer line could never be paid), else across water.  Among lines across water a tile counts as this many poles.
+-- (A tile is 50 stone and a pole about one piece of ore, but at 50 poles a tile the search walks hundreds of poles round a lake to
+-- save a few tiles, beyond the cap: 464 poles and 6 tiles on seed 3012, where 10 gives 110 poles and 15 tiles.)
 local FILL_COST = 10
 
 --- Lattice nodes whose supply square touches footprint `fp` and whose own tile is outside it.
@@ -246,13 +250,16 @@ plan.is_covered = is_covered
 --- Cheapest chain of new lattice poles that connects one of `targets` ({i, j} nodes) to the
 --- network (existing poles + overlay).  Returns the chain ordered from the network outwards,
 --- or nil.  With no network at all the first usable target becomes the root.
-local function find_path(P, targets, overlay)
+--- `wet` (only under `P.landfill`): nodes on water may be used, each at `FILL_COST` more; without it the chain is by land.
+local function find_path(P, targets, overlay, wet)
   local poles, onodes = P.poles, overlay.nodes
   local stats = P.stats
   stats.searches = stats.searches + 1
   local starts = {}
+  local fill = P.landfill and wet and true or false -- nodes on water cost FILL_COST more
+  local dry = P.landfill and not wet -- ... or are left out (without the setting such a node is not usable at all)
   for _, t in ipairs(targets) do
-    if node_usable(P, t[1], t[2]) then starts[#starts + 1] = t end
+    if node_usable(P, t[1], t[2]) and not (dry and node_wet(P, t[1], t[2])) then starts[#starts + 1] = t end
   end
   if #starts == 0 then return nil end
   if P.n_poles == 0 and overlay.n == 0 then return { starts[1] } end
@@ -280,7 +287,6 @@ local function find_path(P, targets, overlay)
     if not fmin or f < fmin then fmin = f end
     if f > fmax then fmax = f end
   end
-  local fill = P.landfill and true or false -- nodes on water cost FILL_COST more (never met without the setting: such a node is not usable)
   for _, t in ipairs(starts) do
     if not g[nkey(t[1], t[2])] then push(t[1], t[2], 1 + ((fill and node_wet(P, t[1], t[2])) and FILL_COST or 0), false) end
   end
@@ -315,7 +321,10 @@ local function find_path(P, targets, overlay)
       for d = 1, 4 do
         local a, c = i + (d == 1 and 1 or d == 2 and -1 or 0), j + (d == 3 and 1 or d == 4 and -1 or 0)
         local k2 = nkey(a, c)
-        if g[k2] == nil and node_usable(P, a, c) then push(a, c, cost + 1 + ((fill and node_wet(P, a, c)) and FILL_COST or 0), key) end
+        if g[k2] == nil and node_usable(P, a, c) then
+          local on_water = (fill or dry) and node_wet(P, a, c)
+          if not (dry and on_water) then push(a, c, cost + 1 + (on_water and FILL_COST or 0), key) end
+        end
       end
     end
   end
@@ -338,22 +347,13 @@ local function overlay_add(overlay, chain, out)
   end
 end
 
---- Extend `overlay` / `out` with the poles needed to supply footprint `fp`.  -> success.
---- `budget` (optional) limits how many poles may be added; a longer plan is cut at the
---- network end, which is still a connected step towards the target.
-local function ensure_cover(P, fp, overlay, out, budget)
-  if is_covered(P, fp, overlay) then return true end
-  local chain = find_path(P, cover_nodes(P, fp), overlay)
-  if chain then
-    if budget and #chain > budget then
-      local cut = {}
-      for k = 1, budget do cut[k] = chain[k] end
-      chain = cut
-    end
-    overlay_add(overlay, chain, out)
-    return true
-  end
-  if budget then return false end
+--- The poles that supplying `fp` takes, not yet added to anything: a chain to a lattice node that covers it or, without `budget`, a
+--- pole on a free tile right next to it with a chain to a lattice node within wire reach.  `wet` as in `find_path`.
+--- -> chain (may be empty), the off-lattice tile or nil; nil when there is no way.
+local function cover_chain(P, fp, overlay, budget, wet)
+  local chain = find_path(P, cover_nodes(P, fp), overlay, wet)
+  if chain then return chain, nil end
+  if budget then return nil end
   -- No usable lattice node covers the entity: put a pole on a free tile right next to it
   -- and connect that pole to a lattice node within wire reach.
   local best, best_chain, best_tile
@@ -377,17 +377,46 @@ local function ensure_cover(P, fp, overlay, out, budget)
           best, best_chain, best_tile = 0, {}, { x = x, y = y }
           break
         elseif #near > 0 and not best then
-          local c2 = find_path(P, near, overlay)
+          local c2 = find_path(P, near, overlay, wet)
           if c2 then best, best_chain, best_tile = #c2, c2, { x = x, y = y } end
         end
       end
     end
     if best == 0 then break end
   end
-  if not best then return false end
-  overlay_add(overlay, best_chain, out)
-  overlay.extra[#overlay.extra + 1] = best_tile
-  out[#out + 1] = { x = best_tile.x, y = best_tile.y }
+  if not best then return nil end
+  return best_chain, best_tile
+end
+
+--- Extend `overlay` / `out` with the poles needed to supply footprint `fp`.  -> success.
+--- `budget` (optional) limits how many poles may be added; a longer plan is cut at the
+--- network end, which is still a connected step towards the target.
+--- Under the landfill setting the plan is by land when land gives one of at most `P.line_max` poles (the poles' stock cap: a longer
+--- line could never be paid); else it is the cheapest plan across water, if that takes fewer poles than the one by land (or there is
+--- none).  `across`: the target is known to lie across water (a well the survey marked), so the search by land, which would fail, is skipped.
+local function ensure_cover(P, fp, overlay, out, budget, across)
+  if is_covered(P, fp, overlay) then return true end
+  local chain, tile
+  if not P.landfill then
+    chain, tile = cover_chain(P, fp, overlay, budget)
+  else
+    if not across then chain, tile = cover_chain(P, fp, overlay, budget, false) end
+    if not chain or #chain > P.line_max then
+      local c2, t2 = cover_chain(P, fp, overlay, budget, true)
+      if c2 and (not chain or #c2 < #chain) then chain, tile = c2, t2 end
+    end
+  end
+  if not chain then return false end
+  if budget and #chain > budget then
+    local cut = {}
+    for k = 1, budget do cut[k] = chain[k] end
+    chain = cut
+  end
+  overlay_add(overlay, chain, out)
+  if tile then
+    overlay.extra[#overlay.extra + 1] = tile
+    out[#out + 1] = { x = tile.x, y = tile.y }
+  end
   return true
 end
 
@@ -395,12 +424,15 @@ end
 --- The lattice nodes a pole line can reach from the spawn inside the square of `R` tiles around `o`: the 4-connected component, over
 --- nodes a pole can stand on, of the first usable node of the spiral of blocks (where the network's first pole goes).  Water is what
 --- cuts it: a node on water holds no pole, and `find_path` walks from node to node.  -> set [node key] = true, its size; nil when no
---- node near the spawn can hold a pole (nothing is known about reach then)
-function plan.reach(P, o, R)
+--- node near the spawn can hold a pole (nothing is known about reach then).  `dry`: over land only, also under `P.landfill` (what a
+--- line reaches without a tile: the default game's reach)
+function plan.reach(P, o, R, dry)
   local seen, n = {}, 0
   local qi, qj, head = {}, {}, 1
+  local land_only = dry and P.landfill
+  local function ok(i, j) return node_usable(P, i, j) and not (land_only and node_wet(P, i, j)) end
   for k = 1, 121 do -- the root: the first usable node around the spawn
-    if node_usable(P, SPIRAL_I[k], SPIRAL_J[k]) then
+    if ok(SPIRAL_I[k], SPIRAL_J[k]) then
       qi[1], qj[1] = SPIRAL_I[k], SPIRAL_J[k]
       seen[nkey(qi[1], qj[1])] = true
       n = 1
@@ -416,7 +448,7 @@ function plan.reach(P, o, R)
       local key = nkey(a, c)
       if not seen[key] then
         local x, y = node_tile(P, a, c)
-        if abs(x - o.x) <= R and abs(y - o.y) <= R and node_usable(P, a, c) then
+        if abs(x - o.x) <= R and abs(y - o.y) <= R and ok(a, c) then
           seen[key] = true
           n = n + 1
           qi[#qi + 1], qj[#qj + 1] = a, c
@@ -715,13 +747,13 @@ function plan.base_plan(P, engine_cls, engine_name, lookahead)
 end
 
 --- Poles that supplying `fp` needs on top of the base plan.  -> list (possibly empty) or nil.
-function plan.site_plan(P, fp, base_overlay)
+function plan.site_plan(P, fp, base_overlay, across)
   -- work on a shallow extension of the base overlay so that classes do not see each other
   local overlay = { nodes = setmetatable({}, { __index = base_overlay.nodes }), list = {}, extra = {}, n = base_overlay.n }
   for k, n in ipairs(base_overlay.list) do overlay.list[k] = n end
   for k, ex in ipairs(base_overlay.extra) do overlay.extra[k] = ex end
   local out = {}
-  if ensure_cover(P, fp, overlay, out) then return out end
+  if ensure_cover(P, fp, overlay, out, nil, across) then return out end
   return nil
 end
 
