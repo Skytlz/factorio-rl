@@ -516,8 +516,9 @@ on the first command of a decision (RCON round trip 0.16 ms instead of 0.06 ms).
   that no pole line reaches across water are no longer known to the executor (issue 36, section 3: the survey floods the lattice).
   (2) Wells are built in order of distance from the spawn, not by pole cost, so more known wells can put a far-field well ahead of
   cheap ones and keep BUILD masked while the pole stock is short of a long line (the pole cap was 50 when this
-  was written and is 200 since issue 18).  Observed once on 48 maps: on seed 3012 the fifth pumpjack needs a line of 296 poles (the
-  detour round the water), more than the cap, so a game there stops at four pumpjacks while 24 wells are known.
+  was written and is 200 since issue 18).  Seen once on 48 maps: on seed 3012 the fifth pumpjack, placed from a small base, needs a line of 296 poles (the
+  detour round the water), more than the cap.  A full game is not stopped by it: the scripted strategist's game on that map has four
+  pumpjacks from hour 2.2, the fifth at hour 11.8 and nine at its launch (12.9 h).
   (3) The stock cap of crude oil (CAP_FLUID 10 000) stops the daemon's drain when nothing consumes oil, so most pumpjacks read
   `waiting_for_space_in_destination` (17 of 21 in the test above, 60 % of the uncapped rate; the 30-tick drain itself keeps up).
   (4) Under the former pole cap of 50 seed 1234 stopped at 14 pumpjacks, because build 15 needs 129 poles (proposal 1 of issue 18, now `CAP_POLE` 200).
