@@ -903,7 +903,10 @@ def test_job_records_of_format_3_carry_the_job_type(tmp_path):
 def test_a_trace_of_a_job_setting_is_rebuilt_from_its_header_and_checked(tmp_path):
     from factorio_rl.trace import JOB_SETTING_FLAGS, spec_flags, spec_for_trace
 
-    assert set(JOB_SETTING_FLAGS) == {"remove", "bill", "builder_jobs", "cliffs", "caps_off"}
+    assert set(JOB_SETTING_FLAGS) == {"remove", "bill", "builder_jobs", "cliffs", "caps_off", "landfill"}
+    fill = MacroSpec(landfill=True, defence=True)  # issue 36: recorded in the header like the others
+    assert fill.fingerprint not in spec_variants() and spec_flags(fill) == {"defence": True, "landfill": True}
+    assert spec_for_fingerprint(fill.fingerprint, flags=spec_flags(fill)).landfill and "landfill" in describe_variant(fill)
     belts = MacroSpec(logistics="belts", defence=True)
     assert spec_for_fingerprint(belts.fingerprint).logistics == "belts" and belts.fingerprint in spec_variants()  # belts joined the logistics axis
     sp = MacroSpec(logistics="belts", remove=True, builder_jobs=True, force_research=True)
