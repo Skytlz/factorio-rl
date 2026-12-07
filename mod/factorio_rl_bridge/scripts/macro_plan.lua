@@ -113,6 +113,7 @@ function plan.new(surface, force, origin)
     cleared = { trees = 0, rocks = 0 }, -- trees and rocks removed for sites so far (counted per job; still free: docs/EXECUTOR.md)
     clear_cost = false, -- true once clearing is charged (game time or items); read by the executor's virtual_scope
     lattice = true, -- the pole lattice is the only wiring (pole_lattice_wiring)
+    landfill = false, -- MacroSpec(landfill=True): a lattice node on water holds a pole on a landfill tile (set by the executor: the item's name)
     stats = { searches = 0, expanded = 0, failed = 0 },
   }
   return P
@@ -174,16 +175,36 @@ local function pole_tile_ok(P, x, y)
     and not P.surface.get_tile(x, y).collides_with("water_tile")
 end
 
+--- Is tile (x, y) water?  (A tile of a chunk that is not generated is not: the search may look beyond the surveyed map.)
+local function wet_tile(P, x, y)
+  local tile = P.surface.get_tile(x, y)
+  return tile.valid and tile.collides_with("water_tile")
+end
+
+--- Does the node's tile lie on water?  (Not kept: a landfill tile ends it.)
+local function node_wet(P, i, j)
+  local x, y = node_tile(P, i, j)
+  return wet_tile(P, x, y)
+end
+
+--- With `P.landfill` a node on water is usable too: a landfill tile goes under its pole (the BUILD is charged it, `plan.fill_count`).
 local function node_usable(P, i, j)
   local key = nkey(i, j)
   local ok = P.node_ok[key]
   if ok == nil then
     local x, y = node_tile(P, i, j)
-    ok = pole_tile_ok(P, x, y)
+    if P.landfill and wet_tile(P, x, y) then
+      ok = not on_well(P, x, y) -- (the game's own check refuses any entity on water: the tile comes first)
+    else
+      ok = pole_tile_ok(P, x, y)
+    end
     P.node_ok[key] = ok
   end
   return ok
 end
+
+-- A landfill tile costs 50 stone, a pole a fraction of that: the path search takes a crossing only when it saves this many poles a tile.
+local FILL_COST = 10
 
 --- Lattice nodes whose supply square touches footprint `fp` and whose own tile is outside it.
 local function cover_nodes(P, fp)
@@ -259,8 +280,9 @@ local function find_path(P, targets, overlay)
     if not fmin or f < fmin then fmin = f end
     if f > fmax then fmax = f end
   end
+  local fill = P.landfill and true or false -- nodes on water cost FILL_COST more (never met without the setting: such a node is not usable)
   for _, t in ipairs(starts) do
-    if not g[nkey(t[1], t[2])] then push(t[1], t[2], 1, false) end
+    if not g[nkey(t[1], t[2])] then push(t[1], t[2], 1 + ((fill and node_wet(P, t[1], t[2])) and FILL_COST or 0), false) end
   end
   local expanded, limit = 0, P.max_expand or 60000
   while fmin and fmin <= fmax do
@@ -293,7 +315,7 @@ local function find_path(P, targets, overlay)
       for d = 1, 4 do
         local a, c = i + (d == 1 and 1 or d == 2 and -1 or 0), j + (d == 3 and 1 or d == 4 and -1 or 0)
         local k2 = nkey(a, c)
-        if g[k2] == nil and node_usable(P, a, c) then push(a, c, cost + 1, key) end
+        if g[k2] == nil and node_usable(P, a, c) then push(a, c, cost + 1 + ((fill and node_wet(P, a, c)) and FILL_COST or 0), key) end
       end
     end
   end
@@ -870,8 +892,19 @@ function plan.commit_site(P, site)
 end
 
 --- Place the poles of a plan (network side first).  -> number placed, number that failed.
+--- Landfill tiles the poles of `poles` take: its lattice nodes on water that hold no pole yet (`P.landfill` only).
+function plan.fill_count(P, poles)
+  if not P.landfill then return 0 end
+  local n = 0
+  for _, p in ipairs(poles) do
+    if p.i and not P.poles[nkey(p.i, p.j)] and node_wet(P, p.i, p.j) then n = n + 1 end
+  end
+  return n
+end
+
+--- -> poles placed, landfill tiles laid under them (`P.landfill`: a lattice node on water gets a tile of the item's first)
 function plan.place_poles(P, poles, pole_name, char)
-  local placed, failed = 0, 0
+  local placed, failed, filled = 0, 0, 0
   for _, p in ipairs(poles) do
     local x, y, key
     if p.i then
@@ -884,6 +917,10 @@ function plan.place_poles(P, poles, pole_name, char)
     if not (key and P.poles[key]) then
       clear_area(P, x, y, x, y)
       move_character_away(P, char, x, y, x, y)
+      if key and P.landfill and node_wet(P, p.i, p.j) then -- the tile the item places, as a player lays it
+        P.surface.set_tiles({ { name = prototypes.item[P.landfill].place_as_tile_result.result.name, position = { x, y } } }, true)
+        filled = filled + 1
+      end
       if P.surface.can_place_entity{ name = pole_name, position = { x + 0.5, y + 0.5 }, force = P.force, build_check_type = MANUAL } then
         e = P.surface.create_entity{ name = pole_name, position = { x + 0.5, y + 0.5 }, force = P.force }
       end
@@ -914,7 +951,7 @@ function plan.place_poles(P, poles, pole_name, char)
     end
   end
   P.version = P.version + 1
-  return placed, failed
+  return placed, failed, filled
 end
 
 --- A pole has been destroyed (unit number `unit`): forget it and remember to put it back.

@@ -203,6 +203,7 @@ local function reset(req)
     mach = {}, engines = {}, boilers = {}, all_entities = {}, n_offshore = 0, rot = 0, runs = 0,
     lab_tech = false, lab_ing = {}, rocket_done = false, launched = false, launching = false,
     rejects = 0, last_reject = "", site_ok = {}, pole_need = {}, cell_ok = {}, cell_need = {}, plan_version = -1,
+    landfill = spec.landfill and spec.landfill_item or false, fill_need = {}, -- MacroSpec(landfill=True): the item a pole line crosses water on | tiles the next placement of each kind takes
     recipe_time = {}, relocated = 0, gathered = 0, picked_up = 0, compact = false,
     units = {}, -- [unit number of a machine or of a drill's chest] = machine record
     losses = 0, lost = {}, poles_lost = 0, poles_healed = 0, -- what enemies (or anything else) destroyed
@@ -284,6 +285,7 @@ local function reset(req)
   S.pump_per_s = 0
   S.engine_w, S.boiler_w = 0, 0
   local P = plan.new(surface, force, S.origin)
+  P.landfill = S.landfill -- before the survey: with it the wells across water are wells a pole line can reach
   S.P = P
   for k, kd in ipairs(spec.kinds) do
     local w, h, ptype = entity_tiles(kd.machine)
@@ -324,7 +326,7 @@ local function reset(req)
     end
     S.kinds[k] = K
     S.kind_index[kd.name] = k
-    S.site_ok[k], S.pole_need[k] = 0, 0
+    S.site_ok[k], S.pole_need[k], S.fill_need[k] = 0, 0, 0
   end
   skill.setup(S, spec) -- which kinds have a job skill (the logistics variant only)
   builder.setup(S) -- the real builder (opt-in: cfg.builder)
@@ -406,6 +408,7 @@ local function refresh_plans(S)
     end
     S.site_ok[k] = c.site and 1 or 0
     S.pole_need[k] = c.site and #c.poles or 0
+    S.fill_need[k] = c.site and plan.fill_count(P, c.poles) or 0
     if S.job_kinds[K.name] then -- the cell of a job kind (its inserters are electric whatever its machine is)
       local cc = cache[K.cell_key]
       if cc == nil then
@@ -591,8 +594,11 @@ hook_up_pending = function(S)
   if #poles == 0 then return 0 end
   local pole_item = first_in_stock(S.inv, S.pole_priority, #poles)
   if not pole_item then return 0 end
-  local placed = plan.place_poles(P, poles, pole_item, S.char)
+  local nfill = plan.fill_count(P, poles) -- (0 without the landfill setting)
+  if nfill > 0 and S.inv.get_item_count(S.landfill) < nfill then return 0 end
+  local placed, _, filled = plan.place_poles(P, poles, pole_item, S.char)
   if placed > 0 then S.inv.remove{ name = pole_item, count = placed }; S.placed = S.placed + placed end
+  if filled > 0 then S.inv.remove{ name = S.landfill, count = filled } end
   for _, ex in ipairs(P.extra) do
     if ex.e and not ex.listed then
       ex.listed = true
@@ -654,6 +660,10 @@ local function do_build(S, name)
       if not pole_item then
         if tries > 0 then return blocked(S, "build " .. name .. ": enemy units on the site, the next one needs more poles") end
         return fail(S, "build " .. name .. ": needs " .. #poles .. " electric poles")
+      end
+      local nfill = plan.fill_count(P, poles) -- landfill under the poles of the line that stand on water (0 without the setting)
+      if nfill > 0 and inv.get_item_count(S.landfill) < nfill then
+        return fail(S, "build " .. name .. ": needs " .. nfill .. " landfill")
       end
     end
     if K.needs_chest then
@@ -720,8 +730,9 @@ local function do_build(S, name)
   inv.remove{ name = K.machine, count = 1 }
   plan.commit_site(P, site)
   if #poles > 0 then
-    local placed = plan.place_poles(P, poles, pole_item, S.char)
+    local placed, _, filled = plan.place_poles(P, poles, pole_item, S.char)
     if placed > 0 then inv.remove{ name = pole_item, count = placed }; S.placed = S.placed + placed end
+    if filled > 0 then inv.remove{ name = S.landfill, count = filled } end
     for _, ex in ipairs(P.extra) do
       if ex.e and not ex.listed then
         ex.listed = true
@@ -1318,12 +1329,13 @@ local function observe(S)
   -- machines
   local machines, working = {}, {}
   local WORKING, LOW = ST.working, ST.low_power
-  local site_ok, pole_need = {}, {}
+  local site_ok, pole_need, fill_need = {}, {}, {}
   for k, K in ipairs(S.kinds) do
     machines[k] = INT[K.n] or num(K.n)
     local cellk = S.job_kinds[K.name] and use_cell(S, K, k)
     site_ok[k] = INT[cellk and S.cell_ok[k] or S.site_ok[k]]
     pole_need[k] = cellk and num(S.cell_need[k]) or INT[S.pole_need[k]] or num(S.pole_need[k])
+    fill_need[k] = num(S.fill_need[k] or 0)
     local w = 0
     if K.n > 0 then
       if K.role == "offshore" then
@@ -1396,12 +1408,14 @@ local function observe(S)
     num(game.tick), num(S.rejects), num(#P.pending), num(P.n_poles + #P.extra), num(S.runs),
     fmt("%.5f", game.forces.enemy.get_evolution_factor(S.surface)), num(kill_count(S)), num(S.losses),
   }
-  return concat({
+  local sections = {
     concat(scalars, ","), concat(stock, ","), concat(produced, ","), concat(consumed, ","),
     concat(machines, ","), concat(working, ","), concat(tech_done, ","), concat(ore, ","),
     concat(spots, ","), concat(mine_ok, ","), concat(site_ok, ","), concat(pole_need, ","),
     concat(tech_progress, ","),
-  }, "|")
+  }
+  if S.landfill then sections[#sections + 1] = concat(fill_need, ",") end -- one more section, only under MacroSpec(landfill=True)
+  return concat(sections, "|")
 end
 
 skill.hooks.register = register_machine

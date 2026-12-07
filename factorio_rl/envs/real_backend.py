@@ -183,6 +183,8 @@ class RealBackend:
         self._flow_cache: list[tuple[float, np.ndarray] | None] = [None] * self.num_envs
         self._sizes = (len(_SCALARS), spec.n_items, spec.n_items, spec.n_items, spec.n_kinds, spec.n_kinds, spec.n_techs,
                        len(RESOURCES), len(RESOURCES), len(MINE_TARGETS), spec.n_kinds, spec.n_kinds, spec.n_techs)
+        if spec.landfill:  # MacroSpec(landfill=True): the mod appends one section, the landfill the next placement of each kind takes
+            self._sizes += (spec.n_kinds,)
         self._closed = False
 
     # ------------------------------------------------------------------ protocol
@@ -252,6 +254,7 @@ class RealBackend:
             # measured features of MacroSpec(logistics=...): the executor reports none of them yet (slice E), so each reads
             # "not measured" (zero) in every spec; a value the executor does send under the field's name is taken as it is
             **{name: measured(name, shape) for name, shape in logistics_fields},
+            **({"landfill_need": col("landfill_need", f32)} if sp.landfill else {}),  # MacroSpec(landfill=True): the mod's extra section
         )
 
     def _threat(self, key: str) -> torch.Tensor:
@@ -746,12 +749,14 @@ class RealBackend:
             if a.shape[0] != n:
                 raise BridgeError(f"observation section has {a.shape[0]} values, expected {n}")
             arrs.append(a)
-        sc, stock, produced, consumed, machines, working, tech, ore, spots, mine_ok, site_ok, pole_need, tech_progress = arrs
+        sc, stock, produced, consumed, machines, working, tech, ore, spots, mine_ok, site_ok, pole_need, tech_progress = arrs[:13]
         out = {name: sc[j] for j, name in enumerate(_SCALARS)}
         out["t"] = out["t"] / TICKS_PER_SECOND  # sent as ticks since the episode started
         out.update(stock=stock, produced=produced, consumed=consumed, machines=machines, working=working,
                    tech_done=tech > 0.5, ore=ore, spots_free=spots, mine_ok=mine_ok > 0.5, site_ok=site_ok > 0.5,
                    pole_need=pole_need, tech_progress=tech_progress)
+        if len(arrs) > 13:
+            out["landfill_need"] = arrs[13]
         for k in ("research_cur", "queue_len"):
             out[k] = np.int64(round(float(out[k])))
         for k in ("rocket_ready", "launched"):
