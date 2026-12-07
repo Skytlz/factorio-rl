@@ -70,7 +70,7 @@ def trained_with(ckpt: str) -> str:
     if st.get("craft_ticks") is not None:
         opts.append(f"--craft-ticks {st['craft_ticks']}")
     said = f"its run.json names the spec options {' '.join(opts)}" if opts else "its run.json names no spec option (the default MDP)"
-    if any(st.get(n) for n in JOB_SETTINGS):
+    if any(st.get(n) for n in JOB_SETTINGS if n != "landfill"):
         said += "; job settings play with --backend sim only (the real backend does not run them yet)"
     return f"\n{said}"
 
@@ -147,6 +147,9 @@ def main() -> int:
     ap.add_argument("--bill", action="store_true", help="simulator, with --builder-jobs: MacroSpec(bill=True), a BUILD is charged the bill of its cell")
     ap.add_argument("--cliffs", action="store_true", help="simulator: MacroSpec(cliffs=True), cliff explosives join the vocabulary")
     ap.add_argument("--caps-off", action="store_true", help="simulator: MacroSpec(caps_off=True), no stock caps")
+    ap.add_argument("--landfill", action="store_true",
+                    help="MacroSpec(landfill=True): a BUILD is charged the landfill its pole line takes to cross water (policies trained with --landfill; "
+                         "both backends; docs/MACRO_SPEC.md section 10.10)")
     ap.add_argument("--duration-table", default=None, metavar="PATH",
                     help="simulator, with --builder-jobs: the duration table (JSON, factorio_rl/sim/durations.py) of the jobs; default: the shipped "
                          "prior.  The table is not part of the spec: a policy may be played on another table than it was trained on, and the "
@@ -180,11 +183,12 @@ def main() -> int:
         ap.error("--job-materials needs --backend real --logistics inserters --policy scripted (the simulator's jobs are the spec's builder_jobs)")
     jobs = {n: bool(getattr(a, n)) for n in JOB_SETTINGS}
     jobs_set = ", ".join("--" + n.replace("_", "-") for n in JOB_SETTINGS if jobs[n])
-    if jobs_set and a.backend == "real":
+    real_no = ", ".join("--" + n.replace("_", "-") for n in JOB_SETTINGS if jobs[n] and n != "landfill")  # (the executor runs the landfill setting)
+    if real_no and a.backend == "real":
         # docs/MACRO_SPEC.md section 10 ("what waits for the real backend"): the mod does not decode REMOVE or CONNECT, the executor does not take the
         # spec's bill from the stock, has no use for cliff explosives and keeps its stock caps, and the backend reports no pending job.  A game
         # recorded under such a spec would carry the settings in its header and have played none of them.
-        ap.error(f"{jobs_set}: the real backend does not run the job settings yet (docs/MACRO_SPEC.md section 10).  Play the policy with "
+        ap.error(f"{real_no}: the real backend does not run the job settings yet (docs/MACRO_SPEC.md section 10).  Play the policy with "
                  f"--backend sim, or evaluate it with python -m factorio_rl.train_macro --resume <run> --eval-only")
     if a.duration_table is not None and not a.builder_jobs:
         ap.error("--duration-table is the duration table of --builder-jobs: without --builder-jobs the simulator has none")

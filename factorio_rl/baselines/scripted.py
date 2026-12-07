@@ -265,7 +265,7 @@ class _View:
     __slots__ = ("t", "stock", "produced", "consumed", "machines", "working", "tech_done", "research_cur", "research_frac",
                  "queue_len", "queue_time", "power_cap", "power_demand", "power_sat", "ore", "spots_free", "mine_ok",
                  "site_ok", "pole_need", "rocket_parts", "rocket_ready", "launched", "evolution", "kills", "losses",
-                 "builder_busy", "pending_job", "skill_record", "caps")
+                 "builder_busy", "pending_job", "skill_record", "landfill_need", "caps")
 
 
 # ----------------------------------------------------------------------------- the strategist
@@ -1111,6 +1111,8 @@ class ScriptedStrategist:
         reserved = np.zeros(s.n_items, bool)
         first_short = None
         poles_claimed = 0.0
+        fill_claimed = 0.0
+        fill_item = int(self.codec.fill_idx)  # MacroSpec(landfill=True): the landfill under a pole line across water (-1 without the setting)
         pole_items, chest_items = [int(i) for i in s.pole_idx], [int(i) for i in s.chest_idx]
         # bill v3: the chest role of a bill is filled by any container item (MacroSpec.bill_containers, cheapest first), so its claim reads the containers
         # together (the stock of every one of them, and the cheapest one that can be hand-made when none is in stock): with the wood gone the strategist
@@ -1225,7 +1227,7 @@ class ScriptedStrategist:
 
         def place(kind: int):
             """-> (action | None, is it the BUILD itself?) for one machine of ``kind``."""
-            nonlocal poles_claimed
+            nonlocal poles_claimed, fill_claimed
             item = int(s.kind_item[kind])
             if avail[item] < 1:
                 if pend.get(item, 0.0) >= 1:
@@ -1248,6 +1250,11 @@ class ScriptedStrategist:
                 poles_claimed = total
                 if not any(avail[p] >= total for p in pole_items):
                     return obtain(pole_items, total, pole_queue_ok), False
+            fill = float(v.landfill_need[kind]) if fill_item >= 0 and len(v.landfill_need) else 0.0  # (size 0: a backend that does not report it)
+            if fill > 0:  # the line crosses water: the landfill is made by hand like the poles (its technology first: nothing to craft until then)
+                fill_claimed += fill
+                if avail[fill_item] < fill_claimed:
+                    return obtain([fill_item], fill_claimed, pole_queue_ok), False
             # every BUILD is a job of the builder (simulator); in the real game a furnace BUILD may be one whenever its backend finds the bill in stock,
             # which this strategist cannot see exactly (its bill is the spec's superset), so a job kind never starts while the builder is busy
             as_job = self.jobs or bool(self.real_jobs and tb.job_kind[kind])
