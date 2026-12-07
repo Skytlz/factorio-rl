@@ -305,6 +305,18 @@ the header records `spec_flags` and `job_meta`); the real backend does not run t
 not the one of the options given, `play.py` names the spec options of the `run.json` beside it.
 `--landfill` (`MacroSpec(landfill=True)`, `docs/MACRO_SPEC.md` 10.10) is the one job setting both backends run; in the simulator it
 changes the dynamics only with fields across water (`--sim-cfg oil_fields=0.08,0.42,0.35,0.15 oil_fill_share=0.06`).
+
+**First runs with the setting (2026-12-07).**  The recipe of section 12 plus `--landfill --sim-cfg oil_fields=0.08,0.42,0.35,0.15
+oil_fill_share=0.25` (a field across water four times as often as surveyed, so that a policy meets one in a third of its maps), 200 M
+steps, seeds 1 to 3 (`runs/sim_lf_s1` to `s3`).  Final evaluation, 256 sampled simulator games: 97.3 %, 92.6 % and 95.3 % launch
+(7.5, 8.5 and 7.8 game hours).  With every further field across water (256 games, `oil_fill_share` 1.0): 95.3 %, 94.9 % and 95.7 %;
+a pumpjack needs landfill in 215, 231 and 220 of the games, the policy lays the tiles in 204, 193 and 188 of them and launches in
+208, 221 and 214.  Seeds 1 and 3 also hand-craft about 200 to 330 landfill in games that need none (the filler crafts of section 12).
+Real game, the four maps with wells across water (seeds 3006, 3012, 3062, 3068), 14 h and 20 000 decisions, one game per map and
+policy, virtual logistics: 12 of 12 launch (5.9 to 11.2 game hours; `runs/eval_real_lf_s1.json` to `s3`).  Tiles are laid in six of
+the games: by all three policies on seed 3012 (20 or 21 tiles, all 24 wells built), by seed 3 on 3006 (17 tiles, all 22 wells, the
+four across water among them) and by seeds 2 and 3 on 3068.  All twelve traces audit with exit 0.  Three runs do not say how often
+the recipe drifts with the setting (about one run in three does without it).
 `eval.json` of an `--eval-only` carries the same `job_meta`, so every evaluation names the abstraction it was
 measured under.  `--duration-table` is stored as an absolute path, and the table is loaded once per run for
 the training, periodic-evaluation and final-evaluation envs.  A `run.json` without `job_meta` (a run from before
