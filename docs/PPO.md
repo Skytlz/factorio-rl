@@ -303,6 +303,8 @@ One game of such a policy is played and traced by `scripts/play.py --backend sim
 the header records `spec_flags` and `job_meta`); the real backend does not run the job settings yet, so
 `play.py --backend real` refuses them and `eval_real.py` has no such options.  When a checkpoint's fingerprint is
 not the one of the options given, `play.py` names the spec options of the `run.json` beside it.
+`--landfill` (`MacroSpec(landfill=True)`, `docs/MACRO_SPEC.md` 10.10) is the one job setting both backends run; in the simulator it
+changes the dynamics only with fields across water (`--sim-cfg oil_fields=0.08,0.42,0.35,0.15 oil_fill_share=0.06`).
 `eval.json` of an `--eval-only` carries the same `job_meta`, so every evaluation names the abstraction it was
 measured under.  `--duration-table` is stored as an absolute path, and the table is loaded once per run for
 the training, periodic-evaluation and final-evaluation envs.  A `run.json` without `job_meta` (a run from before
