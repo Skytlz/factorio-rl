@@ -1066,3 +1066,61 @@ def test_train_macro_job_settings_small_rules(tmp_path, capsys):
         warnings.simplefilter("ignore")
         train_macro.main(["--resume", str(tmp_path / "jobs"), "--builder-jobs", "--total-steps", "128", *common])
     assert json.loads(run_file.read_text())["settings"]["builder_jobs"] is True
+
+
+def test_play_py_plays_the_job_settings_in_the_simulator_and_refuses_them_in_the_real_game(tmp_path):
+    """Issue 46, T4: ``scripts/play.py`` has the options of the job settings for ``--backend sim`` (the trace header records the flags and the job
+    model), a checkpoint trained with them plays there, and the real backend, which runs none of them yet, refuses before a game starts."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from factorio_rl import train_macro
+    from factorio_rl.spec import JOB_SETTINGS, MacroSpec
+    from factorio_rl.trace import Trace, spec_for_trace
+
+    root = Path(__file__).resolve().parent.parent
+    env = {**__import__("os").environ, "PYTHONPATH": str(root)}
+
+    def play(*argv):
+        return subprocess.run([sys.executable, str(root / "scripts" / "play.py"), "--max-steps", "40", "--quiet", *argv], cwd=tmp_path, env=env,
+                              capture_output=True, text=True, timeout=300)
+
+    train_macro.main(["--backend", "sim", "--num-envs", "8", "--rollout-len", "8", "--hidden-size", "32", "--num-layers", "1", "--minibatch-size", "32",
+                      "--max-steps", "50", "--seed", "1", "--builder-jobs", "--bill", "--total-steps", "64", "--run-name", "jobs", "--runs-dir",
+                      str(tmp_path), "--device", "cpu", "--no-tensorboard"])
+    ckpt = f"ckpt:{tmp_path / 'jobs' / 'ckpt_latest.pt'}"
+
+    r = play("--backend", "sim", "--policy", ckpt, "--builder-jobs", "--bill", "--name", "jobs")
+    assert r.returncode == 0, r.stdout + r.stderr
+    tr = Trace.load(tmp_path / "runs" / "play" / "jobs.jsonl")
+    want = MacroSpec(builder_jobs=True, bill=True)
+    assert tr.spec_fingerprint == want.fingerprint and spec_for_trace(tr).fingerprint == want.fingerprint
+    assert {n for n in JOB_SETTINGS if tr.meta["spec_flags"].get(n)} == {"builder_jobs", "bill"}
+    run_meta = json.loads((tmp_path / "jobs" / "run.json").read_text())["job_meta"]
+    assert tr.meta["job_meta"] == run_meta and run_meta["duration_table"]["label"] == "prior"  # the job model the game was played under, as the run records it
+
+    r = play("--backend", "sim", "--policy", ckpt, "--name", "plain")  # the checkpoint against the default spec: the fingerprint refuses it
+    assert r.returncode != 0 and "was trained for spec" in r.stderr and not (tmp_path / "runs" / "play" / "plain.jsonl").exists()
+    assert "its run.json names the spec options --bill --builder-jobs" in r.stderr and "play with --backend sim only" in r.stderr  # what to pass, not two hashes only
+
+    r = play("--backend", "sim", "--policy", "scripted", "--cliffs", "--caps-off", "--name", "nojobs")  # settings without the builder: no table, no job model
+    assert r.returncode == 0, r.stdout + r.stderr
+    meta = Trace.load(tmp_path / "runs" / "play" / "nojobs.jsonl").meta
+    assert meta["spec_flags"].get("cliffs") and meta["spec_flags"].get("caps_off") and "job_meta" not in meta
+    r = play("--backend", "sim", "--policy", "scripted", "--name", "default")  # the default game's header is what it was
+    assert r.returncode == 0, r.stdout + r.stderr
+    meta = Trace.load(tmp_path / "runs" / "play" / "default.jsonl").meta
+    assert "spec_flags" not in meta and "job_meta" not in meta
+
+    for name in JOB_SETTINGS:  # every setting is refused for the real game by the parser: no server is started
+        flags = ["--" + name.replace("_", "-")] + (["--builder-jobs"] if name in ("remove", "bill") else [])
+        r = play("--backend", "real", "--policy", "scripted", "--instance", "97", *flags, "--name", "real")
+        assert r.returncode == 2 and "the real backend does not run the job settings yet" in r.stderr, r.stderr
+    for argv, said in ((["--remove"], "need builder_jobs=True"), (["--bill"], "need builder_jobs=True"),
+                       (["--duration-table", "t.json"], "is the duration table of --builder-jobs"),
+                       (["--builder-jobs", "--duration-table", "missing.json"], "--duration-table missing.json")):
+        r = play("--backend", "sim", "--policy", "scripted", *argv, "--name", "bad")
+        assert r.returncode != 0 and said in r.stderr, r.stderr
+    assert not (tmp_path / "runs" / "play" / "real.jsonl").exists() and not (tmp_path / "runs" / "play" / "bad.jsonl").exists()
