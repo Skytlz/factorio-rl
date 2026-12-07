@@ -305,7 +305,8 @@ transfer runs; not modelled unless stated):
   hour of pumping, down to 20 %.  Constant here, so a long game has more oil in its late phases
   than the real one (a 150 % well is at 90 % after five hours).
 
-Not calibrated against the real game here (that is `docs/CALIBRATION.md`, with the real backend).
+Not calibrated against the real game here.  What was compared with the real game is in section 5 (the surveyed ranges of the maps)
+and in `docs/PPO.md` section 13 (the real-game failures and their causes); a `docs/CALIBRATION.md` was planned and never written.
 
 ## 7. Findings about the MDP
 
