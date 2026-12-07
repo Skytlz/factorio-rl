@@ -19,18 +19,37 @@ local function tkey(x, y) return (x + 32768) * 65536 + (y + 32768) end
 
 local function dist2(p, o) return (p.x - o.x) * (p.x - o.x) + (p.y - o.y) * (p.y - o.y) end
 
---- Generate chunks ring by ring until `min_wells` crude-oil wells are known.
+--- The wells of `found` that a pole line from the spawn can reach inside the square of `R` tiles (issue 36): a well across water that
+--- the pole lattice cannot cross never gets a pumpjack, so it is not a well the executor knows.  -> list of entities
+local function reachable_wells(P, o, R, found)
+  local all = {}
+  for k, w in ipairs(found) do all[k] = { e = w, x = floor(w.position.x), y = floor(w.position.y) } end
+  plan.set_wells(P, all) -- no pole stands in the footprint of a well, a reachable one or not
+  local reach = plan.reach(P, o, R)
+  if not reach then return found end
+  local out = {}
+  for _, w in ipairs(all) do
+    if plan.reachable(P, reach, { w.x - 1, w.y - 1, w.x + 1, w.y + 1 }) then out[#out + 1] = w.e end
+  end
+  return out
+end
+
+--- Generate chunks ring by ring until `min_wells` crude-oil wells are known that a pole line can reach.
 local function find_oil(S, P, cfg, out)
   local surface, o = S.surface, S.origin
-  local wells = {}
+  local wells, found = {}, 0
   local radius_used = 0
-  for _, r in ipairs(cfg.oil_radius_chunks) do
+  for k, r in ipairs(cfg.oil_radius_chunks) do
     surface.request_to_generate_chunks({ o.x, o.y }, r)
     surface.force_generate_chunk_requests()
     radius_used = r
     local R = r * 32
     wells = surface.find_entities_filtered{ area = { { o.x - R, o.y - R }, { o.x + R, o.y + R } }, name = "crude-oil" }
-    if #wells >= cfg.min_wells then break end
+    found = #wells
+    if found >= cfg.min_wells or k == #cfg.oil_radius_chunks then -- (fewer wells than asked for: the next ring is searched whatever can be reached)
+      wells = reachable_wells(P, o, R, wells)
+      if #wells >= cfg.min_wells then break end
+    end
   end
   table.sort(wells, function(a, b)
     local da, db = dist2(a.position, o), dist2(b.position, o)
@@ -49,7 +68,8 @@ local function find_oil(S, P, cfg, out)
   P.spots["crude-oil"] = #keep
   out.generated_chunk_radius = radius_used
   out.wells = #keep
-  out.wells_found = #wells
+  out.wells_found = found -- every well of the searched area
+  out.wells_unreachable = found - #wells -- ... of which the pole lattice cannot reach these across water (none of them is kept)
   out.nearest_well = keep[1] and sqrt(dist2(keep[1].e.position, o)) or nil
 end
 
