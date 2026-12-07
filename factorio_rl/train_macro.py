@@ -26,6 +26,7 @@ import torch
 from . import paths
 from .spec import JOB_SETTINGS, LOGISTICS_SELECTABLE
 from .agent import PPO, Policy, PPOConfig, evaluate, summarize_episodes
+from .agent.ppo import SNAPSHOT_DIR
 
 TOY_BACKENDS = ("toy-techtree", "toy-sometimes", "toy-rate", "dummy")
 
@@ -299,6 +300,14 @@ def _resolve_checkpoint(path: str) -> Path:
     return p
 
 
+def run_dir_of(ckpt_path: Path) -> Path:
+    """The run directory a checkpoint belongs to: its own directory, or the one above for a snapshot (``<run>/snapshots/``)."""
+    parent = ckpt_path.parent
+    if parent.name == SNAPSHOT_DIR and not (parent / "run.json").exists() and (parent.parent / "run.json").exists():
+        return parent.parent
+    return parent
+
+
 def run_evaluation(env, policy, episodes: int, mode: str, tag: str = "eval") -> dict[str, dict]:
     """Evaluate in the requested mode(s) -> {"deterministic" | "stochastic": {"summary": ..., "episodes": [...]}}."""
     out = {}
@@ -324,7 +333,7 @@ def main(argv: list[str] | None = None) -> dict:
     ckpt_path, saved = None, {}
     if given["resume"]:
         ckpt_path = _resolve_checkpoint(given["resume"])
-        saved_file = ckpt_path.parent / "run.json"
+        saved_file = run_dir_of(ckpt_path) / "run.json"
         if saved_file.exists():
             saved = json.loads(saved_file.read_text())
     elif given["eval_only"]:
@@ -380,7 +389,13 @@ def main(argv: list[str] | None = None) -> dict:
     if given["run_name"]:
         run_dir = Path(given["runs_dir"]) / given["run_name"]
     elif ckpt_path is not None:
-        run_dir = ckpt_path.parent
+        run_dir = run_dir_of(ckpt_path)
+        latest = run_dir / "ckpt_latest.pt"
+        if latest.exists() and ckpt_path.resolve() != latest.resolve():
+            mine, last = (int(torch.load(p, map_location="cpu", weights_only=True)["global_step"]) for p in (ckpt_path, latest))
+            if mine < last:  # a snapshot, ckpt_best.pt, ckpt_selected.pt: an earlier point of the run
+                raise SystemExit(f"{ckpt_path} is from step {mine}, before the run's {latest} (step {last}): training on from "
+                                 f"it here would overwrite that checkpoint and the run's progress.csv; give --run-name for the continuation")
     else:
         run_dir = Path(given["runs_dir"]) / f"{settings['backend']}_{time.strftime('%Y%m%d_%H%M%S')}"
     env = build_env(settings, settings["num_envs"], device, cfg.seed, duration_table=table)
