@@ -84,7 +84,7 @@ def _score(summary: dict, metric: str) -> tuple[float, float]:
 def _load(path: Path, env, device: torch.device, seed: int) -> Policy:
     """As train_macro --resume: a checkpoint of the run's MDP with fewer of the mask-only flags (a snapshot from before a resume that
     added ``--force-research``, say) is taken, and plays under the run's flags."""
-    return Policy.load(path, device, spec=getattr(env, "spec", None), strict_spec=not _base_of_forced(env, path), seed=seed)
+    return Policy.load(path, device, spec=getattr(env, "spec", None), strict_spec=not _base_of_forced(env, path, "playing it"), seed=seed)
 
 
 def evaluate_batch(settings: dict, paths: list[Path], episodes: int, device: torch.device, seed: int,

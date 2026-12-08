@@ -242,10 +242,10 @@ def _check_job_meta(saved: dict | None, env, table, where: str) -> dict | None:
 MASK_ONLY_FLAGS = ("force_research", "craft_cap", "force_launch")  # MacroSpec flags that change nothing but the mask
 
 
-def _base_of_forced(env, ckpt_path: Path) -> bool:
+def _base_of_forced(env, ckpt_path: Path, doing: str = "training on") -> bool:
     """True if the checkpoint was trained on the env's MDP with fewer of the mask-only rules (force_research,
     craft_cap, force_launch).  Those change nothing but the mask (same vocabularies, observation and actions), so
-    such a policy can be trained on with more of them; its new checkpoints carry the env's fingerprint."""
+    such a policy can be trained on with more of them; its new checkpoints carry the env's fingerprint.  ``doing`` words the note."""
     spec = getattr(env, "spec", None)
     on = [f for f in MASK_ONLY_FLAGS if getattr(spec, f, False)] if spec is not None else []
     if not on:
@@ -262,7 +262,7 @@ def _base_of_forced(env, ckpt_path: Path) -> bool:
         base = MacroSpec(spec.gd, defence=spec.defence, research_switch=spec.research_switch,
                          logistics=spec.logistics, craft_ticks=spec.craft_ticks, **kw, **{n: getattr(spec, n) for n in JOB_SETTINGS})  # logistics changes the observation: never mask-only; the job settings change the MDP
         if fp == base.fingerprint:
-            print(f"note: {ckpt_path} was trained without {', '.join(f for f in on if not kw[f])} (spec {fp}); training on "
+            print(f"note: {ckpt_path} was trained without {', '.join(f for f in on if not kw[f])} (spec {fp}); {doing} "
                   f"in {spec.fingerprint}", flush=True)
             return True
     return False
