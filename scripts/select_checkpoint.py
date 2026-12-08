@@ -19,7 +19,9 @@ longer.  The best of many noisy scores is too high by its selection, so the winn
 seed (``seed + 20000``): that is the number to report.  The other candidates' scores are not selected, so they need no such step.
 
 Writes ``ckpt_selected.pt`` (a copy of the chosen file) and ``select.json`` (every score) into the run directory; ``--no-write``
-only prints.  Results are simulator results under the logistics abstraction.
+only prints.  A winner of fewer mask-only flags is written with the run's spec fingerprint, under which it was scored (as
+``train_macro --resume`` stores it at its next save; its own is kept as ``trained_spec_fingerprint``), so ``play.py`` takes it
+with the run's flags.  Results are simulator results under the logistics abstraction.
 """
 from __future__ import annotations
 
@@ -85,9 +87,12 @@ def _load(path: Path, env, device: torch.device, seed: int) -> Policy:
     return Policy.load(path, device, spec=getattr(env, "spec", None), strict_spec=not _base_of_forced(env, path), seed=seed)
 
 
-def evaluate_batch(settings: dict, paths: list[Path], episodes: int, device: torch.device, seed: int, table) -> list[dict | str]:
-    """Each checkpoint plays ``episodes`` games (one per env) in its slice of one env; -> summary dicts, or the reason a file was skipped."""
+def evaluate_batch(settings: dict, paths: list[Path], episodes: int, device: torch.device, seed: int,
+                   table) -> tuple[list[dict | str], str | None]:
+    """Each checkpoint plays ``episodes`` games (one per env) in its slice of one env; -> (summary dicts, or the reason a file was
+    skipped; the spec fingerprint of the run's MDP, None for an env without a spec)."""
     env = build_env(settings, episodes * len(paths), device, seed + SELECT_SEED, evaluation=True, duration_table=table)
+    fingerprint = getattr(getattr(env, "spec", None), "fingerprint", None)
     out: list[dict | str] = [""] * len(paths)
     policies, slots = [], []
     for i, p in enumerate(paths):
@@ -104,7 +109,7 @@ def evaluate_batch(settings: dict, paths: list[Path], episodes: int, device: tor
         for k, i in enumerate(slots):
             out[i] = _summary([e for e in eps if e["env"] // episodes == k])
     env.close()
-    return out
+    return out, fingerprint
 
 
 def fmt_row(step: int, files: list[str], s: dict | str) -> str:
@@ -139,11 +144,12 @@ def main(argv: list[str] | None = None) -> dict:
         raise SystemExit(f"{run}: no checkpoint from step {a.min_steps} on (snapshots come from train_macro --snapshot-steps N)")
     print(f"{run}: {len(cands)} candidates, {a.episodes} games each, {a.batch} per batch, metric {a.metric}, device {device}", flush=True)
 
-    t0 = time.time()
+    t0, run_fp = time.time(), None
     for b in range(0, len(cands), max(1, a.batch)):
         group = cands[b:b + max(1, a.batch)]
         tb = time.time()
-        for c, s in zip(group, evaluate_batch(settings, [c["path"] for c in group], a.episodes, device, seed, table)):
+        summaries, run_fp = evaluate_batch(settings, [c["path"] for c in group], a.episodes, device, seed, table)
+        for c, s in zip(group, summaries):
             c["summary"] = s
             print(fmt_row(c["global_step"], c["files"], s), flush=True)
         print(f"  ({len(group)} candidates in {time.time() - tb:.0f} s)", flush=True)
@@ -153,6 +159,12 @@ def main(argv: list[str] | None = None) -> dict:
         raise SystemExit(f"{run}: every candidate was skipped")
     best = max(scored, key=lambda c: (_score(c["summary"], a.metric), c["global_step"]))  # equal scores: the later policy
     print(f"selected: {' = '.join(best['files'])} (step {best['global_step']})", flush=True)
+    chosen = torch.load(best["path"], map_location="cpu", weights_only=True)
+    trained_fp = chosen.get("spec_fingerprint")
+    restamp = None not in (run_fp, trained_fp) and trained_fp != run_fp  # a policy of fewer mask-only flags (_load), scored under the run's
+    if restamp:
+        print(f"note: it was trained for spec {trained_fp}, without some of the run's mask-only flags; {SELECTED} carries the run's "
+              f"spec {run_fp}, under which it was scored, as train_macro --resume would store it", flush=True)
 
     fresh = None
     if a.fresh_episodes > 0:
@@ -168,11 +180,15 @@ def main(argv: list[str] | None = None) -> dict:
         "candidates": [{"files": c["files"], "global_step": c["global_step"],
                         **(c["summary"] if isinstance(c["summary"], dict) else {"skipped": c["summary"]})} for c in cands],
         "selected": {"files": best["files"], "global_step": best["global_step"], "selection": best["summary"],
+                     "spec_fingerprint": run_fp if restamp else trained_fp, "trained_spec_fingerprint": trained_fp,
                      "fresh": fresh, "fresh_episodes": a.fresh_episodes},
     }
     if not a.no_write:
         tmp = run / f"{SELECTED}.tmp{os.getpid()}"
-        shutil.copyfile(best["path"], tmp)
+        if restamp:
+            torch.save({**chosen, "spec_fingerprint": run_fp, "trained_spec_fingerprint": trained_fp}, tmp)
+        else:
+            shutil.copyfile(best["path"], tmp)
         os.replace(tmp, run / SELECTED)
         (run / "select.json").write_text(json.dumps(result, indent=1))
         print(f"wrote {run / SELECTED} and {run / 'select.json'}", flush=True)

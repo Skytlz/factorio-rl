@@ -350,7 +350,9 @@ A snapshot can be trained on: `--resume runs/<name>/snapshots/snap_<steps>.pt --
 run's `ckpt_latest.pt` (a snapshot, `ckpt_best.pt`, `ckpt_selected.pt`) into that same run is refused, with or without its
 `--run-name`: it would overwrite that checkpoint, append the earlier updates to the run's `progress.csv` and leave the
 abandoned line's later snapshots in `snapshots/`, where the selection would score them.  A snapshot from before a resume that
-added a mask-only flag (`--force-research`, say) is selected under the run's flags, as `--resume` trains on from it.
+added a mask-only flag (`--force-research`, say) is selected under the run's flags, as `--resume` trains on from it; if it wins,
+`ckpt_selected.pt` carries the run's spec fingerprint, as `--resume` would store it (its own is kept as `trained_spec_fingerprint`,
+also in `select.json`), so `play.py` takes it with the run's flags.
 
 `Policy.load(path, device, spec=...)` rebuilds the default MLP from the checkpoint alone and
 refuses a checkpoint trained for a different spec fingerprint (`strict_spec=False` overrides).

@@ -946,6 +946,24 @@ def test_select_checkpoint_scores_the_snapshots_from_before_a_resume_that_added_
                                  "--no-write"])
     assert [c["global_step"] for c in out["candidates"]] == [64, 128, 192, 256]
     assert [c.get("skipped") for c in out["candidates"]] == [None] * 4 and out["selected"]["fresh"]["episodes"] == 2
+    # a winner of the base spec: ckpt_selected.pt carries the run's spec, under which it was scored, so play.py takes it with the run's flags
+    import json
+
+    from factorio_rl.spec import MacroSpec
+
+    run, plain, forced = tmp_path / "r", MacroSpec().fingerprint, MacroSpec(force_research=True).fingerprint
+    for f in [*(run / "snapshots").glob("snap_*.pt"), run / "ckpt_best.pt", run / "ckpt_latest.pt"]:
+        if f.exists() and torch.load(f, weights_only=True)["spec_fingerprint"] != plain:
+            f.unlink()  # leaves the two snapshots from before the resume
+    out = _select_script().main([str(run), "--episodes", "2", "--fresh-episodes", "0", "--device", "cpu"])
+    src = torch.load(run / out["selected"]["files"][0], weights_only=True)
+    chosen = torch.load(run / "ckpt_selected.pt", weights_only=True)
+    assert out["selected"]["global_step"] in (64, 128) and src["spec_fingerprint"] == plain
+    assert chosen["spec_fingerprint"] == forced and chosen["trained_spec_fingerprint"] == plain
+    assert all(torch.equal(chosen["model"][k], v) for k, v in src["model"].items())
+    assert Policy.load(run / "ckpt_selected.pt", "cpu", spec=MacroSpec(force_research=True)).meta["global_step"] == src["global_step"]
+    sel = json.loads((run / "select.json").read_text())["selected"]
+    assert (sel["spec_fingerprint"], sel["trained_spec_fingerprint"]) == (forced, plain)
 
 
 def test_train_macro_cli_research_switch_is_a_setting_of_the_run(tmp_path):
