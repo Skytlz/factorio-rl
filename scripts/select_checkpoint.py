@@ -7,9 +7,10 @@ Candidates are the run's snapshots (``train_macro --snapshot-steps N``: ``runs/N
 and ``ckpt_latest.pt``.  A run can drift after its peak, and ``ckpt_best.pt`` is chosen on the mean return of the training episodes,
 which earlier policies played: in three drifted runs it was once worse and twice better than ``ckpt_latest.pt`` (docs/PPO.md
 section 5).  Every candidate plays ``--episodes`` simulated games under the run's own settings and limits (as its final evaluation:
-sampled actions, no stall rule, evaluation seed ``seed + 10000``) and the best by ``--metric`` (launch rate, ties broken by the
+sampled actions, no stall rule, evaluation seed ``seed + 10000``), and the best by ``--metric`` (launch rate, ties broken by the
 return) is copied to ``runs/NAME/ckpt_selected.pt``, which ``play.py --policy ckpt:...`` and ``train_macro --resume ... --run-name
-NEW`` take like any checkpoint.
+NEW`` take like any checkpoint.  A snapshot from before a resume that added a mask-only flag (``--force-research``, say) plays
+under the run's flags, as ``train_macro --resume`` would train on from it.
 
 Several candidates share one batch of environments (``--batch``): candidate i acts in its own slice of ``--episodes`` envs, and each
 env counts its first game only.  The slices draw different maps, so two candidates differ by sampling noise as well (about 3 points
@@ -38,7 +39,7 @@ sys.path.insert(0, str(ROOT))
 
 from factorio_rl.agent import Policy, evaluate, summarize_episodes  # noqa: E402
 from factorio_rl.agent.ppo import SNAPSHOT_DIR  # noqa: E402
-from factorio_rl.train_macro import _duration_table, build_env  # noqa: E402
+from factorio_rl.train_macro import _base_of_forced, _duration_table, build_env  # noqa: E402
 
 SELECT_SEED, FRESH_SEED = 10_000, 20_000  # added to the run's seed; SELECT_SEED is that of train_macro's evaluations
 METRICS = ("launched_rate", "return_mean")
@@ -78,6 +79,12 @@ def _score(summary: dict, metric: str) -> tuple[float, float]:
     return finite(summary.get(metric)), finite(summary.get("return_mean"))
 
 
+def _load(path: Path, env, device: torch.device, seed: int) -> Policy:
+    """As train_macro --resume: a checkpoint of the run's MDP with fewer of the mask-only flags (a snapshot from before a resume that
+    added ``--force-research``, say) is taken, and plays under the run's flags."""
+    return Policy.load(path, device, spec=getattr(env, "spec", None), strict_spec=not _base_of_forced(env, path), seed=seed)
+
+
 def evaluate_batch(settings: dict, paths: list[Path], episodes: int, device: torch.device, seed: int, table) -> list[dict | str]:
     """Each checkpoint plays ``episodes`` games (one per env) in its slice of one env; -> summary dicts, or the reason a file was skipped."""
     env = build_env(settings, episodes * len(paths), device, seed + SELECT_SEED, evaluation=True, duration_table=table)
@@ -85,9 +92,9 @@ def evaluate_batch(settings: dict, paths: list[Path], episodes: int, device: tor
     policies, slots = [], []
     for i, p in enumerate(paths):
         try:
-            policies.append(Policy.load(p, device, spec=getattr(env, "spec", None), seed=seed + i))
+            policies.append(_load(p, env, device, seed + i))
             slots.append(i)
-        except ValueError as e:  # trained for another spec (e.g. before a resume that added a mask-only flag)
+        except ValueError as e:  # trained for another MDP
             out[i] = f"skipped: {e}"
     if policies:
         if len(policies) < len(paths):  # rebuild so that every env in the batch belongs to a policy
@@ -124,6 +131,8 @@ def main(argv: list[str] | None = None) -> dict:
     saved = json.loads((run / "run.json").read_text())
     settings, seed = saved["settings"], int(saved["ppo"]["seed"])
     device = torch.device(a.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")  # as train_macro: TF32 matmuls, the precision of the run's own evaluations
     table = _duration_table(settings)
     cands = candidates(run, a.min_steps)
     if not cands:
@@ -148,7 +157,7 @@ def main(argv: list[str] | None = None) -> dict:
     fresh = None
     if a.fresh_episodes > 0:
         env = build_env(settings, a.fresh_episodes, device, seed + FRESH_SEED, evaluation=True, duration_table=table)
-        pol = Policy.load(best["path"], device, spec=getattr(env, "spec", None), seed=seed + FRESH_SEED)
+        pol = _load(best["path"], env, device, seed + FRESH_SEED)
         fresh = _summary(evaluate(env, pol, a.fresh_episodes))
         env.close()
         print("fresh:   " + fmt_row(best["global_step"], best["files"], fresh).strip(), flush=True)

@@ -705,13 +705,18 @@ def test_train_macro_snapshots_resume_from_one_and_select_by_evaluation(tmp_path
 
     # ---- a snapshot is an earlier point of the run: training on from it needs a run of its own
     latest_before = (run / "ckpt_latest.pt").read_bytes()
-    with pytest.raises(SystemExit, match="--run-name"):
-        train_macro.main(["--resume", str(snaps[1]), "--total-steps", "3e4", *common])
+    for name in ([], ["--run-name", "cli"]):  # naming the run itself is the same run
+        with pytest.raises(SystemExit, match="another --run-name"):
+            train_macro.main(["--resume", str(snaps[1]), "--total-steps", "3e4", *name, *common])
     res = train_macro.main(["--resume", str(snaps[1]), "--total-steps", "1.2e4", "--run-name", "cont", *common])
     assert res["global_step"] == 6 * 2048  # from 8 192, the settings of the run's run.json (toy-techtree, 64 envs, ...)
     assert json.loads((tmp_path / "cont" / "run.json").read_text())["settings"]["backend"] == "toy-techtree"
     assert (run / "ckpt_latest.pt").read_bytes() == latest_before
-    train_macro.main(["--resume", str(run), "--total-steps", "2e4", *common])  # the run's own latest: no question asked
+    for name in ([], ["--run-name", "cli"]):  # the run's own latest: no question asked
+        train_macro.main(["--resume", str(run), "--total-steps", "2e4", *name, *common])
+    assert sorted(p.name for p in (run / "snapshots").iterdir()) == [p.name for p in snaps]  # no line was abandoned in the run
+    train_macro.main(["--resume", str(snaps[0]), "--eval-only", "--eval-episodes", "4", *common])  # its eval.json is the run's
+    assert json.loads((run / "eval.json").read_text())["global_step"] == 4096 and not (run / "snapshots" / "eval.json").exists()
 
     # ---- selection: every candidate is evaluated, the best is copied, the winner plays fresh games
     sel = _select_script()
@@ -925,6 +930,22 @@ def test_train_macro_cli_train_resume_evaluate(tmp_path):
     assert (run / "eval.json").exists()
     with pytest.raises(SystemExit):
         train_macro.main(["--eval-only", *common])
+
+
+def test_select_checkpoint_scores_the_snapshots_from_before_a_resume_that_added_a_mask_only_flag(tmp_path):
+    """A run resumed with --force-research holds snapshots of the base spec; train_macro trains on from them, so the selection scores them
+    too, under the run's settings (a few hundred decisions in the simulator)."""
+    from factorio_rl import train_macro
+
+    common = ["--runs-dir", str(tmp_path), "--device", "cpu", "--no-tensorboard"]
+    tiny = ["--backend", "sim", "--num-envs", "8", "--rollout-len", "8", "--hidden-size", "32", "--num-layers", "1",
+            "--minibatch-size", "32", "--max-steps", "50", "--seed", "1"]
+    train_macro.main([*tiny, "--total-steps", "128", "--snapshot-steps", "64", "--run-name", "r", *common])
+    train_macro.main(["--resume", str(tmp_path / "r"), "--force-research", "--total-steps", "256", *common])
+    out = _select_script().main([str(tmp_path / "r"), "--episodes", "2", "--fresh-episodes", "2", "--batch", "4", "--device", "cpu",
+                                 "--no-write"])
+    assert [c["global_step"] for c in out["candidates"]] == [64, 128, 192, 256]
+    assert [c.get("skipped") for c in out["candidates"]] == [None] * 4 and out["selected"]["fresh"]["episodes"] == 2
 
 
 def test_train_macro_cli_research_switch_is_a_setting_of_the_run(tmp_path):

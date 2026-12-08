@@ -17,7 +17,7 @@ observations and batches never leave it (only scalar statistics and episode summ
 | `factorio_rl/train_macro.py` | command line: train / resume / evaluate |
 | `scripts/ppo_bench.py`, `scripts/ppo_curve.py` | throughput benchmark; learning curve of a run as a text table |
 | `scripts/select_checkpoint.py` | choose a run's checkpoint by evaluation (section 5) |
-| `tests/test_ppo.py` | 35 tests, CPU only, about 35 s |
+| `tests/test_ppo.py` | 36 tests, CPU only, about 35 s |
 
 ## 1. Quick start
 
@@ -258,7 +258,7 @@ runs/<name>/progress.csv    one row per update, all scalars
 runs/<name>/tb/             TensorBoard event files
 runs/<name>/ckpt_latest.pt  written every save_interval updates and at the end (atomic replace)
 runs/<name>/ckpt_best.pt    best mean episode return so far (needs at least 20 finished episodes)
-runs/<name>/eval_log.json   periodic / final evaluations;  eval.json: the last --eval-only
+runs/<name>/eval_log.json   periodic / final evaluations;  eval.json: the last --eval-only of any of the run's checkpoints
 runs/<name>/snapshots/snap_<steps>.pt   with --snapshot-steps N: the policy each time the step counter passes a multiple of N
 runs/<name>/ckpt_selected.pt, select.json   scripts/select_checkpoint.py: the checkpoint chosen by evaluation, and every score
 ```
@@ -347,8 +347,10 @@ keeps the best policy of a drifted run instead of its last one.
 
 A snapshot can be trained on: `--resume runs/<name>/snapshots/snap_<steps>.pt --run-name NEW` takes the settings from the
 `run.json` of the run above it, and Adam starts afresh (a note says so).  Training on from any checkpoint that is older than the
-run's `ckpt_latest.pt` (a snapshot, `ckpt_best.pt`, `ckpt_selected.pt`) is refused without `--run-name`: it would overwrite that
-checkpoint and append the earlier updates to the run's `progress.csv`.
+run's `ckpt_latest.pt` (a snapshot, `ckpt_best.pt`, `ckpt_selected.pt`) into that same run is refused, with or without its
+`--run-name`: it would overwrite that checkpoint, append the earlier updates to the run's `progress.csv` and leave the
+abandoned line's later snapshots in `snapshots/`, where the selection would score them.  A snapshot from before a resume that
+added a mask-only flag (`--force-research`, say) is selected under the run's flags, as `--resume` trains on from it.
 
 `Policy.load(path, device, spec=...)` rebuilds the default MLP from the checkpoint alone and
 refuses a checkpoint trained for a different spec fingerprint (`strict_spec=False` overrides).

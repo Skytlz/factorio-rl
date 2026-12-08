@@ -381,7 +381,7 @@ def main(argv: list[str] | None = None) -> dict:
         results = run_evaluation(env, policy, n_eval, given["eval_mode"], tag=f"eval {ckpt_path}")
         out = {"checkpoint": str(ckpt_path), "global_step": policy.meta.get("global_step"), **results,
                **({"job_meta": meta} if meta is not None else {})}  # the abstraction the result was measured under
-        (ckpt_path.parent / "eval.json").write_text(json.dumps(out, indent=1))
+        (run_dir_of(ckpt_path) / "eval.json").write_text(json.dumps(out, indent=1))  # a snapshot's too: in the run, not in snapshots/
         env.close()
         return {"eval": {m: r["summary"] for m, r in results.items()}, "episodes": {m: r["episodes"] for m, r in results.items()}}
 
@@ -390,14 +390,16 @@ def main(argv: list[str] | None = None) -> dict:
         run_dir = Path(given["runs_dir"]) / given["run_name"]
     elif ckpt_path is not None:
         run_dir = run_dir_of(ckpt_path)
+    else:
+        run_dir = Path(given["runs_dir"]) / f"{settings['backend']}_{time.strftime('%Y%m%d_%H%M%S')}"
+    if ckpt_path is not None and run_dir.resolve() == run_dir_of(ckpt_path).resolve():  # named or not: the checkpoint's own run
         latest = run_dir / "ckpt_latest.pt"
         if latest.exists() and ckpt_path.resolve() != latest.resolve():
             mine, last = (int(torch.load(p, map_location="cpu", weights_only=True)["global_step"]) for p in (ckpt_path, latest))
             if mine < last:  # a snapshot, ckpt_best.pt, ckpt_selected.pt: an earlier point of the run
-                raise SystemExit(f"{ckpt_path} is from step {mine}, before the run's {latest} (step {last}): training on from "
-                                 f"it here would overwrite that checkpoint and the run's progress.csv; give --run-name for the continuation")
-    else:
-        run_dir = Path(given["runs_dir"]) / f"{settings['backend']}_{time.strftime('%Y%m%d_%H%M%S')}"
+                raise SystemExit(f"{ckpt_path} is from step {mine}, before the run's {latest} (step {last}): training on from it in "
+                                 f"{run_dir} would overwrite that checkpoint, append to its progress.csv and leave the later snapshots "
+                                 f"in place; give another --run-name for the continuation")
     env = build_env(settings, settings["num_envs"], device, cfg.seed, duration_table=table)
     job_meta, idle = None, False
     trainer = PPO(env, cfg, run_dir=run_dir, action_groups=macro_action_groups(env), stats_hook=macro_live_stats,
