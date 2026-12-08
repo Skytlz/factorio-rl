@@ -1512,6 +1512,24 @@ def test_cloud_nests_and_waves_follow_the_reservoir_equations(dspec):
     assert late.threat.expansion and float(late.threat.bank[0]) > 0
 
 
+def test_a_pumpjack_on_a_depleting_well_pollutes_as_much_as_on_a_fresh_one(dspec):
+    """A working pumpjack emits its prototype's pollution per second whatever the yield of its well: with oil_depletion the threat
+    model charges the same pollution every hour as the wells fall, and the same as without depletion."""
+    per_hour = {}
+    for dep in (False, True):
+        sim = make(dspec, oil_depletion=dep)
+        sim.set_state(techs=all_techs(dspec), wells=[1.5] * 4, machines={"pumpjack:crude-oil": 4, **POWER}, next_wave=1e9)
+        hours = []
+        for _ in range(8):
+            e0 = float(sim.threat.emitted[0])
+            drain_and_wait(sim, 1.0)
+            hours.append(float(sim.threat.emitted[0]) - e0)
+        per_hour[dep] = hours
+    assert float(sim.well_y[0, 0]) < 0.7  # the wells did fall
+    assert per_hour[True] == pytest.approx(per_hour[False], rel=1e-3)
+    assert per_hour[True][-1] == pytest.approx(per_hour[True][0], rel=1e-3) and per_hour[True][0] > 0
+
+
 def test_unit_mix_and_bullets_per_kill_follow_the_game_data(dspec):
     sim = make(dspec)
     th, data = sim.threat, dspec.gd.threat

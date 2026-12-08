@@ -686,7 +686,7 @@ class FactorySim:
         solid = self.res_solid_t
         rows = torch.zeros(n, self.WS, device=dev)
         rows[:, self.sXI] = self.start_stock
-        # solid resources: ore in the ground = slots x ore per slot; fluid ones: summed yield of the wells (constant)
+        # solid resources: ore in the ground = slots x ore per slot; fluid ones: summed yield of the wells (constant unless oil_depletion)
         rows[:, self.G0:self.G0 + NRES] = torch.where(solid, slots * slot_ore, slots * yld.unsqueeze(1))
         rows[:, self.POOL0:self.KP0] = pools  # (no drill yet: the kinds' reach columns start at 0)
         rows[:, self.PAD] = 1.0
@@ -981,6 +981,11 @@ class FactorySim:
     # ------------------------------------------------------------------ per-step constants
     def _prepare(self, a: torch.Tensor) -> None:
         self._fill_constants(self.C, self.machines)
+        if self.deplete:  # ratemod is the yield the step's pumpjacks work at, per machine: threat.py divides the machine-seconds by it
+            mp = self.machines.index_select(1, self.pump_kinds)  # (a job completing inside the step changes it for the rest: not followed)
+            n = mp.sum(1)
+            per = torch.where(n > 0, self._pumped_yield(n) / n.clamp(min=1.0), self.well_y[:, 0]).clamp_(min=_TINY)
+            self.ratemod[:, self.pump_kinds] = per.unsqueeze(1)
         self.S[:, self.sCYC.start:] = 0.0  # accumulators of this step: machine-seconds, fuel burnt, hand deliveries
         self._DT = self.act_dt[a]  # [B, n_max] seconds of every sub-step
         self._QE = self.tick.unsqueeze(1) + self.act_end[a]  # [B, n_max] tick at the end of every sub-step

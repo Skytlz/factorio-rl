@@ -303,9 +303,10 @@ transfer runs; not modelled unless stated):
 * **Brown-outs**: the game's network reports a demand 16/15 of the nominal draw, so its
   `power_sat` reads 0.567 where machines really run at 0.605 of full speed; the simulator reports
   0.605 for both.
-* **Oil wells** lose yield in the game.  Measured on 2026-12-08: ten wells of 20 - 200 % on a
-  fresh map, one powered pumpjack each, the oil taken out every 20 s, 16 game hours
-  (`tests/test_oil_vs_game.py` repeats five of them for three hours).  A pumpjack makes one cycle
+* **Oil wells** lose yield in the game.  Measured on 2026-12-07 with `scripts/oil_wells_measure.py`
+  (about 30 s): ten wells of 20 - 200 % on a fresh map, one powered pumpjack each, the oil taken
+  out every 20 s, 16 game hours, and the same wells in the simulator (`tests/test_oil_vs_game.py`
+  runs five of them for three hours).  A pumpjack makes one cycle
   per second (mining speed 1, mining time 1).  Above 100 % a cycle gives 10 x yield crude oil and
   takes `infinite_depletion_amount` (10) from the well; below 100 % a cycle gives 10 and takes 10,
   but the cycles slow down in proportion to the yield.  A working pumpjack therefore makes
@@ -328,15 +329,19 @@ transfer runs; not modelled unless stated):
   its floor.  That time is taken from the machine-seconds the sub-steps worked, so brown-outs and
   a full stock slow the depletion as in the game.  `RawObs.ore` of crude oil is the summed yield
   of all wells, as the real backend reports it (`macro.lua`: the wells the executor knows).
-  Against the 16-hour measurement every simulated well is within 0.006 yield of the game's.
+  A pumpjack pollutes per second of work whatever the yield of its well, in the threat model as
+  in the game (prototype emissions; `ratemod` holds the yield the step's pumpjacks work at).
+  Against the 16-hour measurement every simulated well is within 0.006 yield of the game's, and
+  the oil pumped is the same (2 549 059 in the game, 2 549 063 in the simulator).
   Not modelled: the wells of one map differ in yield (the simulator gives each the episode's
   mean), and a pumpjack that is destroyed and rebuilt goes back to the last occupied well rather
   than to the one it stood on.  Without the setting every well keeps its yield, so a long game
   has more oil in its late phases than the real one: a 150 % well is at 90 % after five hours
   of pumping and at 50 % after ten.
 
-  What it changes for the recipe's policies (2026-12-08; `sim_ac_s1` - `s4`, 256 simulated games
-  each under their own settings, the same maps with and without depletion):
+  What it changes for the recipe's policies (2026-12-07; `sim_ac_s1` - `s4`, 256 simulated games
+  each under their own settings, the same maps with and without depletion;
+  `scripts/eval_sim_cfg.py RUNS --toggle oil_depletion [--sim-cfg "{'oil_wells': (4, 4)}"]`):
 
   | wells per map | launched without depletion | launched with depletion | game hours |
   |---|---|---|---|
@@ -424,13 +429,15 @@ defence under attack) in which no progress is lost; without a switch the variant
 default game (same state, `RawObs` and default part of the observation, same reward); cpu =
 cuda; a codec or backend of another spec is refused.
 
-**Oil well depletion** (5 tests): the simulated wells follow the closed form of the measured law (200 %
+**Oil well depletion** (6 tests): the simulated wells follow the closed form of the measured law (200 %
 to 22 %, linear above 100 %, exponential below, the floors); only the wells under pumpjacks lose
 yield and a new pumpjack makes the oil of a fresh well; no power, no depletion, and with the stock
 at its cap the wells lose exactly what the oil pumped took; off by default, a reset makes the wells
 fresh, `set_state(wells=...)` refuses more wells than the simulator holds; `train_macro --sim-cfg
-oil_depletion=True` reaches the simulator.  `tests/test_oil_vs_game.py` (game, 7 s): five wells
-of 22 - 200 % in the running game and in the simulator for three hours, every half hour within
+oil_depletion=True` reaches the simulator; under `defence` a pumpjack on a depleting well pollutes
+as much per hour as on a fresh one.  `tests/test_oil_vs_game.py` (game, 7 s, through
+`scripts/oil_wells_measure.py`): five wells of 22 - 200 % in the running game and in the simulator
+for three hours, every half hour within
 0.005 yield, the two floors (20 %, and 30 % for a well the game made at 150 %) and the oil
 pumped within 1 %.
 
