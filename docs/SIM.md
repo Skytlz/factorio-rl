@@ -352,7 +352,8 @@ transfer runs; not modelled unless stated):
   On few wells, where the real failures of `docs/PPO.md` section 13 came from, the default
   simulator rates them as good as anywhere, and with depletion they lose up to 30 points.
 
-Not calibrated against the real game here (that is `docs/CALIBRATION.md`, with the real backend).
+Not calibrated against the real game here.  What was compared with the real game is in section 5 (the surveyed ranges of the maps)
+and in `docs/PPO.md` section 13 (the real-game failures and their causes); a `docs/CALIBRATION.md` was planned and never written.
 
 ## 7. Findings about the MDP
 
