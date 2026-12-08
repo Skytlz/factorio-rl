@@ -244,6 +244,8 @@ policy is measured on the minibatch; if it exceeds `1.5 * target_kl` (0.03) the 
 | `separate_value_trunk`, `policy_head_gain` | True, 0.01 | |
 | `seed`, `stat_window`, `log_interval`, `save_interval` | 0, 512, 1, 25 | episode statistics are means over the last `stat_window` episodes |
 | `snapshot_steps` | 0 (off) | keep the policy each time the step counter passes a multiple of this (section 5) |
+| `anchor_coef`, `anchor_kl`, `anchor_ref` | 0 (off), forward, none | KL term towards a reference policy, its direction, a checkpoint as the fixed reference (section 14) |
+| `anchor_eval_steps`, `anchor_eval_episodes`, `anchor_eval_gate`, `anchor_start`, `anchor_margin` | 0 (off), 256, 0.1, 0.5, 0.03 | `train_macro` picks the reference by evaluation (section 14) |
 
 These defaults are reasoned, verified on the toy tasks, and were used unchanged for the one
 training run on the simulator (section 9), where they were sufficient.  They have **not** been
@@ -1083,3 +1085,48 @@ making the wider search the default are changes to the default game (the cap is 
 the simulator's reference games change with it); they were proposed separately (issue 18) and agreed by both owners on 2026-12-04: `CAP_POLE = 200` in
 `spec.py` (no part of a fingerprint, so checkpoints load as before), and `min_wells` 8 in the executor.  24 of 24 is one
 checkpoint per policy on 24 maps: it says these two causes are gone, not that every map launches.
+
+## 14. The KL anchor
+
+Section 12 leaves one run in three of the recipe drifting after its peak.  The drift is not a jump: in
+`progress.csv` the KL of every update to its rollout policy (`loss/approx_kl`) is the same in healthy and drifted runs
+(0.005 - 0.015, no early stop after 40 M decisions), while a drifted policy walks over some 400 such updates from 31 % to 86 %
+hand crafts and from 10 % to 0.2 % WAIT (`sim_slt_s3`, 60 M to 160 M).  The clipped surrogate bounds each step, not where the
+steps lead, and finding 7 says the advantages along that walk are flat.  The anchor is a bound on where they lead: a KL term
+towards a reference policy in the policy loss,
+
+```
+loss = PPO loss + anchor_coef * mean over the batch of KL(reference || policy)      (anchor_kl "forward"; "reverse": KL(policy || reference))
+```
+
+over the valid actions of each state (`distributions.kl`).  The forward direction is the cross-entropy to the reference: it charges
+an action the reference takes for losing its probability, which is how the drifts of section 12 look (WAIT, late RESEARCH,
+seed 5's inserter assemblers); the reverse direction charges almost nothing for dropping an action.  With advantages normalised
+to unit spread, a KL-regularised policy settles near log(policy / reference) = A / `anchor_coef`, so a coefficient of 0.1 lets a
+flat-direction nudge of 0.02 standard deviations move a probability by about a fifth of itself and a real advantage of 0.5
+through.  It costs one forward pass of the reference per minibatch.
+
+**Which reference.**  A reference that follows the policy (a lagged copy, an average of its weights) slows every movement by the
+same factor, good and bad: it bounds speed, not destination, and a slower policy (`--lr 1.5e-4`, section 12 finding 6) was
+already tried.  So the reference is fixed and moves only when an evaluation says the policy is better:
+
+* `--anchor-ref CKPT`: the policy of that checkpoint, fixed (a continuation from a snapshot names it again; snapshots do not carry
+  the reference).
+* `--anchor-eval-steps N`: every N decisions (with the snapshots, `--snapshot-steps N`, these are the same policies) the policy
+  plays `--anchor-eval-episodes` (256) simulated games on fixed maps (seed + 30 000, the same maps every time, so scores compare
+  without the noise of different maps).  The first policy that launches in `--anchor-start` (0.5) of them becomes the reference;
+  after that a policy replaces it when it launches in `--anchor-margin` (3 points, the noise of 256 games) more than the reference
+  did.  The evaluations start once the training games launch in `--anchor-eval-gate` (0.1) of their games.  With both options the
+  given reference is scored once on the same maps before the first comparison.
+
+The reference and its scores are stored in the checkpoints (`anchor`), so a resume keeps it; `anchor_log.json` lists every
+evaluation (`taken` when the policy became the reference).  Whenever a reference exists, `progress.csv` carries a drift meter
+measured before each update on states of the batch: `anchor/kl_fwd`, `anchor/kl_rev` and the share of each action group under
+the policy and the reference (`anchor/p_craft`, `anchor/ref_craft`, ...), also with `--anchor-coef 0`, where training is
+unchanged (the meter draws no random numbers; `tests/test_anchor.py`).  An anchor evaluation takes about as long as its longest
+game (2 - 4 minutes on the RTX 4070 SUPER), so evaluating every 1e7 decisions adds about half an hour to a run of 2e8.
+
+`scripts/drift_kl.py RUN A B` measures how far a policy moved between two checkpoints (both KLs on the states each of them
+visits, by action group and game hour), and `scripts/anchor_report.py RUN...` puts a set of runs side by side: final evaluation,
+peak by `scripts/select_checkpoint.py` on fresh games, the drop between them, the references.
+

@@ -34,6 +34,12 @@ def entropy(log_probs: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     return -plogp.sum(-1) + 0.0  # "+ 0.0" turns the -0.0 of a one-action distribution into 0.0
 
 
+def kl(log_p: torch.Tensor, log_q: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """KL(p || q) [...] of two masked distributions over the same valid actions (masked terms are dropped)."""
+    diff = log_p.masked_fill(~mask, 0.0) - log_q.masked_fill(~mask, 0.0)
+    return (log_p.exp() * diff).sum(-1).clamp_min(0.0)
+
+
 def first_valid(mask: torch.Tensor) -> torch.Tensor:
     """Index of the first valid action of every row."""
     return mask.to(torch.uint8).argmax(-1)
