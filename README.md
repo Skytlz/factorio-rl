@@ -90,8 +90,9 @@ hand-crafting planner equals the game's crafting queue).
 # time, gamma 0.9995, a small cost per active decision
 .venv/bin/python -m factorio_rl.train_macro --backend sim --num-envs 4096 --total-steps 2.0e8 \
     --force-research --force-launch --max-steps 20000 --gamma 0.9995 --reward-cfg action_cost=0.002 \
-    --final-eval --eval-episodes 256 --eval-mode stochastic --run-name sim_main --seed 2
+    --final-eval --eval-episodes 256 --eval-mode stochastic --snapshot-steps 1e7 --run-name sim_main --seed 2
 .venv/bin/python scripts/plot_training.py runs/sim_main
+.venv/bin/python scripts/select_checkpoint.py runs/sim_main  # evaluate the snapshots, keep the best as ckpt_selected.pt
 .venv/bin/python scripts/play.py --backend sim  --policy ckpt:runs/sim_main/ckpt_latest.pt --force-research --force-launch
 .venv/bin/python scripts/play.py --backend real --policy ckpt:runs/sim_main/ckpt_latest.pt --force-research --force-launch --seed 300 --render
 .venv/bin/python scripts/critic_check.py runs/sim_main        # is the critic right? (docs/PPO.md section 12)
@@ -136,8 +137,12 @@ runs kept their launches; after 2.0e8 steps they (four seeds, both MDPs) launch 
 256 simulated games and decide every 4 - 6 game seconds, while seeds 5 and 6 drifted into
 hand-crafting and ended at 62 % and 29 % (DESIGN.md section 7.6).  Adding `--craft-ticks 120`
 (a hand-craft decision as long as a build) kept four of four runs from collapsing, at 65 - 89 %
-with slower games; a policy trained with it is played with the same option.  Evaluate the
-last checkpoint of a run before using it; the trainer also keeps `ckpt_best.pt`.  A policy must
+with slower games; a policy trained with it is played with the same option.  Choose the
+checkpoint by evaluation: `ckpt_best.pt` follows the training games, which lag the policy, and
+in three drifted runs it was once worse and twice better than `ckpt_latest.pt`
+(docs/PPO.md section 5).  With `--snapshot-steps 1e7` the trainer keeps the policy every 1e7
+steps, and `scripts/select_checkpoint.py` evaluates them and copies the best to
+`ckpt_selected.pt`; report its `fresh` score from `select.json`.  A policy must
 be played with the flags it was trained with (`--force-research --force-launch`, and
 `--research-switch` if used): the checkpoint's fingerprint refuses any other MDP.
 
@@ -205,6 +210,8 @@ the limits of the first recipe, section 7.2).
 .venv/bin/python tools/apidoc.py LuaSurface.create_entity   # exact API signatures of the installed version
 .venv/bin/python scripts/map_survey.py --seeds 16           # what generated maps look like (docs/MAP_SURVEY.md)
 .venv/bin/python scripts/slot_survey.py --seeds 12          # drill slots, ore per slot, wells: the simulator's ranges
+.venv/bin/python scripts/oil_wells_measure.py               # how oil wells lose yield in the game, against the simulator (docs/SIM.md 6)
+.venv/bin/python scripts/eval_sim_cfg.py runs/A runs/B --toggle oil_depletion   # policies with a SimConfig field off and on
 .venv/bin/python scripts/biter_probe.py --policy scripted   # what happens with enemies on (DESIGN.md section 9)
 ```
 

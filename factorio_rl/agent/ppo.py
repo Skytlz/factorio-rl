@@ -24,6 +24,7 @@ from .normalizers import ReturnScaler
 from .rollout import RolloutBuffer
 
 CHECKPOINT_FORMAT = 1
+SNAPSHOT_DIR = "snapshots"  # under the run directory (PPOConfig.snapshot_steps)
 EPISODE_KEYS = ("return", "length", "game_hours", "launched", "techs", "rocket_parts", "research_units", "invalid", "stalled")
 
 
@@ -88,6 +89,11 @@ class PPOConfig:
     stat_window: int = 512  # episode statistics are averaged over the last N finished episodes
     log_interval: int = 1  # updates between log lines
     save_interval: int = 25  # updates between checkpoints (0 = only at the end)
+    # Keep a snapshot of the policy (snapshots/snap_<steps>.pt: network and reward scaling, no optimiser state) each time the step
+    # counter passes a multiple of this many env decisions (0 = off).  A run can drift after its peak, and ckpt_best.pt is chosen on
+    # the training episodes, which lag the policy, so it can miss the peak; scripts/select_checkpoint.py evaluates the snapshots and
+    # keeps the best one (docs/PPO.md section 5).
+    snapshot_steps: int = 0
 
     def model_kwargs(self) -> dict:
         return dict(hidden_size=self.hidden_size, num_layers=self.num_layers, activation=self.activation,
@@ -592,6 +598,9 @@ class PPO:
                 self.logger.print(self.format_row(row))
             if self.run_dir is not None and cfg.save_interval > 0 and self.update_idx % cfg.save_interval == 0:
                 self._save_periodic(row)
+            n = cfg.snapshot_steps
+            if self.run_dir is not None and n > 0 and self.global_step // n > (self.global_step - self.buffer.size) // n:
+                self.save_snapshot()
             if callback is not None and callback(self, row) is False:
                 break
         if self.run_dir is not None:
@@ -635,13 +644,27 @@ class PPO:
             "recent_episodes": list(self.recent),
         }
 
-    def save(self, path: str | Path) -> Path:
+    def snapshot(self) -> dict:
+        """The checkpoint without the optimiser state and the window of recent episodes: what ``Policy.load`` needs, and
+        enough to resume from (with a fresh optimiser).  About a third of the size of a checkpoint."""
+        state = self.checkpoint()
+        del state["optimizer"], state["recent_episodes"]
+        state["snapshot"] = True
+        return state
+
+    def save(self, path: str | Path, state: dict | None = None) -> Path:
+        """Write ``state`` (default: the full checkpoint) to ``path``."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + f".tmp{os.getpid()}")
-        torch.save(self.checkpoint(), tmp)
+        torch.save(self.checkpoint() if state is None else state, tmp)
         os.replace(tmp, path)  # atomic: a crash never leaves a half-written checkpoint
         return path
+
+    def save_snapshot(self) -> Path:
+        """``<run_dir>/snapshots/snap_<global_step>.pt`` (zero-padded, so the names sort by step)."""
+        assert self.run_dir is not None
+        return self.save(self.run_dir / SNAPSHOT_DIR / f"snap_{self.global_step:012d}.pt", self.snapshot())
 
     def load(self, path: str | Path, *, strict_spec: bool = True, load_optimizer: bool = True) -> dict:
         """Restore model, optimiser, normaliser statistics and counters from a checkpoint (resume)."""
@@ -656,8 +679,10 @@ class PPO:
             raise ValueError(f"checkpoint network {stored} {ckpt['model_kwargs']} does not match the trainer's "
                              f"{model_class_name(self.model)} {self.model.config_dict()}")
         self.model.load_state_dict(ckpt["model"])
-        if load_optimizer:
+        if load_optimizer and "optimizer" in ckpt:
             self.optimizer.load_state_dict(ckpt["optimizer"])
+        elif load_optimizer:  # a snapshot (save_snapshot) holds no optimiser state
+            self.logger.print(f"note: {path} holds no optimiser state (a snapshot): Adam starts afresh")
         self.ret_scaler.load_state_dict(ckpt["return_rms"])
         self.reward_scale = float(ckpt["reward_scale"])
         self.global_step, self.update_idx = int(ckpt["global_step"]), int(ckpt["update"])

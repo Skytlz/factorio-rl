@@ -90,6 +90,11 @@ class SimConfig:
     burner_share: tuple = (0.30, 0.36)  # share of its slot's ore that a burner drill (2x2 tiles) reaches
     oil_wells: tuple = (8, 24)  # number of crude-oil wells (= pumpjack positions); (5, 18) until issue 31, measured with min_wells 3
     oil_yield: tuple = (1.3, 1.7)  # mean yield per well, 1.0 = 100 % = 10 crude oil per pumpjack cycle
+    # Wells lose yield as they are pumped, as in the game (measured, docs/SIM.md section 6): every second a pumpjack works takes
+    # 0.12 x min(yield, 1) from its well (0.12 = infinite_depletion_amount x cycles per second / normal), down to 20 % of the well's
+    # starting yield or 20 %, whichever is higher.  The pumpjacks stand on the first wells, and their output is the yield of those.
+    # False (the default): every well keeps its yield, the model the policies so far were trained on.
+    oil_depletion: bool = False
     pole_line: dict = field(default_factory=_default_pole_line)  # poles to electrify each resource patch
     # Oil fields.  On real maps the wells lie in one to four fields (six on one map of 48), and the first pumpjack of every field needs a
     # pole line of its own (scripts/pole_survey.py, 48 maps, the executor's min_wells 8, 30 electric drills per ore placed first: 1 / 2 /
@@ -440,6 +445,18 @@ class FactorySim:
         self.dr_lo, self.dr_hi = t(lo), t(hi)
         self.dr_int = t(integer, torch.bool)
         self.OIL = [r for r in range(self.NRES) if not self.res_solid[r]][0]  # the one fluid resource
+        # well depletion (SimConfig.oil_depletion): yield one second of a pumpjack's work takes at 100 % or more, the floor as a share of
+        # 100 %, and the most wells an env can have
+        self.deplete = bool(cfg.oil_depletion)
+        self.pump_kinds = t(np.flatnonzero(ymask), torch.long)
+        if self.deplete:
+            res = s.gd.resources[RESOURCES[self.OIL]]
+            cycles = rate[np.flatnonzero(ymask)]  # pumpjack cycles per machine-second (mining speed / mining time)
+            if not res.infinite or len(cycles) == 0 or np.ptp(cycles) > 0:
+                raise ValueError(f"SimConfig.oil_depletion: {res.name} is not an infinite resource, or its pumpjack kinds differ in speed")
+            self.well_k = res.infinite_depletion_amount * float(cycles[0]) / res.normal
+            self.well_fmin = res.minimum / res.normal
+            self.W = int(max(cfg.oil_wells))
         self.oil_F = len(cfg.oil_fields)
         if self.oil_F < 1 or min(cfg.oil_fields) < 0 or abs(sum(cfg.oil_fields) - 1.0) > 1e-6:
             raise ValueError("SimConfig.oil_fields must be the probabilities of 1, 2, ... oil fields (they sum to 1)")
@@ -495,6 +512,9 @@ class FactorySim:
         self.oil_cum, self.oil_line, self.oil_paid = z(self.oil_F), z(self.oil_F), z()
         self.oil_yield, self.burner_share = z(), z()
         self.ratemod = torch.ones(B, self.K, device=dev)  # per-env output multiplier (well yield)
+        if self.deplete:  # yield of every well (the pumpjacks stand on the first ones) and the floor it cannot go below
+            self.well_y, self.well_floor = z(self.W), z(self.W)
+            self.well_idx = torch.arange(self.W, device=dev, dtype=_F32)
         self.working = z(self.K)
         self.p_demand, self.p_sat = z(), torch.ones(B, device=dev)
         self.last_valid = torch.ones(B, device=dev, dtype=torch.bool)  # did the last action pass the sim's own checks
@@ -620,6 +640,31 @@ class FactorySim:
         st = self.S[:, self.sXI]
         return torch.where(self.is_fluid, st, torch.floor(st + _WHOLE))
 
+    # ------------------------------------------------------------------ oil wells (SimConfig.oil_depletion)
+    def _set_wells(self, ids, wells: torch.Tensor, y: torch.Tensor) -> None:
+        """Fresh wells: ``wells`` [n] of them with the yields ``y`` [n, W] (the rest of the row is zero); each gets its floor."""
+        on = self.well_idx < wells.unsqueeze(-1)  # (ids may be one env: then wells is a scalar and y is [W])
+        self.well_y[ids] = torch.where(on, y, torch.zeros_like(y))
+        self.well_floor[ids] = self.well_fmin * y.clamp(min=1.0)
+
+    def _pumped_yield(self, n: torch.Tensor) -> torch.Tensor:
+        """[B] summed yield of the first ``n`` [B] wells: those the pumpjacks stand on."""
+        return (self.well_y * (self.well_idx < n.unsqueeze(1))).sum(1)
+
+    def _deplete_wells(self, CYC: torch.Tensor) -> None:
+        """The step's pumping takes from the wells under the pumpjacks.  ``CYC`` [B, KX] holds the machine-seconds the kinds worked, the
+        pumpjacks' weighted by the summed yield (``_fill_constants``): divided by it, the seconds every pumpjack worked.  A second of
+        work takes ``well_k`` x min(yield, 1): above 100 % a cycle gives more oil for the same depletion, below it the cycles slow
+        down (measured in the game, docs/SIM.md section 6)."""
+        n = self.machines.index_select(1, self.pump_kinds).sum(1)
+        on = self.well_idx < n.unsqueeze(1)
+        ysum = (self.well_y * on).sum(1)
+        sec = CYC.index_select(1, self.pump_kinds).sum(1) / ysum.clamp(min=_TINY) * (ysum > 0)
+        y = self.well_y
+        down = torch.maximum(self.well_floor, y - self.well_k * sec.unsqueeze(1) * y.clamp(max=1.0))
+        self.well_y = torch.where(on, torch.minimum(y, down), y)
+        self.S[:, self.G0 + self.OIL] = self.well_y.sum(1)  # what the agent sees: the summed yield of all wells, as the real backend reports it
+
     # ================================================================== reset
     def reset(self, env_ids: torch.Tensor | None = None) -> None:
         dev = self.device
@@ -644,7 +689,7 @@ class FactorySim:
         solid = self.res_solid_t
         rows = torch.zeros(n, self.WS, device=dev)
         rows[:, self.sXI] = self.start_stock
-        # solid resources: ore in the ground = slots x ore per slot; fluid ones: summed yield of the wells (constant)
+        # solid resources: ore in the ground = slots x ore per slot; fluid ones: summed yield of the wells (constant unless oil_depletion)
         rows[:, self.G0:self.G0 + NRES] = torch.where(solid, slots * slot_ore, slots * yld.unsqueeze(1))
         rows[:, self.POOL0:self.KP0] = pools  # (no drill yet: the kinds' reach columns start at 0)
         rows[:, self.PAD] = 1.0
@@ -657,6 +702,8 @@ class FactorySim:
         self.oil_yield[ids] = yld
         self.burner_share[ids] = share
         self.ratemod[ids] = 1.0 + self.yield_mask * (yld.unsqueeze(1) - 1.0)
+        if self.deplete:
+            self._set_wells(ids, slots[:, self.OIL], yld.unsqueeze(1).expand(-1, self.W))
         self.machines[ids] = 0.0
         self.produced[ids] = 0.0
         self.consumed[ids] = 0.0
@@ -937,6 +984,11 @@ class FactorySim:
     # ------------------------------------------------------------------ per-step constants
     def _prepare(self, a: torch.Tensor) -> None:
         self._fill_constants(self.C, self.machines)
+        if self.deplete:  # ratemod is the yield the step's pumpjacks work at, per machine: threat.py divides the machine-seconds by it
+            mp = self.machines.index_select(1, self.pump_kinds)  # (a job completing inside the step changes it for the rest: not followed)
+            n = mp.sum(1)
+            per = torch.where(n > 0, self._pumped_yield(n) / n.clamp(min=1.0), self.well_y[:, 0]).clamp_(min=_TINY)
+            self.ratemod[:, self.pump_kinds] = per.unsqueeze(1)
         self.S[:, self.sCYC.start:] = 0.0  # accumulators of this step: machine-seconds, fuel burnt, hand deliveries
         self._DT = self.act_dt[a]  # [B, n_max] seconds of every sub-step
         self._QE = self.tick.unsqueeze(1) + self.act_end[a]  # [B, n_max] tick at the end of every sub-step
@@ -955,6 +1007,10 @@ class FactorySim:
         onehot = (cur.unsqueeze(1) == self.research_ids).to(_F32)  # [B, NR]
         bonus = self.tech_done.to(_F32) @ self.tech_lab_speed
         Mf[:, :K] = m * self.ratemod
+        if self.deplete:  # the pumpjacks stand on the first wells: they work at the summed yield of those
+            mp = m.index_select(1, self.pump_kinds)
+            n = mp.sum(1)
+            Mf[:, self.pump_kinds] = mp * (self._pumped_yield(n) / n.clamp(min=1.0)).unsqueeze(1)
         Mf[:, self.sl_lab] = onehot * (st[:, 0] * (1.0 + bonus)).unsqueeze(1)
         PW[:, :K] = m * self.elec_mw  # MW drawn by every kind when all its machines work
         PW[:, K:KX] = onehot * st[:, 1].unsqueeze(1)
@@ -1071,6 +1127,8 @@ class FactorySim:
         self.produced += F[:, I:]
         self.consumed.index_add_(1, self.fuel_cols, S[:, self.sFB])
         self.produced += S[:, self.sHP]
+        if self.deplete:
+            self._deplete_wells(CYC)
         # what the machines were doing in the last sub-step of the action
         act, dem, deliv = self.REC[:, :KX], self.REC[:, KX], self.REC[:, KX + 1]
         st = m @ self.kstat
@@ -1359,7 +1417,8 @@ class FactorySim:
                   reach: dict | None = None, pools: dict | None = None, pole_line: dict | None = None,
                   oil_yield: float | None = None, threat: dict | None = None, evolution: float | None = None,
                   cloud: float | None = None, nest_bank: float | None = None, next_wave: float | None = None,
-                  attack: float | None = None, kills: float | None = None, losses: float | None = None) -> None:
+                  attack: float | None = None, kills: float | None = None, losses: float | None = None,
+                  wells: list | None = None) -> None:
         """Overwrite parts of the state by name (tests, calibration against the real game).
 
         ``slots`` / ``slot_ore`` (per resource name) describe a fresh patch: unless ``ore`` names the
@@ -1373,6 +1432,10 @@ class FactorySim:
         ``nest_bank`` the pollution the nests have absorbed and not yet spent; ``next_wave`` the seconds
         until the next attack group sets off; ``attack`` sends attackers of that pollution worth, arriving
         with the next step; ``kills`` / ``losses`` the counters.
+
+        ``wells`` gives the crude-oil wells one by one (their yields, 1.0 = 100 %): their number becomes the slots and their mean the
+        ``oil_yield``; with ``SimConfig.oil_depletion`` each keeps its own yield and floor.  Setting the slots or ``oil_yield`` of crude
+        oil makes every well fresh again.
         """
         s = self.spec
         for name, v in (stock or {}).items():
@@ -1405,11 +1468,27 @@ class FactorySim:
         for name, v in (pole_line or {}).items():
             self.pole_len[env, RESOURCES.index(name)] = float(v)
         oil = RESOURCES.index("crude-oil") if "crude-oil" in RESOURCES else -1
-        if oil_yield is not None or (oil >= 0 and "crude-oil" in (slots or {})):
+        if wells is not None:
+            yw = torch.as_tensor([float(w) for w in wells], dtype=_F32, device=self.device)
+            self.slots[env, oil] = float(len(wells))
+            self.oil_yield[env] = float(yw.mean()) if len(wells) else 0.0
+        if oil_yield is not None or wells is not None or (oil >= 0 and "crude-oil" in (slots or {})):
             if oil_yield is not None:
                 self.oil_yield[env] = float(oil_yield)
             self.ratemod[env] = 1.0 + self.yield_mask * (self.oil_yield[env].unsqueeze(-1) - 1.0)
             self.S[env, self.G0 + oil] = self.slots[env, oil] * self.oil_yield[env]
+            if self.deplete:
+                n = self.slots[env, oil]
+                if float(n.max()) > self.W:
+                    raise ValueError(f"set_state: {float(n.max()):.0f} wells, the simulator holds at most {self.W} (SimConfig.oil_wells)")
+                if wells is not None and oil_yield is None:
+                    y = torch.zeros(self.W, device=self.device)
+                    y[:len(wells)] = yw
+                    y = y.expand_as(self.well_y[env])
+                else:
+                    y = self.oil_yield[env].unsqueeze(-1).expand_as(self.well_y[env])
+                self._set_wells(env, n, y)
+                self.S[env, self.G0 + oil] = self.well_y[env].sum(-1)
         if research is not None:
             self.research_cur[env] = s.techs.index(research)
             self.S[env, self.RES] = 0.0
