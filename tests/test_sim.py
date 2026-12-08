@@ -1147,6 +1147,13 @@ def test_oil_fields_give_the_first_pumpjack_of_every_field_a_pole_line_of_its_ow
     fields = (sim.oil_cum < wells.unsqueeze(1)).sum(1) + 1
     for n, p in enumerate(SURVEYED_OIL_FIELDS, 1):
         assert float((fields == n).float().mean()) == pytest.approx(p, abs=0.03)
+    # the mix until issue 37 (measured with min_wells 3) is still a config: the runs trained with it carry it in their run.json
+    before = (0.35, 0.46, 0.17, 0.02)
+    old = make(spec, 4096, seed=1, cfg=SimConfig(oil_fields=before))
+    old_fields = (old.oil_cum < old.slots[:, oil].unsqueeze(1)).sum(1) + 1
+    for n, p in enumerate(before, 1):
+        assert float((old_fields == n).float().mean()) == pytest.approx(p, abs=0.03)
+    assert SURVEYED_OIL_FIELDS != before and float((fields >= 3).float().mean()) > 2 * float((old_fields >= 3).float().mean())  # more maps with a third field
     assert bool((sim.oil_cum[:, 0] >= 1).all()) and bool((sim.oil_cum[:, 1:] >= sim.oil_cum[:, :-1]).all()) and bool((sim.oil_cum[:, -1] == wells).all())
     assert torch.equal(sim.oil_line[:, 0], sim.pole_len[:, oil])
     lo, hi = cfg.oil_field_line
