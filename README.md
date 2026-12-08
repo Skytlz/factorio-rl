@@ -210,6 +210,8 @@ the limits of the first recipe, section 7.2).
 .venv/bin/python tools/apidoc.py LuaSurface.create_entity   # exact API signatures of the installed version
 .venv/bin/python scripts/map_survey.py --seeds 16           # what generated maps look like (docs/MAP_SURVEY.md)
 .venv/bin/python scripts/slot_survey.py --seeds 12          # drill slots, ore per slot, wells: the simulator's ranges
+.venv/bin/python scripts/oil_wells_measure.py               # how oil wells lose yield in the game, against the simulator (docs/SIM.md 6)
+.venv/bin/python scripts/eval_sim_cfg.py runs/A runs/B --toggle oil_depletion   # policies with a SimConfig field off and on
 .venv/bin/python scripts/biter_probe.py --policy scripted   # what happens with enemies on (DESIGN.md section 9)
 ```
 
