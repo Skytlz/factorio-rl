@@ -26,6 +26,7 @@ import torch
 from . import paths
 from .spec import JOB_SETTINGS, LOGISTICS_SELECTABLE
 from .agent import PPO, Policy, PPOConfig, evaluate, summarize_episodes
+from .agent.ppo import SNAPSHOT_DIR
 
 TOY_BACKENDS = ("toy-techtree", "toy-sometimes", "toy-rate", "dummy")
 
@@ -245,10 +246,10 @@ def _check_job_meta(saved: dict | None, env, table, where: str) -> dict | None:
 MASK_ONLY_FLAGS = ("force_research", "craft_cap", "force_launch")  # MacroSpec flags that change nothing but the mask
 
 
-def _base_of_forced(env, ckpt_path: Path) -> bool:
+def _base_of_forced(env, ckpt_path: Path, doing: str = "training on") -> bool:
     """True if the checkpoint was trained on the env's MDP with fewer of the mask-only rules (force_research,
     craft_cap, force_launch).  Those change nothing but the mask (same vocabularies, observation and actions), so
-    such a policy can be trained on with more of them; its new checkpoints carry the env's fingerprint."""
+    such a policy can be trained on with more of them; its new checkpoints carry the env's fingerprint.  ``doing`` words the note."""
     spec = getattr(env, "spec", None)
     on = [f for f in MASK_ONLY_FLAGS if getattr(spec, f, False)] if spec is not None else []
     if not on:
@@ -265,7 +266,7 @@ def _base_of_forced(env, ckpt_path: Path) -> bool:
         base = MacroSpec(spec.gd, defence=spec.defence, research_switch=spec.research_switch,
                          logistics=spec.logistics, craft_ticks=spec.craft_ticks, **kw, **{n: getattr(spec, n) for n in JOB_SETTINGS})  # logistics changes the observation: never mask-only; the job settings change the MDP
         if fp == base.fingerprint:
-            print(f"note: {ckpt_path} was trained without {', '.join(f for f in on if not kw[f])} (spec {fp}); training on "
+            print(f"note: {ckpt_path} was trained without {', '.join(f for f in on if not kw[f])} (spec {fp}); {doing} "
                   f"in {spec.fingerprint}", flush=True)
             return True
     return False
@@ -303,6 +304,14 @@ def _resolve_checkpoint(path: str) -> Path:
     return p
 
 
+def run_dir_of(ckpt_path: Path) -> Path:
+    """The run directory a checkpoint belongs to: its own directory, or the one above for a snapshot (``<run>/snapshots/``)."""
+    parent = ckpt_path.parent
+    if parent.name == SNAPSHOT_DIR and not (parent / "run.json").exists() and (parent.parent / "run.json").exists():
+        return parent.parent
+    return parent
+
+
 def run_evaluation(env, policy, episodes: int, mode: str, tag: str = "eval") -> dict[str, dict]:
     """Evaluate in the requested mode(s) -> {"deterministic" | "stochastic": {"summary": ..., "episodes": [...]}}."""
     out = {}
@@ -328,7 +337,7 @@ def main(argv: list[str] | None = None) -> dict:
     ckpt_path, saved = None, {}
     if given["resume"]:
         ckpt_path = _resolve_checkpoint(given["resume"])
-        saved_file = ckpt_path.parent / "run.json"
+        saved_file = run_dir_of(ckpt_path) / "run.json"
         if saved_file.exists():
             saved = json.loads(saved_file.read_text())
     elif given["eval_only"]:
@@ -376,7 +385,7 @@ def main(argv: list[str] | None = None) -> dict:
         results = run_evaluation(env, policy, n_eval, given["eval_mode"], tag=f"eval {ckpt_path}")
         out = {"checkpoint": str(ckpt_path), "global_step": policy.meta.get("global_step"), **results,
                **({"job_meta": meta} if meta is not None else {})}  # the abstraction the result was measured under
-        (ckpt_path.parent / "eval.json").write_text(json.dumps(out, indent=1))
+        (run_dir_of(ckpt_path) / "eval.json").write_text(json.dumps(out, indent=1))  # a snapshot's too: in the run, not in snapshots/
         env.close()
         return {"eval": {m: r["summary"] for m, r in results.items()}, "episodes": {m: r["episodes"] for m, r in results.items()}}
 
@@ -384,9 +393,17 @@ def main(argv: list[str] | None = None) -> dict:
     if given["run_name"]:
         run_dir = Path(given["runs_dir"]) / given["run_name"]
     elif ckpt_path is not None:
-        run_dir = ckpt_path.parent
+        run_dir = run_dir_of(ckpt_path)
     else:
         run_dir = Path(given["runs_dir"]) / f"{settings['backend']}_{time.strftime('%Y%m%d_%H%M%S')}"
+    if ckpt_path is not None and run_dir.resolve() == run_dir_of(ckpt_path).resolve():  # named or not: the checkpoint's own run
+        latest = run_dir / "ckpt_latest.pt"
+        if latest.exists() and ckpt_path.resolve() != latest.resolve():
+            mine, last = (int(torch.load(p, map_location="cpu", weights_only=True)["global_step"]) for p in (ckpt_path, latest))
+            if mine < last:  # a snapshot, ckpt_best.pt, ckpt_selected.pt: an earlier point of the run
+                raise SystemExit(f"{ckpt_path} is from step {mine}, before the run's {latest} (step {last}): training on from it in "
+                                 f"{run_dir} would overwrite that checkpoint, append to its progress.csv and leave the later snapshots "
+                                 f"in place; give another --run-name for the continuation")
     env = build_env(settings, settings["num_envs"], device, cfg.seed, duration_table=table)
     job_meta, idle = None, False
     trainer = PPO(env, cfg, run_dir=run_dir, action_groups=macro_action_groups(env), stats_hook=macro_live_stats,

@@ -640,6 +640,105 @@ def test_checkpoint_roundtrip_reproduces_actions_and_resumes(tmp_path):
     assert list((tmp_path / "run" / "tb").glob("events.out.tfevents.*"))
 
 
+def test_snapshots_are_written_at_step_multiples_and_load_and_resume(tmp_path):
+    """snapshot_steps: a model-only file each time the step counter passes a multiple; Policy.load and PPO.load take it."""
+    cfg = small_cfg(rollout_len=16, minibatch_size=256, total_steps=5 * 16 * 32, hidden_size=48, num_layers=2, seed=3,
+                    snapshot_steps=1000)  # 512 decisions per update: passes 1000 at update 2 (1024) and 2000 at update 4 (2048)
+    ppo = PPO(TechTreeEnv(32, seed=0), cfg, run_dir=tmp_path / "run", spec_fingerprint="abc123", tensorboard=False, verbose=False)
+    at_update_4 = {}
+    ppo.learn(callback=lambda tr, row: at_update_4.update({k: v.clone() for k, v in tr.model.state_dict().items()})
+              if tr.update_idx == 4 else None)
+    snaps = sorted((tmp_path / "run" / "snapshots").glob("*.pt"))
+    assert [p.name for p in snaps] == ["snap_000000001024.pt", "snap_000000002048.pt"]
+    state = torch.load(snaps[1], weights_only=True)
+    assert state["snapshot"] is True and state["global_step"] == 2048 and state["update"] == 4
+    assert "optimizer" not in state and "recent_episodes" not in state and state["spec_fingerprint"] == "abc123"
+    assert all(torch.equal(state["model"][k], v) for k, v in at_update_4.items())  # the policy of that update, exactly
+    assert snaps[1].stat().st_size < 0.5 * (tmp_path / "run" / "ckpt_latest.pt").stat().st_size
+
+    obs, mask = TechTreeEnv(64, seed=5).reset()
+    pol = Policy.load(snaps[1], "cpu", spec="abc123")
+    assert pol.meta["global_step"] == 2048 and pol.value_denorm == pytest.approx(1.0 / state["reward_scale"])
+    assert mask.gather(1, pol.act(obs, mask).unsqueeze(1)).all()
+    with pytest.raises(ValueError):
+        Policy.load(snaps[1], "cpu", spec="another-spec")
+
+    # ---- resume from a snapshot: weights, counters and reward scaling come back, Adam starts afresh
+    ppo2 = PPO(TechTreeEnv(32, seed=0), cfg, spec_fingerprint="abc123", verbose=False)
+    ppo2.load(snaps[1])
+    assert ppo2.global_step == 2048 and ppo2.update_idx == 4 and ppo2.reward_scale == state["reward_scale"]
+    assert not ppo2.optimizer.state_dict()["state"]
+    assert all(torch.equal(ppo2.model.state_dict()[k], v) for k, v in at_update_4.items())
+    ppo2.learn(total_steps=6 * 16 * 32)
+    assert ppo2.update_idx == 6
+
+    # ---- off by default, and never without a run directory
+    PPO(TechTreeEnv(32, seed=0), small_cfg(rollout_len=16, total_steps=2 * 16 * 32), run_dir=tmp_path / "plain", tensorboard=False,
+        verbose=False).learn()
+    PPO(TechTreeEnv(32, seed=0), cfg, verbose=False).learn(total_steps=2 * 16 * 32)
+    assert (tmp_path / "plain" / "ckpt_latest.pt").exists() and not (tmp_path / "plain" / "snapshots").exists()
+
+
+def _select_script():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("select_checkpoint", Path(__file__).resolve().parents[1] / "scripts" / "select_checkpoint.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_train_macro_snapshots_resume_from_one_and_select_by_evaluation(tmp_path):
+    import json
+
+    from factorio_rl import train_macro
+
+    common = ["--runs-dir", str(tmp_path), "--device", "cpu", "--no-tensorboard"]
+    net = ["--hidden-size", "64", "--num-layers", "2", "--lr", "1e-3", "--minibatch-size", "1024", "--rollout-len", "32"]
+    train_macro.main(["--backend", "toy-techtree", "--num-envs", "64", "--total-steps", "2e4", "--run-name", "cli", "--seed", "1",
+                      "--save-interval", "2", "--snapshot-steps", "4e3", *net, *common])  # 2 048 per update: 10 updates
+    run = tmp_path / "cli"
+    snaps = sorted((run / "snapshots").glob("snap_*.pt"))
+    assert [int(p.stem[5:]) for p in snaps] == [4096, 8192, 12288, 16384, 20480]
+    assert json.loads((run / "run.json").read_text())["ppo"]["snapshot_steps"] == 4000
+
+    # ---- a snapshot is an earlier point of the run: training on from it needs a run of its own
+    latest_before = (run / "ckpt_latest.pt").read_bytes()
+    for name in ([], ["--run-name", "cli"]):  # naming the run itself is the same run
+        with pytest.raises(SystemExit, match="another --run-name"):
+            train_macro.main(["--resume", str(snaps[1]), "--total-steps", "3e4", *name, *common])
+    res = train_macro.main(["--resume", str(snaps[1]), "--total-steps", "1.2e4", "--run-name", "cont", *common])
+    assert res["global_step"] == 6 * 2048  # from 8 192, the settings of the run's run.json (toy-techtree, 64 envs, ...)
+    assert json.loads((tmp_path / "cont" / "run.json").read_text())["settings"]["backend"] == "toy-techtree"
+    assert (run / "ckpt_latest.pt").read_bytes() == latest_before
+    for name in ([], ["--run-name", "cli"]):  # the run's own latest: no question asked
+        train_macro.main(["--resume", str(run), "--total-steps", "2e4", *name, *common])
+    assert sorted(p.name for p in (run / "snapshots").iterdir()) == [p.name for p in snaps]  # no line was abandoned in the run
+    train_macro.main(["--resume", str(snaps[0]), "--eval-only", "--eval-episodes", "4", *common])  # its eval.json is the run's
+    assert json.loads((run / "eval.json").read_text())["global_step"] == 4096 and not (run / "snapshots" / "eval.json").exists()
+
+    # ---- selection: every candidate is evaluated, the best is copied, the winner plays fresh games
+    sel = _select_script()
+    assert [c["global_step"] for c in sel.candidates(run, 10_000)] == [12288, 16384, 20480]
+    out = sel.main([str(run), "--episodes", "8", "--fresh-episodes", "8", "--batch", "3", "--device", "cpu", "--no-write"])
+    assert not (run / "ckpt_selected.pt").exists() and not (run / "select.json").exists()
+    assert [c["global_step"] for c in out["candidates"]] == [4096, 8192, 12288, 16384, 20480]  # best and latest share a step
+    assert any("ckpt_latest.pt" in c["files"] for c in out["candidates"] if c["global_step"] == 20480)
+    out = sel.main([str(run), "--episodes", "8", "--fresh-episodes", "8", "--batch", "3", "--device", "cpu"])
+    key = lambda c: (c["launched_rate"], c["return_mean"], c["global_step"])
+    best = max(out["candidates"], key=key)
+    assert out["selected"]["global_step"] == best["global_step"] and out["selected"]["fresh"]["episodes"] == 8
+    assert all(c["episodes"] == 8 for c in out["candidates"])
+    chosen = torch.load(run / "ckpt_selected.pt", weights_only=True)
+    assert chosen["global_step"] == best["global_step"] and json.loads((run / "select.json").read_text())["selected"]["global_step"] == best["global_step"]
+    assert Policy.load(run / "ckpt_selected.pt", "cpu").meta["global_step"] == best["global_step"]
+    # with --batch 1 every candidate plays the same maps: a policy evaluated twice scores the same
+    a = sel.main([str(run), "--episodes", "8", "--fresh-episodes", "0", "--batch", "1", "--device", "cpu", "--no-write", "--min-steps", "2e4"])
+    b = sel.main([str(run), "--episodes", "8", "--fresh-episodes", "0", "--batch", "1", "--device", "cpu", "--no-write", "--min-steps", "2e4"])
+    assert a["candidates"] == b["candidates"] and a["selected"]["fresh"] is None
+
+
 class TinyConvAC(torch.nn.Module):
     """A foreign network: convolutional, plain-tuple outputs, nothing but the five methods the trainer asks for."""
 
@@ -831,6 +930,40 @@ def test_train_macro_cli_train_resume_evaluate(tmp_path):
     assert (run / "eval.json").exists()
     with pytest.raises(SystemExit):
         train_macro.main(["--eval-only", *common])
+
+
+def test_select_checkpoint_scores_the_snapshots_from_before_a_resume_that_added_a_mask_only_flag(tmp_path):
+    """A run resumed with --force-research holds snapshots of the base spec; train_macro trains on from them, so the selection scores them
+    too, under the run's settings (a few hundred decisions in the simulator)."""
+    from factorio_rl import train_macro
+
+    common = ["--runs-dir", str(tmp_path), "--device", "cpu", "--no-tensorboard"]
+    tiny = ["--backend", "sim", "--num-envs", "8", "--rollout-len", "8", "--hidden-size", "32", "--num-layers", "1",
+            "--minibatch-size", "32", "--max-steps", "50", "--seed", "1"]
+    train_macro.main([*tiny, "--total-steps", "128", "--snapshot-steps", "64", "--run-name", "r", *common])
+    train_macro.main(["--resume", str(tmp_path / "r"), "--force-research", "--total-steps", "256", *common])
+    out = _select_script().main([str(tmp_path / "r"), "--episodes", "2", "--fresh-episodes", "2", "--batch", "4", "--device", "cpu",
+                                 "--no-write"])
+    assert [c["global_step"] for c in out["candidates"]] == [64, 128, 192, 256]
+    assert [c.get("skipped") for c in out["candidates"]] == [None] * 4 and out["selected"]["fresh"]["episodes"] == 2
+    # a winner of the base spec: ckpt_selected.pt carries the run's spec, under which it was scored, so play.py takes it with the run's flags
+    import json
+
+    from factorio_rl.spec import MacroSpec
+
+    run, plain, forced = tmp_path / "r", MacroSpec().fingerprint, MacroSpec(force_research=True).fingerprint
+    for f in [*(run / "snapshots").glob("snap_*.pt"), run / "ckpt_best.pt", run / "ckpt_latest.pt"]:
+        if f.exists() and torch.load(f, weights_only=True)["spec_fingerprint"] != plain:
+            f.unlink()  # leaves the two snapshots from before the resume
+    out = _select_script().main([str(run), "--episodes", "2", "--fresh-episodes", "0", "--device", "cpu"])
+    src = torch.load(run / out["selected"]["files"][0], weights_only=True)
+    chosen = torch.load(run / "ckpt_selected.pt", weights_only=True)
+    assert out["selected"]["global_step"] in (64, 128) and src["spec_fingerprint"] == plain
+    assert chosen["spec_fingerprint"] == forced and chosen["trained_spec_fingerprint"] == plain
+    assert all(torch.equal(chosen["model"][k], v) for k, v in src["model"].items())
+    assert Policy.load(run / "ckpt_selected.pt", "cpu", spec=MacroSpec(force_research=True)).meta["global_step"] == src["global_step"]
+    sel = json.loads((run / "select.json").read_text())["selected"]
+    assert (sel["spec_fingerprint"], sel["trained_spec_fingerprint"]) == (forced, plain)
 
 
 def test_train_macro_cli_research_switch_is_a_setting_of_the_run(tmp_path):
