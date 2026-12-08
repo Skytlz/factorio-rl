@@ -1057,6 +1057,25 @@ per ore placed before the pumpjacks, as a factory has them by then; `runs/pole_s
   `--sim-cfg "oil_fields=(0.35,0.46,0.17,0.02)"` (`runs/sim_oilf_s*`) launch in 93.0, 85.2, 97.7
   and 96.9 % of 256 simulated games; the old policy scores 92.6 % in that simulator (97.3 % with
   one field), so the simulator reproduces the failure less often than the game shows it.
+  That mix was surveyed with `min_wells` 3.  With 8, the executor's default now, the same 48
+  maps have 1 / 2 / 3 / 4 / 6 fields on 4 / 20 / 17 / 6 / 1 maps, and `SURVEYED_OIL_FIELDS` is
+  (0.08, 0.42, 0.35, 0.15) since issue 37 (`runs/pole_survey_master_0d8dd60.json`).  The poles
+  for all pumpjacks of a map are then 86 / 161 / 259 in the simulator (p10 / median / p90)
+  against 57 / 148 / 270 on the maps; with the earlier mix 54 / 114 / 200.  Stored policies
+  launch about as often on either mix, in 256 simulated games each (`runs/oilmix_eval/`; the
+  simulator's maps have 8 to 24 wells now):
+
+  | policy | trained with | one field | earlier mix | mix of issue 37 |
+  |---|---|---|---|---|
+  | recipe, seed 1 | one field | 94.5 % | 93.0 % | 91.4 % |
+  | recipe, seed 2 | one field | 97.3 % | 94.9 % | 95.3 % |
+  | oil fields, seed 1 | earlier mix | 96.1 % | 92.2 % | 91.4 % |
+  | oil fields, seed 2 | earlier mix | not run | 86.7 % | 84.0 % |
+  | oil fields, seed 3 | earlier mix | 98.4 % | 97.3 % | 97.3 % |
+  | oil fields, seed 4 | earlier mix | not run | 97.3 % | 96.5 % |
+
+  The mean change from the earlier mix to the new one is -0.9 points (-2.7 to +0.4), inside
+  what 256 games resolve.  Nothing was trained with the new mix.
 * *A wider oil search* (`--min-wells 8` on `play.py` and `eval_real.py`; the executor's
   `min_wells`, 3 by default then, 8 since issue 18).
 * *A stock cap of 200 for electric poles* (an experiment: `cap_base` of the pole items raised for
