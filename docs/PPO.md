@@ -16,7 +16,8 @@ observations and batches never leave it (only scalar statistics and episode summ
 | `factorio_rl/agent/toy_envs.py` | small vector envs with the same interface, for tests and benchmarks |
 | `factorio_rl/train_macro.py` | command line: train / resume / evaluate |
 | `scripts/ppo_bench.py`, `scripts/ppo_curve.py` | throughput benchmark; learning curve of a run as a text table |
-| `tests/test_ppo.py` | 26 tests, CPU only, 25 - 35 s |
+| `scripts/select_checkpoint.py` | choose a run's checkpoint by evaluation (section 5) |
+| `tests/test_ppo.py` | 36 tests, CPU only, about 35 s |
 
 ## 1. Quick start
 
@@ -31,6 +32,8 @@ observations and batches never leave it (only scalar statistics and episode summ
 .venv/bin/python scripts/ppo_curve.py runs/sim_v1            # text table
 .venv/bin/python scripts/plot_training.py runs/sim_v1        # picture
 tensorboard --logdir runs
+# choose the checkpoint by evaluation (section 5); --snapshot-steps 1e7 in the training command gives it more than best and latest
+.venv/bin/python scripts/select_checkpoint.py runs/sim_v1
 # the algorithm without simulator or game (about 20 s on the CPU)
 .venv/bin/python -m factorio_rl.train_macro --backend toy-techtree --num-envs 256 --total-steps 1.2e6 \
     --device cpu --hidden-size 128 --num-layers 2 --lr 1e-3 --minibatch-size 4096 --final-eval --run-name toy
@@ -240,6 +243,7 @@ policy is measured on the minibatch; if it exceeds `1.5 * target_kl` (0.03) the 
 | `hidden_size`, `num_layers`, `activation`, `layer_norm` | 512, 3, relu, True | default network |
 | `separate_value_trunk`, `policy_head_gain` | True, 0.01 | |
 | `seed`, `stat_window`, `log_interval`, `save_interval` | 0, 512, 1, 25 | episode statistics are means over the last `stat_window` episodes |
+| `snapshot_steps` | 0 (off) | keep the policy each time the step counter passes a multiple of this (section 5) |
 
 These defaults are reasoned, verified on the toy tasks, and were used unchanged for the one
 training run on the simulator (section 9), where they were sufficient.  They have **not** been
@@ -254,7 +258,9 @@ runs/<name>/progress.csv    one row per update, all scalars
 runs/<name>/tb/             TensorBoard event files
 runs/<name>/ckpt_latest.pt  written every save_interval updates and at the end (atomic replace)
 runs/<name>/ckpt_best.pt    best mean episode return so far (needs at least 20 finished episodes)
-runs/<name>/eval_log.json   periodic / final evaluations;  eval.json: the last --eval-only
+runs/<name>/eval_log.json   periodic / final evaluations;  eval.json: the last --eval-only of any of the run's checkpoints
+runs/<name>/snapshots/snap_<steps>.pt   with --snapshot-steps N: the policy each time the step counter passes a multiple of N
+runs/<name>/ckpt_selected.pt, select.json   scripts/select_checkpoint.py: the checkpoint chosen by evaluation, and every score
 ```
 
 Columns of `progress.csv` (the stdout line shows the most important ones):
@@ -312,6 +318,41 @@ designed guess (docs/SIM.md section 14); say so with every number taken from it.
 or not, stochastic evaluation in general) are reproducible per seed AND batch size only: 8 against 16 evaluation
 envs give different stochastic results, also in the default MDP, so hold `--eval-envs` fixed when comparing
 evaluations.
+
+**Choosing a checkpoint.**  `ckpt_best.pt` follows the mean return of the last `stat_window` training episodes.  The episodes
+that end in an update were played by the policies of the game before (about 6 000 decisions per env, some 25 M decisions of
+the run), and the return is not the launch rate, so after a drift (section 12) it can hold the policy of the drift as well as
+the one of the peak.  The best checkpoints of three drifted runs of section 12, each in 256 simulated games (sampled, the run's
+own limits, the evaluation seed of its final evaluation; measured on 2026-12-07):
+
+| run | `ckpt_best.pt` | `ckpt_latest.pt` (200 M) |
+|---|---|---|
+| `sim_ac_s5` | 27.3 % (157 M) | 62.9 % (its final evaluation: 61.7 %) |
+| `sim_rec_s6` | 57.4 % (138 M) | 28.5 % (final evaluation) |
+| `sim_slt_s3` | 68.4 % (66 M) | 0.4 % (final evaluation) |
+
+Neither file is the safe choice.  With `--snapshot-steps N` (`PPOConfig.snapshot_steps`, off by default) the trainer keeps
+the policy each time its step counter passes a multiple of N: `snapshots/snap_<steps>.pt`, a checkpoint without the optimiser
+state and the episode window (8.5 MB for the default network, a third of a checkpoint; 20 of them for 1e7 on a run of 2e8).
+`scripts/select_checkpoint.py runs/<name>` plays every snapshot, `ckpt_best.pt` and `ckpt_latest.pt` in `--episodes` (256)
+simulated games under the run's settings, as its final evaluation does, and copies the one with the highest launch rate
+(`--metric`; ties go to the higher return) to `ckpt_selected.pt`, which `play.py --policy ckpt:...` takes like any checkpoint.
+Several candidates share one batch of envs (`--batch`, 8), each in its own slice, so they play different maps and differ by
+sampling noise as well (about 3 points of launch rate at 256 games); `--batch 1` puts every candidate on the same maps.  A batch
+takes about as long as its longest game: the two checkpoints of `sim_ac_s5` took 216 s together on an RTX 4070 SUPER, 374 s
+one after the other (29.7 % and 65.2 %, inside the noise of the table above).  The
+best of many noisy scores is too high by its selection, so the winner plays `--fresh-episodes` (256) more games on another seed
+(`seed + 20000`); report that number, not its selection score.  `select.json` holds every score.  This does not stop a drift: it
+keeps the best policy of a drifted run instead of its last one.
+
+A snapshot can be trained on: `--resume runs/<name>/snapshots/snap_<steps>.pt --run-name NEW` takes the settings from the
+`run.json` of the run above it, and Adam starts afresh (a note says so).  Training on from any checkpoint that is older than the
+run's `ckpt_latest.pt` (a snapshot, `ckpt_best.pt`, `ckpt_selected.pt`) into that same run is refused, with or without its
+`--run-name`: it would overwrite that checkpoint, append the earlier updates to the run's `progress.csv` and leave the
+abandoned line's later snapshots in `snapshots/`, where the selection would score them.  A snapshot from before a resume that
+added a mask-only flag (`--force-research`, say) is selected under the run's flags, as `--resume` trains on from it; if it wins,
+`ckpt_selected.pt` carries the run's spec fingerprint, as `--resume` would store it (its own is kept as `trained_spec_fingerprint`,
+also in `select.json`), so `play.py` takes it with the run's flags.
 
 `Policy.load(path, device, spec=...)` rebuilds the default MLP from the checkpoint alone and
 refuses a checkpoint trained for a different spec fingerprint (`strict_spec=False` overrides).
