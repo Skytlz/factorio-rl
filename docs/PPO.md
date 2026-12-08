@@ -1008,7 +1008,7 @@ the machine count, `DESIGN.md` section 7.6) is not what these traces show.  Two 
   stopped at the first ring with `min_wells` = 3 wells (the executor's default then; it is 8 now).  Maps 100, 7016, 7020, 7022 and 7024 then
   have 3 or 4 wells, the policy builds a pumpjack on each and has none left, and the yield of a
   well decays in the game (map 100: 147 000 crude oil per hour early, 53 000 at the end; the
-  simulator keeps the yield constant).  Told to look until it knows 8 wells, the executor finds 13
+  default simulator keeps the yield constant, `--sim-cfg oil_depletion=True` models the decay, `docs/SIM.md` section 6).  Told to look until it knows 8 wells, the executor finds 13
   - 24 on the same maps, the next field 38 - 93 poles away.
 * **The next pumpjack needs a pole line the stock never holds (2 of the 7).**  The wells of a map
   lie in several fields.  On map 200 the first field has one well and the next pumpjack needs

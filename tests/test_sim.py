@@ -439,6 +439,107 @@ def test_offshore_pump_and_pumpjack_yield(spec, codec):
     assert float(sim.raw().ore[0, RESOURCES.index("crude-oil")]) == pytest.approx(wells * 1.7)  # constant yield
 
 
+# ----------------------------------------------------------------------------- oil well depletion (SimConfig.oil_depletion)
+def well_law(spec, y0, hours):
+    """Closed form of the law measured in the game (docs/SIM.md section 6), from the game data alone: an hour of pumping takes
+    k x min(yield, 1), k = infinite_depletion_amount x cycles per second x 3600 / normal (0.12), down to max(minimum / normal,
+    y0 x minimum / normal).  Linear above 100 %, exponential below."""
+    r = spec.gd.resources["crude-oil"]
+    k = r.infinite_depletion_amount * float(spec.kind_rate[spec.kind_index["pumpjack:crude-oil"]]) * 3600.0 / r.normal
+    t1 = max(0.0, (y0 - 1.0) / k)  # hours until the well is down to 100 %
+    y = y0 - k * hours if hours <= t1 else min(y0, 1.0) * math.exp(-k * (hours - t1))
+    return max(r.minimum / r.normal * max(1.0, y0), y)
+
+
+def drain_and_wait(sim, hours):
+    """Let the pumpjacks work at full speed for ``hours``: the crude oil is taken out before every step, as a consumer would."""
+    end = float(sim.raw().t[0]) + hours * 3600.0
+    while float(sim.raw().t[0]) < end - 1e-6:
+        sim.set_state(stock={"crude-oil": 0.0, "coal": 1e4})
+        act(sim, "wait_long")
+
+
+def test_oil_depletion_follows_the_law_measured_in_the_game(spec):
+    oil = RESOURCES.index("crude-oil")
+    sim = make(spec, oil_depletion=True)
+    y0 = [2.0, 1.2, 0.7, 0.3, 0.22]
+    sim.set_state(techs=all_techs(spec), wells=y0, machines={"pumpjack:crude-oil": len(y0), **POWER})
+    for _ in range(3):
+        drain_and_wait(sim, 2.0)
+        h = float(sim.raw().t[0]) / 3600.0
+        assert sim.well_y[0, :len(y0)].tolist() == pytest.approx([well_law(spec, y, h) for y in y0], abs=2e-3)
+    assert sim.well_y[0, 3:5].tolist() == pytest.approx([0.2, 0.2])  # the two small wells are at the floor
+    assert float(sim.raw().ore[0, oil]) == pytest.approx(float(sim.well_y[0].sum()))  # what the agent sees: the summed yield
+
+
+def test_oil_depletion_takes_from_the_wells_under_pumpjacks_and_a_new_pumpjack_gets_a_fresh_well(spec):
+    oil, k = RESOURCES.index("crude-oil"), spec.kind_index["pumpjack:crude-oil"]
+    sim = make(spec, oil_depletion=True)
+    sim.set_state(techs=all_techs(spec), wells=[1.5] * 4, machines={"pumpjack:crude-oil": 2, **POWER})
+    drain_and_wait(sim, 1.0)
+    y = sim.well_y[0, :4].tolist()
+    assert y[:2] == pytest.approx([well_law(spec, 1.5, float(sim.raw().t[0]) / 3600.0)] * 2, abs=1e-3) and y[2:] == [1.5, 1.5]
+    assert float(sim.raw().ore[0, oil]) == pytest.approx(sum(y))
+    # a third pumpjack stands on the third well: the oil of the next step comes from two pumped wells and a fresh one
+    sim.set_state(machines={"pumpjack:crude-oil": 3}, stock={"crude-oil": 0.0, "coal": 1e4})
+    t0 = float(sim.raw().t[0])
+    act(sim, "wait")
+    per_s = float(spec.kind_rate[k] * spec.kind_out[k, spec.item_index["crude-oil"]])  # crude oil per second at 100 %
+    assert stock(sim, "crude-oil") == pytest.approx(per_s * (y[0] + y[1] + 1.5) * (float(sim.raw().t[0]) - t0), rel=1e-3)
+
+
+def test_oil_depletion_follows_the_oil_pumped_and_stops_with_the_pumpjacks(spec, codec):
+    """No power, no depletion; with power and nowhere for the oil to go, the pumpjacks stop at the cap and so does the depletion: what
+    the wells lost is what was pumped, at infinite_depletion_amount per cycle of products x yield."""
+    r = spec.gd.resources["crude-oil"]
+    k = spec.kind_index["pumpjack:crude-oil"]
+    sim = make(spec, oil_depletion=True)
+    sim.set_state(wells=[1.5, 1.5], machines={"pumpjack:crude-oil": 2})
+    act(sim, "wait_long", n=10)
+    assert sim.well_y[0, :2].tolist() == [1.5, 1.5]
+    sim.set_state(techs=all_techs(spec), machines={"pumpjack:crude-oil": 2, **POWER}, stock={"coal": 1e4})
+    act(sim, "wait_long", n=60)
+    pumped = counter(sim.produced, spec, "crude-oil")
+    assert pumped == pytest.approx(float(codec.caps(sim.machines)[0, spec.item_index["crude-oil"]]), rel=1e-3)  # stalled at the cap
+    lost = 3.0 - float(sim.well_y[0, :2].sum())
+    y_mean = 1.5 - lost / 4.0  # both wells fell linearly (above 100 %) from 1.5 to 1.5 - lost / 2
+    per_unit = r.infinite_depletion_amount / r.normal / (float(spec.kind_out[k, spec.item_index["crude-oil"]]) * y_mean)
+    assert lost == pytest.approx(pumped * per_unit, rel=1e-3)
+
+
+def test_oil_depletion_is_off_by_default_and_a_reset_makes_the_wells_fresh(spec):
+    oil = RESOURCES.index("crude-oil")
+    assert SimConfig().oil_depletion is False and not make(spec).deplete and not hasattr(make(spec), "well_y")
+    sim = FactorySim(spec, 4, "cpu", SimConfig(oil_depletion=True), seed=3)  # randomised episodes
+    sim.reset()
+    fmin = spec.gd.resources["crude-oil"].minimum / spec.gd.resources["crude-oil"].normal
+
+    def fresh(e):
+        n, y = int(sim.slots[e, oil]), float(sim.oil_yield[e])
+        assert sim.well_y[e, :n].tolist() == pytest.approx([y] * n) and not sim.well_y[e, n:].any()
+        assert float(sim.well_floor[e, 0]) == pytest.approx(fmin * max(1.0, y))
+        assert float(sim.raw().ore[e, oil]) == pytest.approx(n * y)
+
+    for e in range(4):
+        fresh(e)
+    sim.set_state(techs=all_techs(spec), machines={"pumpjack:crude-oil": 2, **POWER})
+    drain_and_wait(sim, 1.0)
+    assert bool((sim.well_y[:, 0] < sim.oil_yield - 0.1).all())
+    sim.reset(torch.tensor([0]))
+    fresh(0)
+    assert float(sim.well_y[1, 0]) < float(sim.oil_yield[1]) - 0.1  # the other episodes go on
+    with pytest.raises(ValueError, match="at most"):
+        sim.set_state(0, wells=[1.0] * (sim.W + 1))
+
+
+def test_train_macro_passes_oil_depletion_to_the_simulator():
+    from factorio_rl.train_macro import build_env
+
+    env = build_env({"backend": "sim", "num_envs": 2, "sim_cfg": {"oil_depletion": True}}, 2, torch.device("cpu"), 0)
+    assert env.backend.deplete
+    env.close()
+
+
 # ----------------------------------------------------------------------------- research
 def lab_seconds(spec, tech):
     ti = spec.techs.index(tech)
