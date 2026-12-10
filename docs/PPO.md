@@ -1260,17 +1260,26 @@ old early game with a new late game beat both: on the anchor's maps the 150 M po
 the 150 M one for the first four game hours and then the 180 M one in 35.5 %, the reverse in 4.3 %.  The game is lost in its
 first four hours, and the 180 M policy plays the rest as well as the 150 M one.
 
-A training game, though, is played by some 120 - 250 successive policies, one per update.  Played that way, the snapshots win
-games none of them wins alone (`runs/kl_gap/s4_mixture.json`, `runs/kl_jobs/mixture_test.py`; the anchor's maps, 256 games; the
-140, 150, 160, 170 and 180 M snapshots launch alone in 37, 34, 45, 20 and 2 %, a mean of 28 %): with the acting policy cycling
-through the five every 64 decisions, one rollout, the games launch in 44.9 % at 10 700 decisions; with each game played by 140 M,
-then 150 M, and so on, 3 200 decisions each, as a training game meets ever newer policies, in 53.1 % at 8 710 decisions - near
-the training games' 61 % at 8 400, and 8 points above the best of the five (two standard errors at most; one run, one span, five
-snapshots standing for some 250 policies).  So the training games measure the sequence of policies, not the policy: a policy
-that keeps one failure all game long (2 % frozen) sits in a training whose games launch in 61 %, and the advantages PPO computes
-come from those games.  That a drift is invisible to the learner, and that what holds it is an evaluation of frozen policies
-(the selection of section 12, the anchor's ratchet) rather than any change of reward, critic or lambda, would both follow.
-Section 12 finding 6 calls this gap a lag; it is not one.
+A training game, though, is played by some 120 - 250 successive policies, one per update, and played that way the snapshots do
+much better than alone (`runs/kl_gap/s*_mixture.json`, `runs/kl_jobs/mixture_test*.py`; each run's anchor maps, 256 games per
+arm).  "Cycle" changes the acting policy every 64 decisions, one rollout, among the five snapshots of 140 - 180 M; "in order"
+plays each game with 140 M, then 150 M and so on, 3 200 decisions each, as a training game meets ever newer policies:
+
+| run | snapshots alone: mean (best) | cycle | in order | training games, 140 - 180 M |
+|---|---|---|---|---|
+| seed 4, drifting | 28 % (45 %) | 44.9 % | 53.1 % | 55 % |
+| seed 7, drifting | 27 % (34 %) | 41.4 % | 34.0 % | 41 % |
+| seed 2, healthy | 84 % (92 %) | 91.0 % | 82.0 % | 77 % |
+
+In the two drifting spans the training games launch 14 - 27 points more than the snapshots do on average, and the snapshots
+played together come most or all of the way; which arm does best differs between the runs, and neither beats the best single
+snapshot by more than about two standard errors.  In the healthy span the training games are a little below the snapshots.
+(Single points of the training curve swing: seeds 4 and 7 read 61 % and 60 % at 180 M, against 55 % and 41 % over 140 - 180 M.)
+So the training games measure the sequence of policies, not the policy: a policy that keeps one failure all game long (seed 4 at
+180 M: 2 % frozen) sits in a training whose games launch in 55 - 60 %, and the advantages PPO computes come from those games.
+That a drift is invisible to the learner, and that what holds it is an evaluation of frozen policies (the selection of section
+12, the anchor's ratchet) rather than any change of reward, critic or lambda, would both follow.  Section 12 finding 6 calls
+this gap a lag; it is not one.
 
 What it does not show.  One run per seed, eight seeds.  The six anchored policies keep a wider distribution (entropy at 200 M 1.8 -
 2.7 against 1.2 - 1.7 for the controls): the forward KL charges every action the reference still takes, so part of the gain may
