@@ -1258,10 +1258,19 @@ the envs are spread, at 15 700 decisions per game.  (Right after the start, when
 games read 75 %, 42 % and 8.5 % at 10 000, 15 000 and 20 000 decisions per env: the reason for `--resume-warmup`.)  Nor does an
 old early game with a new late game beat both: on the anchor's maps the 150 M policy launches in 33.6 %, the 180 M one in 1.6 %,
 the 150 M one for the first four game hours and then the 180 M one in 35.5 %, the reverse in 4.3 %.  The game is lost in its
-first four hours, and the 180 M policy plays the rest as well as the 150 M one.  What is left is that a training game is played
-by some 120 - 250 successive policies, one per update; whether such a game does better than any of its players alone (a frozen
-policy keeps its own failure all game long), or the 10 M snapshots miss better policies between them, is not measured.  Section
-12 finding 6 calls the same kind of gap a lag; it is more than that.
+first four hours, and the 180 M policy plays the rest as well as the 150 M one.
+
+A training game, though, is played by some 120 - 250 successive policies, one per update.  Played that way, the snapshots win
+games none of them wins alone (`runs/kl_gap/s4_mixture.json`, `runs/kl_jobs/mixture_test.py`; the anchor's maps, 256 games; the
+140, 150, 160, 170 and 180 M snapshots launch alone in 37, 34, 45, 20 and 2 %, a mean of 28 %): with the acting policy cycling
+through the five every 64 decisions, one rollout, the games launch in 44.9 % at 10 700 decisions; with each game played by 140 M,
+then 150 M, and so on, 3 200 decisions each, as a training game meets ever newer policies, in 53.1 % at 8 710 decisions - near
+the training games' 61 % at 8 400, and 8 points above the best of the five (two standard errors at most; one run, one span, five
+snapshots standing for some 250 policies).  So the training games measure the sequence of policies, not the policy: a policy
+that keeps one failure all game long (2 % frozen) sits in a training whose games launch in 61 %, and the advantages PPO computes
+come from those games.  That a drift is invisible to the learner, and that what holds it is an evaluation of frozen policies
+(the selection of section 12, the anchor's ratchet) rather than any change of reward, critic or lambda, would both follow.
+Section 12 finding 6 calls this gap a lag; it is not one.
 
 What it does not show.  One run per seed, eight seeds.  The six anchored policies keep a wider distribution (entropy at 200 M 1.8 -
 2.7 against 1.2 - 1.7 for the controls): the forward KL charges every action the reference still takes, so part of the gain may
