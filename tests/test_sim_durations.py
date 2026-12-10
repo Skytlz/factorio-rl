@@ -30,7 +30,7 @@ import pytest
 import torch
 
 from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv
-from factorio_rl.sim import FactorySim, SimConfig, durations as D
+from factorio_rl.sim import PRE_SURVEY_MAPS, FactorySim, SimConfig, durations as D
 from factorio_rl.sim.durations import (JOB_CLASSES, NQ, DurationError, DurationTable, Row, build_prior, content_hash, fit_table,
                                        quantile_at)
 from factorio_rl.spec import CAPS_OFF, PENDING_HOUSEKEEPING, PENDING_NONE, TICKS_PER_SECOND, MacroCodec, MacroSpec
@@ -117,8 +117,9 @@ STOCK_FLIPS = 2.0
 EVOLUTION_FLIPS = 8.0 * 2.0 ** -24
 # The reference games are played on the maps they were recorded on.  A default range of SimConfig that has changed since the recording is
 # written out here, so that the games go on pinning the simulator's RULES against the recording while the default MAPS are free to
-# follow the real game.  ``oil_wells``: (5, 18) until issue 31, then (8, 24) (the wells the executor knows with ``min_wells`` 8).
-REFERENCE_MAPS = dict(oil_wells=(5, 18))
+# follow the real game.  ``oil_wells``: (5, 18) until issue 31, then (8, 24) (the wells the executor knows with ``min_wells`` 8);
+# ``PRE_SURVEY_MAPS``: the slots, ore per slot, oil yield and wood before the survey at the executor's radius (2026-12-10).
+REFERENCE_MAPS = dict(oil_wells=(5, 18), **PRE_SURVEY_MAPS)
 
 
 _WEIGHTS: dict = {}

@@ -213,20 +213,27 @@ ore={resource: ore in the ground})` sets all of it by name (to mirror a real map
 ## 5. Domain randomisation (`SimConfig`)
 
 Sampled uniformly per episode at `reset` (from a CPU generator, so the maps of a seed are the same
-on cpu and cuda); `reset(env_ids)` touches only those envs.  The defaults are the ranges the
-coordinator measured on real maps with the executor (`scripts/slot_survey.py`, 12 seeds, ore radius
-256 tiles, `runs/slot_survey_r256.json`; p10 / median / p90 over maps):
+on cpu and cuda); `reset(env_ids)` touches only those envs.  The defaults are the ranges measured
+on real maps with the executor (`scripts/slot_survey.py`, 48 seeds from 2000, the executor's own ore
+radius: 384 tiles, which it widened to 640 on 41 maps and to 1024 on 5, `runs/slot_survey_r384.json`;
+p10 / median / p90 over maps).  Until 2026-12-10 the slots and the ore per slot came from a survey at
+256 tiles (12 seeds, `runs/slot_survey_r256.json`), a radius the executor never uses: the scripted
+strategist ran out of slots in 31 of 32 simulator games and in none of 16 real ones, and launched at
+4.52 h (4.16-5.06) against 4.11 h in the real game; with the surveyed ranges it launches at 4.19 h
+(4.11-4.22) and never runs out (the default-game calibration, `runs/cal_default/`).  The old ranges
+are `PRE_SURVEY_MAPS` (`SimConfig(**PRE_SURVEY_MAPS)`): the recorded reference games and every
+policy trained until then were played on them.
 
 | quantity | default range | measured |
 |---|---|---|
-| drill slots | iron 50-120, copper 35-120, coal 25-80, stone 15-45 | iron 55 / 74 / 110, copper 32 / 58 / 135, coal 26 / 39 / 77, stone 16 / 22 / 28 |
-| ore per slot (total ore / slots) | iron 6k-16k, copper 6k-16k, coal 8k-18k, stone 5k-10k | iron 5.9k / 9.6k / 19.0k, copper 6.9k / 9.9k / 18.6k, coal 8.7k / 10.6k / 22.4k, stone 5.9k / 7.4k / 10.1k |
-| share of a slot under a burner drill | 0.30-0.36 | 0.32-0.34 on every map and resource |
+| drill slots | iron 240-650, copper 205-470, coal 145-490, stone 95-310 (until 2026-12-10: 50-120, 35-120, 25-80, 15-45) | iron 242 / 384 / 651, copper 206 / 305 / 470, coal 147 / 251 / 492, stone 94 / 216 / 310 (at 256 tiles: iron 55 / 74 / 110, copper 32 / 58 / 135, coal 26 / 39 / 77, stone 16 / 22 / 28) |
+| ore per slot (total ore / slots) | iron 29k-48k, copper 29k-47k, coal 34k-52k, stone 24k-41k (until 2026-12-10: 6k-16k, 6k-16k, 8k-18k, 5k-10k) | iron 28.8k / 39.1k / 47.8k, copper 29.0k / 37.3k / 47.0k, coal 33.6k / 42.8k / 51.6k, stone 23.9k / 34.1k / 41.4k; ore is richer far from the spawn (at 256 tiles about 10k) |
+| share of a slot under a burner drill | 0.30-0.36 | 0.33 on every map and resource |
 | pole line to a patch | 3-13 poles; crude oil 26-75 | nearest slot 24-89 tiles away, poles on a 7-tile lattice; nearest well 179 / 260 / 396 tiles, first pumpjack roughly 26-75 poles |
 | oil wells | 8-24 (5-18 until issue 31) | with the executor's `min_wells` 8, 48 maps (`runs/pole_survey_minwells8_48maps.json`): 9 / 16.5 / 24 known wells (min 8; 13 maps at the executor's cap of 24), 9 / 16.5 / 24 with a pumpjack (one map 4: no pole line to its second field). With `min_wells` 3 it was 4 / 9 / 23 |
 | oil fields (`oil_fields`, opt-in) | one field (default); surveyed mix 8 / 42 / 35 / 15 % for 1 - 4 fields (35 / 46 / 17 / 2 % until issue 37), line to a further field 25-110 poles | `scripts/pole_survey.py`, 48 maps, the executor's `min_wells` 8 (`runs/pole_survey_master_0d8dd60.json`; map for map the survey of the row above): 1 / 2 / 3 / 4 / 6 fields on 4 / 20 / 17 / 6 / 1 maps; first field 1 / 4 / 11 wells; line to the first field 6 / 28 / 70 poles, to a later one 29 / 57 / 103 (max 168); 1.6 poles for a pumpjack inside a field. With `min_wells` 3 (`runs/pole_survey.json`): 17 / 22 / 8 / 1 maps, first field 1 / 4 / 10 wells, later line 27 / 47 / 105 |
-| mean well yield | 130-170 % | 1.34 / 1.48 / 1.66 |
-| wood within reach | 3.5k-9k | 916 / 1908 / 2301 trees, 4 wood each |
+| mean well yield | 130-190 % (130-170 % until 2026-12-10) | 1.34 / 1.54 / 1.88 (48 maps of the slot survey); 1.34 / 1.48 / 1.66 earlier |
+| wood within reach | 3.5k-14k (3.5k-9k until 2026-12-10) | 882 / 1828 / 3485 trees, 4 wood each (916 / 1908 / 2301 earlier) |
 
 **Oil fields.**  By default the wells of an episode are one field: the first pumpjack takes the
 pole line, every later one a single pole.  On real maps the wells lie in one to four fields and
@@ -248,9 +255,10 @@ here), and the line growing shorter as the factory spreads.
 game (section 6).  Off by default, so a seed gives the same game as before.
 
 `SimConfig.deterministic()` (= `randomize=False`) gives every env and every episode the midpoint
-of each range: iron 85 slots x 11k = 935k ore, copper 78 x 11k = 858k, coal 53 x 13k = 689k, stone
-30 x 7.5k = 225k, patches 8 poles away, a burner drill reaches 33 % of its slot, 16 wells x 150 %
-with a 51-pole line, 6250 wood.  Tables are dicts keyed by resource name with a `"default"`
+of each range: iron 445 slots x 38.5k = 17.1M ore, copper 338 x 38k = 12.8M, coal 318 x 43k = 13.7M,
+stone 203 x 32.5k = 6.6M, patches 8 poles away, a burner drill reaches 33 % of its slot, 16 wells x 160 %
+with a 51-pole line, 8750 wood (before 2026-12-10: iron 85 x 11k, copper 78 x 11k, coal 53 x 13k, stone
+30 x 7.5k, 150 %, 6250 wood).  Tables are dicts keyed by resource name with a `"default"`
 fallback, so `--sim-cfg "slot_ore={'default': (4e3, 6e3)}" oil_wells="(4, 4)"` works from
 `train_macro`.
 
@@ -278,8 +286,9 @@ resource, section 4):
 * The silo draws `kind_elec_w`; a launch takes 1 s (spec).  After the launch the silo stays idle.
 * Ore, wells and wood are the only map properties.  Wood is not in `RawObs.ore`, so its pool is
   only visible through `mine_ok`.
-* float32: the ore in the ground is of the order 10^6, where one update resolves 0.06-0.12 ore;
-  over a long game `RawObs.ore` drifts by a few units against the exactly counted `produced`.
+* float32: the ore in the ground is of the order 10^7 (10^6 before the slot survey of 2026-12-10), where one update resolves
+  0.5-2 ore (above 2^24 = 16.8M the spacing is 2: a MINE of 5 ore can take 4 or 6 from the ground total);
+  over a long game `RawObs.ore` drifts against the exactly counted `produced` (a few units on the old maps, more on the surveyed ones; not measured).
 
 What the real executor does differently (from `docs/EXECUTOR.md` sections 4-7 and the first
 transfer runs; not modelled unless stated):

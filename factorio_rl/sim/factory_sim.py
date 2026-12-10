@@ -51,11 +51,21 @@ _WHOLE = 1e-4  # a stock within this of a whole number counts as that whole numb
 
 # --------------------------------------------------------------------------- configuration
 def _default_slots() -> dict:
-    return {"iron-ore": (50, 120), "copper-ore": (35, 120), "coal": (25, 80), "stone": (15, 45)}
+    # p10 - p90 of 48 real maps at the executor's own ore radius (runs/slot_survey_r384.json, 2026-12-10); until then (50, 120), (35, 120),
+    # (25, 80), (15, 45), surveyed at 256 tiles, which the executor never uses
+    return {"iron-ore": (240, 650), "copper-ore": (205, 470), "coal": (145, 490), "stone": (95, 310)}
 
 
 def _default_slot_ore() -> dict:
-    return {"iron-ore": (6.0e3, 1.6e4), "copper-ore": (6.0e3, 1.6e4), "coal": (8.0e3, 1.8e4), "stone": (5.0e3, 1.0e4)}
+    # total ore / slots of the same 48 maps (no overlap of the drills' areas counted); until then about 10k (the ore near the spawn is poorer)
+    return {"iron-ore": (2.9e4, 4.8e4), "copper-ore": (2.9e4, 4.7e4), "coal": (3.4e4, 5.2e4), "stone": (2.4e4, 4.1e4)}
+
+
+# The map ranges before the survey at the executor's radius (2026-12-10).  The recorded reference games and every policy trained until
+# then were played on them; ``SimConfig(**PRE_SURVEY_MAPS)`` gives them back.
+PRE_SURVEY_MAPS = dict(slots={"iron-ore": (50, 120), "copper-ore": (35, 120), "coal": (25, 80), "stone": (15, 45)},
+                       slot_ore={"iron-ore": (6.0e3, 1.6e4), "copper-ore": (6.0e3, 1.6e4), "coal": (8.0e3, 1.8e4), "stone": (5.0e3, 1.0e4)},
+                       oil_yield=(1.3, 1.7), wood=(3.5e3, 9.0e3))
 
 
 # 1 / 2 / 3 / 4 oil fields: their share of 48 real maps with the executor's ``min_wells`` 8 (scripts/pole_survey.py: 4 / 20 / 17 / 6 maps, and
@@ -72,14 +82,15 @@ def _default_pole_line() -> dict:
 class SimConfig:
     """Numerics and per-episode domain randomisation (uniform in ``[lo, hi]``, sampled at reset).
 
-    The defaults are what the real executor finds on default maps of Factorio 2.1.25
-    (scripts/slot_survey.py, 12 seeds, ore radius 256 tiles; p10 / median / p90 over maps):
-    drill slots iron 55/74/110, copper 32/58/135, coal 26/39/77, stone 16/22/28; ore per slot
-    (total ore / slots) iron 5.9k/9.6k/19.0k, copper 6.9k/9.9k/18.6k, coal 8.7k/10.6k/22.4k,
-    stone 5.9k/7.4k/10.1k; under a burner drill's own 2x2 tiles 0.32-0.34 of that; 9/16.5/24 oil
-    wells (scripts/pole_survey.py, 48 seeds, the executor's min_wells 8) with a mean yield of
-    133/151/181 %, the first pumpjack 26-75 poles away, a patch 24-89 tiles (poles stand on a
-    7-tile lattice); 916/1908/2301 trees of 4 wood within reach.
+    The defaults are what the real executor finds on default maps of Factorio 2.1
+    (scripts/slot_survey.py, 48 seeds from 2000, the executor's own ore radius: 384 tiles, widened to 640 on 41 maps and to 1024
+    on 5; p10 / median / p90 over maps): drill slots iron 242/384/651, copper 206/305/470, coal 147/251/492, stone 94/216/310;
+    ore per slot (total ore / slots) iron 28.8k/39.1k/47.8k, copper 29.0k/37.3k/47.0k, coal 33.6k/42.8k/51.6k, stone
+    24k/34k/41k; under a burner drill's own 2x2 tiles 0.33 of that; 9/14/24 oil wells with a mean yield of 134/154/188 %
+    (scripts/pole_survey.py, 48 seeds, the executor's min_wells 8: 9/16.5/24 wells, 133/151/181 %), the first pumpjack 26-75
+    poles away, a patch 24-89 tiles (poles stand on a 7-tile lattice); 882/1828/3485 trees of 4 wood within reach.  Until
+    2026-12-10 the slots and the ore per slot came from a survey at 256 tiles (12 seeds: slots iron 55/74/110, about 10k ore per
+    slot), a radius the executor never uses; the simulator ran out of slots in 31 of 32 scripted games, the real game in none.
     Dict tables are keyed by resource name; a missing key falls back to the ``"default"`` entry.
     """
 
@@ -89,7 +100,7 @@ class SimConfig:
     slot_ore: dict = field(default_factory=_default_slot_ore)  # ore one slot gives an electric drill; total ore = slots x slot_ore
     burner_share: tuple = (0.30, 0.36)  # share of its slot's ore that a burner drill (2x2 tiles) reaches
     oil_wells: tuple = (8, 24)  # number of crude-oil wells (= pumpjack positions); (5, 18) until issue 31, measured with min_wells 3
-    oil_yield: tuple = (1.3, 1.7)  # mean yield per well, 1.0 = 100 % = 10 crude oil per pumpjack cycle
+    oil_yield: tuple = (1.3, 1.9)  # mean yield per well, 1.0 = 100 % = 10 crude oil per pumpjack cycle; (1.3, 1.7) until 2026-12-10
     # Wells lose yield as they are pumped, as in the game (measured, docs/SIM.md section 6): every second a pumpjack works takes
     # 0.12 x min(yield, 1) from its well (0.12 = infinite_depletion_amount x cycles per second / normal), down to 20 % of the well's
     # starting yield or 20 %, whichever is higher.  The pumpjacks stand on the first wells, and their output is the yield of those.
@@ -106,7 +117,7 @@ class SimConfig:
     # section 13); the surveyed mix is ``SURVEYED_OIL_FIELDS``.
     oil_fields: tuple = (1.0,)
     oil_field_line: tuple = (25, 110)
-    wood: tuple = (3.5e3, 9.0e3)  # wood that can be mined by hand (trees within reach x 4)
+    wood: tuple = (3.5e3, 1.4e4)  # wood that can be mined by hand (trees within reach x 4); (3.5e3, 9.0e3) until 2026-12-10
     # Long actions: when at most this share of the batch is still running, only those envs are
     # integrated (gathered, advanced, scattered back).  None = automatic (0.5 on cpu, where the
     # cost of a sub-step grows with the batch; 0.25 on cuda, where it is mostly launch overhead).

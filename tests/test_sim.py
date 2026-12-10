@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv
-from factorio_rl.sim import FactorySim, SimConfig
+from factorio_rl.sim import PRE_SURVEY_MAPS, FactorySim, SimConfig
 from factorio_rl.spec import (CHEST_PRIORITY, CRAFT_QUEUE_MAX, FUEL_PRIORITY, MINE_TARGETS, POLE_PRIORITY, RESOURCES,
                               START_ITEMS, TICKS_PER_SECOND, MacroCodec, MacroSpec)
 
@@ -852,7 +852,8 @@ def test_drills_of_one_kind_share_their_reach_in_proportion(spec):
 
 # ----------------------------------------------------------------------------- action costs
 def test_mine_costs_equal_the_spec(spec):
-    sim = make(spec, len(MINE_TARGETS))
+    # small maps: the ground total is float32, exact to one ore only below 2^24 (16.8 M); the surveyed default maps hold up to 31 M
+    sim = make(spec, len(MINE_TARGETS), **PRE_SURVEY_MAPS)
     ground0, wood0 = sim.ground.clone(), sim.S[:, sim.POOL0].clone()
     before = sim.stock.clone()
     a = torch.arange(spec.mine_slice.start, spec.mine_slice.stop)
@@ -1211,7 +1212,8 @@ def test_domain_randomisation_ranges_and_deterministic_preset(spec):
             lo, hi = cfg.pole_line["crude-oil"]
         else:
             slots, per = sim.slots[:, r], sim.slot_ore[:, r]
-            assert float(slots.min()) == cfg.slots[name][0] and float(slots.max()) == cfg.slots[name][1]
+            lo_s, hi_s = cfg.slots[name]  # every count is drawn: the edges are reached up to 2 % of the range (512 envs, ranges of 200-400)
+            assert lo_s <= float(slots.min()) <= lo_s + 0.02 * (hi_s - lo_s) and hi_s - 0.02 * (hi_s - lo_s) <= float(slots.max()) <= hi_s
             assert cfg.slot_ore[name][0] <= float(per.min()) < float(per.max()) <= cfg.slot_ore[name][1]
             assert float(per.std()) > 0.2 * (cfg.slot_ore[name][1] - cfg.slot_ore[name][0])
             assert torch.allclose(raw.ore[:, r], slots * per) and torch.equal(raw.spots_free[:, r], slots)  # total = slots x ore per slot
@@ -1370,7 +1372,8 @@ def bullets(dspec, ammo, unit, mult=1.0):
 
 
 def peaceful_game(sp):
-    sim, acts = run_fixed(sp, "cpu", seed=21, steps=150, oil_wells=(5, 18))  # the maps of the recording (issue 31 changed the default)
+    sim, acts = run_fixed(sp, "cpu", seed=21, steps=150, oil_wells=(5, 18), **PRE_SURVEY_MAPS)  # the maps of the recording (issue 31 and
+    # the survey of 2026-12-10 changed the defaults)
     raw = sim.raw()
     return sim, {"actions": float(torch.stack(acts).double().sum()), "t": float(raw.t.double().sum()), "stock": float(raw.stock.double().sum()),
                  "produced": float(raw.produced.double().sum()), "consumed": float(raw.consumed.double().sum()),

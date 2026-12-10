@@ -231,7 +231,7 @@ def test_the_job_materials_are_off_by_default_and_change_the_plain_inserters_gam
         spec = MacroSpec(**kw)
         from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv
 
-        sim = FactorySim(spec, seq_baseline.B, "cpu", SimConfig(), seed=seed)
+        sim = FactorySim(spec, seq_baseline.B, "cpu", SimConfig(**seq_baseline.ORIGIN_MAPS), seed=seed)  # the stored games' maps
         env = MacroVecEnv(sim, MacroCodec(spec), EnvConfig(max_steps=600))
         agent = ScriptedStrategist(spec, cfg)
         _, mask = env.reset()
