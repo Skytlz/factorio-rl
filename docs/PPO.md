@@ -1209,6 +1209,15 @@ half of the anchor's games (44, 16, 37, 34, 45, 20, 2, 12, 31 % from 120 M to 20
 seed 8 never got near it.  The anchor protects a peak only once the peak reaches `anchor_start` on the anchor's maps, and a run
 that swings below it is not protected.
 
+How far the policies move late (`drift_kl.py` as in step 0, `runs/kl_step0/kl_*`; KL(early || late) and KL(late || early),
+first on the early policy's states, then on the late one's).  The healthy control of seed 3 moved from 140 M to 200 M as far as
+the drifted runs of step 0 did: 2.0 and 2.0 nats (3.3 and 2.5), its WAIT going from 8 % to 0 % of the decisions (20 % to 2 % on
+the late states) at 96 % launches.  Its anchored twin moved 0.3 and 0.4 (0.3 and 0.3) and kept WAIT at 6 - 8 %.  Seed 7 from its
+60 M peak to 200 M: the control 3.7 and 2.3 (6.3 and 3.1), WAIT 12 % to 0 % and hand crafts 44 % to 61 %; the anchored run,
+through five references, 1.1 and 1.0 (1.6 and 1.3), WAIT 12 % to 6 %.  So the size of a movement does not tell a drift from a
+healthy run (a healthy control moves as much, in a direction that costs it nothing, and erodes WAIT as well); the anchor slows
+all of it, to a few tenths of a nat between two references, and what is left is the movement its evaluations accepted.
+
 What it does not show.  One run per seed, eight seeds.  The six anchored policies keep a wider distribution (entropy at 200 M 1.8 -
 2.7 against 1.2 - 1.7 for the controls): the forward KL charges every action the reference still takes, so part of the gain may
 be what a larger entropy bonus would buy; that control is not run.  The real game is not tried.  The evaluations cost 2 - 3
