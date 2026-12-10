@@ -1248,6 +1248,21 @@ per-update steps are the same size with and without it (`loss/approx_kl` summed 
 control, 1.45 for its twin; seed 7 from 60 M: 4.59 and 4.23): the control's steps add up like a random walk's, the anchored
 run's keep returning towards the reference.
 
+The training games against the frozen policy (`runs/kl_gap/s4_180.json`, script `runs/kl_jobs/gap_test.py`).  In a drift the
+launch rate of the training games runs far above what the policy launches when it is frozen: seed 4 at 180 M reads 61 % in
+`progress.csv` (about 8 400 decisions per game) while its 180 M snapshot launches in 2 % of the anchor's games (15 900 decisions),
+and no snapshot from 120 M on, the span its training games were played over, reached more than 45 %.  It is not a difference
+between training and evaluation games: the frozen 180 M policy played by the trainer's own rollout code (`PPO.collect`, the
+training env with its staggered first games, no update; 1 024 envs, 40 000 decisions each) launches in 3.4 % of 1 285 games once
+the envs are spread, at 15 700 decisions per game.  (Right after the start, when only short games have ended, the window of 512
+games read 75 %, 42 % and 8.5 % at 10 000, 15 000 and 20 000 decisions per env: the reason for `--resume-warmup`.)  Nor does an
+old early game with a new late game beat both: on the anchor's maps the 150 M policy launches in 33.6 %, the 180 M one in 1.6 %,
+the 150 M one for the first four game hours and then the 180 M one in 35.5 %, the reverse in 4.3 %.  The game is lost in its
+first four hours, and the 180 M policy plays the rest as well as the 150 M one.  What is left is that a training game is played
+by some 120 - 250 successive policies, one per update; whether such a game does better than any of its players alone (a frozen
+policy keeps its own failure all game long), or the 10 M snapshots miss better policies between them, is not measured.  Section
+12 finding 6 calls the same kind of gap a lag; it is more than that.
+
 What it does not show.  One run per seed, eight seeds.  The six anchored policies keep a wider distribution (entropy at 200 M 1.8 -
 2.7 against 1.2 - 1.7 for the controls): the forward KL charges every action the reference still takes, so part of the gain may
 be what a larger entropy bonus would buy; that control is not run.  The real game is not tried.  The evaluations cost 2 - 3
