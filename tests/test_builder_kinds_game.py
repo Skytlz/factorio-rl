@@ -99,3 +99,41 @@ def test_a_cell_of_each_new_machine_is_walked_and_the_builder_released(kind):
         assert stats["started"] == 1 and stats["flat"] == 0, stats
     finally:
         be.close()
+
+
+def test_a_cell_whose_product_is_at_its_cap_is_not_fed():
+    """An assembler cell crafted on into its own output chest while its product was at the stock cap, and ate what the stock needed (logi_bk_old_s200: iron plate
+    at 3 for 6.4 h while the circuit and red-pack cells filled their chests).  Under MacroSpec(builder_kinds=True) the daemon feeds a cell only while every
+    product is under its cap, as collect() does for a flat crafter."""
+    from factorio_rl.exec_builder import BuilderConfig
+    from factorio_rl.spec import MacroSpec
+    spec = MacroSpec(logistics="inserters", builder_kinds=True)
+    kind = "assembling-machine-1:iron-gear-wheel"
+    be = _backend(spec, BuilderConfig(release=True))
+    try:
+        be.reset()
+        be.cheat(0, techs=POWER_TECHS, items=POWER_ITEMS)
+        for k in ("offshore-pump", "boiler", "steam-engine"):
+            be.do(0, "build", k)
+        be.cheat(0, items={**be._builder.cell_bills()[kind], "iron-plate": 600.0})
+        seen = len(be.job_records[0])
+        be.do(0, "build", kind)
+        assert be._builder.log[-1].get("ok") is True
+        for _ in range(60):
+            if len(be.job_records[0]) > seen:
+                break
+            be.do(0, "wait")
+        assert be.job_records[0][-1]["status"] == "connected"
+        gear, plate = spec.item_index["iron-gear-wheel"], spec.item_index["iron-plate"]
+        cap = be.info(0, caps=True)["caps"]["iron-gear-wheel"]
+        have = float(be._obs[0]["stock"][gear])
+        be.cheat(0, items={"iron-gear-wheel": cap + 50.0 - have})
+        be.do(0, "wait")  # what the input chest held when the cap was reached is crafted
+        p0 = float(be._obs[0]["stock"][plate])
+        for _ in range(12):  # two minutes: an assembling machine 1 eats 2 plates a second while it is fed
+            be.do(0, "wait")
+        p1 = float(be._obs[0]["stock"][plate])
+        assert float(be._obs[0]["stock"][gear]) >= cap
+        assert p0 - p1 <= 2.0, (p0, p1)  # not fed at all
+    finally:
+        be.close()
