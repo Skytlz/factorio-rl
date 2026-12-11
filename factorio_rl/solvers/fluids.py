@@ -1716,7 +1716,7 @@ def plan_oil_field(grid: WorldGrid, data: FluidProtos, gd, wells, entity: str, r
             e = ends.get(p.fluid) if p.fluid else None
             if e is not None and not same(_port_end(m, p).tile, e.tile):
                 dead[i] = FluidError("no_path", f"{entity} at {st[:2]}: the {p.fluid} port cannot reach {tuple(e.tile)} (no ground connects them, hops included)")
-                try:        # a more specific verdict (10-R3: ``blocked``, ``missing_endpoint``, ``recipe``, ``stock``) comes before the runs: ask with no work budget, so no run is searched
+                try:        # a more specific verdict of the site (10-R3: ``blocked``, ``missing_endpoint``, ``recipe``) comes before the runs; ``stock`` does not (a dead site is dead whatever the stock): ask with no work budget, so no run is searched
                     _oil_field_at(grid, data, gd, wells, entity, recipe, st, feeds, sinks, count, costs, stock, banned, replace(params, _budget=[0], _unproven=[]), fluid_ids, pumpjack)
                 except FluidError as ex:
                     if ex.code not in ("no_path", "search_cap"):

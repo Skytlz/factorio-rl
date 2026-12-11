@@ -1105,7 +1105,7 @@ def test_a_pocket_with_no_way_out_even_by_underground_is_joined_by_the_bare_pre_
 @pytest.mark.parametrize("budget", [5_000, 50_000])
 def test_a_cliff_wall_wider_than_an_underground_with_no_explosives_reads_stock_not_no_path(kit, n, budget):
     """11-R5: the bare pre-check closed the cliffs when the stock held no explosive, so a cliff wall wider than any underground read ``no_path`` at every budget; the truth is ``stock``
-    (with 2 explosives it plans).  From 5 000 units on: the diagnosis that finds the run with unlimited stock blasts the wall, and costs more than a water wall's."""
+    (with 2 explosives it plans).  Measured on these cases (6-wide wall, 10 undergrounds): `stock` from 5 000 units on, `search_cap` below, because the diagnosis that blasts the wall costs more than a water wall's; the threshold depends on the layout."""
     g = blank(n, n)
     x0 = n // 2 - 3
     g.terrain[:, x0:x0 + 6] = int(Terrain.CLIFF)
