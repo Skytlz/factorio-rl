@@ -355,3 +355,23 @@ def test_real_game_a_wood_shortfall_for_the_chests_is_mined_at_once(rspec_real):
     assert got is not None and got[0] == "mine" and "wood" in str(got), got
     plain = ScriptedStrategist(sp)
     assert decide_many(sp, plain, sim, raw, [FURNACE])[0] != got  # (the default game never looks at the bill)
+
+
+def test_real_game_a_chest_that_hand_crafting_cannot_make_is_not_waited_for(rspec_real):
+    """Issue 61 (b), the flat line: with the inserters in stock and no hand recipe for the container (a tech state in which the chest cannot be hand-made),
+    the claim builds flat at once as the generic path did; without the line it waited for the patience for a chest nothing could make."""
+    sp = rspec_real
+    agent = ScriptedStrategist(sp, ScriptedConfig(job_materials=True))
+    sim, raw = state(sp, agent, None, **rich(sp, inserter=3.0, **{"wooden-chest": 0.0}))
+    chest_h = int(sp.item_hand[sp.item_index["wooden-chest"]])
+    assert chest_h >= 0
+    tech_state = agent._tech_state
+
+    def no_chest(done):
+        ts = tech_state(done)
+        ts.hand_ok = ts.hand_ok.copy()
+        ts.hand_ok[chest_h] = False
+        return ts
+
+    agent._tech_state = no_chest
+    assert decide_many(sp, agent, sim, raw, [FURNACE])[0] == ("build", FURNACE)
