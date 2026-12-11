@@ -213,3 +213,5 @@ The belt throughput of 15.0 items/s (both lanes) and the lane density of 8.0 ite
 2. May the connection be planned with the router's undergrounds at the very first or last tile (next to an inserter)?  Today it may; open probe 1 decides.
 3. Should a producer be allowed to feed two consumers (a splitter)?  A later slice; the plan type would need `branches`.
 4. Lanes: **forbidden until modelled** (`ConnectKit(lanes=2)` raises); modelling them needs the near-side side-load probe (open probe 3) and the item-per-lane rules.
+
+Two end tiles that are neighbours (a furnace's output chest beside an assembler's input chest in a pocket) are joined by the direct run of two belts with any stock: the parts of an end's neighbours never include the other end, so `_joined` answers True for ends at distance 1 or less, both in the stock-constrained labelling and in the bare pre-check (eleventh review, 11-R1).
