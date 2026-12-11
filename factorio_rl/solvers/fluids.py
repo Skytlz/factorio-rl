@@ -494,16 +494,23 @@ def _proven(fn):
     @functools.wraps(fn)
     def wrapper(*a, **k):
         given = k.get("params")
-        creator = given is None or given._budget is None          # a plan that another plan calls shares its budget and its labellings
         params = _with_budget(given or FluidParams())
         k["params"] = params
-        if params._part is not None and "grid" not in params._part:
-            params._part["grid"] = a[0] if a else k["grid"]        # the BARE grid of the plan: every grid a search sees later has more on it, never less ground
+        st = params._part
+        outer = st is not None and not st.get("depth")     # the plan that another plan calls (depth > 0) shares its budget and its labellings; a params that comes back after its plan ended starts afresh (11-R3)
+        if outer:
+            st.clear()
+            params._unproven.clear()
+            st["grid"] = a[0] if a else k["grid"]        # the BARE grid of the plan: every grid a search sees later has more on it, never less ground
+        if st is not None:
+            st["depth"] = st.get("depth", 0) + 1
         try:
             plan = fn(*a, **k)
         finally:
-            if creator and params._part:
-                params._budget[0] -= _owed(params._part)     # the labellings of ``_same_for``, charged once at the end: a plan costs its budget plus one W x H / 20 per mover
+            if st is not None:
+                st["depth"] -= 1
+            if outer and st.get("same"):
+                params._budget[0] -= _owed(st)     # the labellings of ``_same_for``, charged once at the end: a plan costs its budget plus one W x H / 20 per labelling
         return replace(plan, proven=False) if params._unproven else plan
     return wrapper
 
@@ -1699,8 +1706,30 @@ def plan_oil_field(grid: WorldGrid, data: FluidProtos, gd, wells, entity: str, r
         sites = find_machine_sites(grid, data, gd, entity, recipe, centre, costs=costs, banned=banned, params=params, limit=params.site_candidates)
         if not sites:
             raise FluidError("no_site", f"no free site for {entity} with its port tiles")
-    res, errs, cut = _fair(params, sites, lambda st, p2: _oil_field_at(grid, data, gd, wells, entity, recipe, st, feeds, sinks, count, costs, stock, banned, p2, fluid_ids, pumpjack),
+    same = _same_for(params, Mover.pipe(gd), costs) or part_checker(grid, Mover.pipe(gd), costs)     # 7-R2, 11-R2: the plan's own labelling (charged once, shared with every search): a site whose port cannot reach its feed or sink on the bare ground reads no_path without a search or a share of the budget, at every budget
+    crude = data.well_fluid(_pumpjack_entity(gd, data, pumpjack))
+    ends = {**{f: e for f, e in (feeds or {}).items() if f != crude}, **{f: e for f, e in (sinks or {}).items()}}     # the crude port is fed by the pumpjacks of the plan, never by a feed given for it (10-R2)
+    dead = {}
+    for i, st in enumerate(sites):
+        m = Placed(entity, st[0], st[1], st[2], recipe, None, "machine")
+        for p in data.ports(entity, st[2], recipe):
+            e = ends.get(p.fluid) if p.fluid else None
+            if e is not None and not same(_port_end(m, p).tile, e.tile):
+                dead[i] = FluidError("no_path", f"{entity} at {st[:2]}: the {p.fluid} port cannot reach {tuple(e.tile)} (no ground connects them, hops included)")
+                try:        # a more specific verdict (10-R3: ``blocked``, ``missing_endpoint``, ``recipe``, ``stock``) comes before the runs: ask with no work budget, so no run is searched
+                    _oil_field_at(grid, data, gd, wells, entity, recipe, st, feeds, sinks, count, costs, stock, banned, replace(params, _budget=[0], _unproven=[]), fluid_ids, pumpjack)
+                except FluidError as ex:
+                    if ex.code not in ("no_path", "search_cap"):
+                        dead[i] = ex
+                break
+    live = [i for i in range(len(sites)) if i not in dead]
+    res, errs, cut = {}, dict(dead), {}
+    if live:
+        r2, e2, c2 = _fair(params, [sites[i] for i in live], lambda st, p2: _oil_field_at(grid, data, gd, wells, entity, recipe, st, feeds, sinks, count, costs, stock, banned, p2, fluid_ids, pumpjack),
                            first=True)
+        res.update({live[j]: v for j, v in r2.items()})
+        errs.update({live[j]: v for j, v in e2.items()})
+        cut = {live[j]: v for j, v in c2.items()}
     first = None
     for i in range(len(sites)):
         if i in res:

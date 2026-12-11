@@ -1099,3 +1099,102 @@ def test_a_pocket_with_no_way_out_even_by_underground_is_joined_by_the_bare_pre_
     for stock in (None, {UG: 0}, {UG: 3}):
         pl = plan_connect(w, "iron-plate", stock=stock, budget=50_000)
         assert pl.mover_count == 2
+
+
+@pytest.mark.parametrize("n", [64, 256])
+@pytest.mark.parametrize("budget", [5_000, 50_000])
+def test_a_cliff_wall_wider_than_an_underground_with_no_explosives_reads_stock_not_no_path(kit, n, budget):
+    """11-R5: the bare pre-check closed the cliffs when the stock held no explosive, so a cliff wall wider than any underground read ``no_path`` at every budget; the truth is ``stock``
+    (with 2 explosives it plans).  From 5 000 units on: the diagnosis that finds the run with unlimited stock blasts the wall, and costs more than a water wall's."""
+    g = blank(n, n)
+    x0 = n // 2 - 3
+    g.terrain[:, x0:x0 + 6] = int(Terrain.CLIFF)
+    world = build(kit, g, [(GEAR, (n // 2 + 20, 4), {"utilisation": 0.2}), (FURNACE, (n // 2 - 24, 4))])
+    with pytest.raises(NoConnect) as e:
+        plan_connect(world, "iron-plate", stock={UG: 10, "cliff-explosives": 0}, budget=budget)
+    assert e.value.code == "stock", e.value.code
+    assert plan_connect(world, "iron-plate", stock={UG: 10, "cliff-explosives": 6}, budget=budget).mover_count > 0
+
+
+def _labels_oracle_errors(kit, seed, n, monkeypatch):
+    """The ``_Labels`` oracle (11-R1, in the reviewer's form): small CONNECT worlds (a furnace and a gear cell at random relative places, often adjacent ports), random water and cliffs, random
+    stock and budget; ``plan_connect`` runs and EVERY ``find_route`` call it makes (with ``gate=_Labels``) is repeated ungated at 5 million units on a copy of the grid.  A gated ``stock`` or
+    ``no_path`` where the ungated search reads another verdict (not ``search_cap``) is a finding; so is a plan-level ``stock`` / ``no_path`` that the plan with no labelling and no pre-check
+    does not read, and a ``stock`` with empty needs."""
+    rng = random.Random(seed)
+    calls, bad = [], []
+    orig = C.find_route
+
+    def spy(grid, mover, src, dst, **kw):
+        g2 = grid.copy()
+        try:
+            r = orig(grid, mover, src, dst, **kw)
+            a, err = ("ok", r), None
+        except C.NoRoute as e:
+            a, err = (e.code, None), e
+        try:
+            orig(g2, mover, src, dst, **{**kw, "gate": True, "max_nodes": 5_000_000})
+            b = "ok"
+        except C.NoRoute as e:
+            b = e.code
+        calls.append((src, dst, a[0], b))
+        if err is None:
+            return a[1]
+        raise err
+    monkeypatch.setattr(C, "find_route", spy)
+    for it in range(n):
+        W, H = rng.randint(18, 34), rng.randint(16, 26)
+        fx, fy = rng.randint(1, W - 12), rng.randint(1, H - 14)
+        gx, gy = fx + rng.choice([0, 0, 1, -1, 2, 4, 6]), fy + rng.choice([5, 5, 5, 6, 7, 9])
+        try:
+            w0 = build(kit, blank(W, H), [(FURNACE, (fx, fy)), (GEAR, (gx, gy), {"utilisation": 0.2})])
+        except Exception:
+            continue
+        g2 = w0.grid.copy()
+        nr = np.random.default_rng(seed * 101 + it).random((H, W))
+        free = (g2.terrain == 0) & (g2.own == 0)
+        dens = rng.choice([0.0, 0.1, 0.3, 0.5, 0.7])
+        g2.terrain[free & (nr < dens)] = int(Terrain.WATER)
+        g2.terrain[free & (nr >= dens) & (nr < dens + rng.choice([0.0, 0.05, 0.15]))] = int(Terrain.CLIFF)
+        w = ConnectWorld(kit, g2, w0.cells)
+        stock = rng.choice([None, {UG: 0}, {UG: 1}, {UG: 2}, {UG: 4}, {UG: 0, "cliff-explosives": 0}, {UG: 2, "cliff-explosives": 1}, {"cliff-explosives": 0}, {"cliff-explosives": 3}])
+        budget = rng.choice([2100, 50_000, None])
+        calls.clear()
+        try:
+            plan_connect(w, "iron-plate", stock=stock, budget=budget)
+            verdict = ("ok", {})
+        except NoConnect as e:
+            verdict = (e.code, dict(e.needs))
+        for src, dst, a, b in calls:
+            if a in ("stock", "no_path") and a != b and b != "search_cap":
+                bad.append((it, "call", a, b, stock))
+        if verdict[0] == "stock" and not verdict[1]:
+            bad.append((it, "empty needs", stock))
+        if verdict[0] in ("stock", "no_path"):
+            monkeypatch.setattr(C, "find_route", orig)
+            jo, co = C._joined, C._Labels.constrained
+            C._joined = lambda *a, **k: True
+            C._Labels.constrained = lambda *a, **k: True
+            try:
+                plan_connect(w, "iron-plate", stock=stock, budget=5_000_000)
+                ref = "ok"
+            except NoConnect as e:
+                ref = e.code
+            finally:
+                C._joined, C._Labels.constrained = jo, co
+                monkeypatch.setattr(C, "find_route", spy)
+            if ref != verdict[0] and ref != "search_cap":
+                bad.append((it, "plan", verdict[0], ref, stock))
+    return bad
+
+
+def test_the_labelling_of_connect_changes_no_verdict_on_small_worlds_with_adjacent_ports_water_and_cliffs(kit, monkeypatch):
+    assert _labels_oracle_errors(kit, 1, 250, monkeypatch) == []
+
+
+def test_the_connect_labelling_cache_is_4_megabytes_an_array_on_1024_by_1024(kit):
+    """11-R6: ``_components`` caches one int32 array per distinct (cliffs, hops), 4.2 MB on 1024 x 1024 and 16.8 MB for the four (docs/SOLVER_CONNECT.md)."""
+    w = build(kit, blank(1024, 1024), [(FURNACE, (4, 4)), (GEAR, (60, 4), {"utilisation": 0.2})])
+    sizes = [C._components(w, c, h).nbytes for c in (False, True) for h in (False, True)]
+    assert all(4.0e6 < s < 4.3e6 for s in sizes), sizes
+    assert sum(sizes) < 17e6
