@@ -1341,6 +1341,7 @@ def test_13_a2_solids_of_destroyed_drills_are_allowed_under_the_flag_up_to_one_s
     assert game(lost * per) == [], "the stacks of the destroyed drills: allowed under the flag"
     assert game(lost * per + 1000), "more than one stack per machine that left (and the drills' one item each): refused"
     assert game(lost * per, flag=False), "without the flag: nothing is allowed below evidence 7"
+    assert game(lost * per, enemies=False), "a game without enemies (default spec, the header says so): no solids allowance even with the flag (X10)"
     assert game(lost * per, log_lost=1), "the log's total says one machine left, not a hundred: the stacks of one"
 
 
@@ -1370,6 +1371,32 @@ def test_13_a4_the_allowance_of_old_evidence_is_bounded_by_the_machine_total_the
     import re
     mm = re.search(r"water ([\d,]+)", notes[0]); assert mm, notes[0]; got = float(mm.group(1).replace(",", ""))
     assert got <= maxvol + 1.0, (got, maxvol, "the printed allowance of water is at most the largest box of ONE machine: the log says one machine left")
+
+
+def test_13_x14_valid_removes_are_subtracted_in_the_unexplained_machine_count(dflt):
+    """Review of 96bdf13, X14: ``unexplained`` is (the machines the decisions leave) minus (the machines the log counts); the valid REMOVE decisions are part of what the decisions leave.  Three valid REMOVEs and
+    ONE machine lost: the bound of the printed allowance is one machine's box, not four."""
+    spec, tr = _lost_trace(dflt, lua=5, gone=3)
+    tr.meta = dict(tr.meta or {}, enemies=True)
+    n = len(_snaps(tr))
+    total = float(sum(tr.start["machines"].values()))
+    kind = next(k.name for k in spec.kinds if T.kind_fluids(spec)[k.index] and tr.start["machines"].get(k.name, 0) > 0)
+    for st in tr.steps[2:5]:
+        st["action"], st["valid"] = f"remove({kind})", True
+    ht = lambda i: float(_snaps(tr)[i]["t"]) + 1e-6
+    nb = lambda i: sum(1 for st in tr.steps if st.get("valid", True) and str(st["action"]).startswith("build(") and float(st["after"]["t"]) <= ht(i))
+    rm = lambda i: sum(1 for st in tr.steps if st.get("valid", True) and str(st["action"]).startswith("remove(") and float(st["after"]["t"]) <= ht(i))
+    k1 = next(i for i in range(1, n) if rm(i) == 3) + 1
+    log = _log_counts(tr, {i: total + nb(i) - rm(i) - (1 if i >= k1 else 0) for i in range(1, n)})
+    kf = T.kind_fluids(spec)
+    maxvol = max(sum(float(b.volume or 0.0) for b in spec.gd.fluid_boxes.get(k.machine, ())) for k in spec.kinds if "water" in kf[k.index])
+    lie, _gap = _gap_lie(spec, tr)
+    notes: list = []
+    _floors(spec, tr, lie, log_machines=log, allow_old_losses=True, notes=notes)
+    import re
+    assert notes, "one machine is gone that no decision removed"
+    mm = re.search(r"water ([\d,]+)", notes[0]); assert mm, notes[0]
+    assert float(mm.group(1).replace(",", "")) <= maxvol + 1.0, (notes[0][:400], maxvol)
 
 
 def test_13_a5_the_machines_table_is_needed_in_every_snapshot_and_an_invalid_remove_leaves_no_machine(dflt):
