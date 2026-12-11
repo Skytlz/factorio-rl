@@ -575,3 +575,25 @@ def test_a_cell_over_its_products_cap_eats_no_ingredients_and_a_cell_under_it_is
     be.cheat(0, items={"iron-plate": -jgame.stock("iron-plate")})  # under the cap again
     jgame.do("wait_long", n=8)
     assert fed() > over
+
+@pytest.mark.factorio
+def test_a_job_built_with_its_product_at_the_cap_ends_connected_and_is_held_after_its_window(jgame):
+    """Review of issue 61: the cap does not hold a cell while its job runs (``cell.job``): a furnace built with the iron plate over its cap measures a flow
+    (connected; it read partial, flow 0, 0 ore fed, when the daemon blocked the feeding from the first service).  After the window the cap holds."""
+    be = jgame.be
+    jgame.power()
+    be.cheat(0, items={**CELL_ITEMS, "iron-ore": 3000})
+    cap = float(be.info(0, caps=True)["caps"]["iron-plate"])
+    be.cheat(0, items={"iron-plate": cap + 20 - jgame.stock("iron-plate")})
+    jgame.do("build", KIND)
+    rec = jgame.until_job_ends()
+    assert rec["status"] == "connected" and rec["flow"] > 0, (rec["status"], rec["fail_reason"], rec["flow"])
+
+    def fed():
+        return be.counters_report(0, force=True)["moved"]["depot_hauling"]["inserted"].get("iron-ore", 0)
+
+    assert fed() > 0
+    jgame.do("wait_long", n=2)
+    over = fed()
+    jgame.do("wait_long", n=8)
+    assert jgame.stock("iron-plate") >= cap and fed() == over  # the window is closed: the cap holds

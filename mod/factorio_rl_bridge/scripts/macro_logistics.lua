@@ -141,7 +141,9 @@ end
 
 local function serve_cell(S, m, stock, fluid, inv, cap)
   local c = m.cell
-  local blocked = products_blocked(m, stock, fluid, cap) -- as ``collect``: a cell whose product is at its cap is not fed (its own output chest is not stock)
+  -- as ``collect``: a cell whose product is at its cap is not fed (its own output chest is not stock).  Not while its job runs (``c.job``, cleared when the job
+  -- ends, after the measurement window): a cell built over the cap must make something in that window, or the job reads partial (flow 0) where it is connected
+  local blocked = c.job == nil and products_blocked(m, stock, fluid, cap)
   for _, out_inv in ipairs(c.outs) do -- every chest the skill placed: whatever lies in it goes into the stockpile
     if out_inv.valid then
       for _, p in ipairs(m.prod_items or {}) do
