@@ -139,6 +139,17 @@ local function cell_ok(m)
   return m.cell.depot == nil or m.cell.depot.valid
 end
 
+--- The valid input chests of a cell (macro_builder.lua attach: one per input inserter; a cell of the skill or with one chest: c.in_inv), or nil.
+local function cell_chests(c)
+  if c.ins and #c.ins > 1 then
+    local out = {}
+    for _, ch in ipairs(c.ins) do if ch.valid then out[#out + 1] = ch end end
+    if #out > 0 then return out end
+  end
+  if c.in_inv and c.in_inv.valid then return { c.in_inv } end
+  return nil
+end
+
 local function serve_cell(S, m, stock, fluid, inv, cap)
   local c = m.cell
   -- as ``collect``: a cell whose product is at its cap is not fed (its own output chest is not stock).  Not while its job runs (``c.job``, cleared when the job
@@ -163,17 +174,21 @@ local function serve_cell(S, m, stock, fluid, inv, cap)
     end
   end
   if m.fuel then refuel(S, m, stock, inv) end
-  if not blocked and c.in_inv and c.in_inv.valid then
+  local chests = not blocked and cell_chests(c)
+  if chests then
+    local k = #chests
     for _, g in ipairs(m.ing) do
-      local need = ceil(4 * m.cyc * g[2] - c.in_inv.get_item_count(g[1]) - 1e-9)
-      if need > 0 then
-        local n = min(need, stock[g[1]] or 0)
-        if n > 0 then
-          local ins = c.in_inv.insert{ name = g[1], count = n }
-          if ins > 0 then
-            inv.remove{ name = g[1], count = ins }
-            stock[g[1]] = stock[g[1]] - ins
-            count(S, "depot_hauling", "inserted", g[1], ins)
+      for _, ch in ipairs(chests) do -- each chest topped up to its part of the buffer (one chest: the whole buffer, as before)
+        local need = ceil(4 * m.cyc * g[2] / k - ch.get_item_count(g[1]) - 1e-9)
+        if need > 0 then
+          local n = min(need, stock[g[1]] or 0)
+          if n > 0 then
+            local ins = ch.insert{ name = g[1], count = n }
+            if ins > 0 then
+              inv.remove{ name = g[1], count = ins }
+              stock[g[1]] = stock[g[1]] - ins
+              count(S, "depot_hauling", "inserted", g[1], ins)
+            end
           end
         end
       end
@@ -309,6 +324,108 @@ function logistics.feed_labs(S)
 end
 
 --- One run of the daemon.
+-- ------------------------------------------------------------------ the cell probe (diagnostic, read-only; docs/EXECUTOR.md 15.12)
+-- cfg.probe_cells = { kind name, ... }: at the start of every run, before anything is served, each machine of those kinds (cells and flat ones) is
+-- sampled: the machine's status, its inserters' statuses (input: dropping into the machine; output: picking from it), what its depot chest (a cell)
+-- or its input slots (flat) hold of each ingredient, the free stock of it, the machine's ask and entitlement (fair shares), and its product's
+-- stock against the cap.  Each game minute one line per machine goes to script-output/probe_cells.jsonl with the minute's sums; the crafts come from
+-- products_finished.  Nothing in the game is changed.
+local PROBE_FILE = "probe_cells.jsonl"
+local probe_status
+
+local function probe_line(S, m, a, t1)
+  local K = S.kinds[m.k]
+  local out = { t0 = a.t0 / 60, t1 = t1 / 60, unit = a.unit, kind = K.name, cell = a.cell, n = a.n, crafts = m.e.products_finished - a.fin0,
+                full_rate = K.rate, every = m.every, cyc = m.cyc, served = a.served, ms = a.ms, ii = a.ii, io = a.io, ing = {}, prod = a.prod,
+                bonus = game.forces.player.inserter_stack_size_bonus, n_in = a.n_in, n_out = a.n_out, n_chests = a.n_chests }
+  for x, g in pairs(a.ing) do
+    out.ing[x] = { per_craft = g.per_craft, hold_mean = g.hold / a.n, hold_min = g.hold_min, short = g.short, inside_mean = g.inside / a.n,
+                   free_mean = g.free / a.n, free_min = g.free_min }
+  end
+  helpers.write_file(PROBE_FILE, helpers.table_to_json(out) .. "\n", true)
+end
+
+function logistics.probe(S, stock)
+  local want = S.cfg.probe_cells
+  if type(want) ~= "table" then return end
+  local P = S.probe
+  if not P then
+    if not probe_status then
+      probe_status = {}
+      for name, v in pairs(defines.entity_status) do probe_status[v] = name end
+    end
+    local kinds = {}
+    for _, name in ipairs(want) do kinds[name] = true end
+    P = { kinds = kinds, t0 = game.tick, acc = {} }
+    S.probe = P
+    helpers.write_file(PROBE_FILE, helpers.table_to_json({ probe = 1, kinds = want, period = S.period }) .. "\n", false)
+  end
+  local now = game.tick
+  if now - P.t0 >= 3600 then -- a game minute: one line per machine, then start again
+    for _, m in ipairs(S.mach) do
+      local a = m.e.valid and P.acc[m.e.unit_number]
+      if a and a.n > 0 then probe_line(S, m, a, now) end
+    end
+    P.acc, P.t0 = {}, now
+  end
+  local function bump(t, k) t[k] = (t[k] or 0) + 1 end
+  for _, m in ipairs(S.mach) do
+    local K = S.kinds[m.k]
+    if not m.dead and m.e.valid and K and P.kinds[K.name] and m.ing then
+      local u = m.e.unit_number
+      local a = P.acc[u]
+      if not a then
+        a = { t0 = now, unit = u, cell = m.cell ~= nil, n = 0, fin0 = m.e.products_finished, served = 0, ms = {}, ii = {}, io = {}, ing = {},
+              prod = { stock_frac_max = 0, capped = 0, out_chest_max = 0 }, n_in = 0, n_out = 0 }
+        P.acc[u] = a
+      end
+      a.n = a.n + 1
+      if (S.runs + m.phase) % m.every == 0 then a.served = a.served + 1 end
+      bump(a.ms, probe_status[m.e.status] or "?")
+      if m.cell then
+        local nin, nout = 0, 0
+        for _, part in ipairs(m.cell.parts) do
+          if part.valid and part.type == "inserter" then
+            if part.drop_target == m.e then nin = nin + 1; bump(a.ii, probe_status[part.status] or "?")
+            elseif part.pickup_target == m.e then nout = nout + 1; bump(a.io, probe_status[part.status] or "?") end
+          end
+        end
+        a.n_in, a.n_out = nin, nout
+      end
+      local chests = m.cell and cell_chests(m.cell)
+      a.n_chests = chests and #chests or 0
+      for _, g in ipairs(m.ing) do
+        local x, per = g[1], g[2]
+        if not g[3] then
+          local r = a.ing[x]
+          if not r then r = { per_craft = per, hold = 0, hold_min = 1e9, short = 0, inside = 0, free = 0, free_min = 1e9 }; a.ing[x] = r end
+          local h = 0
+          for _, ch in ipairs(chests or {}) do h = h + ch.get_item_count(x) end
+          local inside = m.inp and m.inp.valid and m.inp.get_item_count(x) or 0
+          r.hold, r.hold_min = r.hold + h, math.min(r.hold_min, h)
+          if (chests and h or inside) < per then r.short = r.short + 1 end
+          r.inside = r.inside + inside
+          local f = stock[x] or 0
+          r.free, r.free_min = r.free + f, math.min(r.free_min, f)
+        end
+      end
+      for _, p in ipairs(m.prod_items or {}) do
+        local c = S.cap[p]
+        if c and c > 0 then
+          local fr = (stock[p] or 0) / c
+          if fr > a.prod.stock_frac_max then a.prod.stock_frac_max = fr end
+          if fr >= 1 then a.prod.capped = a.prod.capped + 1 end
+        end
+        if m.cell then
+          for _, oi in ipairs(m.cell.outs) do
+            if oi.valid then a.prod.out_chest_max = math.max(a.prod.out_chest_max, oi.get_item_count(p)) end
+          end
+        end
+      end
+    end
+  end
+end
+
 function logistics.run(S)
   local inv = S.inv
   if not (inv and inv.valid) then return end
@@ -319,6 +436,7 @@ function logistics.run(S)
   local machines = S.mach
   local n = #machines
   local dt = S.period / 60
+  if S.cfg.probe_cells then logistics.probe(S, stock) end -- diagnostic, read-only (cfg.probe_cells)
 
   -- water from offshore pumps
   if S.n_offshore > 0 then

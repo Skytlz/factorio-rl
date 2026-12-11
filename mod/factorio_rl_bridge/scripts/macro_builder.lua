@@ -232,6 +232,10 @@ local function attach(S, J, e, role)
   S.units[e.unit_number] = m
   if role == "chest-in" then
     c.depot, c.in_inv = e, e.get_inventory(defines.inventory.chest) -- the input chest: the daemon fills it (depot_hauling)
+    -- every input chest: a cell that carries its machine's full rate has one per input inserter (6 for an electronic circuit), and the daemon fills
+    -- them all (serve_cell); with c.in_inv alone it filled the last one, and one inserter fed the machine (circuit cells at 0.22 of their rate)
+    c.ins = c.ins or {}
+    c.ins[#c.ins + 1] = c.in_inv
   elseif e.type == "container" or e.type == "logistic-container" then
     c.outs[#c.outs + 1] = e.get_inventory(defines.inventory.chest) -- an output chest: the daemon empties it
   end

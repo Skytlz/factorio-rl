@@ -253,3 +253,43 @@ def test_under_builder_jobs_a_job_still_set_never_reads_free():
         assert be._builder_busy[0] == 0 and int(be.raw().pending_job[0]) < 0
     finally:
         be.close()
+
+
+def test_every_input_chest_of_a_cell_is_filled_and_the_cell_runs_at_its_rate():
+    """A cell that carries its machine's full rate has an input chest per input inserter (an electronic circuit: 6).  The daemon fills them all
+    (macro_builder.lua attach keeps c.ins; macro_logistics.lua serve_cell, fair_feed): with only the last one filled, one inserter fed the machine and
+    circuit cells ran at 0.22 of their rate (the probe of docs/EXECUTOR.md 15.12).  Stocked and under its cap, the cell crafts at 0.8 of its rate or more."""
+    import json
+
+    from factorio_rl.envs.real_backend import RealBackend, RealConfig
+    from factorio_rl.exec_builder import BuilderConfig
+    from factorio_rl.spec import MacroSpec
+    spec = MacroSpec(logistics="inserters", builder_kinds=True)
+    kind = "assembling-machine-1:electronic-circuit"
+    be = RealBackend(spec, 1, instance_ids=[INSTANCE], seed=1234,
+                     cfg=RealConfig(reseed=False, measure_logistics=True, builder=BuilderConfig(release=True),
+                                    executor={"probe_cells": [kind]}))
+    try:
+        be.reset()
+        be.cheat(0, techs=POWER_TECHS, items=POWER_ITEMS)
+        for k in ("offshore-pump", "boiler", "steam-engine", "steam-engine"):
+            be.do(0, "build", k)
+        for _ in range(20):
+            if float(be.raw().builder_busy[0]) <= 0:
+                break
+            be.do(0, "wait")
+        be.cheat(0, items={**be._builder.cell_bills()[kind], "iron-plate": 1500.0, "copper-cable": 3000.0, "coal": 400.0})
+        be.do(0, "build", kind)
+        assert be._builder.log[-1].get("ok") is True
+        for _ in range(40):  # the job, then three game minutes of crafting
+            be.do(0, "wait")
+        path = be.instances[0].script_output / "probe_cells.jsonl"
+        rows = [json.loads(x) for x in path.read_text().splitlines()[1:]]
+        cells = [r for r in rows if r["kind"] == kind and r["cell"] and r["n"] >= 100 and r["prod"]["capped"] == 0]
+        assert cells, rows[-3:]
+        r = cells[-1]
+        assert r["n_chests"] == r["n_in"] >= 2, r
+        rate = r["crafts"] / (r["full_rate"] * r["n"] * 30 / 60)
+        assert rate >= 0.8, (rate, r)
+    finally:
+        be.close()

@@ -48,6 +48,8 @@ def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Name
             executor["ore_radius"] = a.ore_radius
         if a.min_wells:
             executor["min_wells"] = a.min_wells
+        if getattr(a, "probe_cells", None):  # diagnostic, read-only: the daemon samples these kinds' machines each run (EXECUTOR.md 15.12)
+            executor["probe_cells"] = [k for k in a.probe_cells.split(",") if k]
         return RealBackend(spec, 1, instance_ids=[a.instance], seed=a.seed,
                            cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics), record_log=not getattr(a, "no_record_log", False),  # record_log: the mod's evidence and its own chained log, for the audit
                                           builder=(BuilderConfig(place_ticks=getattr(a, "place_ticks", None), release=bool(getattr(a, "builder_release", False)))
@@ -174,6 +176,9 @@ def main() -> int:
                          "with solid recipes and labs (docs/EXECUTOR.md 15.9 step 2); the strategist claims each cell's own bill")
     ap.add_argument("--builder-release", action="store_true",
                     help="with --real-builder: the builder is free at a job's last placement, the cell's first crafts are measured while it works on")
+    ap.add_argument("--probe-cells", metavar="KINDS", default=None,
+                    help="diagnostic (real game): comma-separated kind names whose machines the daemon samples each run; one line per machine "
+                         "and game minute in <trace>.probe.jsonl")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
     if a.place_ticks is not None and not a.real_builder:
@@ -295,6 +300,11 @@ def main() -> int:
             # running with its record, so that job's skill_hash and statistics are in the meta below (read before, the piece table and job_stats missed it)
             out.parent.mkdir(parents=True, exist_ok=True)
             sidecars = backend.write_sidecars(out)
+            if a.probe_cells:  # the probe's minute lines, beside the trace
+                import shutil
+                src = backend.instances[0].script_output / "probe_cells.jsonl"
+                if src.exists():
+                    shutil.copyfile(src, out.with_suffix(".probe.jsonl"))
         if ground:
             tr.meta["ground_ore"] = ground
         if a.backend == "sim" and spec.builder_jobs:  # the job model the game was played under (table hash and label, the ranges): not part of the fingerprint

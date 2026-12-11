@@ -53,6 +53,7 @@ local SILO = defines.rocket_silo_status
 
 local DEFAULT_CFG = {
   period = 30, -- ticks between two runs of the logistics daemon
+  probe_cells = false, -- diagnostic: a list of kind names whose machines the daemon samples each run (macro_logistics.lua logistics.probe), read-only
   oil_radius_chunks = { 12, 20, 32 }, -- generate the map in rings until oil is found
   min_wells = 8, -- widen the oil search until this many wells are known (3 until the PPO oil survey, docs/PPO.md section 13)
   max_wells = 24,

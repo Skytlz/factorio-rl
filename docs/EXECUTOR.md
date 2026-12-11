@@ -1420,9 +1420,9 @@ Tests (`tests/test_solvers_trips_start_box.py`, no game): six starts beside a po
 
 **Kept.**  The builder-off default game of 300 decisions (scripted policy, seed 1234, instance 96) is identical to the one of `e2998db`: 0 differing fields over 301 trace rows (wall-clock fields left out); the default fingerprint is `55897a13be6c`.  The planner fuzz of the ninth review's generator against `e2998db` (400 plans, seed 77, margin 0.15): with `arrival_tol` 0 the statuses and ticks are identical (400 of 400, 451 982 ticks), with 0.2 the statuses are equal (400 ok, 0 refused, 0 failed) and the ticks 451 987.  Passing on this commit, one game per lock hold: `test_exec_forced_walks_game.py` (5), `test_exec_kinds_game.py` and `test_exec_cliffs_game.py` (11: the 8 furnace games, the rock, the cliff and the steel-axe test), `test_exec_walks_game.py`, `test_job_log_game.py` and `test_exec_builder_game.py` (29); `test_exec_joblog_game.py` skipped (9-E6); pure: `test_exec_builder.py`, `test_exec_walks.py`, `test_solvers_trips_start_box.py` (11) and the four `test_solvers_trips*.py` files (272 in all).  **The stress set: 33 of 40 connected, 7 stuck** (9-E5).
 
-### 15.11 Step 2 for furnaces, assemblers and the lab; the builder released at the last placement (local slice 1 of docs/LOGISTICS_RECONCILIATION.md)
+### 15.11 Step 2 for furnaces, assemblers and the lab; the builder released at the last placement (slice 1 of the logistics programme)
 
-On the local branch `local/logistics-overlay` only (2026-12-11; not pushed).  It implements the design of 15.9 step 2 for some of the kinds, and two changes the scope doc asks for with it.
+Measured 2026-12-11 (issue 64).  It implements the design of 15.9 step 2 for some of the kinds, and two changes that go with it.
 
 **The kinds (`MacroSpec(builder_kinds=True)`, `--builder-kinds`).**  A job setting (`JOB_SETTINGS["builder_kinds"]` 1), needs `logistics`, enters the fingerprint only when set (`inserters` with it: `8da7d4fe134d`; without it `cf2b31eaa26b` and the default `55897a13be6c` do not move).  `exec_builder.builder_kind_names` reads the kinds from the data: the furnaces of every tier, the assembling machines whose recipe moves solid items only, and the lab (93 kinds on `inserters`: 12 furnace kinds, 80 assembler kinds, the lab).  Not the drills (ore survey and a direction), the chemical plant, the silo, nor any kind with a fluid (the cell solver lays no pipe).  The design of 15.9 is followed as written: `builder.setup` builds `S.builder_kinds` from `cfg.builder.kinds`; `is_job(S, K)` replaces `S.job_kinds[K.name]` at the five places of `macro.lua` (cell sites in `refresh_plans`, `use_cell`, `do_build`, the observation's `site_ok` / `pole_need`); each builder kind gets a lattice class of its own per machine footprint (`plan.cell_class(P, "cell:3x3")`, the same shape as the R1 cell: one block, right of the node column) in `K.builder_cell_cls` / `K.builder_cell_key`, so `K.cell_key` and the R1 classes stay as they were.  The R1 stone-furnace kinds stay R1 kinds.  `macro_builder_prepare` answers `centre` for a builder kind and `exec_builder` starts the cell solver from the middle of the block (the solver moves the machine by `radius` 2, as before).  An assembler gets its recipe when it is placed, as in the flat build.
 
@@ -1491,25 +1491,52 @@ the first evaluation (`logi_bj_old`, seed 800, 2.73 h).  Under `masked` the buil
 set.  Game test: an assembler job stepped one tick at a time across its end (it fails without the floor).  The untouched paths
 (default game, `--real-builder` with the R1 kinds, slice 1) replay the merge of `master` (`9f21dab`) field for field, 300 decisions each.
 
-**Measured (2026-12-11; `runs/logi_cal/logi_bj2_old_s{100..800}.*`, `play_bk.sh` with `EXTRA=--builder-jobs`, the old map set).**
+**Measured (2026-12-11; `runs/logi_cal/logi_bj2_old_s{100..800}.*` and, with every input chest filled (below), `logi_bj3_old_s*`;
+`--logistics inserters --job-materials --real-builder --builder-kinds --builder-release --bill-mine --builder-jobs`, with the daemon
+settings of issue 62 `--hand-window 5 --fair-share` (their PR comes separately), the old map set).**
 
-| | `logi_fs` (R1 kinds) | `logi_bk2_old` (slice 1) | `logi_bj2_old` (step 1) |
-|---|---|---|---|
-| launches | 8/8 | 8/8 | 8/8 |
-| game hours, median (range) | 4.28 (4.23-5.02) | 7.38 (7.02-9.15) | 6.02 (4.96-7.74) |
-| all 48 techs at, median | 3.69 h | 6.42 h | 5.18 h |
-| BUILD decisions per game | 836 | 2140 | 770 |
-| refused by the game (`builder_busy`), per game | 26 | 1314 | 0 |
-| actions outside the mask | 0 | 0 | 0 |
-| WAIT_LONG / CRAFT per game | 2.10 / 0.73 h | 3.74 / 1.88 h | 2.85 / 1.74 h |
-| jobs / flat BUILDs per game | 17-26 / 18-27 | 312-350 / 47-94 | 287-345 / 48-82 |
-| builder busy | 0.5-1.2 % | 17-24 % | 18-29 % |
-| working share: assembler 1 / steel furnace / lab | 0.62 / 0.78 / 0.56 | 0.38 / 0.46 / 0.30 | 0.49 / 0.60 / 0.39 |
+| | `logi_fs` (R1 kinds) | `logi_bk2_old` (slice 1) | `logi_bj2_old` (step 1) | `logi_bj3_old` (step 1, every input chest) |
+|---|---|---|---|---|
+| launches | 8/8 | 8/8 | 8/8 | 8/8 |
+| game hours, median (range) | 4.28 (4.23-5.02) | 7.38 (7.02-9.15) | 6.02 (4.96-7.74) | 5.17 (4.92-5.55) |
+| all 48 techs at, median | 3.69 h | 6.42 h | 5.18 h | 4.42 h |
+| BUILD decisions per game | 836 | 2140 | 770 | 734 |
+| refused by the game (`builder_busy`), per game | 26 | 1314 | 0 | 0 |
+| actions outside the mask | 0 | 0 | 0 | 0 |
+| WAIT_LONG / CRAFT per game | 2.10 / 0.73 h | 3.74 / 1.88 h | 2.85 / 1.74 h | 1.79 / 1.63 h |
+| jobs / flat BUILDs per game | 17-26 / 18-27 | 312-350 / 47-94 | 287-345 / 48-82 | 290-320 / 52-80 |
+| builder busy | 0.5-1.2 % | 17-24 % | 18-29 % | 21-28 % |
+| circuit / gear / cable machine at its rate (probe, clean minutes) | 1.00 / 1.00 / 1.00 (flat) | | 0.22 / 0.43 / 0.86 (cells) | 1.00 / 1.00 / 1.00 (cells) |
 
-The working share is working machine-hours over standing machine-hours of the trace (`RawObs.working`), stock caps included.  Seeds
-100-700 replay the first evaluation exactly; seed 800 parts from it at the old refusal (5.80 h against 5.51 h).
+Seeds 100-700 of `logi_bj2_old` replay the first evaluation exactly; seed 800 parts from it at the old refusal (5.80 h against 5.51 h).
 
-What is left of the 1.7 h over `logi_fs` is production rather than the builder: the BUILD decisions take 0.25 h a game and the builder is
-busy 1.1-1.6 h of it, but every machine type works a smaller share of its time once the builder kinds are cells, and 340 of 1080
-assembler windows end in `item_ingredient_shortage`.  The window's flow is no rate measure for slow recipes (a 20 s window holds less
-than one craft of a science pack in an assembler 1: those read 0 or 0.33).  Localising it is slice 2 (the simulator under the same rules).
+**The cells' rate (the probe).**  `play.py --probe-cells KINDS` (executor `cfg.probe_cells`, `macro_logistics.lua` `logistics.probe`) samples
+every machine of those kinds at the start of each daemon run, before anything is served, and writes one line per machine and game minute
+to `<trace>.probe.jsonl`: the crafts (`products_finished`) against the full rate, the machine's and its inserters' statuses (input: dropping
+into the machine; output: picking from it), what its input chests hold of each ingredient, the free stock, the fair-share ask and
+entitlement, and its product's stock against the cap.  Read-only: the traces of the probed games match `logi_bj2_old` field for field.
+Counted in the clean minutes (after 1 h, the product under 0.8 of its cap, every input free in the stock for 4 crafts, no low power), the
+flat assemblers ran at 1.00 and the cells at 0.22 (electronic circuit), 0.43 (gears), 0.86 (cable), 1.00 (red packs), with the input
+chest full and the input inserters waiting for source items 83 % of the time.  The cause: `attach` (`macro_builder.lua`) kept only the
+last input chest of a cell in `c.in_inv`, and the daemon filled that one; a cell that carries its machine's full rate has an input chest
+per input inserter (6 for a circuit, 3 for gears, 2 for cable), so one basic inserter, about 0.83 items a second, fed the machine:
+0.83 / 4 items a circuit = 0.21, / 2 a gear = 0.42, / 1 a cable = 0.83.  Furnace, steel-furnace and lab cells have one input chest and
+were not touched; neither is `master`, whose real builder lays out stone-furnace cells only.
+
+The fix: `attach` keeps every input chest (`c.ins`), and `serve_cell` spreads the same buffer (4 x `cyc` crafts) over them (`fair_feed`
+too, once the fair shares of issue 62 are in),
+each chest topped up to its part, the emptiest first.  A cell with one chest is served as before (the default game and the plain real
+builder replay `fb7bd7c` field for field).  Game test: a stocked circuit cell under its cap crafts at 0.8 of its rate or more, and the
+probe sees every input chest (without the fix: 1 of 6).  With it the fast cells run at 1.00 in the clean minutes (probe of
+`logi_bj3_old`), and the games launch in 5.17 h median.
+
+What is left over `logi_fs` (0.9 h) starts early: the first green-pack assembler stands at 0.51-1.13 h against 0.42 h on every
+`logi_fs` map.  In six of the eight games the strategist's first electric iron drill (0.24 h) lifts the iron supply over the rate at
+which it hand-mines, and it then spends the scarce iron on hand-crafted green packs before it builds (slice 2 session, `docs/SIM.md` 16.2
+on `local/default-calibration`); seeds 500 and 600 do not, and they are the two early ones.  Hand-crafting takes 1.63 h a game against
+0.73 h: green packs 0.21 h, and the larger builds the cells ask for (wooden chests +0.16 h, assemblers +0.18 h, steel furnaces +0.16 h).
+Against the simulator under the same rules (slice 2, 4.62 h) every phase agrees within 0.1 h but steel to oil (+0.33 h) and silo to launch
+(+0.23 h); the simulator needs no cell rate.  The window's flow is no rate measure for slow recipes (a 20 s window holds less than one
+craft of a science pack in an assembler 1: those read 0 or 0.33); the working share of a trace is none either (a cell at its cap is not
+fed and reads `no_ingredients`).
+
