@@ -153,8 +153,9 @@ The survey (`macro_survey.lua`), all relative to the spawn:
   pole needs), and four change.  Seed 3006: 18 wells known, was 22 with 4 that could not be built on; 3068: 17, was 18 with 1;
   3062: 24 others of its 43 (11 unreachable), was 24 with 2; 3012: its second ring holds 14 wells of which 4 can be reached, so
   the search goes on to ring 32 and knows 24 of 77 (29 unreachable).  All 817 known wells get a pumpjack from a small base (before:
-  795 of 812).  The flood costs under 0.2 s of the reset.  It hides the wells, which is a stopgap: the direction is that the policy
-  bridges the water with landfill (issue 36), and then the same wells count again.
+  795 of 812).  The flood costs under 0.2 s of the reset.  It hides the wells, which is the default game's stopgap.  Under
+  `MacroSpec(landfill=True)` the policy bridges the water with landfill instead (section 5, `docs/MACRO_SPEC.md` 10.10): a lattice node
+  on water is then usable, and the wells across water are known after those that land reaches (seed 3006: 22 known, 3068: 18).
 * **Solid ore** within 384 tiles (the first ring): totals per resource, drill slots on the
   block grid (section 5), and the 400 nearest tiles per resource for manual mining.
 * **Trees**: the nearest ones (up to 4000, searched in growing radii up to the whole
@@ -268,6 +269,36 @@ resource), and no pumpjack fits on that well afterwards.  Before this rule (issu
 (`min_wells` 8; one game per map).  `pole_need[kind]` is the length of that plan and exactly what the
 BUILD consumes (checked on every build in the tests).  With no pole anywhere, the first
 electric consumer starts the network with a single pole wherever it is placed.
+
+**Poles across water (`MacroSpec(landfill=True)`, issue 36).**  With the setting a lattice node on water is usable too: the BUILD lays
+a tile of the landfill item under its pole first (`surface.set_tiles` with the tile the item places), and takes one landfill from the
+stockpile for it.  A plan is by land whenever land gives one of at most `P.line_max` poles (the poles' stock cap, 200: a longer line
+could never be paid); only when there is none, or it is longer, the plan is the cheapest one across water, in which a tile counts as
+10 poles (`FILL_COST`; a tile is 50 stone, but at 50 poles a tile the search walks hundreds of poles round a lake, beyond the cap).  An
+off-lattice pole next to an entity is placed on land only, and is tried before any crossing.  `plan.fill_count` of a pole plan, the
+nodes of it that stand on water, is the kind's `landfill_need` in the observation (one more section of the observation string, only
+under the setting), and a BUILD whose stock is short of it fails with "needs N landfill" (the codec masks it before).  The hook-up of
+pending engines waits for the landfill in the same way.
+
+The survey under the setting is the default's: the wells that land reaches decide how far the search goes, and they are kept first,
+in the default's order.  The wells across water of the searched area follow them, nearest first, while fewer than `max_wells` are
+kept (`wells_across_water` of the reset summary).  So the setting takes no well of the default game away and puts no dear well before
+a cheap one; it adds wells where land gives fewer than 24.  Measured on the four maps with wells across water (pumpjacks from a small
+base, one game per map; every known well gets a pumpjack):
+
+| seed | wells known (of them across water) | landfill |
+|---|---|---|
+| 3006 | 22 (4) | the 19th pumpjack: a line of 123 poles and 15 tiles |
+| 3012 | 24 (0) | the 5th: 146 poles and 10 tiles, because its line by land is 296 poles, above the cap (the default game cannot pay that line from a small base) |
+| 3062 | 24 (0) | none |
+| 3068 | 18 (1) | the 18th: 3 poles and 2 tiles |
+
+A map without such wells plays as before (seed 3000: the same 24 pumpjacks, no tile).  The tiles are placed like every flat build,
+without the character walking there.  Full games of the scripted strategist with `--landfill` (one game per map, 14 h): seed 3068
+launches after 11.74 h with 10 pumpjacks and needs no tile (its well across water is the 18th); seed 3012 launches after 12.49 h with
+9 pumpjacks, the fifth on a line across water whose 10 tiles are made at hour 11.8 (the default game on that map: 12.91 h, 9
+pumpjacks).  Both traces audit with exit 0; the audit has no rule for the tiles (the landfill leaves the stock like the poles of a
+line).
 
 **Steam engines** must touch a supplied tile too, but generator kinds never ask for poles
 (the contract in MACRO_SPEC section 4).  An engine is placed on a slot that an existing pole

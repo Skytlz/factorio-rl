@@ -202,6 +202,8 @@ def trace(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, device="cpu", 
         for f in sorted(vars(env.raw)):
             if all_fields or f not in ORIGIN_RAW_SKIPPED:
                 v = getattr(env.raw, f)
+                if f == "landfill_need" and v.numel() == 0:  # MacroSpec(landfill=True)'s field, not reported by any game recorded here
+                    continue
                 if torch.is_tensor(v):
                     put("raw." + f, v)
         put_stock()

@@ -48,6 +48,8 @@ collapses when trained long enough; the current one is `--force-research --force
 (docs/PPO.md section 12, DESIGN.md section 7.6; `--craft-cap` is a tested, rejected variant;
 about one run in three of the recipe still drifts, and `--craft-ticks 120`, a CRAFT decision as
 long as a BUILD, trades that collapse for slower games);
+`--landfill` (same scripts) selects the variant in which a pole line may cross water on landfill that the BUILD is charged
+(`MacroSpec(landfill=True)`, docs/MACRO_SPEC.md section 10.10).
 `scripts/critic_check.py` and `scripts/advantage_check.py` diagnose a run. See README.md for the full set of script invocations.
 
 ## Branches, pull requests and CI
@@ -124,7 +126,7 @@ tables and the crafting planner against the running game.
 **Checkpoints are tied to the spec.** `MacroSpec.fingerprint` hashes the vocabularies, the
 action count and the game version, plus each of the flags `research_switch`, `force_research`, `craft_cap` and `force_launch`
 that is set, `craft_ticks` when it is not the default, the `logistics` stage and each job setting (`remove`, `bill`, `builder_jobs`, `cliffs`,
-`caps_off`, each as its own version `v<n>`, `JOB_SETTINGS`: bump it when the setting's meaning changes) that is set (the default spec's
+`caps_off`, `landfill`, each as its own version `v<n>`, `JOB_SETTINGS`: bump it when the setting's meaning changes) that is set (the default spec's
 fingerprint is unchanged by them). PPO checkpoints store it and
 refuse to load against a different spec. Changing the vocabularies or the action set (including
 `--defence`), the research-switching variant, the logistics stage or a job setting invalidates existing checkpoints; a checkpoint may

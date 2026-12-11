@@ -935,7 +935,7 @@ def dc_fields_of(raw):
 # CONNECT, cliffs, caps off.  Each is off by default, enters the fingerprint only when set and has a test where its clause changes
 # a mask, an observation or a table.
 # ============================================================================================================================
-SETTINGS = tuple(JOB_SETTINGS)  # remove, bill, builder_jobs, cliffs, caps_off
+SETTINGS = tuple(JOB_SETTINGS)  # remove, bill, builder_jobs, cliffs, caps_off, landfill
 # fingerprint, (items, kinds, techs, hand, actions) and observation size of each setting alone on the default MDP (peaceful), pinned
 JOB_PINS = {
     # remove and bill are jobs of the builder: the spec refuses them without builder_jobs (slice O, part 1), so these two are pinned WITH it
@@ -946,6 +946,7 @@ JOB_PINS = {
     "builder_jobs": ("ef49674aaae2", (61, 116, 47, 36, 203), 929),
     "cliffs": ("3cd3ff0eaa05", (65, 123, 51, 39, 217), 862),
     "caps_off": ("28213734cd7e", (61, 116, 47, 36, 203), 810),
+    "landfill": ("0cc0c2370441", (62, 118, 48, 37, 207), 942),  # issue 36: the item, its technology, two assembler kinds, a hand recipe; landfill_need per kind
 }
 BELTS_PINS = {"belts": ("b2491f05333d", (67, 128, 48, 42, 268), 2237)}
 JOB_PIN_KW = {"remove": dict(remove=True, builder_jobs=True), "bill": dict(bill=True, builder_jobs=True)}  # the valid spec each pin is of
@@ -973,8 +974,8 @@ def test_the_eight_existing_fingerprints_and_sizes_are_what_they_were(spec):
 
 
 def test_the_job_settings_are_versioned_and_each_has_its_own_fingerprint_part(spec):
-    assert JOB_SETTINGS == {"remove": 1, "bill": 5, "builder_jobs": 1, "cliffs": 1, "caps_off": 1} and CONNECT_LAYOUT == 1
-    assert JOB_FIELDS == ("pending_job", "connect_ok", "connect_need") and (PENDING_NONE, PENDING_HOUSEKEEPING) == (-1, -2)
+    assert JOB_SETTINGS == {"remove": 1, "bill": 5, "builder_jobs": 1, "cliffs": 1, "caps_off": 1, "landfill": 1} and CONNECT_LAYOUT == 1
+    assert JOB_FIELDS == ("pending_job", "connect_ok", "connect_need", "landfill_need") and (PENDING_NONE, PENDING_HOUSEKEEPING) == (-1, -2)
     assert (DUR_ISSUE, DUR_CRAFT, DUR_BUILD) == (30, 30, 120)
     base = MacroSpec(spec.gd)
     seen = {base.fingerprint}
@@ -993,7 +994,7 @@ def test_the_job_settings_are_versioned_and_each_has_its_own_fingerprint_part(sp
     bj = MacroSpec(spec.gd, bill=True, builder_jobs=True)
     assert sizes(bj) == sizes(base) == sizes(MacroSpec(spec.gd, caps_off=True))
     assert bj.fingerprint != base.fingerprint != MacroSpec(spec.gd, caps_off=True).fingerprint
-    # every combination of the five is an MDP of its own, on the default and on the other stages, and the default is the default
+    # every valid combination of the settings is an MDP of its own, on the default and on the other stages, and the default is the default
     import itertools
     fps, valid = set(), 0
     for stage in (None, "inserters", "belts"):
@@ -1003,12 +1004,16 @@ def test_the_job_settings_are_versioned_and_each_has_its_own_fingerprint_part(sp
                 with pytest.raises(ValueError, match="builder_jobs"):
                     MacroSpec(spec.gd, logistics=stage, **given)
                 continue
+            if given["landfill"] and (given["builder_jobs"] or stage):  # the landfill of a line is charged by the flat BUILD only (10.10)
+                with pytest.raises(ValueError, match="landfill"):
+                    MacroSpec(spec.gd, logistics=stage, **given)
+                continue
             valid += 1
             sp = MacroSpec(spec.gd, logistics=stage, **given)
             fps.add(sp.fingerprint)
             if not any(combo) and stage is None:
                 assert sp.fingerprint == "55897a13be6c"
-    assert len(fps) == valid == 3 * 20  # of the 32 combinations of the five, 12 ask for REMOVE or the bill without the builder
+    assert len(fps) == valid == 3 * 20 + 4  # of the 32 combinations of the first five, 12 ask for REMOVE or the bill without the builder; landfill joins cliffs and caps_off on the default stage only
     # belts: CONNECT is part of the logistics key of the fingerprint
     for stage, (fp, size, obs) in BELTS_PINS.items():
         sp = MacroSpec(spec.gd, logistics=stage)
@@ -1616,6 +1621,52 @@ def capsule_chain(gd):
         else:
             choices[item] = [r.name for r in prods]
     return items, recipes, choices
+
+
+def test_landfill_adds_the_item_and_its_technology_and_a_build_waits_for_the_landfill_of_its_line(spec):
+    """``MacroSpec(landfill=True)`` (issue 36, docs/MACRO_SPEC.md 10.10): the tile item with its recipe and technology from the game data, one
+    observation feature per kind, and one mask clause: a BUILD whose pole line crosses water is legal when the landfill is in stock."""
+    from factorio_rl.spec import LANDFILL_ITEM
+    sp = MacroSpec(spec.gd, landfill=True)
+    assert [i for i in sp.items if i not in spec.items] == [LANDFILL_ITEM] == ["landfill"]
+    assert [t for t in sp.techs if t not in spec.techs] == ["landfill"] and [h for h in sp.hand if h not in spec.hand] == ["landfill"]
+    assert [k.name for k in sp.kinds if k.name not in spec.kind_index] == ["assembling-machine-1:landfill", "assembling-machine-2:landfill"]
+    assert spec.gd.recipes["landfill"].ingredients == {"stone": 50.0}  # what a tile costs (the range of SimConfig.oil_fill_tiles, 1 to 15, is 50 to 750 stone)
+    assert MacroSpec(spec.gd).fingerprint == spec.fingerprint == "55897a13be6c" and "landfill" not in spec.to_json() and "landfill_item" not in spec.to_json()
+    assert sp.to_json()["landfill"] is True and sp.to_json()["landfill_item"] == "landfill"
+    for kw in (dict(builder_jobs=True), dict(logistics="inserters"), dict(logistics="belts")):  # the charge is the flat BUILD's
+        with pytest.raises(ValueError, match="landfill"):
+            MacroSpec(spec.gd, landfill=True, **kw)
+    assert MacroSpec(spec.gd, landfill=True, defence=True, cliffs=True, caps_off=True, research_switch=True).landfill  # the others combine
+
+    base, codec = MacroCodec(spec), MacroCodec(sp)
+    assert codec.obs_dim == base.obs_dim + 3 + 4 * 2 + 3 + sp.n_kinds and base.fill_idx == -1 and codec.fill_idx == sp.item_index["landfill"]
+    raw = codec.blank_raw(2)
+    assert raw.landfill_need.shape == (2, 0) and raw.to("cpu").landfill_need.shape == (2, 0) and raw.index(torch.tensor([0])).landfill_need.shape == (1, 0)
+    kp = sp.kind_index["pumpjack:crude-oil"]
+    act = sp.encode_action("build", "pumpjack:crude-oil")
+    raw.tech_done[:] = True
+    raw.stock[:, sp.item_index["pumpjack"]] = 1
+    raw.stock[:, sp.item_index["small-electric-pole"]] = 50
+    state = codec.init_state(raw)
+    assert codec.action_mask(raw)[:, act].all()  # a backend that reports no landfill_need: no placement needs any
+    assert not codec.encode(raw, state)[:, -sp.n_kinds:].any()
+    raw.landfill_need = torch.zeros(2, sp.n_kinds)
+    raw.landfill_need[1, kp] = 5.0
+    raw.stock[1, codec.fill_idx] = 4.0
+    mask = codec.action_mask(raw)
+    assert mask[0, act] and not mask[1, act]  # one tile short
+    others = [sp.encode_action("build", k.name) for k in sp.kinds if k.index != kp]
+    assert (mask[1, others] == mask[0, others]).all()  # the clause is the kind's own
+    raw.stock[1, codec.fill_idx] = 5.0
+    assert codec.action_mask(raw)[1, act]
+    obs = codec.encode(raw, state)
+    assert obs[1, -sp.n_kinds + kp] == pytest.approx(5.0 / 20.0) and obs[:, -sp.n_kinds:].sum() == pytest.approx(0.25)
+    # the default codec does not read the field at all
+    raw0 = base.blank_raw(1)
+    raw0.landfill_need = torch.full((1, spec.n_kinds), 99.0)
+    plain = base.blank_raw(1)
+    assert torch.equal(base.action_mask(raw0), base.action_mask(plain)) and torch.equal(base.encode(raw0, base.init_state(raw0)), base.encode(plain, base.init_state(plain)))
 
 
 def test_cliffs_pulls_the_technology_closure_of_the_capsule_from_the_game_data(spec):

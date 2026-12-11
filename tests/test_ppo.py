@@ -1247,7 +1247,9 @@ def test_play_py_plays_the_job_settings_in_the_simulator_and_refuses_them_in_the
     meta = Trace.load(tmp_path / "runs" / "play" / "default.jsonl").meta
     assert "spec_flags" not in meta and "job_meta" not in meta
 
-    for name in JOB_SETTINGS:  # every setting is refused for the real game by the parser: no server is started
+    for name in JOB_SETTINGS:  # every setting but landfill (which the executor runs) is refused for the real game by the parser: no server is started
+        if name == "landfill":
+            continue
         flags = ["--" + name.replace("_", "-")] + (["--builder-jobs"] if name in ("remove", "bill") else [])
         r = play("--backend", "real", "--policy", "scripted", "--instance", "97", *flags, "--name", "real")
         assert r.returncode == 2 and "the real backend does not run the job settings yet" in r.stderr, r.stderr

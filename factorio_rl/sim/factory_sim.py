@@ -35,7 +35,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 import torch
 
-from ..spec import (AMMO_PRIORITY, CONNECT_ALWAYS, CRAFT_QUEUE_MAX, FUEL_PRIORITY, IDLE_CAUSES, MINE_TARGETS, PENDING_HOUSEKEEPING,
+from ..spec import (AMMO_PRIORITY, CONNECT_ALWAYS, CRAFT_QUEUE_MAX, FUEL_PRIORITY, IDLE_CAUSES, LANDFILL_ITEM, MINE_TARGETS, PENDING_HOUSEKEEPING,
                     PENDING_NONE, POWER_TARGET, RESOURCES, SKILL_RECORD, TICKS_PER_SECOND, TURRET_FLUID_PRIORITY, MacroCodec,
                     MacroSpec, RawObs)
 from .durations import BoundDurations, DurationTable, quantile_at
@@ -62,6 +62,7 @@ def _default_slot_ore() -> dict:
 # one map with 6 fields, counted as 4).  Until issue 37 it was (0.35, 0.46, 0.17, 0.02), measured with ``min_wells`` 3 (17 / 22 / 8 / 1 maps);
 # the runs trained with that mix (``runs/sim_oilf_s*``) keep it in their ``run.json``.
 SURVEYED_OIL_FIELDS = (0.08, 0.42, 0.35, 0.15)
+SURVEYED_OIL_FILL = 0.06  # share of the further oil fields whose pole line crosses water (SimConfig.oil_fill_share under MacroSpec(landfill=True); issue 36)
 
 
 def _default_pole_line() -> dict:
@@ -106,6 +107,14 @@ class SimConfig:
     # section 13); the surveyed mix is ``SURVEYED_OIL_FIELDS``.
     oil_fields: tuple = (1.0,)
     oil_field_line: tuple = (25, 110)
+    # MacroSpec(landfill=True) only (docs/SIM.md section 5): a further oil field lies across water with probability ``oil_fill_share``,
+    # and the pole line to it then takes a number of landfill tiles drawn from ``oil_fill_tiles`` as well, charged with the field's first
+    # pumpjack (RawObs.landfill_need).  Surveyed on 48 maps (seeds 3000 to 3094, the executor's own lines under the setting): five lines
+    # across water on four maps, of 1, 2, 6, 15 and 15 tiles, among about 80 further fields (``SURVEYED_OIL_FILL``, 0.06).  The default
+    # 0.0 is the simulator as it was: no field needs landfill.  Without the spec's setting such wells are not known to the executor
+    # (issue 36), so the share does nothing then.
+    oil_fill_share: float = 0.0
+    oil_fill_tiles: tuple = (1, 15)
     wood: tuple = (3.5e3, 9.0e3)  # wood that can be mined by hand (trees within reach x 4)
     # Long actions: when at most this share of the batch is still running, only those envs are
     # integrated (gathered, advanced, scattered back).  None = automatic (0.5 on cpu, where the
@@ -224,6 +233,8 @@ class FactorySim:
         self._rc = bool(spec.remove or spec.connect)  # the spec has REMOVE / CONNECT actions
         self._jgen = torch.Generator(device="cpu")  # its own stream: the draws of the maps (self._gen) are not shifted by the jobs
         self._jgen.manual_seed(self.seed ^ 0x6A6F62)
+        self._fgen = torch.Generator(device="cpu")  # the fields across water of MacroSpec(landfill=True): the maps do not shift with them either
+        self._fgen.manual_seed(self.seed ^ 0x66696C)
         self._cgen = torch.Generator(device="cpu")  # and the run lengths of CONNECT have theirs: the job draws do not shift with them
         self._cgen.manual_seed(self.seed ^ 0x636F6E)
         self._build_tables()
@@ -462,6 +473,10 @@ class FactorySim:
             raise ValueError("SimConfig.oil_fields must be the probabilities of 1, 2, ... oil fields (they sum to 1)")
         if not 1 <= cfg.oil_field_line[0] <= cfg.oil_field_line[1]:
             raise ValueError("SimConfig.oil_field_line must be a range of pole counts")
+        if not 0.0 <= cfg.oil_fill_share <= 1.0 or not 1 <= cfg.oil_fill_tiles[0] <= cfg.oil_fill_tiles[1]:
+            raise ValueError("SimConfig.oil_fill_share must be a probability and SimConfig.oil_fill_tiles a range of landfill tiles")
+        self._fill = bool(s.landfill)  # MacroSpec(landfill=True): the landfill of a pole line across water is modelled
+        self.FILL = s.item_index[LANDFILL_ITEM] if self._fill else -1  # its stock column
         self.res_solid_t = t(self.res_solid, torch.bool)
         self.start_stock = t(s.start_stock)
 
@@ -510,6 +525,7 @@ class FactorySim:
         self.slots, self.slot_ore, self.pole_len = z(self.NRES), z(self.NRES), z(self.NRES)  # per RESOURCES (wells for crude oil)
         # oil fields (SimConfig.oil_fields): wells up to and including each field | pole line of each field | fields whose line is paid
         self.oil_cum, self.oil_line, self.oil_paid = z(self.oil_F), z(self.oil_F), z()
+        self.oil_fill = z(self.oil_F)  # landfill tiles of each field's line (0: the field is not across water; always 0 for the first)
         self.oil_yield, self.burner_share = z(), z()
         self.ratemod = torch.ones(B, self.K, device=dev)  # per-env output multiplier (well yield)
         if self.deplete:  # yield of every well (the pumpjacks stand on the first ones) and the floor it cannot go below
@@ -777,6 +793,22 @@ class FactorySim:
             line[:, self.OIL] = torch.where(j.to(_F32) < self.oil_paid, torch.ones_like(own), own)
         return line
 
+    def _oil_fill_next(self) -> torch.Tensor:
+        """[B] landfill tiles the next pumpjack takes (``MacroSpec(landfill=True)``): those of its field's line while that line is not
+        paid, as the poles of the line are; zeros with one oil field."""
+        if not self._fill or self.oil_F == 1:
+            return torch.zeros_like(self.oil_yield)
+        self._res_line()  # (brings oil_paid up to date)
+        n = self.machines @ self.kind_res_onehot[:, self.OIL]
+        j = (self.oil_cum <= n.unsqueeze(1)).sum(1).clamp(max=self.oil_F - 1)
+        own = self.oil_fill.gather(1, j.unsqueeze(1))[:, 0]
+        return torch.where(j.to(_F32) < self.oil_paid, torch.zeros_like(own), own)
+
+    def _fill_need(self) -> torch.Tensor:
+        """[B, K] landfill tiles the next placement of each kind consumes: the pumpjack kinds', see ``_oil_fill_next``."""
+        jack = (self.kind_is_res & (self.kind_res == self.OIL) & self.kind_is_electric).to(_F32)
+        return self._oil_fill_next().unsqueeze(1) * jack.unsqueeze(0)
+
     def _sample_oil_fields(self, ids, n: int, wells: torch.Tensor, first_line: torch.Tensor) -> None:
         """Split the ``wells`` [n] of the envs ``ids`` among 1 .. F fields and draw the pole lines of the further fields."""
         F, dev = self.oil_F, self.device
@@ -799,6 +831,16 @@ class FactorySim:
         self.oil_cum[ids] = cum
         self.oil_line[ids] = torch.cat([first_line.unsqueeze(1), lines], 1)
         self.oil_paid[ids] = 0.0
+        if self._fill:  # which further fields lie across water, and the landfill their lines take (a stream of its own: the maps above are not shifted)
+            lo, hi = self.cfg.oil_fill_tiles
+            if self.cfg.randomize:
+                u = torch.rand(n, 2 * (F - 1), generator=self._fgen).to(dev)
+                across = u[:, :F - 1] < self.cfg.oil_fill_share
+                tiles = torch.minimum(torch.floor(lo + u[:, F - 1:] * (hi - lo + 1.0)), torch.full_like(u[:, F - 1:], hi))
+            else:
+                across = torch.full((n, F - 1), self.cfg.oil_fill_share >= 0.5, device=dev)
+                tiles = torch.full((n, F - 1), float(round((lo + hi) / 2)), device=dev)
+            self.oil_fill[ids] = torch.cat([torch.zeros(n, 1, device=dev), tiles * (across & active[:, 1:])], 1)
 
     def _rocket_ready(self, parts: torch.Tensor) -> torch.Tensor:
         return (parts >= float(self.spec.rocket_parts_required) - 1e-3) & ~self.launched
@@ -839,7 +881,7 @@ class FactorySim:
             power_cap=pcap / _MW, power_demand=self.p_demand / _MW, power_sat=self.p_sat.clone(),
             ore=ground, spots_free=spots_free,
             mine_ok=X.index_select(1, self.mine_cols) >= self.mine_yield - _WHOLE,
-            site_ok=site_ok, pole_need=self._pole_need(),
+            site_ok=site_ok, pole_need=self._pole_need(), **({"landfill_need": self._fill_need()} if self._fill else {}),
             rocket_parts=parts, rocket_ready=self._rocket_ready(parts),
             launched=self.launched.clone(),
             evolution=th.evolution() if th is not None else torch.zeros_like(parts),
@@ -896,6 +938,9 @@ class FactorySim:
         npole = torch.where(isres, line, one) * self.act_elec[a]
         pole_have = X.index_select(1, self.pole_cols) >= npole.unsqueeze(1) - _WHOLE
         pole_first = pole_have & (pole_have.cumsum(1) == 1)
+        if self._fill:  # landfill under the poles of a line across water: the next pumpjack's, in stock
+            nfill = self._oil_fill_next() * (isres & (res[:, 0] == self.OIL)) * self.act_elec[a]
+            fill_have = X[:, self.FILL] >= nfill - _WHOLE
         site = (self._spots_free().gather(1, res)[:, 0] >= 1.0) & (X.gather(1, self.G0 + res)[:, 0] > 0)
         st = self.machines @ self.kstat
         mine = is_mine & have
@@ -909,6 +954,8 @@ class FactorySim:
             clause = plan[0]
         else:
             clause = have & (~needs_chest | chest_have.any(1)) & ((npole <= 0) | pole_have.any(1))
+            if self._fill:
+                clause = clause & fill_have
         build = (is_build & clause
                  & (~isres | site) & (~self.act_silo[a] | (st[:, 7] < 1))
                  & codec.kinds_unlocked(self.tech_done).gather(1, k.unsqueeze(1))[:, 0])
@@ -923,6 +970,8 @@ class FactorySim:
         if not self.spec.bill:
             X.index_add_(1, self.chest_cols, -(chest_first & (needs_chest & build).unsqueeze(1)).to(_F32))
             X.index_add_(1, self.pole_cols, -(pole_first.to(_F32) * (npole * bf[:, 0]).unsqueeze(1)))
+            if self._fill:
+                X[:, self.FILL] -= nfill * bf[:, 0]
         else:  # the plan's consumption leaves the stockpile now (a failed job returns exactly this)
             X[:, :I] -= plan[1] * bf
         if self._jobs:  # the bill is spent now; the machine appears when the job is done (_complete_jobs / _job_edge)

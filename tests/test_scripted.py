@@ -541,3 +541,34 @@ def test_eval_real_refuses_it_before_a_game_is_started(monkeypatch, tmp_path, ca
         eval_script.main()
     assert stop.value.code == 2 and "cannot be evaluated with --research-switch" in capsys.readouterr().err
     assert not list(tmp_path.iterdir())
+
+
+def test_the_strategist_makes_the_landfill_of_a_line_across_water_and_launches():
+    """``MacroSpec(landfill=True)`` (issue 36): every map has one well by land and the rest of its oil across water, six tiles away.  The
+    strategist researches the landfill technology, makes the six tiles by hand when the second pumpjack needs them, builds it, and
+    launches; no action of the game is refused."""
+    from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv
+    from factorio_rl.sim import FactorySim, SimConfig
+
+    sp = MacroSpec(landfill=True)
+    codec = MacroCodec(sp, "cpu")
+    n = 2
+    sim = FactorySim(sp, n, "cpu", SimConfig(oil_fields=(0.0, 1.0), oil_fill_share=1.0, oil_fill_tiles=(6, 6)), seed=7)
+    env = MacroVecEnv(sim, codec, EnvConfig(max_steps=20000, max_game_seconds=20 * 3600.0))
+    st = ScriptedStrategist(sp)
+    obs, mask = env.reset()
+    sim.oil_cum[:, 0] = 1.0  # one well in the first field
+    kp, fi = sp.kind_index["pumpjack:crude-oil"], sp.item_index["landfill"]
+    needed, crossed, episodes = [False] * n, [None] * n, []
+    for _ in range(12000):
+        raw = env.raw
+        for e in range(n):
+            needed[e] = needed[e] or float(raw.landfill_need[e, kp]) == 6.0
+            if crossed[e] is None and needed[e] and float(raw.machines[e, kp]) >= 2:
+                crossed[e] = (float(sim.produced[e, fi]), float(sim.S[e, fi]))
+        obs, mask, _, _, info = env.step(st.act(raw, mask))
+        episodes += info["episodes"]
+        if len(episodes) >= n:
+            break
+    assert all(needed) and crossed == [(6.0, 0.0)] * n  # six tiles made, six laid with the first pumpjack across the water
+    assert len(episodes) >= n and all(ep["launched"] for ep in episodes[:n]) and int(sim.invalid_count.sum()) == 0

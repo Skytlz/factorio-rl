@@ -2131,3 +2131,58 @@ def test_the_default_simulator_reports_the_new_fields_as_zeros(spec):
     for f in ("idle_cause", "flow_eta", "site_dist", "ore_dist", "water_dist", "base_extent", "skill_record", "builder_busy",
               "link_tiles", "entities_per_pack"):
         assert not bool(getattr(raw, f).any()), f
+
+
+# ============================================================================= landfill (MacroSpec(landfill=True), issue 36)
+def test_a_field_across_water_takes_its_landfill_with_the_first_pumpjack_and_the_default_has_no_such_field(spec):
+    """``SimConfig.oil_fill_share`` / ``oil_fill_tiles`` under ``MacroSpec(landfill=True)``: the line to a further oil field that lies across
+    water takes landfill as well as poles, charged once with the field's first pumpjack; the BUILD is refused, as the codec masks it, until
+    the tiles are in stock.  Without the spec's setting the share does nothing, and with it the maps are the ones they were."""
+    from factorio_rl.sim.factory_sim import SURVEYED_OIL_FILL
+
+    sp = MacroSpec(spec.gd, landfill=True)
+    codec = MacroCodec(sp)
+    mix = dict(oil_fields=(0.08, 0.42, 0.35, 0.15))
+    sim = FactorySim(sp, 2048, "cpu", SimConfig(**mix, oil_fill_share=SURVEYED_OIL_FILL), seed=3)
+    sim.reset()
+    f = sim.oil_fill
+    assert not f[:, 0].any() and 0.05 < float((f.sum(1) > 0).float().mean()) < 0.13  # never the first field; 6 % of 1.6 further fields a map
+    assert float(f[f > 0].min()) >= 1 and float(f[f > 0].max()) <= 15 and bool((f == f.floor()).all())
+    assert not sim.raw().landfill_need.any()  # nothing until the pumpjacks reach that field
+    plain = FactorySim(sp, 2048, "cpu", SimConfig(**mix), seed=3)
+    plain.reset()
+    assert not plain.oil_fill.any() and torch.equal(plain.slots, sim.slots) and torch.equal(plain.oil_line, sim.oil_line) and torch.equal(plain.S, sim.S)
+    off = FactorySim(spec, 8, "cpu", SimConfig(**mix, oil_fill_share=1.0), seed=3)  # the default spec: no landfill item, no such field
+    off.reset()
+    assert not off.oil_fill.any() and off.raw().landfill_need.shape == (8, 0)  # not reported
+
+    # three fields of three wells, the second across water with five tiles
+    e, kp, act, fi = 0, sp.kind_index["pumpjack:crude-oil"], sp.encode_action("build", "pumpjack:crude-oil"), sp.item_index["landfill"]
+    sim.set_state(e, techs=list(sp.techs), stock={"pumpjack": 30, "small-electric-pole": 200, "landfill": 4}, slots={"crude-oil": 9})
+    sim.oil_cum[e] = torch.tensor([3.0, 6.0, 9.0, 9.0])
+    sim.oil_line[e] = torch.tensor([10.0, 40.0, 30.0, 0.0])
+    sim.oil_fill[e] = torch.tensor([0.0, 5.0, 0.0, 0.0])
+    sim.oil_paid[e] = 0.0
+    a = torch.zeros(sim.num_envs, dtype=torch.long)
+    a[e] = act
+    seen = []
+    for n in range(9):
+        sim.set_state(e, stock={"small-electric-pole": 200})
+        raw = sim.raw()
+        need, legal = float(raw.landfill_need[e, kp]), bool(codec.action_mask(raw)[e, act])
+        assert int((raw.landfill_need[e] > 0).sum()) == (1 if need else 0)  # the pumpjack kind only
+        if n == 3:  # the first pumpjack of the second field: 5 tiles, 4 in stock
+            assert (need, float(raw.pole_need[e, kp]), legal) == (5.0, 40.0, False)
+            bad = int(sim.invalid_count[e])
+            sim.step(a)  # refused by the simulator as well: nothing is built and nothing is taken
+            assert int(sim.invalid_count[e]) == bad + 1 and float(sim.machines[e, kp]) == 3 and float(sim.S[e, fi]) == 4
+            sim.set_state(e, stock={"landfill": 7, "small-electric-pole": 200})
+            raw = sim.raw()
+            assert bool(codec.action_mask(raw)[e, act])
+        before = float(sim.S[e, fi])
+        sim.step(a)
+        assert bool(sim.last_valid[e]) and float(sim.machines[e, kp]) == n + 1
+        seen.append((need, before - float(sim.S[e, fi])))
+    assert seen == [(0.0, 0.0)] * 3 + [(5.0, 5.0)] + [(0.0, 0.0)] * 5  # charged once, with the line; the third field is on land
+    assert float(sim.S[e, fi]) == 2.0
+

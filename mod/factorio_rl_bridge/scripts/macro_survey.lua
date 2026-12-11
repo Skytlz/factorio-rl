@@ -20,12 +20,13 @@ local function tkey(x, y) return (x + 32768) * 65536 + (y + 32768) end
 local function dist2(p, o) return (p.x - o.x) * (p.x - o.x) + (p.y - o.y) * (p.y - o.y) end
 
 --- The wells of `found` that a pole line from the spawn can reach inside the square of `R` tiles (issue 36): a well across water that
---- the pole lattice cannot cross never gets a pumpjack, so it is not a well the executor knows.  -> list of entities
-local function reachable_wells(P, o, R, found)
+--- the pole lattice cannot cross never gets a pumpjack, so it is not a well the executor knows.  `dry`: by land only, also under the
+--- landfill setting.  -> list of entities
+local function reachable_wells(P, o, R, found, dry)
   local all = {}
   for k, w in ipairs(found) do all[k] = { e = w, x = floor(w.position.x), y = floor(w.position.y) } end
   plan.set_wells(P, all) -- no pole stands in the footprint of a well, a reachable one or not
-  local reach = plan.reach(P, o, R)
+  local reach = plan.reach(P, o, R, dry)
   if not reach then return found end
   local out = {}
   for _, w in ipairs(all) do
@@ -34,21 +35,33 @@ local function reachable_wells(P, o, R, found)
   return out
 end
 
---- Generate chunks ring by ring until `min_wells` crude-oil wells are known that a pole line can reach.
+--- Generate chunks ring by ring until `min_wells` crude-oil wells are known that a pole line can reach by land.  Under the landfill
+--- setting the search is the same one (the wells by land decide how far it goes), and the wells across water of the searched area
+--- are known as well, after those that land reaches.
 local function find_oil(S, P, cfg, out)
   local surface, o = S.surface, S.origin
-  local wells, found = {}, 0
+  local wells, all, found, R = {}, {}, 0, 0
   local radius_used = 0
   for k, r in ipairs(cfg.oil_radius_chunks) do
     surface.request_to_generate_chunks({ o.x, o.y }, r)
     surface.force_generate_chunk_requests()
     radius_used = r
-    local R = r * 32
-    wells = surface.find_entities_filtered{ area = { { o.x - R, o.y - R }, { o.x + R, o.y + R } }, name = "crude-oil" }
-    found = #wells
+    R = r * 32
+    all = surface.find_entities_filtered{ area = { { o.x - R, o.y - R }, { o.x + R, o.y + R } }, name = "crude-oil" }
+    wells, found = all, #all
     if found >= cfg.min_wells or k == #cfg.oil_radius_chunks then -- (fewer wells than asked for: the next ring is searched whatever can be reached)
-      wells = reachable_wells(P, o, R, wells)
+      wells = reachable_wells(P, o, R, all, true)
       if #wells >= cfg.min_wells then break end
+    end
+  end
+  local wet = {} -- [tile key] = true: a well that only a line across water reaches (landfill setting)
+  if P.landfill then
+    local dry = {}
+    for _, w in ipairs(wells) do dry[tkey(floor(w.position.x), floor(w.position.y))] = true end
+    wells = reachable_wells(P, o, R, all, false)
+    for _, w in ipairs(wells) do
+      local key = tkey(floor(w.position.x), floor(w.position.y))
+      if not dry[key] then wet[key] = true end
     end
   end
   table.sort(wells, function(a, b)
@@ -58,18 +71,29 @@ local function find_oil(S, P, cfg, out)
     return a.position.y < b.position.y
   end)
   -- keep the wells of the nearest fields only: a real factory would not pipe oil from
-  -- everywhere, and the pole lines should stay meaningful
-  local keep = {}
-  for k, w in ipairs(wells) do
-    if k > cfg.max_wells then break end
-    keep[#keep + 1] = { e = w, x = floor(w.position.x), y = floor(w.position.y) }
+  -- everywhere, and the pole lines should stay meaningful.  Under the landfill setting the wells that land reaches come first: they
+  -- are the wells of the default game, in its order, and the wells across water follow, nearest first, while fewer than `max_wells`
+  -- are kept.  (The policy does not choose the well, so the dear ones do not stand before the cheap ones, and the setting takes no
+  -- well of the default game away.)
+  local keep, across = {}, 0
+  for _, w in ipairs(wells) do
+    local x, y = floor(w.position.x), floor(w.position.y)
+    if #keep < cfg.max_wells and not wet[tkey(x, y)] then keep[#keep + 1] = { e = w, x = x, y = y } end
+  end
+  for _, w in ipairs(wells) do
+    local x, y = floor(w.position.x), floor(w.position.y)
+    if #keep < cfg.max_wells and wet[tkey(x, y)] then
+      keep[#keep + 1] = { e = w, x = x, y = y, across = true } -- only a line across water reaches it (the planner skips the search by land)
+      across = across + 1
+    end
   end
   plan.set_wells(P, keep)
   P.spots["crude-oil"] = #keep
   out.generated_chunk_radius = radius_used
   out.wells = #keep
   out.wells_found = found -- every well of the searched area
-  out.wells_unreachable = found - #wells -- ... of which the pole lattice cannot reach these across water (none of them is kept)
+  out.wells_unreachable = found - #wells -- ... of which no pole line can reach these (across water, without the landfill setting; none of them is kept)
+  if P.landfill then out.wells_across_water = across end -- kept wells that only a line across water reaches
   out.nearest_well = keep[1] and sqrt(dist2(keep[1].e.position, o)) or nil
 end
 
