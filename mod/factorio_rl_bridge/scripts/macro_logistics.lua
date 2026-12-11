@@ -76,9 +76,25 @@ local function refuel(S, m, stock, inv)
   end
 end
 
+--- Is some product of the machine at its stock cap?  The one rule of a blocked machine: ``collect`` (a flat machine) and ``serve_cell`` (a job cell) read it, and a
+--- machine that is blocked is not fed (a recipe with several products stalls when any of them is blocked).
+local function products_blocked(m, stock, fluid, cap)
+  if m.prod_items then
+    for _, p in ipairs(m.prod_items) do
+      if (stock[p] or 0) >= cap[p] then return true end
+    end
+  end
+  if m.prod_fluids then
+    for _, pf in ipairs(m.prod_fluids) do
+      if fluid[pf[1]] >= cap[pf[1]] then return true end
+    end
+  end
+  return false
+end
+
 --- Move finished products to the stockpile.  -> true when some product is blocked by its cap.
 local function collect(S, m, stock, fluid, inv, cap)
-  local blocked = false
+  local blocked = products_blocked(m, stock, fluid, cap)
   local e = m.e
   if m.prod_items then
     local out = m.out
@@ -94,8 +110,6 @@ local function collect(S, m, stock, fluid, inv, cap)
             count(S, "products", "removed", p, ins)
           end
         end
-      else
-        blocked = true
       end
     end
   end
@@ -109,8 +123,6 @@ local function collect(S, m, stock, fluid, inv, cap)
           m.moved = m.moved + r.amount
           count(S, "products", "removed", p, r.amount)
         end
-      else
-        blocked = true
       end
     end
   end
@@ -127,8 +139,11 @@ local function cell_ok(m)
   return m.cell.depot == nil or m.cell.depot.valid
 end
 
-local function serve_cell(S, m, stock, inv, cap)
+local function serve_cell(S, m, stock, fluid, inv, cap)
   local c = m.cell
+  -- as ``collect``: a cell whose product is at its cap is not fed (its own output chest is not stock).  Not while its job runs (``c.job``, cleared when the job
+  -- ends, after the measurement window): a cell built over the cap must make something in that window, or the job reads partial (flow 0) where it is connected
+  local blocked = c.job == nil and products_blocked(m, stock, fluid, cap)
   for _, out_inv in ipairs(c.outs) do -- every chest the skill placed: whatever lies in it goes into the stockpile
     if out_inv.valid then
       for _, p in ipairs(m.prod_items or {}) do
@@ -148,7 +163,7 @@ local function serve_cell(S, m, stock, inv, cap)
     end
   end
   if m.fuel then refuel(S, m, stock, inv) end
-  if c.in_inv and c.in_inv.valid then
+  if not blocked and c.in_inv and c.in_inv.valid then
     for _, g in ipairs(m.ing) do
       local need = ceil(4 * m.cyc * g[2] - c.in_inv.get_item_count(g[1]) - 1e-9)
       if need > 0 then
@@ -330,7 +345,7 @@ function logistics.run(S)
     elseif not m.e.valid or (m.chest_entity and not m.chest_entity.valid) or (m.cell and not cell_ok(m)) then
       logistics.lost(S, m) -- destroyed without the executor having been told
     elseif role == "crafter" and m.cell then
-      serve_cell(S, m, stock, inv, cap)
+      serve_cell(S, m, stock, fluid, inv, cap)
     elseif role == "crafter" then
       local blocked = collect(S, m, stock, fluid, inv, cap)
       if m.fuel then refuel(S, m, stock, inv) end
