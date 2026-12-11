@@ -125,6 +125,10 @@ LOGISTICS_FIELDS = ("idle_cause", "flow_eta", "site_dist", "ore_dist", "water_di
 # builder_kinds 1 (docs/EXECUTOR.md 15.9 step 2, slice 1 of docs/LOGISTICS_RECONCILIATION.md; real game only): the real builder walks the BUILD of more kinds than
 # the R1 job kinds (exec_builder.builder_kind_names: furnaces of every tier, assemblers with solid recipes, the lab), so site_ok and pole_need of those kinds come
 # from their cells while a job can run.  Needs logistics (the job kinds exist only there); the simulator has no real builder and ignores it.
+# With builder_jobs as well (step 1 of the parallel work on issue 64; a combination nothing was played under before, so no version bump): the codec owns
+# the legality of the new kinds' BUILDs.  Each new builder kind (builder_kind_flags: a builder kind outside the entry furnace tier) is a cell of the builder,
+# so a steam engine must stand (the mod's use_cell; the entry-tier furnaces keep their flat build before power), and the mod reports the cell's site in
+# site_ok and its poles in pole_need (no fall-back to the flat site).  The bill of the cell is not a clause: a BUILD short of it is the flat build.
 JOB_SETTINGS = {"remove": 1, "bill": 5, "builder_jobs": 1, "cliffs": 1, "caps_off": 1, "builder_kinds": 1}
 CONNECT_LAYOUT = 1
 RETIRED_BILL_FINGERPRINTS = {"8821ecb15967": "bill v1", "9d267b85af4b": "bill v2", "1c4b6e11abcc": "bill v3", "7d0531e1be5a": "bill v4"}  # bill+builder_jobs
@@ -338,6 +342,36 @@ class ShapingState:
     losses: torch.Tensor  # [B]
     rate_kills: torch.Tensor  # [B] EMA enemy kills per second (how hard the base is being attacked)
     rate_losses: torch.Tensor  # [B] EMA machines lost per second
+
+
+def builder_kind_flags(spec: "MacroSpec") -> tuple[np.ndarray, np.ndarray]:
+    """[K] bool twice, read from the data (nothing by name): the kinds whose BUILD the real builder walks under ``MacroSpec(builder_kinds=True)``
+    (docs/EXECUTOR.md 15.9 step 2, 15.11: the furnaces and assembling machines whose recipe moves solid items only, and the lab; not the drills, the
+    chemical plant, the silo nor any kind with a fluid), and among them the entry furnace tier (the furnace machine of the lowest item value: the R1 job
+    kinds, which the mod keeps as R1 kinds)."""
+    gd, K = spec.gd, len(spec.kinds)
+    walks, entry = np.zeros(K, bool), np.zeros(K, bool)
+    fluid = lambda cols: any(gd.items[spec.items[int(i)]].is_fluid for i in cols)
+    furn = []
+    for k in spec.kinds:
+        m = gd.machines.get(k.machine)
+        if m is None:
+            continue
+        if k.role == "lab":
+            walks[k.index] = True
+            continue
+        if k.role != "crafter" or m.proto_type not in ("furnace", "assembling-machine"):
+            continue
+        if fluid(np.nonzero((spec.kind_in[k.index] > 0) | (spec.kind_out[k.index] > 0))[0]):
+            continue
+        walks[k.index] = True
+        if m.proto_type == "furnace":
+            furn.append(k)
+    if furn:
+        low = min({k.machine for k in furn}, key=lambda name: float(spec.item_value[spec.item_index[name]]))
+        for k in furn:
+            entry[k.index] = k.machine == low
+    return walks, entry
 
 
 class MacroSpec:
@@ -1088,6 +1122,10 @@ class MacroCodec:
         self.cap_base = t(s.cap_base)
         self.kind_recipe_group, self.kind_mtype = t(s.kind_recipe_group), t(s.kind_mtype)
         self.silo_kinds, self.lab_kinds = t(s.silo_kinds), t(s.lab_kinds)
+        # MacroSpec(builder_jobs=True, builder_kinds=True): the new builder kinds (cells of the builder outside the entry furnace tier) and the steam engines
+        walks, entry = builder_kind_flags(s) if (s.builder_jobs and s.builder_kinds) else (np.zeros(s.n_kinds, bool), np.zeros(s.n_kinds, bool))
+        self.builder_new = t(np.nonzero(walks & ~entry)[0].astype(np.int64))
+        self.engine_kinds = t(np.asarray(s.generator_kinds, np.int64))
         self.mine_item_idx = t(s.mine_item_idx)
         self.action_ticks = t(s.action_durations)
         # per-item: hand yield of its own recipe, and that recipe's ingredient row
@@ -1379,6 +1417,9 @@ class MacroCodec:
             pole_ok = (raw.pole_need <= 0) | (poles.unsqueeze(1) >= raw.pole_need.unsqueeze(2)).any(-1)
             chest_ok = (~self.kind_needs_chest) | (raw.stock[:, self.chest_idx] >= 1.0).any(-1, keepdim=True)
             build = self.kinds_unlocked(raw.tech_done) & have_item & raw.site_ok & pole_ok & chest_ok
+        if len(self.builder_new):  # builder_jobs + builder_kinds: a new builder kind is a cell, and a cell's inserters need a steam engine (the mod's use_cell)
+            engine = raw.machines[:, self.engine_kinds].sum(-1, keepdim=True) > 0
+            build[:, self.builder_new] &= engine
         if len(self.silo_kinds):
             one_silo = raw.machines[:, self.silo_kinds].sum(-1, keepdim=True) < 1
             build[:, self.silo_kinds] &= one_silo

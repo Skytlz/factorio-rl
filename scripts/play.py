@@ -145,7 +145,7 @@ def main() -> int:
                          "--craft-ticks; default 30)")
     ap.add_argument("--builder-jobs", action="store_true",
                     help="simulator: MacroSpec(builder_jobs=True), BUILD, REMOVE and CONNECT are jobs of one builder (policies trained with "
-                         "--builder-jobs; docs/MACRO_SPEC.md section 10).  The real backend does not run the job settings yet")
+                         "--builder-jobs; docs/MACRO_SPEC.md section 10).  The real backend runs it only with --builder-kinds (docs/EXECUTOR.md 15.12)")
     ap.add_argument("--remove", action="store_true", help="simulator, with --builder-jobs: MacroSpec(remove=True), the REMOVE actions")
     ap.add_argument("--bill", action="store_true", help="simulator, with --builder-jobs: MacroSpec(bill=True), a BUILD is charged the bill of its cell")
     ap.add_argument("--cliffs", action="store_true", help="simulator: MacroSpec(cliffs=True), cliff explosives join the vocabulary")
@@ -190,7 +190,11 @@ def main() -> int:
         ap.error("--job-materials needs --backend real --logistics inserters --policy scripted (the simulator's jobs are the spec's builder_jobs)")
     jobs = {n: bool(getattr(a, n)) for n in JOB_SETTINGS}
     jobs_set = ", ".join("--" + n.replace("_", "-") for n in JOB_SETTINGS if jobs[n])
-    real_jobs = ", ".join("--" + n.replace("_", "-") for n in JOB_SETTINGS if jobs[n] and n != "builder_kinds")  # builder_kinds: the real builder's
+    # the real game runs builder_kinds (the real builder's setting, with --real-builder), and builder_jobs together with it (docs/EXECUTOR.md 15.12)
+    runs_real = {"builder_kinds"} | ({"builder_jobs"} if a.builder_kinds else set())
+    real_jobs = ", ".join("--" + n.replace("_", "-") for n in JOB_SETTINGS if jobs[n] and n not in runs_real)
+    if a.backend == "real" and a.duration_table is not None:
+        ap.error("--duration-table is the simulator's: the real game's jobs take their own time")
     if real_jobs and a.backend == "real":
         # docs/MACRO_SPEC.md section 10 ("what waits for the real backend"): the mod does not decode REMOVE or CONNECT, the executor does not take the
         # spec's bill from the stock, has no use for cliff explosives and keeps its stock caps, and the backend reports no pending job.  A game

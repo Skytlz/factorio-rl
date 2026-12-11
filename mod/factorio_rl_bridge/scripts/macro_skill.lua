@@ -176,16 +176,22 @@ end
 function skill.busy_seconds(S)
   local J = S.job
   if not J then return 0 end
-  if J.ex and skill.hooks.busy then return skill.hooks.busy(S, J) / 60 end -- the real builder (macro_builder.lua): the plan's ticks left
-  local left = (S.task.steps - J.used) * S.cfg.place_ticks + S.cfg.measure_ticks
   local ticks
-  if J.phase == "walk" then
-    ticks = max(0, J.due - game.tick) + left
-  elseif J.phase == "act" then
-    ticks = max(0, J.clock - game.tick) + left
+  if J.ex and skill.hooks.busy then
+    ticks = skill.hooks.busy(S, J) -- the real builder (macro_builder.lua): the plan's ticks left
   else
-    ticks = max(0, J.due - game.tick)
+    local left = (S.task.steps - J.used) * S.cfg.place_ticks + S.cfg.measure_ticks
+    if J.phase == "walk" then
+      ticks = max(0, J.due - game.tick) + left
+    elseif J.phase == "act" then
+      ticks = max(0, J.clock - game.tick) + left
+    else
+      ticks = max(0, J.due - game.tick)
+    end
   end
+  -- MacroSpec(builder_jobs=True, builder_kinds=True): the codec masks every BUILD while this is above 0 and the mod refuses a cell's BUILD while S.job is set,
+  -- so a job still set never reads free.  The plan's time runs out on the tick of its last step, and the job ends at the next period (docs/EXECUTOR.md 15.12)
+  if S.builder and S.builder.masked then ticks = max(ticks, 1) end
   return ticks / 60
 end
 

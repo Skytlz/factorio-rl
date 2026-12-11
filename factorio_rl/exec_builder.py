@@ -47,25 +47,13 @@ LUA_KIND = {"walk": "walk", "mine": "mine", "place": "place", "take": "take", "g
 
 def builder_kind_names(spec) -> list[str]:
     """The kinds whose BUILD the real builder walks under ``MacroSpec(builder_kinds=True)`` (docs/EXECUTOR.md 15.9 step 2; slice 1 of
-    docs/LOGISTICS_RECONCILIATION.md): the furnaces of every tier and the assembling machines whose recipe moves solid items only, and the lab.  Read
-    from the data, nothing by name.  Not the drills (they need the ore survey and a direction), the chemical plant, the silo, nor any kind with a fluid
-    (the cell solver lays out no pipe).  The R1 job kinds (the stone furnaces of the job level) are in the list too; the mod keeps them where they are."""
+    docs/LOGISTICS_RECONCILIATION.md), in kind order: ``spec.builder_kind_flags`` (the furnaces of every tier and the assembling machines whose recipe
+    moves solid items only, and the lab).  The R1 job kinds (the stone furnaces of the job level) are in the list too; the mod keeps them where they are."""
     import numpy as np
-    gd, out = spec.gd, []
-    for k in spec.kinds:
-        m = gd.machines.get(k.machine)
-        if m is None:
-            continue
-        if k.role == "lab":
-            out.append(k.name)
-            continue
-        if k.role != "crafter" or m.proto_type not in ("furnace", "assembling-machine"):
-            continue
-        cols = np.nonzero((spec.kind_in[k.index] > 0) | (spec.kind_out[k.index] > 0))[0]
-        if any(gd.items[spec.items[int(i)]].is_fluid for i in cols):
-            continue
-        out.append(k.name)
-    return out
+
+    from .spec import builder_kind_flags
+    walks, _ = builder_kind_flags(spec)
+    return [spec.kinds[int(i)].name for i in np.nonzero(walks)[0]]
 
 
 @dataclass
@@ -125,6 +113,8 @@ class RealBuilder:
         if getattr(sp, "builder_kinds", False):
             out["kinds"] = builder_kind_names(sp)
             bills.update(self.cell_bills())
+            if sp.builder_jobs:  # the codec owns the legality of the new kinds' BUILDs: the mod reports their cells' sites (docs/EXECUTOR.md 15.12)
+                out["masked"] = True
         if self.cfg.release:
             out["release"] = True
         return out

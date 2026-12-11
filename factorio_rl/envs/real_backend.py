@@ -28,6 +28,7 @@ import torch
 
 from ..instance import BridgeError, FactorioError, FactorioInstance, map_gen_settings
 from ..spec import IDLE_CAUSES, MINE_TARGETS, RESOURCES, SKILL_RECORD, TICKS_PER_SECOND, MacroSpec, RawObs
+from ..spec import PENDING_HOUSEKEEPING, PENDING_NONE  # MacroSpec(builder_jobs=True): RawObs.pending_job (docs/EXECUTOR.md 15.12)
 
 _LOG = logging.getLogger(__name__)
 
@@ -175,6 +176,7 @@ class RealBackend:
         self.final_report_archive: list[list[dict | None]] = [[] for _ in range(self.num_envs)]
         self.modlog_archive: list[list[str | None]] = [[] for _ in range(self.num_envs)]  # the mod's log of each finished game (aligned with counter_archive)
         self._job_running = [False] * self.num_envs  # a job was running at the last poll
+        self._pending = [PENDING_NONE] * self.num_envs  # MacroSpec(builder_jobs=True): the BUILD the builder works on (RawObs.pending_job)
         self.job_stats_archive: list[list[dict]] = [[] for _ in range(self.num_envs)]  # the same, of the finished games
         self.job_stats: list[dict] = [{} for _ in range(self.num_envs)]  # jobs started, BUILDs refused for a busy builder, flat fallbacks (last poll)
         self._jobs_seen = [0] * self.num_envs  # records of the mod's job log already taken
@@ -252,7 +254,16 @@ class RealBackend:
             # measured features of MacroSpec(logistics=...): the executor reports none of them yet (slice E), so each reads
             # "not measured" (zero) in every spec; a value the executor does send under the field's name is taken as it is
             **{name: measured(name, shape) for name, shape in logistics_fields},
+            # MacroSpec(builder_jobs=True): the action on the builder (docs/MACRO_SPEC.md section 10; the real builder, docs/EXECUTOR.md 15.12)
+            **({"pending_job": self._pending_jobs(d)} if self.spec.builder_jobs else {}),
         )
+
+    def _pending_jobs(self, d) -> torch.Tensor:
+        """[B] long, RawObs.pending_job: the BUILD the builder works on while it is busy, PENDING_HOUSEKEEPING for a job the executor started
+        itself, PENDING_NONE when it is free (``builder_busy`` 0: with the release, from the job's last placement on)."""
+        pend = getattr(self, "_pending", None) or [PENDING_NONE] * len(self._obs)
+        busy = getattr(self, "_builder_busy", None) or [0.0] * len(self._obs)
+        return torch.tensor([p if b > 0 else PENDING_NONE for p, b in zip(pend, busy)], dtype=torch.long, device=d)
 
     def _threat(self, key: str) -> torch.Tensor:
         vals = [float((o or {}).get(key, 0.0) or 0.0) if isinstance(o, dict) else 0.0 for o in self._obs]
@@ -373,6 +384,8 @@ class RealBackend:
                 self._builder_log[i].append(rec)
         t0 = time.perf_counter()
         res = inst.call("macro_step", **req)
+        if res.get("ok") and verb == "build":
+            self._pending[i] = action  # the builder's job, while the builder is busy (RawObs.pending_job, read after the poll)
         if not res.get("ok"):
             err = str(res.get("err", ""))
             if err.startswith("blocked: builder_busy"):
@@ -469,6 +482,7 @@ class RealBackend:
                 self.modlog_archive[i].append(self._read_modlog(i, final=True))
         self._counters[i], self.job_records[i] = [], []
         self._jobs_seen[i], self._builder_busy[i], self._job_running[i] = 0, 0.0, False
+        self._pending[i] = PENDING_NONE
         if getattr(self, "_builder", None) is not None:   # (a stub backend of a test has none)
             self._builder.reset(i)
         if self._drivers[i] is not None:
@@ -521,6 +535,10 @@ class RealBackend:
             self.job_stats[i]["flat_why"] = {str(k): int(v) for k, v in fw.items()} if isinstance(fw, dict) else {}
         self._jobs_seen[i] = int(res["n"])
         self._builder_busy[i] = float(res.get("busy") or 0.0)
+        if self._builder_busy[i] <= 0:
+            self._pending[i] = PENDING_NONE
+        elif self._pending[i] == PENDING_NONE:
+            self._pending[i] = PENDING_HOUSEKEEPING  # busy with a job no BUILD of this game started (the executor's own)
         told: list[dict] = []
         for raw in res["new"] if isinstance(res.get("new"), list) else []:
             # a real-builder job keeps the skill hash of the scripted skill ("oracle": scripted, not learned: trace.scripted_pieces); the record's own

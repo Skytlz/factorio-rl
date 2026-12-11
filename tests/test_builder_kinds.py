@@ -124,3 +124,102 @@ def test_training_refuses_the_setting(tmp_path):
     with pytest.raises(SystemExit, match="real game"):
         train_macro.main(["--backend", "sim", "--logistics", "inserters", "--builder-kinds", "--num-envs", "2", "--device", "cpu", "--total-steps", "8",
                           "--runs-dir", str(tmp_path / "x")])
+
+
+# ----------------------------------------------------------------------------- step 1 of the parallel work on issue 64 (docs/EXECUTOR.md 15.12)
+@pytest.fixture(scope="module")
+def jspec_bk():
+    return MacroSpec(logistics="inserters", builder_kinds=True, builder_jobs=True)
+
+
+def _mask_build(spec, kind, **state_kw):
+    from factorio_rl.sim.durations import DurationTable
+    from factorio_rl.sim.factory_sim import FactorySim, SimConfig
+    sim = FactorySim(spec, 1, "cpu", SimConfig.deterministic(), seed=0, **({"duration_table": DurationTable.load()} if spec.builder_jobs else {}))
+    sim.set_state(**state_kw)
+    raw = sim.raw()
+    return raw, sim.codec
+
+
+def test_builder_jobs_with_builder_kinds_is_a_spec_of_its_own(jspec_bk, bspec):
+    assert jspec_bk.builder_jobs and jspec_bk.builder_kinds and jspec_bk.fingerprint == "aa32dec4d569"
+    assert jspec_bk.fingerprint not in (bspec.fingerprint, MacroSpec(logistics="inserters", builder_jobs=True).fingerprint)
+
+
+def test_under_builder_jobs_a_new_builder_kind_needs_a_steam_engine_and_the_entry_furnaces_do_not(jspec_bk, bspec):
+    from factorio_rl.spec import MacroCodec, builder_kind_flags
+    walks, entry = builder_kind_flags(jspec_bk)
+    assert {jspec_bk.kinds[i].name for i in np.nonzero(entry)[0]} == {f"stone-furnace:{r}" for r in ("iron-plate", "copper-plate", "steel-plate", "stone-brick")}
+    assert [jspec_bk.kinds[i].name for i in np.nonzero(walks)[0]] == builder_kind_names(jspec_bk)
+    codec = MacroCodec(jspec_bk)
+    assert sorted(int(i) for i in codec.builder_new) == sorted(int(i) for i in np.nonzero(walks & ~entry)[0]) and len(codec.builder_new) == 89
+    assert len(MacroCodec(bspec).builder_new) == 0 and len(MacroCodec(MacroSpec(logistics="inserters", builder_jobs=True)).builder_new) == 0
+    st = rich(jspec_bk, **{"assembling-machine-1": 1.0, "lab": 1.0, "inserter": 20.0, "wooden-chest": 20.0})
+    gears, lab, furn = (jspec_bk.build_slice.start + jspec_bk.kind_index[n] for n in (GEARS, "lab", FURNACE))
+    raw, codec = _mask_build(jspec_bk, GEARS, **st)
+    m = codec.action_mask(raw)[0]
+    assert m[gears] and m[lab] and m[furn]
+    dark = dict(st, machines={"offshore-pump": 1, "boiler": 1})  # no steam engine
+    raw, codec = _mask_build(jspec_bk, GEARS, **dark)
+    m = codec.action_mask(raw)[0]
+    assert not m[gears] and not m[lab] and m[furn]  # the entry furnaces keep their flat build before power
+    for sp in (bspec, MacroSpec(logistics="inserters", builder_jobs=True)):  # without the pair nothing changes
+        raw, codec = _mask_build(sp, GEARS, **dark)
+        assert codec.action_mask(raw)[0][sp.build_slice.start + sp.kind_index[GEARS]]
+
+
+def test_under_builder_jobs_a_busy_builder_masks_every_build(jspec_bk):
+    st = rich(jspec_bk, **{"assembling-machine-1": 1.0, "inserter": 20.0, "wooden-chest": 20.0})
+    raw, codec = _mask_build(jspec_bk, GEARS, **st)
+    raw.builder_busy = raw.builder_busy + 5.0
+    m = codec.action_mask(raw)[0]
+    assert not m[jspec_bk.build_slice].any() and not m[jspec_bk.mine_slice].any() and m[jspec_bk.A_WAIT]
+
+
+def test_under_builder_jobs_the_mod_is_told_the_codec_owns_the_legality(jspec_bk, builders):
+    from factorio_rl.solvers.cells import CellKit
+    b = RealBuilder(jspec_bk, BuilderConfig(release=True), kit=CellKit.load())
+    cfg = b.cfg_for_lua()
+    assert cfg["masked"] is True and cfg["kinds"] == builder_kind_names(jspec_bk) and cfg["release"] is True
+    assert "masked" not in builders["kinds"].cfg_for_lua() and "masked" not in builders["plain"].cfg_for_lua()
+
+
+def test_under_builder_jobs_the_strategist_plays_jobs_and_claims_the_cell_bills(jspec_bk, builders):
+    bills = builders["kinds"].cell_bills()
+    agent = ScriptedStrategist(jspec_bk, ScriptedConfig(job_materials=True, job_bills=bills))
+    assert agent.jobs and agent.real_jobs
+    k = jspec_bk.kind_index[GEARS]
+    assert {jspec_bk.items[i]: n for i, n in agent._bill_list(k)} == {it: n for it, n in bills[GEARS].items() if it != "assembling-machine-1"}
+    # builder_jobs without builder_kinds: the simulator's jobs, as before (no real-game bill claims)
+    sim_only = ScriptedStrategist(MacroSpec(logistics="inserters", builder_jobs=True), ScriptedConfig(job_materials=True))
+    assert sim_only.jobs and not sim_only.real_jobs
+
+
+def test_the_real_backend_reports_the_builders_pending_job(jspec_bk):
+    import torch
+
+    from factorio_rl.envs.real_backend import RealBackend
+    from factorio_rl.spec import PENDING_HOUSEKEEPING, PENDING_NONE
+    be = object.__new__(RealBackend)
+    be._obs = [{}, {}, {}]
+    be._pending = [jspec_bk.build_slice.start + 3, PENDING_HOUSEKEEPING, jspec_bk.build_slice.start + 5]
+    be._builder_busy = [4.0, 2.0, 0.0]  # the third builder is free: its last BUILD is no longer pending
+    got = be._pending_jobs(torch.device("cpu")).tolist()
+    assert got == [jspec_bk.build_slice.start + 3, PENDING_HOUSEKEEPING, PENDING_NONE]
+
+
+def test_play_py_runs_builder_jobs_in_the_real_game_only_with_builder_kinds(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    play = lambda *argv: subprocess.run([sys.executable, str(root / "scripts" / "play.py"), *argv], capture_output=True, text=True, cwd=tmp_path,
+                                         env={**__import__("os").environ, "PYTHONPATH": str(root), "CUDA_VISIBLE_DEVICES": ""}, timeout=300)
+    base = ("--backend", "real", "--policy", "scripted", "--logistics", "inserters", "--instance", "97", "--name", "x")
+    r = play(*base, "--builder-jobs")
+    assert r.returncode == 2 and "--builder-jobs: the real backend does not run the job settings yet" in r.stderr, r.stderr
+    r = play(*base, "--builder-jobs", "--builder-kinds", "--job-materials", "--real-builder", "--bill")
+    assert r.returncode == 2 and "--bill: the real backend does not run the job settings yet" in r.stderr, r.stderr
+    r = play(*base, "--builder-jobs", "--builder-kinds", "--job-materials", "--real-builder", "--duration-table", "t.json")
+    assert r.returncode == 2 and "--duration-table is the simulator's" in r.stderr, r.stderr
+    assert not (tmp_path / "runs").exists()

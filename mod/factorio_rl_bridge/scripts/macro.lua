@@ -1333,8 +1333,15 @@ local function observe(S)
   for k, K in ipairs(S.kinds) do
     machines[k] = INT[K.n] or num(K.n)
     local cellk = is_job(S, K) and use_cell(S, K, k)
-    site_ok[k] = INT[cellk and S.cell_ok[k] or S.site_ok[k]]
-    pole_need[k] = cellk and num(S.cell_need[k]) or INT[S.pole_need[k]] or num(S.pole_need[k])
+    if S.builder and S.builder.masked and S.builder_kinds and S.builder_kinds[K.name] then
+      -- MacroSpec(builder_jobs=True, builder_kinds=True): the codec owns the legality of a builder kind's BUILD, so its site is the cell's (no fall-back to
+      -- the flat site) and its poles the cell's; the codec adds "a steam engine stands" and the builder-busy clause (docs/EXECUTOR.md 15.12)
+      site_ok[k] = INT[S.cell_ok[k] or 0]
+      pole_need[k] = num(S.cell_need[k] or 0)
+    else
+      site_ok[k] = INT[cellk and S.cell_ok[k] or S.site_ok[k]]
+      pole_need[k] = cellk and num(S.cell_need[k]) or INT[S.pole_need[k]] or num(S.pole_need[k])
+    end
     local w = 0
     if K.n > 0 then
       if K.role == "offshore" then
@@ -1536,6 +1543,7 @@ bridge.register("macro_info", function(req)
     end
     out.measuring = S.measuring and #S.measuring or 0
     out.release = (S.builder and S.builder.release) or false
+    out.masked = (S.builder and S.builder.masked) or false
   end
   if req.sites then
     out.sites = {}

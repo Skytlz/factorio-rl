@@ -1465,3 +1465,51 @@ Job seconds, medians over the eight games (builder = walk + place + clear; the w
 The gate of the scope (8/8 launches; every included kind the strategist builds in the job log: 28 of 28) is met.  The partial jobs are supply, not building: a lab is partial when the research's packs are short (63 of 64 in the first run: `missing_science_packs`); an assembler when its ingredients are short (111) or when a slow recipe (chemical pack 48 s a craft, advanced circuit 12 s) starts too late in its window to finish one craft (62; the reason still reads "the furnace made nothing", the R1 wording).  The flat BUILDs are the bill (30-52 a game), the power plant before the first steam engine (9), cells that do not fit the 128 x 128 planning window (0-24) and a few unreachable sites.  Inserters: the stock holds 0-16 until hour 5 (each assembler cell takes 6.5 and as many chests; 7.5 k inserters made per game); wood: 58-81 MINE(wood) a game, never short for long.
 
 What the 3.1 extra hours are: the strategist hand-crafts the larger bills (+1.15 h), waits for the one builder (1314 refusals, +1.64 h of WAIT_LONG) and builds more slowly (+0.62 h of BUILD decisions); steel furnaces and assemblers are placed far from the home (14 s of walking against 3 s for a stone furnace).  The first run, before the cap: `logi_bk_old_s*` (7/8, median 8.28 h).
+
+### 15.12 `builder_jobs` in the real game (step 1 of the parallel work on issue 64; local)
+
+`MacroSpec(builder_jobs=True, builder_kinds=True)` played with `--real-builder --builder-release`: the real game plays the job MDP of
+`docs/MACRO_SPEC.md` section 10 for BUILD, and the codec owns the legality of a builder kind's BUILD.  REMOVE, CONNECT, `bill`, `cliffs`,
+`caps_off` and the duration table stay the simulator's: `play.py` refuses them on the real backend, and `--builder-jobs` there needs
+`--builder-kinds`.  The pair is a spec nothing was played under before, so no setting's version moves (fingerprint `aa32dec4d569`).
+
+- **Codec** (`spec.py`).  The busy clause of section 10 (no BUILD, MINE, REMOVE or CONNECT while `builder_busy` > 0), and for the new
+  builder kinds "a steam engine stands" (the mod's `use_cell`: a cell's inserters need power).  `builder_kind_flags` reads both sets from
+  the data: the builder kinds (furnaces and assemblers whose recipe moves solid items only, and the lab; `exec_builder.builder_kind_names`
+  now delegates to it) and among them the entry furnace tier, the four stone-furnace kinds, which keep their flat build before power and
+  so have no engine clause (89 kinds have it).
+- **Mod.**  The builder's config carries `masked`; the observation then reports a builder kind's `site_ok` and `pole_need` from its cell
+  (`S.cell_ok`, `S.cell_need`), with no fall-back to the flat site.  The cell's bill is not a clause: a BUILD short of it is the flat
+  build, as before (36-71 a game).  `skill.busy_seconds` reads at least one tick while `S.job` is set (below).
+- **Real backend.**  `RawObs.pending_job`: the last BUILD the game accepted while the builder is busy, `PENDING_HOUSEKEEPING` for a job
+  no BUILD started, `PENDING_NONE` when it is free (with the release, from the end of the job's walk back on).
+- **Strategist.**  Claims the cells' bills under the pair too (`real_jobs`); before, `builder_jobs` turned that off.
+
+**The end of a job.**  The plan's time runs out on the tick of the job's last step, and the job ends at the daemon's next period
+(30 ticks).  An observation in between read the builder free while the mod still refused a cell's BUILD (`S.job` set): one refusal in
+the first evaluation (`logi_bj_old`, seed 800, 2.73 h).  Under `masked` the builder now reads busy for at least one tick while a job is
+set.  Game test: an assembler job stepped one tick at a time across its end (it fails without the floor).  The untouched paths
+(default game, `--real-builder` with the R1 kinds, slice 1) replay the merge of `master` (`9f21dab`) field for field, 300 decisions each.
+
+**Measured (2026-12-11; `runs/logi_cal/logi_bj2_old_s{100..800}.*`, `play_bk.sh` with `EXTRA=--builder-jobs`, the old map set).**
+
+| | `logi_fs` (R1 kinds) | `logi_bk2_old` (slice 1) | `logi_bj2_old` (step 1) |
+|---|---|---|---|
+| launches | 8/8 | 8/8 | 8/8 |
+| game hours, median (range) | 4.28 (4.23-5.02) | 7.38 (7.02-9.15) | 6.02 (4.96-7.74) |
+| all 48 techs at, median | 3.69 h | 6.42 h | 5.18 h |
+| BUILD decisions per game | 836 | 2140 | 770 |
+| refused by the game (`builder_busy`), per game | 26 | 1314 | 0 |
+| actions outside the mask | 0 | 0 | 0 |
+| WAIT_LONG / CRAFT per game | 2.10 / 0.73 h | 3.74 / 1.88 h | 2.85 / 1.74 h |
+| jobs / flat BUILDs per game | 17-26 / 18-27 | 312-350 / 47-94 | 287-345 / 48-82 |
+| builder busy | 0.5-1.2 % | 17-24 % | 18-29 % |
+| working share: assembler 1 / steel furnace / lab | 0.62 / 0.78 / 0.56 | 0.38 / 0.46 / 0.30 | 0.49 / 0.60 / 0.39 |
+
+The working share is working machine-hours over standing machine-hours of the trace (`RawObs.working`), stock caps included.  Seeds
+100-700 replay the first evaluation exactly; seed 800 parts from it at the old refusal (5.80 h against 5.51 h).
+
+What is left of the 1.7 h over `logi_fs` is production rather than the builder: the BUILD decisions take 0.25 h a game and the builder is
+busy 1.1-1.6 h of it, but every machine type works a smaller share of its time once the builder kinds are cells, and 340 of 1080
+assembler windows end in `item_ingredient_shortage`.  The window's flow is no rate measure for slow recipes (a 20 s window holds less
+than one craft of a science pack in an assembler 1: those read 0 or 0.33).  Localising it is slice 2 (the simulator under the same rules).

@@ -137,3 +137,119 @@ def test_a_cell_whose_product_is_at_its_cap_is_not_fed():
         assert p0 - p1 <= 2.0, (p0, p1)  # not fed at all
     finally:
         be.close()
+
+
+# ----------------------------------------------------------------------------- step 1 of the parallel work on issue 64 (docs/EXECUTOR.md 15.12)
+def test_under_builder_jobs_the_job_is_pending_while_the_builder_works_and_the_mask_waits_for_it():
+    """MacroSpec(builder_jobs=True, builder_kinds=True) in the real game: the BUILD of an assembler cell is the builder's pending job while it walks and
+    places, the mask offers no BUILD and no MINE until the release, and then the builder is free (pending none) while the window runs."""
+    from factorio_rl.exec_builder import BuilderConfig
+    from factorio_rl.spec import PENDING_NONE, MacroCodec, MacroSpec
+    spec = MacroSpec(logistics="inserters", builder_kinds=True, builder_jobs=True)
+    codec = MacroCodec(spec)
+    kind = "assembling-machine-1:iron-gear-wheel"
+    be = _backend(spec, BuilderConfig(release=True))
+    try:
+        be.reset()
+        assert be.info(0, kinds=True)["masked"] is True
+        be.cheat(0, techs=POWER_TECHS, items=POWER_ITEMS)
+        for k in ("offshore-pump", "boiler", "steam-engine"):
+            be.do(0, "build", k)
+        for _ in range(20):  # the power plant's own walks (flat BUILDs of the executor) end first
+            if float(be.raw().builder_busy[0]) <= 0:
+                break
+            be.do(0, "wait")
+        be.cheat(0, items={**be._builder.cell_bills()[kind], "iron-plate": 400.0})
+        a = spec.encode_action("build", kind)
+        raw = be.raw()
+        assert bool(raw.site_ok[0, spec.kind_index[kind]]) and codec.action_mask(raw)[0][a]  # the cell has a site, an engine stands: offered
+        seen = len(be.job_records[0])
+        be.do(0, "build", kind)
+        assert be._builder.log[-1].get("ok") is True
+        pending, freed = 0, False
+        for _ in range(120):
+            raw = be.raw()
+            m = codec.action_mask(raw)[0]
+            if float(raw.builder_busy[0]) > 0:
+                assert int(raw.pending_job[0]) == a and not m[spec.build_slice].any() and not m[spec.mine_slice].any()
+                pending += 1
+            else:
+                assert int(raw.pending_job[0]) == PENDING_NONE
+                freed = freed or (be.info(0, kinds=True)["measuring"] == 1)
+            if len(be.job_records[0]) > seen:
+                break
+            be.do(0, "wait")
+        rec = be.job_records[0][-1]
+        assert pending >= 1 and freed and rec["kind"] == kind and rec["status"] == "connected" and rec.get("released") is True
+        assert be.busy_refusals[0] == 0
+    finally:
+        be.close()
+
+
+def test_under_builder_jobs_the_game_refuses_no_build_the_mask_offers(tmp_path):
+    """500 decisions of the scripted strategist under MacroSpec(builder_jobs=True, builder_kinds=True): every action is in the mask, the game refuses none
+    (no "builder busy": the mask waits for the builder), and jobs of the new kinds run."""
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    r = subprocess.run([sys.executable, str(root / "scripts" / "play.py"), "--backend", "real", "--policy", "scripted", "--logistics", "inserters",
+                        "--job-materials", "--real-builder", "--builder-kinds", "--builder-jobs", "--builder-release",
+                        "--seed", "100", "--max-steps", "500", "--instance", str(INSTANCE), "--name", "bj"],
+                       capture_output=True, text=True, cwd=tmp_path, timeout=1800,
+                       env={**os.environ, "PYTHONPATH": str(root), "CUDA_VISIBLE_DEVICES": ""})
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+    lines = [json.loads(x) for x in (tmp_path / "runs" / "play" / "bj.jsonl").read_text().splitlines()]
+    head, steps = lines[0], [x for x in lines[1:] if "action" in x]
+    assert head["meta"]["spec_flags"].get("builder_jobs") and head["meta"]["spec_flags"].get("builder_kinds")
+    assert len(steps) == 500 and all(x["valid"] for x in steps)
+    assert [x for x in steps if x.get("refused")] == []
+    jobs = [json.loads(x) for x in (tmp_path / "runs" / "play" / "bj.jobs.jsonl").read_text().splitlines()]
+    assert any(j["kind"].startswith("assembling-machine") for j in jobs)
+    # every job is released at its last placement, but one the game's end cut off while the builder still placed it
+    assert all(j.get("released") or j.get("fail_reason") == "the game ended while the job was running" for j in jobs)
+
+
+def test_under_builder_jobs_a_job_still_set_never_reads_free():
+    """The plan's time of a job runs out on the tick of its last step, and the job ends at the next period of the daemon (30 ticks).  In between the mod
+    still refuses a cell's BUILD (S.job is set), so under MacroSpec(builder_jobs=True, builder_kinds=True) the builder must not read free there: stepped one
+    tick at a time across the end of an assembler job, busy is above 0 on every tick the job is still set (seed 800 of the 8-map run: 1 refusal before)."""
+    from factorio_rl.exec_builder import BuilderConfig
+    from factorio_rl.spec import MacroSpec
+    spec = MacroSpec(logistics="inserters", builder_kinds=True, builder_jobs=True)
+    kind = "assembling-machine-1:iron-gear-wheel"
+    be = _backend(spec, BuilderConfig(release=True))
+
+    def tick(n=1):
+        res = be.instances[0].call("macro_step", v="wait", arg=None, ticks=n)
+        assert res.get("ok"), res
+        be._obs[0] = be._read_obs(0, n)
+
+    try:
+        be.reset()
+        be.cheat(0, techs=POWER_TECHS, items=POWER_ITEMS)
+        for k in ("offshore-pump", "boiler", "steam-engine"):
+            be.do(0, "build", k)
+        for _ in range(20):
+            if float(be.raw().builder_busy[0]) <= 0:
+                break
+            be.do(0, "wait")
+        be.cheat(0, items={**be._builder.cell_bills()[kind], "iron-plate": 400.0})
+        be.do(0, "build", kind)
+        assert be._builder.log[-1].get("ok") is True and be._job_running[0]
+        floor, ticks, seen = 0, 0, []
+        while be._job_running[0]:
+            assert be._builder_busy[0] > 0, f"tick {be._obs[0]['tick']}: the job is set and the builder reads free"
+            left = round(be._builder_busy[0] * 60)
+            floor += left == 1
+            seen.append(left)
+            n = max(1, min(120, left - 5))  # close in on the plan's end, then one tick at a time
+            tick(n)
+            ticks += n
+            assert ticks < 7200
+        assert floor >= 1, seen[-40:]  # the plan's time ran out before the job ended: the case the floor is for
+        assert be._builder_busy[0] == 0 and int(be.raw().pending_job[0]) < 0
+    finally:
+        be.close()

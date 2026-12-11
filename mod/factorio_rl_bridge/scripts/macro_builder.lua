@@ -69,6 +69,7 @@ function builder.setup(S)
   -- release (BuilderConfig.release, docs/EXECUTOR.md 15.11): the builder is free at the job's last placement and the cell's first crafts are measured
   -- while it works on (S.measuring); off, the builder waits through the window as before
   b.release = B.release == true
+  b.masked = B.masked == true -- MacroSpec(builder_jobs=True, builder_kinds=True): the observation reports the builder kinds' cell sites
   local cp = S.char.position
   b.home = { cp.x, cp.y } -- the stockpile's place: where the character stands at the start of the game
   b.reach = prototypes.entity["character"].build_distance

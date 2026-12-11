@@ -282,7 +282,8 @@ class ScriptedStrategist:
         self.tb = _Tables(spec)
         self.codec = codec or MacroCodec(spec)  # the stock caps and the bill's pole item are the codec's knowledge, read, not repeated
         self.jobs = bool(spec.builder_jobs)  # simulator (or a backend that reports the builder): every BUILD is a job of the one builder
-        self.real_jobs = bool(spec.logistics) and not spec.builder_jobs and self.cfg.job_materials  # real game step R1: furnace BUILDs run as jobs
+        # real game: the job kinds' BUILDs run as jobs (step R1, furnaces); under builder_kinds the real game also plays builder_jobs (docs/EXECUTOR.md 15.12)
+        self.real_jobs = bool(spec.logistics) and (not spec.builder_jobs or bool(getattr(spec, "builder_kinds", False))) and self.cfg.job_materials
         self.job_aware = self.jobs or self.real_jobs
         self.defend = bool(getattr(spec, "defence", False)) and self.cfg.defend and self.tb.gun_kind >= 0
         self._tech_cache: dict[bytes, _TechState] = {}
