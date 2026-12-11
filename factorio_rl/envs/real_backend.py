@@ -258,6 +258,13 @@ class RealBackend:
             **({"pending_job": self._pending_jobs(d)} if self.spec.builder_jobs else {}),
         )
 
+    def _pending_list(self) -> list:
+        """The state behind RawObs.pending_job, one entry per env, made on first use (a stub backend of a test is built without __init__)."""
+        p = getattr(self, "_pending", None)
+        if p is None:
+            p = self._pending = [PENDING_NONE] * len(self._builder_busy)
+        return p
+
     def _pending_jobs(self, d) -> torch.Tensor:
         """[B] long, RawObs.pending_job: the BUILD the builder works on while it is busy, PENDING_HOUSEKEEPING for a job the executor started
         itself, PENDING_NONE when it is free (``builder_busy`` 0: with the release, from the job's last placement on)."""
@@ -385,7 +392,7 @@ class RealBackend:
         t0 = time.perf_counter()
         res = inst.call("macro_step", **req)
         if res.get("ok") and verb == "build":
-            self._pending[i] = action  # the builder's job, while the builder is busy (RawObs.pending_job, read after the poll)
+            self._pending_list()[i] = action  # the builder's job, while the builder is busy (RawObs.pending_job, read after the poll)
         if not res.get("ok"):
             err = str(res.get("err", ""))
             if err.startswith("blocked: builder_busy"):
@@ -482,7 +489,7 @@ class RealBackend:
                 self.modlog_archive[i].append(self._read_modlog(i, final=True))
         self._counters[i], self.job_records[i] = [], []
         self._jobs_seen[i], self._builder_busy[i], self._job_running[i] = 0, 0.0, False
-        self._pending[i] = PENDING_NONE
+        self._pending_list()[i] = PENDING_NONE
         if getattr(self, "_builder", None) is not None:   # (a stub backend of a test has none)
             self._builder.reset(i)
         if self._drivers[i] is not None:
@@ -535,10 +542,11 @@ class RealBackend:
             self.job_stats[i]["flat_why"] = {str(k): int(v) for k, v in fw.items()} if isinstance(fw, dict) else {}
         self._jobs_seen[i] = int(res["n"])
         self._builder_busy[i] = float(res.get("busy") or 0.0)
+        pend = self._pending_list()
         if self._builder_busy[i] <= 0:
-            self._pending[i] = PENDING_NONE
-        elif self._pending[i] == PENDING_NONE:
-            self._pending[i] = PENDING_HOUSEKEEPING  # busy with a job no BUILD of this game started (the executor's own)
+            pend[i] = PENDING_NONE
+        elif pend[i] == PENDING_NONE:
+            pend[i] = PENDING_HOUSEKEEPING  # busy with a job no BUILD of this game started (the executor's own)
         told: list[dict] = []
         for raw in res["new"] if isinstance(res.get("new"), list) else []:
             # a real-builder job keeps the skill hash of the scripted skill ("oracle": scripted, not learned: trace.scripted_pieces); the record's own
