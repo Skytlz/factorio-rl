@@ -1089,3 +1089,13 @@ def test_ends_that_are_neighbours_are_joined_whatever_the_parts_of_their_neighbo
     comp[1, 1] = 0                      # a pocket of two tiles: no labelled neighbour of either end
     assert C._joined(comp, (1, 1), (2, 1), 1) and C._joined(comp, (1, 1), (1, 1), 1)
     assert not C._joined(comp, (1, 1), (3, 3), 1)
+
+
+def test_a_pocket_with_no_way_out_even_by_underground_is_joined_by_the_bare_pre_check_too(kit):
+    """11-R4: the pre-check of ``_plan_belt`` reads the parts of the neighbours up to the underground reach; with water all round (wider than the reach) adjacent ports share none."""
+    keep = {(4, 4), (5, 4), (4, 5), (5, 5), (4, 6), (4, 7), (5, 7), (4, 8)} | {(x, y) for x in range(3, 8) for y in range(8, 13)}
+    extra = [(x, y) for x in range(-0, 20) for y in range(0, 20) if (x, y) not in keep and (x, y) not in {(4, 7), (5, 7)}]
+    w = pocket_world(kit, extra=extra)
+    for stock in (None, {UG: 0}, {UG: 3}):
+        pl = plan_connect(w, "iron-plate", stock=stock, budget=50_000)
+        assert pl.mover_count == 2
