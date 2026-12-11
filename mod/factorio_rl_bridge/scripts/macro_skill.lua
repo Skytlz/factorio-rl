@@ -271,6 +271,10 @@ local function undo(S, J)
   for _, e in ipairs(J.pending) do parts[#parts + 1] = e end
   if m then
     for _, e in ipairs(m.cell.parts) do parts[#parts + 1] = e end
+  end
+  if m and m.cell then skill.bank_real(S, m) end -- the cell's real moves are read from the furnace's slots: bank them BEFORE the parts are emptied (``unregister`` banks them from empty slots otherwise: every finished plate reads as taken out by the cell's inserters; eleventh review 11-A5)
+  for _, e in ipairs(parts) do if e.valid then empty_part(S, e) end end -- what the parts hold comes back FIRST (a counted move), so that ``unregister`` does not note it as lost with the machine (tenth review: lost_items would count a slot that comes back)
+  if m then
     skill.hooks.unregister(S, m, false)
     J.m = nil
   end
@@ -321,6 +325,17 @@ end
 --- X.jobs.jsonl record (the fields of the mod's raw record that the python side copies unchanged), so a record whose placements, items_spent, flow, times or any
 --- other of these fields was edited after the game no longer matches the hash the mod logged.
 local function jnum(x) return string.format("%.14g", tonumber(x) or 0) end
+-- The real builder's own fields of a job record (log format 9, tenth review 10-A4): planned against actual ticks per phase, the step log, the side and adjust steps, the unstuck log ... They are known when the record is
+-- hashed (``skill.hooks.record`` has put them into it) and are logged inside the text as the game's own JSON, which python parses and compares with the record (numbers within 1e-9), never re-renders.
+local EXT_KEYS = { "planned", "actual", "counts", "steplog", "builder_ticks", "return_walk_ticks", "walk_straight_tiles", "stuck", "steps_done", "steps_planned", "side_steps", "adjust_steps", "unstuck", "unstuck_log",
+  "reactive", "stuck_near", "adjust_timeouts" }
+local function ext_text(rec)
+  local t, any = {}, false
+  for _, k in ipairs(EXT_KEYS) do
+    if rec[k] ~= nil then t[k] = rec[k]; any = true end
+  end
+  return any and helpers.table_to_json(t) or "-"
+end
 local function canon_job(rec)
   local sp = {}
   for name, n in pairs(rec.items_spent or {}) do sp[#sp + 1] = tostring(name) end
@@ -335,7 +350,7 @@ local function canon_job(rec)
   for i, name in ipairs(ms) do ms[i] = name .. ":" .. jnum(rec.machine_status[name]) end -- (log format 4: the machine status shares the record carries)
   return table.concat({ jnum(rec.job), tostring(rec.kind), tostring(rec.status), tostring(rec.fail_reason or ""), jnum(rec.t_start), jnum(rec.t_end), jnum(rec.ticks),
     jnum(an[1]), jnum(an[2]), jnum(rec.anchor_dist), jnum(rec.store_dist), jnum(rec.machines_at_start), jnum(rec.walk_ticks), jnum(rec.walk_tiles), jnum(rec.trips),
-    jnum(rec.placements), jnum(rec.removed), jnum(rec.invalid), table.concat(sp, ","), jnum(cl.trees), jnum(cl.rocks), fl, ws, jnum(rec.actions), #ms > 0 and table.concat(ms, ",") or "-", tostring(rec.executor or "-") }, "|") -- (log format 6: the executor the record names, "e3" for the real builder, is part of the record the mod vouches for)
+    jnum(rec.placements), jnum(rec.removed), jnum(rec.invalid), table.concat(sp, ","), jnum(cl.trees), jnum(cl.rocks), fl, ws, jnum(rec.actions), #ms > 0 and table.concat(ms, ",") or "-", tostring(rec.executor or "-"), ext_text(rec) }, "|") -- (log format 6: the executor the record names, "e3" for the real builder, is part of the record the mod vouches for)
 end
 
 local function finish(S, J, status, reason)

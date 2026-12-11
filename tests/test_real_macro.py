@@ -1225,6 +1225,29 @@ def test_flamethrower_turrets_burn_fluid_from_the_stockpile(war, dspec):
     assert raw.kills.item() >= 12 and war.stock("crude-oil") + sum(e["fluid"] for e in be.info(0, entities=True)["entities"] if "fluid" in e) < 500
 
 
+def test_two_of_three_filled_flamethrower_turrets_die_and_the_oil_is_noted_as_lost(war, dspec):
+    """Eleventh review, 11-A1: the daemon fills each flamethrower turret with up to 100 of the stockpile's light, heavy or crude oil; the turrets that die take it with them and the mod notes it in
+    ``lost_fluid`` (the audit's cap for that oil is the boxes of the turrets that left: ``kind_fluids``)."""
+    be = war.be
+    be.cheat(0, items={"stone-furnace": 12, "coal": 60, "iron-ore": 400, "flamethrower-turret": 3, "light-oil": 600})
+    war.build("stone-furnace:iron-plate", n=12)
+    war.build("flamethrower-turret", n=3)
+    war.do("wait")
+    ents = be.info(0, entities=True)["entities"]
+    flames = [e for e in ents if e["kind"] == "flamethrower-turret"]
+    assert len(flames) == 3 and all(e["fluid"] == pytest.approx(100) for e in flames)
+    assert be.instances[0].call("macro_evidence")["held_fluid"].get("light-oil") == pytest.approx(300)
+    for e in flames[:2]:
+        assert _kill(be, e["x"], e["y"], what="name = 'flamethrower-turret'") == "flamethrower-turret"
+    war.do("wait")
+    ev = be.instances[0].call("macro_evidence")
+    assert ev["lost_fluid"].get("light-oil") == pytest.approx(200), ev["lost_fluid"]
+    assert ev["held_fluid"].get("light-oil") == pytest.approx(100)
+    from factorio_rl.trace import kind_fluids
+    kf = kind_fluids(dspec)
+    assert all("light-oil" in kf[k] for k, kd in enumerate(dspec.kinds) if kd.machine == "flamethrower-turret")
+
+
 def test_a_long_random_run_with_enemies_survives_attacks(enemy_backend, dspec, dcodec):
     """Random valid actions on a map with enemies and pollution while attack groups keep coming:
     buildings and poles die, some attacks are repelled - and the executor never errors."""

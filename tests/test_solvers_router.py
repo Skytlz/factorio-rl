@@ -2394,3 +2394,238 @@ def test_a_call_spends_at_most_its_budget_plus_the_gate_and_the_gate_is_charged(
     find_route(WorldGrid.empty(n, n), belt, (4, 100), (24, 120), costs=unit, max_nodes=left)
     assert left[0] < 0 and 6_000 - left[0] <= 6_000 + chk, left[0]
     assert 6_000 - left[0] >= 5_606 + chk, left[0]
+
+
+# ------------------------------------------------------------------------------------------------ tenth review (issue 39)
+def test_a_search_without_the_gate_spends_at_most_its_budget_and_a_labelling_function_refuses_before_any_search(gd, unit, belt):
+    """10-R1: ``gate=False`` leaves out the connectivity check, so a search spends no more than the budget it was given (the planners that share a list between candidates
+    pass it: a flood fill per search starved the later candidates); ``gate=same`` (``part_checker``, the planner's one labelling) answers ``no_path`` at once, spending
+    nothing, and only after the endpoint checks (10-R3: ``blocked_endpoint`` stays ahead of ``no_path``)."""
+    from factorio_rl.solvers.router import part_checker
+    n = 256
+    g = WorldGrid.empty(n, n)
+    g.terrain[:, n // 2 - 6:n // 2 + 6] = int(Terrain.WATER)
+    a, b = (4, n // 2), (n - 5, n // 2 + 3)
+    left = [20_000]
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, a, b, costs=unit, max_nodes=left, gate=False)
+    assert e.value.code == "search_cap" and -1 <= left[0] <= 0, left
+    same = part_checker(g, belt, unit)
+    left = [20_000]
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, a, b, costs=unit, max_nodes=left, gate=same)
+    assert e.value.code == "no_path" and left[0] == 20_000
+    with pytest.raises(NoRoute) as e:
+        find_route(g, belt, (n // 2, 5), b, costs=unit, max_nodes=[20_000], gate=same)     # the source stands on water
+    assert e.value.code == "blocked_endpoint"
+    pipe = Mover.pipe(gd)
+    gp = WorldGrid.empty(n, n)
+    gp.terrain[:, n // 2 - 6:n // 2 + 6] = int(Terrain.WATER)
+    gp.own[n // 2 + 1, 4], gp.own_fluid[n // 2 + 1, 4] = int(Own.PIPE), 7           # a foreign pipe beside the source: ``blocked_endpoint`` (the ground is free) comes before the labelling's ``no_path``
+    with pytest.raises(NoRoute) as e:
+        find_route(gp, pipe, a, b, costs=unit, max_nodes=[20_000], fluid=1, gate=part_checker(gp, pipe, unit))
+    assert e.value.code == "blocked_endpoint"
+    assert find_route(g, belt, (4, 5), (30, 9), costs=unit, max_nodes=20_000, gate=same).cost == find_route(g, belt, (4, 5), (30, 9), costs=unit).cost
+
+
+# ------------------------------------------------------------------------------------------------ tenth review, Opus fixes: the labelling with the constraints of the call
+@pytest.mark.parametrize("n", [64, 256, 512])
+@pytest.mark.parametrize("what", ["undergrounds", "explosives"])
+def test_a_goal_that_needs_stock_reads_stock_at_every_budget_with_the_planners_labelling(gd, belt, n, what):
+    """Opus fix 1: a 3-wide water wall with no undergrounds in stock (a 4-wide cliff wall with neither explosives nor undergrounds) is reachable only with stock the plan lacks.  ``gate=False`` (no labelling of the
+    call's constraints) left the search to exhaust the reachable ground: ``search_cap`` at every budget below 25 000 on 512 x 512.  With the constrained labelling the search is skipped and the
+    diagnosis finds the run with unlimited stock: ``stock`` from 2 100 units on, on every grid size.  The sign of the labelling: the same call with ``gate=False`` reads ``search_cap`` at 2 100 on 512."""
+    from factorio_rl.solvers.router import part_checker
+    unit = CostModel.from_gamedata(gd)          # real prices: the unit prices tie so much that the diagnosis search needs 100 000 units
+    g = WorldGrid.empty(n, n)
+    x0 = n // 2 - 2
+    if what == "undergrounds":
+        g.terrain[:, x0:x0 + 3] = int(Terrain.WATER)
+        stock = {belt.hop_entity: 0}
+    else:
+        g.terrain[:, x0:x0 + 4] = int(Terrain.CLIFF)
+        stock = {belt.hop_entity: 0, EXPL: 0}
+    same = part_checker(g, belt, unit)
+    for b in (2_100, 12_500, 50_000):
+        with pytest.raises(NoRoute) as e:
+            find_route(g, belt, (n // 2 - 14, n // 2), (n // 2 + 14, n // 2 + 3), costs=unit, stock=stock, max_nodes=b, gate=same)
+        assert e.value.code == "stock" and e.value.needs, (n, what, b, e.value.code)
+    if n == 512:
+        with pytest.raises(NoRoute) as e:
+            find_route(g, belt, (n // 2 - 14, n // 2), (n // 2 + 14, n // 2 + 3), costs=unit, stock=stock, max_nodes=2_100, gate=False)
+        assert e.value.code == "search_cap"
+
+
+def test_a_goal_behind_a_band_of_foreign_pipes_reads_no_path_with_the_planners_labelling(gd, unit):
+    """Opus fix 2: a band of 8 columns of foreign-fluid pipes is crossable by a pipe-to-ground (reach 10) on the bare ground, but the router never stands beside a foreign pipe, so the gap is 10 tiles
+    and no run exists.  The bare labelling sees only the pipes: the labelling with the neighbours of the foreign fluid removed (``fluid=``) says no run, ``no_path`` at once at every budget."""
+    from factorio_rl.solvers.router import part_checker
+    pipe = Mover.pipe(gd)
+    n = 256
+    g = WorldGrid.empty(n, n)
+    g.own[:, n // 2 - 4:n // 2 + 4] = int(Own.PIPE)
+    g.own_fluid[:, n // 2 - 4:n // 2 + 4] = 7
+    same = part_checker(g, pipe, unit)
+    assert same((4, 100), (n - 5, 100))              # connected on the bare ground
+    assert not same.constrained((4, 100), (n - 5, 100), fluid=1)
+    assert same.constrained((4, 100), (n - 5, 100), fluid=7)      # the band is this fluid's own network: beside it is allowed
+    for b in (2_100, 12_500, 100_000):
+        with pytest.raises(NoRoute) as e:
+            find_route(g, pipe, (4, 100), (n - 5, 100), costs=unit, fluid=1, max_nodes=b, gate=same)
+        assert e.value.code == "no_path", (b, e.value.code)
+
+
+def _constrained_cases(gd, count):
+    rng = random.Random(10)
+    for it in range(count):
+        W, H = rng.randint(6, 12), rng.randint(6, 12)
+        g = WorldGrid.empty(W, H)
+        t = np.array(g.terrain)
+        rnd = np.random.default_rng(it).random((H, W))
+        t[rnd < 0.3] = int(Terrain.WATER)
+        t[(rnd >= 0.3) & (rnd < 0.42)] = int(Terrain.CLIFF)
+        g.terrain[:, :] = t
+        pipe = rng.random() < 0.5
+        if pipe:
+            for _ in range(rng.randint(0, 6)):
+                x, y = rng.randrange(W), rng.randrange(H)
+                if g.terrain[y, x] == 0:
+                    g.own[y, x], g.own_fluid[y, x] = int(Own.PIPE), rng.choice([1, 7])
+        free = [(x, y) for y in range(H) for x in range(W) if g.terrain[y, x] in (0, int(Terrain.CLIFF)) and g.own[y, x] == 0]
+        if len(free) < 2:
+            continue
+        a, b = rng.sample(free, 2)
+        stock = {}
+        if rng.random() < 0.6:
+            stock["hop"] = rng.choice([0, 2])
+        if rng.random() < 0.6:
+            stock["expl"] = rng.choice([0, 1, 5])
+        yield g, a, b, pipe, stock
+
+
+def _constrained_errors(monkeypatch, gd, unit, belt, count, mutant=None):
+    """Every outcome (code, cost, needs) with ``gate=part_checker`` must equal the outcome with ``gate=False`` (the plain exhaustive search), on small grids with water, cliffs, foreign pipes and finite stock."""
+    from factorio_rl.solvers import router as R
+    pipe = Mover.pipe(gd)
+    cases = list(_constrained_cases(gd, count))
+
+    def call(g, a, b, is_pipe, stock, gate):
+        mv = pipe if is_pipe else belt
+        st = {}
+        if "hop" in stock:
+            st[mv.hop_entity] = stock["hop"]
+        if "expl" in stock:
+            st[EXPL] = stock["expl"]
+        try:
+            r = find_route(g, mv, a, b, costs=unit, stock=st or None, fluid=1, gate=gate(g, mv) if callable(gate) else gate)
+            return ("ok", round(r.cost, 6), tuple(sorted(r.needs.items())))
+        except NoRoute as e:
+            return (e.code, None, tuple(sorted((e.needs or {}).items())) if e.code == "stock" else None)
+    ref = [call(g, a, b, p, s, False) for g, a, b, p, s in cases]
+    if mutant is not None:
+        mutant(monkeypatch, R)
+    got = [call(g, a, b, p, s, lambda g_, mv_: R.part_checker(g_, mv_, unit)) for g, a, b, p, s in cases]
+    return sum(x != y for x, y in zip(ref, got)), sum(r[0] == "stock" for r in ref), sum(r[0] == "no_path" for r in ref)
+
+
+def test_the_constrained_labelling_changes_no_outcome_on_small_grids_with_stock_cliffs_and_foreign_pipes(gd, unit, belt, monkeypatch):
+    """Opus fix 1 and 2, the oracle: with the labelling of the call's constraints handed to ``find_route`` every outcome (verdict, cost, stock needs) of 700 small random grids with water, cliffs, foreign
+    pipes and finite stock equals that of the plain search: 0 missed, 0 dearer, 0 invalid (the next test shows that the harness sees a labelling that is not sound)."""
+    wrong, stocks, nopaths = _constrained_errors(monkeypatch, gd, unit, belt, 700)
+    assert stocks > 20 and nopaths > 20, (stocks, nopaths)
+    assert wrong == 0
+
+
+@pytest.mark.parametrize("which", ["hops", "cliffs", "fluid"])
+def test_the_harness_sees_a_constrained_labelling_that_ignores_what_the_stock_or_the_neighbours_allow(gd, unit, belt, monkeypatch, which):
+    """A labelling that is too strict says "no run" where one exists (it ignores that the stock holds undergrounds / explosives, or that a foreign pipe is the call's own fluid): the oracle counts those."""
+    def mutant(mp, R):
+        orig = R.PartChecker.constrained
+        if which == "hops":
+            mp.setattr(R.PartChecker, "constrained", lambda self, a, b, *, hops=True, cliffs=True, fluid=None: orig(self, a, b, hops=False, cliffs=cliffs, fluid=fluid))
+        elif which == "cliffs":
+            mp.setattr(R.PartChecker, "constrained", lambda self, a, b, *, hops=True, cliffs=True, fluid=None: orig(self, a, b, hops=hops, cliffs=False, fluid=fluid))
+        else:
+            mp.setattr(R.PartChecker, "constrained", lambda self, a, b, *, hops=True, cliffs=True, fluid=None: orig(self, a, b, hops=hops, cliffs=cliffs, fluid=-1))
+    wrong, _, _ = _constrained_errors(monkeypatch, gd, unit, belt, 700, mutant)
+    assert wrong > 0
+
+
+def test_the_labelling_of_the_bare_grid_gives_no_wrong_stock_on_a_later_grid_with_blasted_cliffs_and_other_pipes(gd, unit, belt):
+    """Opus fix 1 (second round): the fluid labelling is built from the plan's BARE grid, but a later run of the plan sees a grid on which earlier runs have blasted cliffs (terrain freed) and stamped
+    other pipes.  ``cap_ok`` is False on such a grid when no cliff is left, which closed the cliffs of the labelling: a wrong ``stock`` (13 in 595 realistic cases).  The flag now comes from the
+    stock of explosives, and from the cliffs of the call grid against those of the bare grid.  Labelling from the bare grid, route on the later grid, against ``gate=True``: 0 wrong."""
+    from factorio_rl.solvers.router import part_checker
+    pipe = Mover.pipe(gd)
+    rng = random.Random(33)
+    wrong = checked = 0
+    for it in range(500):
+        W, H = rng.randint(7, 13), rng.randint(7, 13)
+        bare = WorldGrid.empty(W, H)
+        t = np.array(bare.terrain)
+        rnd = np.random.default_rng(it).random((H, W))
+        t[rnd < 0.2] = int(Terrain.WATER)
+        t[(rnd >= 0.2) & (rnd < 0.45)] = int(Terrain.CLIFF)
+        bare.terrain[:, :] = t
+        later = bare.copy()
+        cl = np.argwhere(np.array(later.terrain) == int(Terrain.CLIFF))
+        for y, x in cl[np.array([rng.random() < rng.choice([0.5, 1.0]) for _ in range(len(cl))], bool)] if len(cl) else []:
+            later.terrain[y, x] = int(Terrain.FREE)                     # blasted by an earlier run
+        is_pipe = rng.random() < 0.5
+        mv = pipe if is_pipe else belt
+        if is_pipe:
+            for _ in range(rng.randint(0, 4)):
+                x, y = rng.randrange(W), rng.randrange(H)
+                if later.terrain[y, x] == 0:
+                    later.own[y, x], later.own_fluid[y, x] = int(Own.PIPE), 7
+        free = [(x, y) for y in range(H) for x in range(W) if later.terrain[y, x] == 0 and later.own[y, x] == 0]
+        if len(free) < 2:
+            continue
+        a, b = rng.sample(free, 2)
+        st = {EXPL: rng.choice([1, 3, 50])}
+        if rng.random() < 0.5:
+            st[mv.hop_entity] = rng.choice([0, 2, 50])
+
+        def run(gate):
+            try:
+                r = find_route(later, mv, a, b, costs=unit, stock=st, fluid=1, gate=gate)
+                return ("ok", round(r.cost, 6))
+            except NoRoute as e:
+                return (e.code, None)
+        checked += 1
+        wrong += run(part_checker(bare, mv, unit)) != run(True)
+    assert checked > 300
+    assert wrong == 0
+    for mv in (belt, pipe):                      # the plain case: a wall of cliffs wider than any hop, blasted by an earlier run of the plan
+        bare = WorldGrid.empty(40, 12)
+        bare.terrain[:, 16:28] = int(Terrain.CLIFF)
+        later = bare.copy()
+        later.terrain[:, 16:28] = int(Terrain.FREE)
+        r = find_route(later, mv, (3, 5), (36, 6), costs=unit, stock={EXPL: 3}, gate=part_checker(bare, mv, unit))
+        assert r.cost == find_route(later, mv, (3, 5), (36, 6), costs=unit, stock={EXPL: 3}).cost
+
+
+@pytest.mark.parametrize("kind", ["belt", "pipe"])
+def test_a_hop_of_exactly_the_maximum_length_is_in_the_forced_labelling_oracle(gd, unit, belt, monkeypatch, kind):
+    """Opus fix 2 (second round): a labelling whose hop reach is one too short passed every test.  A full-height water wall of ``reach - 1`` tiles can be crossed only by a pair of exactly the
+    maximum displacement (``Mover.hop_reach``: the belt's and the pipe-to-ground's own lengths): the labelling must join the two parts, the route must be found (``ok``, not ``stock``, not
+    ``no_path``), at every budget; the mutant labelling (reach - 1) must be seen."""
+    import factorio_rl.solvers.router as R
+    mv = belt if kind == "belt" else Mover.pipe(gd)
+    reach = mv.hop_reach
+    assert reach >= 2
+    for height in (6, 40):
+        g = WorldGrid.empty(2 * reach + 12, height)
+        g.terrain[:, reach + 4:reach + 4 + reach - 1] = int(Terrain.WATER)
+        a, b = (reach + 2, height // 2), (reach + 4 + reach - 1 + 2, height // 2)
+        ref = find_route(g, mv, a, b, costs=unit, gate=False)
+        assert any(p.role in ("input", "output") for p in ref.pieces)          # it crosses by a pair
+        got = find_route(g, mv, a, b, costs=unit, gate=R.part_checker(g, mv, unit))
+        assert got.cost == ref.cost
+        real = R._parts
+        monkeypatch.setattr(R, "_parts", lambda surch, W, H, rr: real(surch, W, H, max(rr - 1, 0)))
+        try:
+            with pytest.raises(NoRoute):
+                find_route(g, mv, a, b, costs=unit, gate=R.part_checker(g, mv, unit))
+        finally:
+            monkeypatch.setattr(R, "_parts", real)

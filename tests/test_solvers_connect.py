@@ -11,6 +11,7 @@ import math
 import random
 from collections import Counter
 
+import numpy as np
 import pytest
 
 from factorio_rl import paths
@@ -966,3 +967,135 @@ def test_a_candidate_that_overspends_its_share_is_charged_in_full_to_the_shared_
     assert len(seen) >= 2, seen
     assert seen[1] == 20_000 - seen[0] - 5_000, seen
 
+
+# ------------------------------------------------------------------------------------------------ tenth review (issue 39, 10-R1)
+def big_wall_world(kit, n, nh):
+    """``many_wall_world`` on an n x n grid: the wall (8 wide) runs over n - 4 rows, the consumer is at (80, 10), the easy producer at (110, 150), ``nh`` hard producers behind the wall."""
+    def mk():
+        g = blank(n, n)
+        water(g, 38, 46, 0, n - 4)
+        return g
+    specs = [(GEAR, (80, 10), {"utilisation": 0.2}), (FURNACE, (110, 150))]
+    spots = sorted([(x, y) for y in range(2, n - 10, 8) for x in (2, 10, 18, 26) if abs(x - 80) + abs(y - 10) < n], key=lambda s: abs(s[0] - 80) + abs(s[1] - 10))
+    placed = 0
+    for s in spots:
+        if placed >= nh:
+            break
+        try:
+            build(kit, mk(), specs + [(FURNACE, s)])
+            specs.append((FURNACE, s))
+            placed += 1
+        except Exception:
+            continue
+    return build(kit, mk(), specs), placed
+
+
+@pytest.mark.parametrize("n,nh", [(512, 5), (384, 5), (1024, 2), (256, 20)])
+def test_hard_producers_on_a_big_grid_do_not_starve_the_easy_one_and_the_searches_spend_at_most_the_budget(kit, monkeypatch, n, nh):
+    """10-R1 (tenth review): a flood fill per search (W x H / 20 units, charged in full to the plan's list) took 54 948 of the 50 000 mask units in 3 searches on 512 x 512 with five hard
+    producers ahead of an easy one: ``search_cap`` where e74ec1b and 0d8dd60 plan it (384 x 384 with five, 1024 x 1024 with two the same; 256 x 256 with twenty was fine).  The plan labels the
+    ground once (``_components``) and its searches run without a gate: the target is planned, and the searches together spend at most the budget (+ the router's 1 unit)."""
+    w, placed = big_wall_world(kit, n, nh)
+    assert placed == nh
+    spent = []
+    real = C.find_route
+
+    def spy(*a, **k):
+        b = k["max_nodes"]
+        b0 = b[0]
+        try:
+            return real(*a, **k)
+        finally:
+            spent.append(b0 - b[0])
+    monkeypatch.setattr(C, "find_route", spy)
+    m = connect_masks(w, ["iron-plate"])
+    assert m.ok[0], (m.codes, spent)
+    assert len(spent) > nh and sum(spent) <= C.MASK_BUDGET + 1, (len(spent), sum(spent))
+
+
+@pytest.mark.parametrize("n", [64, 256, 512])
+@pytest.mark.parametrize("wall,w,want", [("water", 3, "stock"), ("cliff", 4, "stock"), ("water", 12, "no_path")])
+def test_a_target_that_needs_undergrounds_or_explosives_the_stock_lacks_reads_stock_at_every_budget(kit, n, wall, w, want):
+    """Opus fix 1 (tenth review): with the searches run without a gate and ``_components`` blind to the stock, a target behind a 3-wide water wall (a 4-wide cliff wall) with no undergrounds in
+    stock exhausted the reachable ground: ``search_cap`` (up to 25 000 units on 512 x 512, and the codec lost the "craft this" answer) where c63f29e, e74ec1b and 0d8dd60 read ``stock`` from
+    5 000 to 25 000.  The plan's labelling with the call's stock (``_Labels``: no underground pair, no explosives) skips that search and the diagnosis finds the run with unlimited stock:
+    ``stock`` from 2 100 units on; a wall wider than any underground is ``no_path``."""
+    g = blank(n, n)
+    x0 = n // 2 - w // 2
+    if wall == "water":
+        water(g, x0, x0 + w, 0, n)
+    else:
+        g.terrain[:, x0:x0 + w] = int(Terrain.CLIFF)
+    world = build(kit, g, [(GEAR, (n // 2 + 20, 4), {"utilisation": 0.2}), (FURNACE, (n // 2 - 24, 4))])
+    for b in (2_100, 12_500, 50_000, 400_000):
+        with pytest.raises(NoConnect) as e:
+            plan_connect(world, "iron-plate", stock={UG: 0}, budget=b)
+        assert e.value.code == want, (n, wall, w, b, e.value.code)
+
+
+def test_a_hop_of_exactly_the_maximum_length_is_planned_with_the_stock_labelling(kit, monkeypatch):
+    """Opus fix 2 (second round): the stock labelling (``_components(world, cliffs, hops)``) must join two parts across a gap of ``hop_reach - 1`` tiles; a labelling one tile short read ``stock`` for a
+    target that the plan can reach with the undergrounds it holds."""
+    reach = kit.belt_mover.hop_reach
+    g = blank(80, 24)
+    water(g, 40, 40 + reach - 1, 0, 24)
+    world = build(kit, g, [(GEAR, (50 + reach, 4), {"utilisation": 0.2}), (FURNACE, (24, 4))])
+    pl = plan_connect(world, "iron-plate", stock={UG: 6})
+    assert any(p.entity == UG for p in pl.pieces)
+
+
+def pocket_world(kit, extra=()):
+    """11-R1: a furnace's output chest beside an assembler's input chest; the four other free neighbours of the two chests are water (and the tiles of ``extra``)."""
+    g = blank(30, 20)
+    w0 = build(kit, g, [(FURNACE, (4, 4)), (GEAR, (4, 9), {"utilisation": 0.2})])
+    g2 = w0.grid.copy()
+    for (x, y) in ((3, 7), (4, 8), (6, 7), (5, 6), *extra):
+        g2.terrain[y, x] = int(Terrain.WATER)
+    return ConnectWorld(kit, g2, w0.cells)
+
+
+@pytest.mark.parametrize("stock", [None, {UG: 0}, {UG: 1}, {UG: 2}, {"cliff-explosives": 0}])
+@pytest.mark.parametrize("budget", [None, 50_000, 2_100])
+def test_two_adjacent_ports_in_a_pocket_are_joined_by_two_belts_with_any_stock_and_budget(kit, stock, budget):
+    w = pocket_world(kit)
+    pl = plan_connect(w, "iron-plate", stock=stock, budget=budget)
+    assert pl.mover_count == 2 and not validate_connect(w, pl, stock=stock)
+
+
+def test_the_masks_do_not_mask_a_pocket_target_with_need_zero(kit):
+    w = pocket_world(kit)
+    m = connect_masks(w, ["iron-plate"], stock={UG: 0})
+    assert m.ok.any(), (m.ok, m.codes, m.need)
+
+
+def test_connect_never_reads_a_wrong_stock_on_random_pockets_of_adjacent_ends(kit):
+    rng = random.Random(11)
+    wrong = []
+    keep = {(4, 4), (4, 5), (4, 6), (4, 7), (4, 9), (4, 10), (5, 7), (3, 6), (5, 5), (3, 5)}
+    for i in range(60):
+        extra = {(rng.randrange(0, 14), rng.randrange(0, 14)) for _ in range(rng.randrange(0, 40))} - keep
+        w = pocket_world(kit, extra=sorted(extra))
+        for stock in ({UG: 0}, {UG: 1}, {UG: 0, "cliff-explosives": 0}):
+            try:
+                plan_connect(w, "iron-plate", stock=stock, budget=2_100)
+            except NoConnect as e:
+                if e.code == "stock" and not e.needs:
+                    wrong.append((i, stock, e.code, e.needs))
+    assert not wrong, wrong[:5]
+
+
+def test_ends_that_are_neighbours_are_joined_whatever_the_parts_of_their_neighbours():
+    comp = np.full((5, 5), -1, dtype=int)
+    comp[1, 1] = 0                      # a pocket of two tiles: no labelled neighbour of either end
+    assert C._joined(comp, (1, 1), (2, 1), 1) and C._joined(comp, (1, 1), (1, 1), 1)
+    assert not C._joined(comp, (1, 1), (3, 3), 1)
+
+
+def test_a_pocket_with_no_way_out_even_by_underground_is_joined_by_the_bare_pre_check_too(kit):
+    """11-R4: the pre-check of ``_plan_belt`` reads the parts of the neighbours up to the underground reach; with water all round (wider than the reach) adjacent ports share none."""
+    keep = {(4, 4), (5, 4), (4, 5), (5, 5), (4, 6), (4, 7), (5, 7), (4, 8)} | {(x, y) for x in range(3, 8) for y in range(8, 13)}
+    extra = [(x, y) for x in range(-0, 20) for y in range(0, 20) if (x, y) not in keep and (x, y) not in {(4, 7), (5, 7)}]
+    w = pocket_world(kit, extra=extra)
+    for stock in (None, {UG: 0}, {UG: 3}):
+        pl = plan_connect(w, "iron-plate", stock=stock, budget=50_000)
+        assert pl.mover_count == 2
