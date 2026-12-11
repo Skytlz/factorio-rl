@@ -272,6 +272,7 @@ local function undo(S, J)
   if m then
     for _, e in ipairs(m.cell.parts) do parts[#parts + 1] = e end
   end
+  if m and m.cell then skill.bank_real(S, m) end -- the cell's real moves are read from the furnace's slots: bank them BEFORE the parts are emptied (``unregister`` banks them from empty slots otherwise: every finished plate reads as taken out by the cell's inserters; eleventh review 11-A5)
   for _, e in ipairs(parts) do if e.valid then empty_part(S, e) end end -- what the parts hold comes back FIRST (a counted move), so that ``unregister`` does not note it as lost with the machine (tenth review: lost_items would count a slot that comes back)
   if m then
     skill.hooks.unregister(S, m, false)

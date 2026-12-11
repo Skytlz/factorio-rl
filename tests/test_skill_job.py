@@ -269,6 +269,58 @@ def test_undo_returns_what_the_parts_held_counts_the_moves_and_the_record_is_tru
     assert not (ev.get("lost_items") or {}).get("iron-ore"), ev.get("lost_items")
 
 
+class NoOutputInserter:
+    """The oracle's cell without its output inserter (ins1, furnace, chest; the oracle's third placement, the output inserter, is dropped): the furnace smelts and nothing takes the plates out."""
+    skill_hash = "test:no-output"
+
+    def __init__(self, inner):
+        self.inner, self.n = inner, 0
+
+    def reset(self):
+        self.inner.reset()
+        self.n = 0
+
+    def act(self, obs, mask):
+        self.n += 1
+        a = self.inner.act(obs, mask)
+        if self.n == 3:  # the output inserter: not placed, the chest follows
+            a = self.inner.act(obs, mask)
+        return a
+
+
+@pytest.fixture(scope="module")
+def tbackend(lspec):
+    """A game whose job timeout (9 000 ticks) falls inside the measuring window (20 000 ticks): a job whose cell stands and works is ended by the timeout, which undoes it."""
+    be = RealBackend(lspec, 1, instance_ids=[98], seed=SEED, cfg=RealConfig(reseed=False, measure_logistics=True, executor={"job_timeout": 9000, "measure_ticks": 20000}))
+    yield be
+    be.close()
+
+
+@pytest.mark.factorio
+def test_undo_banks_the_cell_s_real_moves_before_it_empties_the_furnace(tbackend):
+    """Eleventh review, 11-A5: ``undo`` emptied the furnace before ``unregister`` banked the cell's real moves from its slots, so every plate that was finished read as taken out by the cell's inserters
+    (real_out 36 where the truth is 0).  A cell without its output inserter, ended by the job timeout with plates finished: after the undo no plate is lost with the machine (it came back), none
+    was taken out by an inserter, and the ore the input inserter put in is counted."""
+    tbackend._drivers[0].__dict__.pop("advance", None)
+    tbackend.reset()
+    g = JobGame(tbackend)
+    g.use(NoOutputInserter(g.oracle))
+    be = tbackend
+    g.power()
+    be.cheat(0, items=CELL_ITEMS)
+    plates0 = g.stock("iron-plate")
+    g.do("build", KIND)
+    rec = g.until_job_ends(limit=200)
+    ev = be.instances[0].call("macro_evidence")
+    plates = g.stock("iron-plate") - plates0
+    print("undo/real test:", rec["status"], rec["placements"], "plates", plates, "real_in", ev.get("real_in"), "real_out", ev.get("real_out"), "lost_items", ev.get("lost_items"))
+    assert rec["status"] == "timeout" and rec["placements"] == 3, rec
+    assert plates > 0, "the furnace finished plates"
+    assert not (ev.get("lost_items") or {}).get("iron-plate"), "the plates came back by the undo: not lost with the machine"
+    assert not (ev.get("real_out") or {}).get("iron-plate"), "no inserter of the cell took a plate out"
+    assert float((ev.get("real_in") or {}).get("iron-ore", 0.0)) >= plates, "the ore the input inserter put in is counted"
+
+
 @pytest.mark.factorio
 def test_a_job_whose_entity_is_destroyed_ends_entity_destroyed_and_the_registry_stays_consistent(jgame):
     be = jgame.be

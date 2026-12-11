@@ -20,7 +20,7 @@ import numpy as np
 import torch
 
 from .envs.macro_vec import MacroVecEnv
-from .spec import DUR_BUILD, DUR_CRAFT, IDLE_CAUSES, JOB_SETTINGS, LOGISTICS_LAYOUT, LOGISTICS_SELECTABLE, RESOURCES, SKILL_RECORD, MacroSpec, RawObs
+from .spec import DUR_BUILD, DUR_CRAFT, IDLE_CAUSES, JOB_SETTINGS, LOGISTICS_LAYOUT, LOGISTICS_SELECTABLE, RESOURCES, SKILL_RECORD, TURRET_FLUID_PRIORITY, MacroSpec, RawObs
 
 PolicyFn = Callable[[RawObs, torch.Tensor, torch.Tensor], torch.Tensor]  # (raw, mask, obs) -> actions [B]
 
@@ -1985,6 +1985,8 @@ def kind_fluids(spec: MacroSpec) -> dict[int, set]:
         boxes = spec.gd.fluid_boxes.get(kd.machine, ())
         names = {spec.items[i] for i in range(spec.n_items) if spec.is_fluid[i] and (float(spec.kind_in[k, i]) > 0 or float(spec.kind_out[k, i]) > 0)}
         names |= {str(b.filter) for b in boxes if getattr(b, "filter", None)}
+        if boxes and getattr(kd, "role", None) == "turret":  # a flamethrower turret (a turret with a fluid box): the daemon fills it with the spec's turret fluids (``TURRET_FLUID_PRIORITY``), its box has no filter (eleventh review, 11-A1)
+            names |= {f for f in TURRET_FLUID_PRIORITY if f in spec.item_index}
         out[k] = names
     return out
 
