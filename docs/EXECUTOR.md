@@ -1435,3 +1435,33 @@ On the local branch `local/logistics-overlay` only (2026-12-11; not pushed).  It
 **Issue 61, fix (b).**  Measured here with our opt-in version (`--bill-mine`: in the real game the bill's chest role is the design's chest, so `claim_bill`'s chest branch mines wood at once when the chest's wood is short); on this branch it is PR 67's version, the default under job play, and the opt-in flag is retired.  Fix (a) of the issue is withdrawn: the patience already restarts at every BUILD (`_build` drops `bill_t0[kind]` when it issues one), which the issue missed.
 
 **Tests.**  CPU: `tests/test_builder_kinds.py` (8: the setting and its refusal, the kind list, what the mod is sent with and without the settings, the cell bills, the strategist's job kinds and bill, an assembler BUILD waiting for its cell bill, training refusing the setting); `tests/test_spec.py` and `tests/test_trace.py` updated for the sixth job setting.  Game: `tests/test_builder_kinds_game.py` (instance 94): (c) of the design, and one walked, released cell of an assembler, a steel furnace, an electric furnace and the lab.  The untouched paths (a), (b) and (d) of the design, against the base commit `ded0bec` (seed 100, 300 decisions, scripted policy; compared field by field, wall-clock fields skipped): the default game, `--logistics inserters --job-materials`, and `--job-materials --real-builder` with the setting and the release off: 0 differing fields in 301 trace lines each, and in (d) the job log and the counters equal too.
+
+**The cap.**  A cell is fed only while every product is under its stock cap, as `collect()` holds a flat crafter (PR 67's `products_blocked()` in `serve_cell`, which feeds the cell while its job runs; it replaced this slice's own rule, the same test).  Before that, a cell's ingredients were fed whatever its products' stock: an assembler cell crafted on into its own output chest, which is not stock, and ate what the stock needed.  In the first evaluation (`logi_bk_old`, below) the circuit and red-pack cells of seeds 200 and 700 held iron plate at 3 for 6.4 h, nothing was built, and seed 700 did not launch.  PR 67's rule covers every cell, the plain real builder's stone-furnace cells too.  Game test: a gear cell over its cap eats no iron in two minutes.
+
+**Measured (2026-12-11; `runs/logi_cal/logi_bk2_old_s{100..800}.*`, the old map set, scripted strategist, `--logistics inserters --job-materials --real-builder --builder-kinds --builder-release --bill-mine --hand-window 5 --fair-share`, against `logi_fs` = the same without the three new flags).**
+
+| | `logi_fs` (R1 kinds) | `logi_bk2_old` (slice 1) |
+|---|---|---|
+| launches | 8/8 | 8/8 |
+| game hours, median (range) | 4.28 (4.23-5.02) | 7.38 (7.02-9.15) |
+| all 48 techs at, median | 3.69 h | 6.42 h |
+| jobs per game | 17-26 | 312-350 |
+| flat BUILDs per game | 18-27 | 47-94 |
+| builder busy (`builder_ticks` / game time) | 0.5-1.2 % | 17-24 % (1.3-1.7 h) |
+| hand-crafting per game | 0.73 h | 1.88 h |
+| WAIT_LONG per game | 2.10 h | 3.74 h |
+| refusals `builder_busy` per game | 26 | 1314 |
+| hours without a research per game | 0.83 | 1.30 |
+
+Job seconds, medians over the eight games (builder = walk + place + clear; the window runs after the release):
+
+| kind | n | builder | walk | place | window | connected |
+|---|---|---|---|---|---|---|
+| steel furnace | 1240 | 17.4 | 14.1 | 2.5 | 20.3 | 0.97 |
+| assembling machine 1 | 1228 | 17.6 | 13.1 | 3.0 | 36.3 | 0.83 |
+| lab | 175 | 5.8 | 3.4 | 2.0 | 20.2 | 0.57 |
+| stone furnace | 66 | 6.0 | 2.9 | 2.5 | 20.3 | 1.00 |
+
+The gate of the scope (8/8 launches; every included kind the strategist builds in the job log: 28 of 28) is met.  The partial jobs are supply, not building: a lab is partial when the research's packs are short (63 of 64 in the first run: `missing_science_packs`); an assembler when its ingredients are short (111) or when a slow recipe (chemical pack 48 s a craft, advanced circuit 12 s) starts too late in its window to finish one craft (62; the reason still reads "the furnace made nothing", the R1 wording).  The flat BUILDs are the bill (30-52 a game), the power plant before the first steam engine (9), cells that do not fit the 128 x 128 planning window (0-24) and a few unreachable sites.  Inserters: the stock holds 0-16 until hour 5 (each assembler cell takes 6.5 and as many chests; 7.5 k inserters made per game); wood: 58-81 MINE(wood) a game, never short for long.
+
+What the 3.1 extra hours are: the strategist hand-crafts the larger bills (+1.15 h), waits for the one builder (1314 refusals, +1.64 h of WAIT_LONG) and builds more slowly (+0.62 h of BUILD decisions); steel furnaces and assemblers are placed far from the home (14 s of walking against 3 s for a stone furnace).  The first run, before the cap: `logi_bk_old_s*` (7/8, median 8.28 h).
