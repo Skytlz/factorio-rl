@@ -11,6 +11,7 @@ import math
 import random
 from collections import Counter
 
+import numpy as np
 import pytest
 
 from factorio_rl import paths
@@ -1041,3 +1042,60 @@ def test_a_hop_of_exactly_the_maximum_length_is_planned_with_the_stock_labelling
     world = build(kit, g, [(GEAR, (50 + reach, 4), {"utilisation": 0.2}), (FURNACE, (24, 4))])
     pl = plan_connect(world, "iron-plate", stock={UG: 6})
     assert any(p.entity == UG for p in pl.pieces)
+
+
+def pocket_world(kit, extra=()):
+    """11-R1: a furnace's output chest beside an assembler's input chest; the four other free neighbours of the two chests are water (and the tiles of ``extra``)."""
+    g = blank(30, 20)
+    w0 = build(kit, g, [(FURNACE, (4, 4)), (GEAR, (4, 9), {"utilisation": 0.2})])
+    g2 = w0.grid.copy()
+    for (x, y) in ((3, 7), (4, 8), (6, 7), (5, 6), *extra):
+        g2.terrain[y, x] = int(Terrain.WATER)
+    return ConnectWorld(kit, g2, w0.cells)
+
+
+@pytest.mark.parametrize("stock", [None, {UG: 0}, {UG: 1}, {UG: 2}, {"cliff-explosives": 0}])
+@pytest.mark.parametrize("budget", [None, 50_000, 2_100])
+def test_two_adjacent_ports_in_a_pocket_are_joined_by_two_belts_with_any_stock_and_budget(kit, stock, budget):
+    w = pocket_world(kit)
+    pl = plan_connect(w, "iron-plate", stock=stock, budget=budget)
+    assert pl.mover_count == 2 and not validate_connect(w, pl, stock=stock)
+
+
+def test_the_masks_do_not_mask_a_pocket_target_with_need_zero(kit):
+    w = pocket_world(kit)
+    m = connect_masks(w, ["iron-plate"], stock={UG: 0})
+    assert m.ok.any(), (m.ok, m.codes, m.need)
+
+
+def test_connect_never_reads_a_wrong_stock_on_random_pockets_of_adjacent_ends(kit):
+    rng = random.Random(11)
+    wrong = []
+    keep = {(4, 4), (4, 5), (4, 6), (4, 7), (4, 9), (4, 10), (5, 7), (3, 6), (5, 5), (3, 5)}
+    for i in range(60):
+        extra = {(rng.randrange(0, 14), rng.randrange(0, 14)) for _ in range(rng.randrange(0, 40))} - keep
+        w = pocket_world(kit, extra=sorted(extra))
+        for stock in ({UG: 0}, {UG: 1}, {UG: 0, "cliff-explosives": 0}):
+            try:
+                plan_connect(w, "iron-plate", stock=stock, budget=2_100)
+            except NoConnect as e:
+                if e.code == "stock" and not e.needs:
+                    wrong.append((i, stock, e.code, e.needs))
+    assert not wrong, wrong[:5]
+
+
+def test_ends_that_are_neighbours_are_joined_whatever_the_parts_of_their_neighbours():
+    comp = np.full((5, 5), -1, dtype=int)
+    comp[1, 1] = 0                      # a pocket of two tiles: no labelled neighbour of either end
+    assert C._joined(comp, (1, 1), (2, 1), 1) and C._joined(comp, (1, 1), (1, 1), 1)
+    assert not C._joined(comp, (1, 1), (3, 3), 1)
+
+
+def test_a_pocket_with_no_way_out_even_by_underground_is_joined_by_the_bare_pre_check_too(kit):
+    """11-R4: the pre-check of ``_plan_belt`` reads the parts of the neighbours up to the underground reach; with water all round (wider than the reach) adjacent ports share none."""
+    keep = {(4, 4), (5, 4), (4, 5), (5, 5), (4, 6), (4, 7), (5, 7), (4, 8)} | {(x, y) for x in range(3, 8) for y in range(8, 13)}
+    extra = [(x, y) for x in range(-0, 20) for y in range(0, 20) if (x, y) not in keep and (x, y) not in {(4, 7), (5, 7)}]
+    w = pocket_world(kit, extra=extra)
+    for stock in (None, {UG: 0}, {UG: 3}):
+        pl = plan_connect(w, "iron-plate", stock=stock, budget=50_000)
+        assert pl.mover_count == 2

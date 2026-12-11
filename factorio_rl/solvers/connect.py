@@ -387,6 +387,14 @@ def _near_labels(comp: np.ndarray, tile: Tile, reach: int) -> set:
     return out
 
 
+def _joined(comp: np.ndarray, a: Tile, b: Tile, reach: int) -> bool:
+    """Whether a run can join the end tiles ``a`` and ``b`` in the parts ``comp``: they share a part through their neighbours, or they ARE neighbours (a pocket of two adjacent ends: the
+    neighbours of one end never include the other end, so the parts of the neighbours alone miss the direct run; eleventh review, 11-R1)."""
+    if abs(a[0] - b[0]) + abs(a[1] - b[1]) <= 1:
+        return True
+    return bool(_near_labels(comp, a, reach) & _near_labels(comp, b, reach))
+
+
 class _Labels:
     """What ``_plan_belt`` hands to ``find_route(gate=...)`` (tenth review): the plan has refused the pairs in separate parts of the ground already, so ``labels(a, b)`` is True; the
     constrained labelling (``_components`` for the stock of the call: no underground pair, no explosives) says whether a run is possible with THIS stock, and False makes ``find_route``
@@ -402,7 +410,7 @@ class _Labels:
     def constrained(self, a, b, *, hops: bool = True, cliffs: bool = True, fluid=None) -> bool:
         comp = _components(self.world, cliffs, hops)
         r = self.reach if hops else 1
-        return bool(_near_labels(comp, a, r) & _near_labels(comp, b, r))
+        return _joined(comp, a, b, r)
 
 
 def _end_ok(world: ConnectWorld, ref: SlotRef):
@@ -596,7 +604,7 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
                         dead.add(cd.p)
                     continue
                 src, dst = tuple(world.slot(cd.p).tile), cd.tile
-                if not (_near_labels(comp, src, reach) & _near_labels(comp, dst, reach)):
+                if not _joined(comp, src, dst, reach):
                     errors.append(NoRoute("no_path", f"no belt run can join {src} and {dst}: they lie in separate parts of the ground (water, cell entities, ports)"))
                     continue
                 prepared[ci] = (pch, cch, src, dst)
