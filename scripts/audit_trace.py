@@ -59,7 +59,8 @@ daemon's moves);
 2 if a trace could not be audited (unknown fingerprint, unreadable counters, a malformed final-report marker or jobs file); 3 if a logistics-variant
 trace has no counters, or ANY trace has an empty counters file, or the game's final-report marker exists: it is UNAUDITED (the evidence is incomplete,
 nothing is claimed wrong), which is not a pass and must not be quoted as one (scripts/logi_eval.py gives the same verdict for the same files); 4 if the counters passed only
-under the version-1 rules (above; 0 with ``--allow-v1``).
+under the version-1 rules (above; 0 with ``--allow-v1``).  A game that lost machines (the mod's log counts fewer than the decisions leave) and was recorded with a mod
+ older than lua_version 6 is exit 1 (the fluid that left with them is not measured); ``--allow-old-evidence-losses`` audits it as before and prints the allowance per fluid.
 """
 from __future__ import annotations
 
@@ -79,8 +80,9 @@ NON_MACHINE_ENTITIES = ("wooden-chest", "iron-chest", "small-electric-pole", "me
 
 
 def main() -> int:
-    args = [a for a in sys.argv[1:] if a != "--allow-v1"]
-    allow_v1 = len(args) != len(sys.argv) - 1
+    args = [a for a in sys.argv[1:] if a not in ("--allow-v1", "--allow-old-evidence-losses")]
+    allow_v1 = "--allow-v1" in sys.argv[1:]
+    allow_old_losses = "--allow-old-evidence-losses" in sys.argv[1:]  # eleventh review: a game that lost machines, recorded with a mod older than lua_version 6, is refused unless this is given
     if not args:
         print(__doc__)
         return 2
@@ -202,7 +204,8 @@ def main() -> int:
                 jobs = load_jobs(jpath, spec.items, spec.kind_index) if jpath.exists() else None  # the cells the real_moves and the conservation checks rest on
                 mpath = sidecar_path(path, ".modlog.jsonl")
                 modlog = mpath.read_text(encoding="utf-8") if mpath.exists() else None  # the mod's own chained log (version 3 traces)
-                scope_problems = audit_counters(spec, tr, counters, ex["executor_step"], jobs=jobs, final_forced=forced, final_marked=bool(marker), modlog=modlog,
+                loss_notes: list[str] = []
+                scope_problems = audit_counters(spec, tr, counters, ex["executor_step"], jobs=jobs, final_forced=forced, final_marked=bool(marker), modlog=modlog, allow_old_losses=allow_old_losses, notes=loss_notes,
                                                 caps_off=ex["caps_off"], no_repairs=ex["no_repairs"], skill_checkpoint=ex["skill_checkpoint"])
             except (ValueError, UnicodeDecodeError) as e:  # a step that does not fit the spec (R1 or later with the default MDP, R0 with a logistics variant)
                 print(f"  daemon scopes: REFUSED: {e}")
@@ -211,6 +214,8 @@ def main() -> int:
             if terminal_is_stale(tr):
                 print("  note: the last snapshot of this trace repeats the step before it (recorded before the final snapshot was taken): counter reports "
                       "inside the last decision are not compared against the game's statistics")
+            for n_ in loss_notes:
+                print("  " + n_)
             print(f"  executor step: {ex['executor_step'] or 'not recorded (the minimum virtual_scope is keyed on the spec alone)'}")
             if ex["executor_step"] is None and spec.logistics:
                 print("  note: step not recorded, audited under the R1 rule (it becomes a failure once the executor writes the step into the counters line)")

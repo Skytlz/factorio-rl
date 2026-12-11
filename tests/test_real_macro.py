@@ -1225,6 +1225,36 @@ def test_flamethrower_turrets_burn_fluid_from_the_stockpile(war, dspec):
     assert raw.kills.item() >= 12 and war.stock("crude-oil") + sum(e["fluid"] for e in be.info(0, entities=True)["entities"] if "fluid" in e) < 500
 
 
+def test_a_drill_with_a_full_chest_holds_one_item_outside_the_counted_slots(game):
+    """Issue 54 (eleventh review), found in a game: the game's production statistic of an item is the stockpile plus the chests plus the consumption, up to ONE item per drill whose chest is full (the drill keeps
+    the item it has mined; the API shows it nowhere).  The audit's removal floor allows one item per standing drill (``drill_pending``)."""
+    be = game.be
+    n = 14
+    be.cheat(0, techs=POWER_TECHS + ["automation", "electric-mining-drill"],
+             items={"offshore-pump": 1, "boiler": 1, "steam-engine": 1, "small-electric-pole": 80, "coal": 200, "wooden-chest": n + 2, "electric-mining-drill": n})
+    for kind in ("offshore-pump", "boiler", "steam-engine"):
+        game.build(kind)
+    for _ in range(n):
+        game.build("electric-mining-drill:coal")
+    start = game.stock("coal")
+
+    def residual():
+        ev = be.instances[0].call("macro_evidence")
+        return start + game.produced("coal") - game.consumed("coal") - game.stock("coal") - float(ev["held"].get("coal", 0.0)), float(ev["held"].get("coal", 0.0))
+    game.do("wait")
+    base, held = residual()
+    for _ in range(60):  # until the chests are full (the mod keeps 50 items in a drill's chest)
+        game.do("wait_long")
+        r, h = residual()
+        if h == held:
+            break
+        held = h
+    game.do("wait_long")
+    full, held2 = residual()
+    assert held2 == held and held >= 50 * n - n, (held, n)
+    assert n <= full - base <= n + 3, (base, full)
+
+
 def test_two_of_three_filled_flamethrower_turrets_die_and_the_oil_is_noted_as_lost(war, dspec):
     """Eleventh review, 11-A1: the daemon fills each flamethrower turret with up to 100 of the stockpile's light, heavy or crude oil; the turrets that die take it with them and the mod notes it in
     ``lost_fluid`` (the audit's cap for that oil is the boxes of the turrets that left: ``kind_fluids``)."""
