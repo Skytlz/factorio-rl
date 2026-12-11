@@ -1281,6 +1281,25 @@ That a drift is invisible to the learner, and that what holds it is an evaluatio
 12, the anchor's ratchet) rather than any change of reward, critic or lambda, would both follow.  Section 12 finding 6 calls
 this gap a lag; it is not one.
 
+**Fewer policies per game** (`runs/kl_fe_s4`, `_s7`, `_s1`, `runs/kl_jobs/fe.sh`).  The step-2 sources continued to 2.0e8 without
+the anchor but with 512 envs and rollouts of 512 decisions instead of 4 096 and 64: the same batch of 262 144 decisions and the same
+minibatches, but a game is played by some 10 - 30 policies instead of 120 - 250:
+
+| source (peak) | `anchor_coef` 0 | 0.03 | 512 x 512, no anchor |
+|---|---|---|---|
+| seed 4 (51.6 %) | 44.9 % (15 230 decisions) | 91.0 % (5 010) | 89.1 % (4 780) |
+| seed 7 (57.0 %) | 52.3 % (12 960) | 80.9 % (3 480) | 84.4 % (6 700) |
+| seed 1 (55.5 %) | 69.1 % (9 140) | 82.0 % (4 440) | 77.7 % (6 880) |
+| mean | 55.4 % | 84.6 % | 83.7 % |
+
+As far as three continuations go, fewer policies per game hold a drifting run about as well as the anchor, without evaluations
+in the loop.  The policy moves as much per update as in the recipe (`loss/approx_kl` median 0.007 - 0.009, summed 1.5 - 4.6
+nats), its entropy falls as in the controls (1.3 - 1.8 at 200 M; the anchored arms 2.2 - 2.5), and its training games agree with
+its final evaluation (the last 40 updates 93, 82 and 76 % against 89.1, 84.4 and 77.7 %).  So neither a smaller step nor a wider
+distribution is what holds it; what changed is the number of policies a game is played by.  Each arm is one run, and the
+unanchored arms are single draws too (the spread of repeated draws is not measured).  It costs speed: 512 envs train at about
+46 000 decisions per second against about 135 000 (a continuation of 140 M took 51 minutes).
+
 What it does not show.  One run per seed, eight seeds.  The six anchored policies keep a wider distribution (entropy at 200 M 1.8 -
 2.7 against 1.2 - 1.7 for the controls): the forward KL charges every action the reference still takes, so part of the gain may
 be what a larger entropy bonus would buy; that control is not run.  The real game is not tried.  The evaluations cost 2 - 3
