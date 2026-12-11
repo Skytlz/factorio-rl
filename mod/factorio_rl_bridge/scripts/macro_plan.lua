@@ -467,9 +467,10 @@ function plan.class(P, w, h)
 end
 
 --- The footprint class of a job skill's cell (docs/EXECUTOR.md section 14): one slot per block, the whole block but the node column
---- (PITCH - 1 tiles wide, PITCH tall, right of the pole node), so that the pole node's supply area reaches the left columns.
-function plan.cell_class(P)
-  local key = "cell"
+--- (PITCH - 1 tiles wide, PITCH tall, right of the pole node), so that the pole node's supply area reaches the left columns.  `key` names a
+--- class of the same shape (the real builder's kinds, one per machine footprint: macro_builder.lua builder.setup); default "cell".
+function plan.cell_class(P, key)
+  key = key or "cell"
   local c = P.cls[key]
   if c then return c end
   c = { key = key, w = PITCH - 1, h = PITCH, ptr = 1, n = 1, slots = { { 1, 0 } } }

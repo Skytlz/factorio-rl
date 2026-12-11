@@ -122,7 +122,10 @@ LOGISTICS_FIELDS = ("idle_cause", "flow_eta", "site_dist", "ore_dist", "water_di
 # bill 5 (seventh review, 7-B1): a standing ELECTRIC cell counts as supplying only while the network has power (RawObs.power_sat > 0): an unpowered electric
 # furnace as the only iron cell left no plate furnace buildable (bill+builder_jobs 7d0531e1be5a of bill v4 is retired too).
 # RETIRED_BILL_FINGERPRINTS names the bill+builder_jobs fingerprints of the retired versions, so that a checkpoint or a trace of one is refused with its reason.
-JOB_SETTINGS = {"remove": 1, "bill": 5, "builder_jobs": 1, "cliffs": 1, "caps_off": 1}
+# builder_kinds 1 (docs/EXECUTOR.md 15.9 step 2, slice 1 of docs/LOGISTICS_RECONCILIATION.md; real game only): the real builder walks the BUILD of more kinds than
+# the R1 job kinds (exec_builder.builder_kind_names: furnaces of every tier, assemblers with solid recipes, the lab), so site_ok and pole_need of those kinds come
+# from their cells while a job can run.  Needs logistics (the job kinds exist only there); the simulator has no real builder and ignores it.
+JOB_SETTINGS = {"remove": 1, "bill": 5, "builder_jobs": 1, "cliffs": 1, "caps_off": 1, "builder_kinds": 1}
 CONNECT_LAYOUT = 1
 RETIRED_BILL_FINGERPRINTS = {"8821ecb15967": "bill v1", "9d267b85af4b": "bill v2", "1c4b6e11abcc": "bill v3", "7d0531e1be5a": "bill v4"}  # bill+builder_jobs
 
@@ -344,7 +347,7 @@ class MacroSpec:
                  optional_techs: tuple[str, ...] = OPTIONAL_TECHS, defence: bool = False, research_switch: bool = False,
                  logistics: str | None = None, force_research: bool = False, craft_cap: bool = False,
                  force_launch: bool = False, remove: bool = False, bill: bool = False, builder_jobs: bool = False,
-                 cliffs: bool = False, caps_off: bool = False, craft_ticks: int = DUR_CRAFT, _unlanded: bool = False):
+                 cliffs: bool = False, caps_off: bool = False, builder_kinds: bool = False, craft_ticks: int = DUR_CRAFT, _unlanded: bool = False):
         self.gd = gd or GameData.load()
         gd = self.gd
         self.goal_tech = goal_tech
@@ -381,6 +384,11 @@ class MacroSpec:
             raise ValueError("MacroSpec(remove=True) and MacroSpec(bill=True) are jobs of the builder and need builder_jobs=True "
                              "(docs/MACRO_SPEC.md section 10.1): REMOVE and the bill of a BUILD without the builder have no semantics")
         self.cliffs, self.caps_off = bool(cliffs), bool(caps_off)
+        # builder_kinds: a setting of the real game's builder (JOB_SETTINGS); its job kinds exist only under logistics
+        self.builder_kinds = bool(builder_kinds)
+        if self.builder_kinds and logistics is None:
+            raise ValueError("MacroSpec(builder_kinds=True) needs logistics: the real builder's job kinds exist only in the logistics MDP "
+                             "(docs/EXECUTOR.md 15.9)")
         self.connect = "belts" in stages
         # force_research=True: while no research runs and an available technology has every science pack it
         # needs in stock, RESEARCH actions are the only valid ones - the laboratories are never left idle when a

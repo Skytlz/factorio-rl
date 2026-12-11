@@ -390,7 +390,15 @@ local function finish(S, J, status, reason)
   end
   local rc = S.mlog and canon_job(rec) -- (log format 8: the text is logged WITH its hash, so python verifies the hash over the exact bytes and compares the numbers; the game's "%.14g" is not correctly rounded and python cannot re-render it)
   if S.mlog then mlog.write(S, S.mlog, { k = "job", job = rec.job, kind = rec.kind, status = rec.status, t_start = rec.t_start, t_end = rec.t_end, rh = mlog.sha256(rc), rc = rc }) end -- the mod's own witness of the job log (fifth review, A3)
-  S.job = nil
+  if S.job == J then S.job = nil end -- a released job (macro_builder.lua) is no longer the running one: the builder may be on the next job
+  if J.released and S.measuring then
+    for i, x in ipairs(S.measuring) do
+      if x == J then
+        table.remove(S.measuring, i)
+        break
+      end
+    end
+  end
 end
 skill.finish = finish
 skill.canon_job = canon_job -- (read by the probe op macro_canon_probe: the live test of log format 8)
@@ -409,6 +417,13 @@ function skill.on_destroyed(S, m, why)
   if J and J.m == m then
     J.m = nil
     finish(S, J, "entity_destroyed", why or "an entity of the job was destroyed")
+    return
+  end
+  for _, R in ipairs(S.measuring or {}) do -- a released job whose window runs
+    if R.m == m then
+      R.m = nil
+      return finish(S, R, "entity_destroyed", why or "an entity of the job was destroyed")
+    end
   end
 end
 
@@ -439,7 +454,8 @@ function skill.real_parts(S, m)
   if not c then return {}, {} end
   local e = m.e
   if e and e.valid then
-    local r = prototypes.recipe[S.kinds[m.k].recipe]
+    local r = S.kinds[m.k].recipe and prototypes.recipe[S.kinds[m.k].recipe]
+    if not r then return {}, {} end -- a lab cell (MacroSpec(builder_kinds=True)): a lab finishes no products; its packs are not counted as real moves
     local fin = e.products_finished
     local started = fin + (e.is_crafting() and 1 or 0)
     local inp, outp = e.get_inventory(defines.inventory.crafter_input), e.get_inventory(defines.inventory.crafter_output)
@@ -505,6 +521,12 @@ end
 
 --- The game ends while a job runs: the job ends with status `timeout` (the record's formats have no status for this), its parts stay.
 function skill.abort(S)
+  local copy = {}
+  for i, R in ipairs(S.measuring or {}) do copy[i] = R end
+  for _, R in ipairs(copy) do -- released jobs whose windows still run: ended like a running job, their cells stay
+    R.keep = true
+    finish(S, R, "timeout", "the game ended while the job's measurement window was running")
+  end
   local J = S.job
   if not J then return end
   J.keep = true
@@ -584,11 +606,61 @@ local function to_measure(S, J)
   local K = J.K
   J.due = J.t_measure + max(S.cfg.measure_ticks, K.rate > 0 and ceil(3 * 60 / K.rate) or 0)
   J.finished0 = nil -- sampled when the window starts (J.t_measure can lie after game.tick, see advance)
+  if K.role == "lab" then -- a lab finishes no products (products_finished is a crafting machine's): the window samples whether it works
+    J.lab_n, J.lab_w = 0, 0
+    return
+  end
   if J.t_measure <= game.tick then J.finished0 = J.m.e.products_finished end
+end
+
+--- The measurement window of job `J` at tick `now`: the first sample, the lab's samples, and at the window's end the flow and the job's end.
+local function measure_step(S, J, now)
+  if J.lab_n then
+    if now >= J.t_measure and now < J.due and J.m and J.m.e.valid then
+      J.lab_n = J.lab_n + 1
+      if J.m.e.status == defines.entity_status.working then J.lab_w = J.lab_w + 1 end
+    end
+  elseif J.finished0 == nil and now >= J.t_measure and J.m and J.m.e.valid then
+    J.finished0 = J.m.e.products_finished
+  end
+  if now < J.due then return end
+  local m = J.m
+  if not (m and m.e.valid) then return finish(S, J, "entity_destroyed", "the furnace is gone") end
+  J.window_s = (now - J.t_measure) / 60
+  if J.lab_n then
+    J.flow = J.lab_n > 0 and J.lab_w / J.lab_n or 0 -- a lab: the share of the window's samples in which it worked (not items per second)
+  else
+    local amount = 0
+    for _, p in ipairs(prototypes.recipe[J.K.recipe].products) do
+      if p.type == "item" then amount = amount + (p.amount or ((p.amount_min + p.amount_max) / 2)) * (p.probability or 1) end
+      J.product = J.product or p.name
+    end
+    J.flow = (m.e.products_finished - (J.finished0 or m.e.products_finished)) * amount / J.window_s
+  end
+  J.machine_status = { [status_name(m.e)] = 1 }
+  local powered = true
+  for _, part in ipairs(m.cell.parts) do
+    if part.valid and part.type == "inserter" and part.status == defines.entity_status.no_power then powered = false end
+  end
+  if J.flow > 0 and powered then return finish(S, J, "connected", nil) end
+  if not powered then return finish(S, J, "partial", "an inserter of the cell has no power") end
+  if J.lab_n then return finish(S, J, "partial", "the lab did not work in the measured window") end
+  return finish(S, J, "partial", "the furnace made nothing in the measured window")
+end
+
+--- The released jobs (macro_builder.lua, BuilderConfig.release): the builder left them at their last placement; their windows run on here.
+function skill.advance_measuring(S)
+  local list = S.measuring
+  if not (list and #list > 0) then return end
+  local now = game.tick
+  local copy = {}
+  for i, J in ipairs(list) do copy[i] = J end
+  for _, J in ipairs(copy) do measure_step(S, J, now) end
 end
 
 --- The job's daemon step (macro.on_period, every `period` ticks): the walk ends, the measurement window ends.
 function skill.advance(S)
+  if S.measuring then skill.advance_measuring(S) end
   local J = S.job
   if not J then return end
   if not (S.char and S.char.valid) then return finish(S, J, "character_died", "the character is gone") end
@@ -596,9 +668,7 @@ function skill.advance(S)
   if now - J.t0 > S.cfg.job_timeout then
     return finish(S, J, "timeout", "the job took longer than " .. S.cfg.job_timeout .. " ticks")
   end
-  if J.phase == "measure" and J.finished0 == nil and now >= J.t_measure and J.m and J.m.e.valid then
-    J.finished0 = J.m.e.products_finished
-  end
+  if J.phase == "measure" then return measure_step(S, J, now) end
   if now < J.due then return end
   if J.phase == "walk" then
     local to = S.surface.find_non_colliding_position("character", J.target, 8, 0.5)
@@ -607,25 +677,6 @@ function skill.advance(S)
     J.stand = { x = cp.x, y = cp.y }
     J.phase, J.clock = "act", now
     return
-  end
-  if J.phase == "measure" then
-    local m = J.m
-    if not (m and m.e.valid) then return finish(S, J, "entity_destroyed", "the furnace is gone") end
-    local amount = 0
-    for _, p in ipairs(prototypes.recipe[J.K.recipe].products) do
-      if p.type == "item" then amount = amount + (p.amount or ((p.amount_min + p.amount_max) / 2)) * (p.probability or 1) end
-      J.product = J.product or p.name
-    end
-    J.window_s = (now - J.t_measure) / 60
-    J.flow = (m.e.products_finished - (J.finished0 or m.e.products_finished)) * amount / J.window_s
-    J.machine_status = { [status_name(m.e)] = 1 }
-    local powered = true
-    for _, part in ipairs(m.cell.parts) do
-      if part.valid and part.type == "inserter" and part.status == defines.entity_status.no_power then powered = false end
-    end
-    if J.flow > 0 and powered then return finish(S, J, "connected", nil) end
-    if not powered then return finish(S, J, "partial", "an inserter of the cell has no power") end
-    return finish(S, J, "partial", "the furnace made nothing in the measured window")
   end
 end
 

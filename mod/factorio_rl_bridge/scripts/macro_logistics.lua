@@ -301,7 +301,7 @@ function logistics.feed_labs(S)
   local stock, fluid = {}, S.fluid
   for _, st in ipairs(inv.get_contents()) do stock[st.name] = (stock[st.name] or 0) + st.count end
   for _, m in ipairs(S.mach) do
-    if m.role == "lab" and not m.dead and m.e.valid then
+    if m.role == "lab" and not m.dead and m.e.valid and not m.cell then -- (a lab cell's chest is filled on its own turn, logistics.run)
       m.ing = lab_ing
       feed(S, m, stock, fluid, inv, 3)
     end
@@ -370,6 +370,13 @@ function logistics.run(S)
       if m.fuel then refuel(S, m, stock, inv) end
       -- the ore under the drill is gone: the executor moves it to a fresh slot or picks it up
       if m.e.status == NO_MINABLE and logistics.relocate then logistics.relocate(S, m) end
+    elseif role == "lab" and m.cell then
+      -- a lab cell (the real builder under MacroSpec(builder_kinds=True)): its inserter feeds the lab; the daemon fills the depot chest with the packs of
+      -- the running research (three units' worth per refill, the `cycles` the daemon gives a lab it feeds itself) and touches nothing else
+      if #lab_ing > 0 then
+        m.ing, m.cyc = lab_ing, 3
+        serve_cell(S, m, stock, fluid, inv, cap)
+      end
     elseif role == "lab" then
       if #lab_ing > 0 then
         m.ing = lab_ing

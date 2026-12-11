@@ -57,7 +57,7 @@ end
 
 --- Called by macro.reset after skill.setup: is the real builder armed for this game?
 function builder.setup(S)
-  S.builder, S.builder_plan = nil, nil
+  S.builder, S.builder_plan, S.builder_kinds, S.measuring = nil, nil, nil, nil
   local B = S.cfg.builder
   if type(B) ~= "table" or not next(S.job_kinds) then return end
   local b = {}
@@ -66,11 +66,36 @@ function builder.setup(S)
     if DEFAULTS[k] ~= nil then b[k] = v end
   end
   b.bills = B.bills or {} -- the spec's bill of each job kind (factorio_rl/spec.py kind_bill): the machine, its inserters and chests
+  -- release (BuilderConfig.release, docs/EXECUTOR.md 15.11): the builder is free at the job's last placement and the cell's first crafts are measured
+  -- while it works on (S.measuring); off, the builder waits through the window as before
+  b.release = B.release == true
   local cp = S.char.position
   b.home = { cp.x, cp.y } -- the stockpile's place: where the character stands at the start of the game
   b.reach = prototypes.entity["character"].build_distance
   S.builder = b
   S.job_stats.flat_why = {}
+  S.measuring = {}
+  -- MacroSpec(builder_kinds=True) (docs/EXECUTOR.md 15.9 step 2): the kinds beyond the R1 job kinds whose BUILD the builder walks.  Python decides
+  -- them (factorio_rl/exec_builder.py builder_kind_names: the kinds the cell solver lays out with solid items only) and sends them here; each gets a
+  -- lattice class of its own per machine footprint (K.builder_cell_cls / K.builder_cell_key), so K.cell_key and the R1 classes stay what they were
+  if type(B.kinds) == "table" and #B.kinds > 0 then
+    S.builder_kinds = {}
+    for _, name in ipairs(B.kinds) do
+      local k = S.kind_index[name]
+      local K = k and S.kinds[k]
+      if K and not S.job_kinds[name] then
+        local pr = prototypes.entity[K.machine]
+        local cls = plan.cell_class(S.P, "cell:" .. pr.tile_width .. "x" .. pr.tile_height)
+        K.builder_cell_cls, K.builder_cell_key = cls, cls.key .. ":cell"
+        S.builder_kinds[name] = true
+      end
+    end
+  end
+end
+
+--- Is `K` a kind whose BUILD the real builder walks (an R1 job kind, or a builder kind)?
+local function builder_job(S, K)
+  return K ~= nil and (S.job_kinds[K.name] or (S.builder_kinds ~= nil and S.builder_kinds[K.name] == true))
 end
 
 --- Is a builder job in its exec phase (the character is walking, mining or placing for it)?  Nothing else may move the character then.
@@ -128,7 +153,7 @@ end
 --- Called by skill.finish for every job: the walker stops, the blocks that only this job reserved are free again unless the cell stands.
 skill.hooks.cleanup = function(S, J)
   if not J.ex then return end
-  stop_all(S.char)
+  if S.job == J or S.job == nil then stop_all(S.char) end -- a released job's window can end while the next job walks
   if J.m == nil then
     local P = S.P
     for _, key in ipairs(J.reserved or {}) do
@@ -144,8 +169,13 @@ skill.hooks.record = function(S, J)
   if not J.ex then return nil end
   local out = { executor = "e3", planned = J.planned, actual = J.actual, counts = J.nsteps, steplog = J.steplog,
                 builder_ticks = (J.t_builder_end or game.tick) - J.t0, return_walk_ticks = J.home_ticks or 0,
+                lab_samples = J.lab_n,
                 walk_straight_tiles = J.planned and J.planned.walk_straight_tiles or 0, stuck = J.stuck, steps_done = J.ex.i - (J.ex.cur and 1 or 0),
                 steps_planned = #J.ex.steps, side_steps = J.side_steps or 0, adjust_steps = J.adjust_steps or 0, unstuck = J.unstuck or 0, unstuck_log = J.unstuck_log, stuck_near = J.stuck_near, reactive = J.reactive or 0, adjust_timeouts = J.adjust_timeouts or 0 }
+  if S.builder and S.builder.release then -- (only with BuilderConfig.release: the records of every other game stay what they were)
+    out.released = J.released == true
+    out.window_ticks = J.t_measure and (game.tick - J.t_measure) or 0
+  end
   return out
 end
 
@@ -156,7 +186,7 @@ skill.hooks.busy = function(S, J)
     local ex = J.ex
     local credit = 0
     if ex.cur then credit = min(ex.cur.ticks or 0, game.tick - (ex.cur.t0 or game.tick)) end
-    return max(0, ex.left - credit) + S.cfg.measure_ticks
+    return max(0, ex.left - credit) + ((S.builder and S.builder.release) and 0 or S.cfg.measure_ticks)
   end
   return max(0, J.due - game.tick)
 end
@@ -209,8 +239,21 @@ end
 local function make_entity(S, J, st)
   local pos = { st.x, st.y }
   local dir = (st.d and st.d >= 0) and DIRS[st.d + 1] or D.north
-  local e = S.surface.create_entity{ name = st.name, position = pos, direction = dir, force = S.force }
+  local K = J.K
+  local asm = st.role == "machine" and K.ptype == "assembling-machine"
+  local e = S.surface.create_entity{ name = st.name, position = pos, direction = dir, force = S.force, recipe = asm and K.recipe or nil }
   if not e then return nil end
+  if asm then -- the machine of an assembler cell crafts the kind's recipe (as the flat build sets it, macro.lua do_build)
+    local r = e.get_recipe()
+    if not r or r.name ~= K.recipe then
+      e.set_recipe(K.recipe)
+      r = e.get_recipe()
+    end
+    if not r or r.name ~= K.recipe then
+      e.destroy()
+      return nil
+    end
+  end
   J.hold[st.item] = (J.hold[st.item] or 0) - 1
   J.placements = J.placements + 1
   J.used = J.used + 1
@@ -685,6 +728,11 @@ local function tick_body()
         J.t_builder_end = game.tick
         if not J.m then return fail(S, J, "the plan ended without the machine standing") end
         skill.to_measure(S, J)
+        if B.release and S.job == J then -- the builder is free now; the window runs on without it (skill.advance_measuring ends it)
+          J.released = true
+          S.measuring[#S.measuring + 1] = J
+          S.job = nil
+        end
         return unregister()
       end
       if not ex.started then -- the ticks between the job's begin and its first step belong to a phase too
@@ -800,7 +848,7 @@ function builder.begin(S, K, k)
   if malformed then return flat_reason(S, "malformed plan: " .. malformed) end
   local P, pl, inv = S.P, bp.plan, S.inv
   builder.hooks.refresh_plans(S)
-  local cache = S.site_cache[K.cell_key]
+  local cache = S.site_cache[K.builder_cell_key or K.cell_key]
   local site = cache and cache.site
   local h = pl.hint
   if not (site and site.fp[1] == h[1] and site.fp[2] == h[2] and site.fp[3] == h[3] and site.fp[4] == h[4]) then
@@ -856,11 +904,11 @@ bridge.register("macro_builder_prepare", function(req)
   if not B then return { ok = false, why = "the real builder is off" } end
   local k = S.kind_index[req.kind]
   local K = k and S.kinds[k]
-  if not (K and S.job_kinds[K.name]) then return { ok = false, why = "not a job kind", flat = true } end
+  if not builder_job(S, K) then return { ok = false, why = "not a job kind", flat = true } end
   if S.job then return { ok = false, why = "builder_busy" } end
   if #S.engines == 0 then return { ok = false, why = "no power" } end
   builder.hooks.refresh_plans(S)
-  local c = S.site_cache[K.cell_key]
+  local c = S.site_cache[K.builder_cell_key or K.cell_key]
   if not (c and c.site) then return { ok = false, why = "no cell site" } end
   local stock = {}
   for _, name in ipairs(req.items or {}) do stock[name] = S.inv.get_item_count(name) end
@@ -871,7 +919,7 @@ bridge.register("macro_builder_prepare", function(req)
     if type(v) == "number" then tol[k] = v end -- the tolerances in force (DEFAULTS and cfg.builder overrides): the trace's meta records them
   end
   return { ok = true, hint = { fp[1], fp[2], fp[3], fp[4] }, home = B.home, char = { cp.x, cp.y }, stock = stock, tick = game.tick,
-           origin = { S.P.ox, S.P.oy }, reach = B.reach, tol = tol,
+           origin = { S.P.ox, S.P.oy }, reach = B.reach, tol = tol, centre = K.builder_cell_key ~= nil,
            mine_mod = S.force.manual_mining_speed_modifier } -- the force's real manual mining speed bonus (a technology such as steel-axe sets it); the planner charges mining at base * (1 + mine_mod)
 end)
 

@@ -120,6 +120,9 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--caps-off", action=argparse.BooleanOptionalAction, default=S,
                    help="MacroSpec(caps_off=True) (docs/MACRO_SPEC.md section 10.7); stored in run.json and inherited on resume; "
                         "changes the MDP (fingerprint)")
+    g.add_argument("--builder-kinds", action=argparse.BooleanOptionalAction, default=S,
+                   help="MacroSpec(builder_kinds=True) (docs/EXECUTOR.md 15.9 step 2): a setting of the REAL game's builder (scripts/play.py "
+                        "--builder-kinds); the simulator has no real builder, so training refuses it")
     g.add_argument("--env-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="further EnvConfig fields, e.g. mask_in_obs=False")
     g.add_argument("--sim-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="fields of the simulator's config dataclass")
     g.add_argument("--reward-cfg", nargs="*", metavar="KEY=VALUE", default=S, help="fields of RewardConfig, e.g. decision=0.002")
@@ -198,6 +201,8 @@ def build_env(settings: dict, num_envs: int, device: torch.device, seed: int, *,
         sim_cfg = _dataclass_from(cfg_cls, sim_kw, cfg_cls.__name__)
     logistics = settings.get("logistics")
     jobs = {n: bool(settings.get(n, False)) for n in JOB_SETTINGS}
+    if jobs.get("builder_kinds"):
+        raise SystemExit("--builder-kinds is a setting of the real game's builder (scripts/play.py): the simulator has no real builder and nothing trains on it")
     try:
         spec = MacroSpec(defence=bool(settings.get("defence", False)), research_switch=bool(settings.get("research_switch", False)),
                          logistics=None if logistics in (None, "none") else logistics,
@@ -328,7 +333,7 @@ def main(argv: list[str] | None = None) -> dict:
     ppo_fields = {f.name for f in dataclasses.fields(PPOConfig)}
     run_keys = ("backend", "num_envs", "max_game_hours", "max_steps", "stall_minutes", "defence", "research_switch", "logistics",
                 "force_research", "craft_cap", "force_launch", "craft_ticks",
-                "remove", "bill", "builder_jobs", "cliffs", "caps_off", "duration_table")
+                "remove", "bill", "builder_jobs", "cliffs", "caps_off", "builder_kinds", "duration_table")
 
     ckpt_path, saved = None, {}
     if given["resume"]:

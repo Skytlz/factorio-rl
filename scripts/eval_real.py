@@ -50,6 +50,9 @@ def main() -> int:
     ap.add_argument("--force-launch", action="store_true", help="MacroSpec(force_launch=True) (policies trained with --force-launch)")
     ap.add_argument("--job-materials", action="store_true",
                     help="--policy scripted with --logistics inserters: the strategist crafts a furnace cell's bill so that furnace BUILDs run as jobs (opt-in; docs/EXECUTOR.md 14.4)")
+    ap.add_argument("--real-builder", action="store_true", help="passed to play.py (with --job-materials): the furnace cells are walked by the character")
+    ap.add_argument("--builder-kinds", action="store_true", help="passed to play.py (with --real-builder): MacroSpec(builder_kinds=True)")
+    ap.add_argument("--builder-release", action="store_true", help="passed to play.py (with --real-builder): free the builder at a job's last placement")
     ap.add_argument("--min-wells", type=int, default=0,
                     help="the executor widens its oil search until it knows this many wells (0: its default, 8)")
     ap.add_argument("--craft-ticks", type=int, default=None, metavar="TICKS",
@@ -98,6 +101,9 @@ def main() -> int:
                 cmd.append("--force-launch")
             if a.job_materials:
                 cmd.append("--job-materials")
+            for flag in ("real_builder", "builder_kinds", "builder_release"):
+                if getattr(a, flag):
+                    cmd.append("--" + flag.replace("_", "-"))
             if a.step_limit_terminal:
                 cmd.append("--step-limit-terminal")
             if a.craft_ticks is not None:

@@ -45,6 +45,29 @@ LUA_KIND = {"walk": "walk", "mine": "mine", "place": "place", "take": "take", "g
             "craft": "wait"}
 
 
+def builder_kind_names(spec) -> list[str]:
+    """The kinds whose BUILD the real builder walks under ``MacroSpec(builder_kinds=True)`` (docs/EXECUTOR.md 15.9 step 2; slice 1 of
+    docs/LOGISTICS_RECONCILIATION.md): the furnaces of every tier and the assembling machines whose recipe moves solid items only, and the lab.  Read
+    from the data, nothing by name.  Not the drills (they need the ore survey and a direction), the chemical plant, the silo, nor any kind with a fluid
+    (the cell solver lays out no pipe).  The R1 job kinds (the stone furnaces of the job level) are in the list too; the mod keeps them where they are."""
+    import numpy as np
+    gd, out = spec.gd, []
+    for k in spec.kinds:
+        m = gd.machines.get(k.machine)
+        if m is None:
+            continue
+        if k.role == "lab":
+            out.append(k.name)
+            continue
+        if k.role != "crafter" or m.proto_type not in ("furnace", "assembling-machine"):
+            continue
+        cols = np.nonzero((spec.kind_in[k.index] > 0) | (spec.kind_out[k.index] > 0))[0]
+        if any(gd.items[spec.items[int(i)]].is_fluid for i in cols):
+            continue
+        out.append(k.name)
+    return out
+
+
 @dataclass
 class BuilderConfig:
     """What the real builder is asked for.  ``margin``: tiles of map read around the cell site, the home and the character.  ``radius``: how far
@@ -61,6 +84,7 @@ class BuilderConfig:
     tree_tile_cost: float | None = None      # the weight of a tree tile in the old tile search (no effect on a walk past a tree: the box rule decides)
     place_ticks: int | None = None           # ticks a placement is charged (a header parameter): None takes the data file's designed value (30)
     lua: dict = field(default_factory=dict)  # overrides of the mod's tolerances (macro_builder.lua DEFAULTS)
+    release: bool = False                    # free the builder at the job's last placement; the cell's first crafts are measured while it works on (docs/EXECUTOR.md 15.11)
 
     def __post_init__(self):
         if self.tree_walk != "boxes":
@@ -86,16 +110,44 @@ class RealBuilder:
         self.logs: dict = {}         # per env: one dict per prepared BUILD of the env's running episode (reset(env) empties it), what was planned or why not
         self.counts = {"prepared": 0, "planned": 0, "refused": {}, "errors": {}}   # the same over the whole game (what the trace's meta reports); never reset
         self.last_plan: dict | None = None   # the plan of the last prepared BUILD, as sent to the mod
+        self._cell_bills: dict | None = None  # cell_bills(), computed once
 
     # ----------------------------------------------------------------------------------------------------------------- the mod's side
     def cfg_for_lua(self) -> dict:
-        """The spec's bill of every kind (the machine, its inserters, its chests) by item name, and the tolerances."""
+        """The spec's bill of every kind (the machine, its inserters, its chests) by item name, and the tolerances.  Under ``MacroSpec(builder_kinds=True)`` also
+        the builder's kinds (``kinds``) and, for those, the cell's own bill (``cell_bills``) in place of the spec's; with ``release`` the release flag."""
         from .spec import BILL_ITEMS  # noqa: F401  (the names the bill is made of are the spec's)
         sp, bills = self.spec, {}
         for k in sp.kinds:
             row = sp.kind_bill[k.index]
             bills[k.name] = {sp.items[i]: float(row[i]) for i in range(len(row)) if row[i] > 0}
-        return {"bills": bills, **self.cfg.lua}
+        out = {"bills": bills, **self.cfg.lua}
+        if getattr(sp, "builder_kinds", False):
+            out["kinds"] = builder_kind_names(sp)
+            bills.update(self.cell_bills())
+        if self.cfg.release:
+            out["release"] = True
+        return out
+
+    def cell_bills(self) -> dict:
+        """The bill of one cell of each builder kind, by kind name: what the cell solver lays out on an open grid with this builder's settings (the
+        machine, the inserters and the chests that carry the machine's full rate; the poles are the site's, ``pole_need``).  An assembler's cell is far
+        dearer than the spec's port count (a basic inserter moves about 0.83 items a second): the strategist claims THIS bill, so that the plan's
+        bill is in stock when the BUILD comes (macro_builder.lua refuses a plan whose bill is not)."""
+        if self._cell_bills is None:
+            from .solvers.cells import NoCell, kind_bill
+            from .spec import BILL_ITEMS
+            sp, out = self.spec, {}
+            for name in builder_kind_names(sp):
+                k = sp.kinds[sp.kind_index[name]]
+                try:
+                    b = kind_bill(k, self.kit, mode=self.cfg.mode, fuel=self.cfg.fuel, chest=BILL_ITEMS["chest"], pole=BILL_ITEMS["pole"],
+                                  inserters=(BILL_ITEMS["inserter"],))["bill"]
+                except NoCell:
+                    continue
+                out[name] = {it: float(n) for it, n in sorted(b.items()) if it != BILL_ITEMS["pole"] and n > 0}
+            self._cell_bills = out
+        return self._cell_bills
 
     def _set_arrival_tol(self, tol_end: float) -> None:
         """Tell the planner how far from its end a walk of the mod stops (``tol_end``, from the first prepare): ``Params.arrival_tol``, where the planner has that field
@@ -136,9 +188,14 @@ class RealBuilder:
     def settings(self) -> dict:
         """The builder's settings, for the trace's meta (``real_builder``)."""
         p, c = self.params, self.cfg
-        return {"hash": BUILDER_HASH, "place_ticks": p.place_ticks, "tree_walk": c.tree_walk, "margin": c.margin, "radius": c.radius, "fuel": c.fuel,
-                "mode": c.mode, "power": c.power, "reach_margin": p.reach_margin, "build_reach": p.build_reach, "facts_hash": p.facts_hash,
-                "tree_tile_cost": p.tree_tile_cost, "lua": dict(self.lua_tol)}
+        out = {"hash": BUILDER_HASH, "place_ticks": p.place_ticks, "tree_walk": c.tree_walk, "margin": c.margin, "radius": c.radius, "fuel": c.fuel,
+               "mode": c.mode, "power": c.power, "reach_margin": p.reach_margin, "build_reach": p.build_reach, "facts_hash": p.facts_hash,
+               "tree_tile_cost": p.tree_tile_cost, "lua": dict(self.lua_tol)}
+        if c.release:  # (only when set: the meta of every other game stays what it was)
+            out["release"] = True
+        if getattr(self.spec, "builder_kinds", False):
+            out["kinds"] = builder_kind_names(self.spec)
+        return out
 
     @property
     def log(self) -> list:
@@ -244,6 +301,10 @@ class RealBuilder:
         rec: dict = {"window": [x0, y0, w, h], "hint": hint, "tiles": {Terrain(i).name: int(c) for i, c in enumerate(counts) if c}}
         from .spec import BILL_ITEMS
         site = (hint[0] - x0, hint[1] - y0)
+        if prep.get("centre"):   # a builder kind's cell (its own lattice class, a whole block): the machine starts in the middle of the block, the solver moves it by ``radius``
+            mach_gd = gd.machines[next(k.machine for k in self.spec.kinds if k.name == kind)]
+            site = (int(math.floor((hint[0] + hint[2] + 1) / 2.0 - mach_gd.tile_width / 2.0)) - x0,
+                    int(math.floor((hint[1] + hint[3] + 1) / 2.0 - mach_gd.tile_height / 2.0)) - y0)
         cgrid = sv["with_wells_blocked"](grid)   # the cell's free-tile map: no pole, chest or inserter on the footprint of a well of oil
         cp = plan_cell(kind, site, None, cgrid, None, kit=kit, mode=cfg.mode, radius=cfg.radius, fuel=cfg.fuel, power=cfg.power,
                        chest=BILL_ITEMS["chest"], pole=BILL_ITEMS["pole"], inserters=(BILL_ITEMS["inserter"],))

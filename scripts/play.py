@@ -50,7 +50,8 @@ def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Name
             executor["min_wells"] = a.min_wells
         return RealBackend(spec, 1, instance_ids=[a.instance], seed=a.seed,
                            cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics), record_log=not getattr(a, "no_record_log", False),  # record_log: the mod's evidence and its own chained log, for the audit
-                                          builder=(BuilderConfig(place_ticks=getattr(a, "place_ticks", None)) if getattr(a, "real_builder", False) else None)))
+                                          builder=(BuilderConfig(place_ticks=getattr(a, "place_ticks", None), release=bool(getattr(a, "builder_release", False)))
+                                                   if getattr(a, "real_builder", False) else None)))
     raise ValueError(kind)
 
 
@@ -75,7 +76,7 @@ def trained_with(ckpt: str) -> str:
     return f"\n{said}"
 
 
-def make_policy(name: str, spec: MacroSpec, env: MacroVecEnv, a: argparse.Namespace):
+def make_policy(name: str, spec: MacroSpec, env: MacroVecEnv, a: argparse.Namespace, backend=None):
     """-> callable(raw, mask, obs) -> actions [B]"""
     if name == "random":
         g = torch.Generator(device=env.device).manual_seed(a.seed)
@@ -85,7 +86,9 @@ def make_policy(name: str, spec: MacroSpec, env: MacroVecEnv, a: argparse.Namesp
 
         from factorio_rl.baselines.scripted import ScriptedConfig
 
-        strat = ScriptedStrategist(spec, ScriptedConfig(job_materials=bool(getattr(a, "job_materials", False))))
+        bills = backend._builder.cell_bills() if (spec.builder_kinds and backend is not None and getattr(backend, "_builder", None)) else {}
+        strat = ScriptedStrategist(spec, ScriptedConfig(job_materials=bool(getattr(a, "job_materials", False)),
+                                                        job_bills=bills))
         return lambda raw, mask, obs: strat.act(raw, mask)
     if name.startswith("ckpt:"):
         from factorio_rl.agent.model import Policy
@@ -166,10 +169,17 @@ def main() -> int:
                          "cell and trip solvers on the map around the site (docs/EXECUTOR.md 15, slice E3).  Off by default: the R1 job")
     ap.add_argument("--place-ticks", type=int, default=None, metavar="TICKS",
                     help="with --real-builder: game ticks a placement is charged (a header parameter; default: the data file's designed value, 30)")
+    ap.add_argument("--builder-kinds", action="store_true",
+                    help="with --real-builder: MacroSpec(builder_kinds=True), the builder also walks the BUILDs of steel and electric furnaces, assemblers "
+                         "with solid recipes and labs (docs/EXECUTOR.md 15.9 step 2); the strategist claims each cell's own bill")
+    ap.add_argument("--builder-release", action="store_true",
+                    help="with --real-builder: the builder is free at a job's last placement, the cell's first crafts are measured while it works on")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
     if a.place_ticks is not None and not a.real_builder:
         ap.error("--place-ticks needs --real-builder")
+    if (a.builder_kinds or a.builder_release) and not a.real_builder:
+        ap.error("--builder-kinds and --builder-release need --real-builder")
     if a.real_builder and not a.job_materials:
         ap.error("--real-builder needs --job-materials (the jobs it builds are the furnace cells' BUILDs)")
     if a.craft_ticks is not None and a.craft_ticks < 1:  # as train_macro.py: 0 is not a way to say "the default"
@@ -180,11 +190,12 @@ def main() -> int:
         ap.error("--job-materials needs --backend real --logistics inserters --policy scripted (the simulator's jobs are the spec's builder_jobs)")
     jobs = {n: bool(getattr(a, n)) for n in JOB_SETTINGS}
     jobs_set = ", ".join("--" + n.replace("_", "-") for n in JOB_SETTINGS if jobs[n])
-    if jobs_set and a.backend == "real":
+    real_jobs = ", ".join("--" + n.replace("_", "-") for n in JOB_SETTINGS if jobs[n] and n != "builder_kinds")  # builder_kinds: the real builder's
+    if real_jobs and a.backend == "real":
         # docs/MACRO_SPEC.md section 10 ("what waits for the real backend"): the mod does not decode REMOVE or CONNECT, the executor does not take the
         # spec's bill from the stock, has no use for cliff explosives and keeps its stock caps, and the backend reports no pending job.  A game
         # recorded under such a spec would carry the settings in its header and have played none of them.
-        ap.error(f"{jobs_set}: the real backend does not run the job settings yet (docs/MACRO_SPEC.md section 10).  Play the policy with "
+        ap.error(f"{real_jobs}: the real backend does not run the job settings yet (docs/MACRO_SPEC.md section 10).  Play the policy with "
                  f"--backend sim, or evaluate it with python -m factorio_rl.train_macro --resume <run> --eval-only")
     if a.duration_table is not None and not a.builder_jobs:
         ap.error("--duration-table is the duration table of --builder-jobs: without --builder-jobs the simulator has none")
@@ -208,7 +219,7 @@ def main() -> int:
     backend = make_backend(a.backend, spec, codec, a)
     env = MacroVecEnv(backend, codec, EnvConfig(max_game_seconds=a.max_hours * 3600.0, max_steps=a.max_steps,
                                                 step_limit_terminal=a.step_limit_terminal))
-    policy = make_policy(a.policy, spec, env, a)
+    policy = make_policy(a.policy, spec, env, a, backend)
     name = a.name or f"{a.backend}_{a.policy.split(':')[0]}_s{a.seed}"
     out = Path("runs/play") / f"{name}.jsonl"
     # a game of this name that ran before left its trace and these files: nothing of it may be read with the new trace (a leftover X.jobs.jsonl: issue 13), and its

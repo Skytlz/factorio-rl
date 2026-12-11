@@ -37,6 +37,17 @@ macro.ABSTRACTIONS = { "flat_build_time", "free_clearing", "free_drill_moves", "
 
 local floor, ceil, max, min = math.floor, math.ceil, math.max, math.min
 local concat = table.concat
+
+--- Is a BUILD of kind `K` a job (docs/EXECUTOR.md 15.9 step 2)?  The R1 skill's job kinds (`S.job_kinds`, the furnace kinds of the job level), and with the
+--- real builder also the kinds Python sent in `cfg.builder.kinds` (`S.builder_kinds`, set by builder.setup only under MacroSpec(builder_kinds=True)).  With
+--- the builder off, or the setting off, this is the old test `S.job_kinds[K.name]`.
+local function is_job(S, K)
+  return S.job_kinds[K.name] or (S.builder ~= nil and S.builder_kinds ~= nil and S.builder_kinds[K.name] == true)
+end
+
+--- The site-cache key and the lattice class of kind `K`'s cell: a builder kind's own class (one per machine footprint), else the R1 cell class.
+local function cell_key(K) return K.builder_cell_key or K.cell_key end
+local function cell_cls(K) return K.builder_cell_cls or K.cell_cls end
 local ST = defines.entity_status
 local SILO = defines.rocket_silo_status
 
@@ -90,7 +101,7 @@ local function on_period()
       if #S.P.broken > 0 then heal_poles(S) end
       if #S.P.pending > 0 then hook_up_pending(S) end
     end
-    if S.job then skill.advance(S) end
+    if S.job or (S.measuring and #S.measuring > 0) then skill.advance(S) end -- (released jobs: their windows end here too)
     logistics.run(S)
   end
 end
@@ -350,7 +361,7 @@ end
 -- ------------------------------------------------------------------ sites and pole plans
 find_site = function(S, K, cell)
   local P = S.P
-  if cell then return plan.district_site(P, K.cell_cls, K.machine, false) end
+  if cell then return plan.district_site(P, cell_cls(K), K.machine, false) end
   if K.role == "miner" then
     if K.site_key == "unsupported" then return nil end
     return plan.ore_site(P, K.resource, K.machine, K.w, K.w == 3 and S.cfg.min_ore_electric or S.cfg.min_ore_burner)
@@ -406,8 +417,8 @@ local function refresh_plans(S)
     end
     S.site_ok[k] = c.site and 1 or 0
     S.pole_need[k] = c.site and #c.poles or 0
-    if S.job_kinds[K.name] then -- the cell of a job kind (its inserters are electric whatever its machine is)
-      local cc = cache[K.cell_key]
+    if is_job(S, K) then -- the cell of a job kind (its inserters are electric whatever its machine is)
+      local cc = cache[cell_key(K)]
       if cc == nil then
         cc = { site = false, poles = {} }
         for _ = 1, 50 do
@@ -422,7 +433,7 @@ local function refresh_plans(S)
           end
           plan.reject_site(P, site)
         end
-        cache[K.cell_key] = cc
+        cache[cell_key(K)] = cc
       end
       S.cell_ok[k] = cc.site and 1 or 0
       S.cell_need[k] = cc.site and #cc.poles or 0
@@ -606,7 +617,7 @@ end
 --- Does a BUILD of kind `K` run as a job right now?  Only when the cell can be built: a cell site exists, the bill of materials is in
 --- stock and the factory has power (a steam engine stands).  Otherwise it is the flat build (flat_build_time).
 local function use_cell(S, K, k)
-  if S.builder and S.job_kinds[K.name] then -- the real builder reads the spec's bill (furnace, inserters, chests: all from stock)
+  if S.builder and is_job(S, K) then -- the real builder reads its bill (the spec's, or the cell's for a builder kind: machine, inserters, chests, all from stock)
     return S.cell_ok[k] == 1 and #S.engines > 0 and builder.bill_in_stock(S, K)
   end
   return S.job_kinds[K.name] and S.cell_ok[k] == 1 and #S.engines > 0 and skill.bill_in_stock(S)
@@ -618,7 +629,7 @@ local function do_build(S, name)
   local K = S.kinds[k]
   local P, inv = S.P, S.inv
   if inv.get_item_count(K.machine) < 1 then return fail(S, "build " .. name .. ": no " .. K.machine .. " in stock") end
-  if S.job_kinds[name] then refresh_plans(S) end -- S.cell_ok is as old as the last refresh: a stale 1 refused the BUILD with "no site"
+  if is_job(S, K) then refresh_plans(S) end -- S.cell_ok is as old as the last refresh: a stale 1 refused the BUILD with "no site"
   local job = use_cell(S, K, k)
   if job and S.job then
     S.job_stats.blocked = S.job_stats.blocked + 1
@@ -633,8 +644,8 @@ local function do_build(S, name)
     if builder.begin(S, K, k) then return true end
     job, counted = false, true
   end
-  if S.job_kinds[name] and not job then S.job_stats.flat = S.job_stats.flat + 1 end -- the cell cannot be built yet: the flat build
-  if S.builder and S.job_kinds[name] and not job and not counted then
+  if is_job(S, K) and not job then S.job_stats.flat = S.job_stats.flat + 1 end -- the cell cannot be built yet: the flat build
+  if S.builder and is_job(S, K) and not job and not counted then
     builder.count_flat(S, S.cell_ok[k] ~= 1 and "no cell site" or (#S.engines == 0 and "no power: no steam engine" or "the bill is not in stock"))
   end
   local cleared0 = { trees = P.cleared.trees, rocks = P.cleared.rocks } -- before the site is prepared (the job's clearing)
@@ -643,7 +654,7 @@ local function do_build(S, name)
   local tries = 0 -- sites of this BUILD that enemies stood on
   while true do
     refresh_plans(S)
-    local c = S.site_cache[job and K.cell_key or K.site_key]
+    local c = S.site_cache[job and cell_key(K) or K.site_key]
     if not c.site then
       if tries > 0 then return blocked(S, "build " .. name .. ": enemy units on the site, no other site") end
       return fail(S, "build " .. name .. ": no site")
@@ -1321,7 +1332,7 @@ local function observe(S)
   local site_ok, pole_need = {}, {}
   for k, K in ipairs(S.kinds) do
     machines[k] = INT[K.n] or num(K.n)
-    local cellk = S.job_kinds[K.name] and use_cell(S, K, k)
+    local cellk = is_job(S, K) and use_cell(S, K, k)
     site_ok[k] = INT[cellk and S.cell_ok[k] or S.site_ok[k]]
     pole_need[k] = cellk and num(S.cell_need[k]) or INT[S.pole_need[k]] or num(S.pole_need[k])
     local w = 0
@@ -1516,6 +1527,15 @@ bridge.register("macro_info", function(req)
     local a = defence.analyse(S)
     out.batteries = a.batteries
     out.next_turret = a.options[1]
+  end
+  if req.kinds then -- the job-kind gate (docs/EXECUTOR.md 15.9 step 2, test (c)): which kinds are jobs and under which cell keys
+    out.kinds = {}
+    for _, K in ipairs(S.kinds) do
+      out.kinds[#out.kinds + 1] = { name = K.name, job = S.job_kinds[K.name] == true, builder = (S.builder_kinds or {})[K.name] == true,
+                                    is_job = is_job(S, K) and true or false, cell_key = K.cell_key or false, builder_cell_key = K.builder_cell_key or false }
+    end
+    out.measuring = S.measuring and #S.measuring or 0
+    out.release = (S.builder and S.builder.release) or false
   end
   if req.sites then
     out.sites = {}

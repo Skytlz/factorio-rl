@@ -935,7 +935,7 @@ def dc_fields_of(raw):
 # CONNECT, cliffs, caps off.  Each is off by default, enters the fingerprint only when set and has a test where its clause changes
 # a mask, an observation or a table.
 # ============================================================================================================================
-SETTINGS = tuple(JOB_SETTINGS)  # remove, bill, builder_jobs, cliffs, caps_off
+SETTINGS = tuple(JOB_SETTINGS)  # remove, bill, builder_jobs, cliffs, caps_off, builder_kinds
 # fingerprint, (items, kinds, techs, hand, actions) and observation size of each setting alone on the default MDP (peaceful), pinned
 JOB_PINS = {
     # remove and bill are jobs of the builder: the spec refuses them without builder_jobs (slice O, part 1), so these two are pinned WITH it
@@ -946,9 +946,12 @@ JOB_PINS = {
     "builder_jobs": ("ef49674aaae2", (61, 116, 47, 36, 203), 929),
     "cliffs": ("3cd3ff0eaa05", (65, 123, 51, 39, 217), 862),
     "caps_off": ("28213734cd7e", (61, 116, 47, 36, 203), 810),
+    # builder_kinds needs logistics (the real builder's job kinds exist only there): pinned on "inserters" (whose own fingerprint is cf2b31eaa26b)
+    "builder_kinds": ("8da7d4fe134d", (64, 122, 48, 39, 213), 2141),
 }
 BELTS_PINS = {"belts": ("b2491f05333d", (67, 128, 48, 42, 268), 2237)}
-JOB_PIN_KW = {"remove": dict(remove=True, builder_jobs=True), "bill": dict(bill=True, builder_jobs=True)}  # the valid spec each pin is of
+JOB_PIN_KW = {"remove": dict(remove=True, builder_jobs=True), "bill": dict(bill=True, builder_jobs=True),
+              "builder_kinds": dict(logistics="inserters", builder_kinds=True)}  # the valid spec each pin is of
 
 
 def sizes(sp):
@@ -973,7 +976,7 @@ def test_the_eight_existing_fingerprints_and_sizes_are_what_they_were(spec):
 
 
 def test_the_job_settings_are_versioned_and_each_has_its_own_fingerprint_part(spec):
-    assert JOB_SETTINGS == {"remove": 1, "bill": 5, "builder_jobs": 1, "cliffs": 1, "caps_off": 1} and CONNECT_LAYOUT == 1
+    assert JOB_SETTINGS == {"remove": 1, "bill": 5, "builder_jobs": 1, "cliffs": 1, "caps_off": 1, "builder_kinds": 1} and CONNECT_LAYOUT == 1
     assert JOB_FIELDS == ("pending_job", "connect_ok", "connect_need") and (PENDING_NONE, PENDING_HOUSEKEEPING) == (-1, -2)
     assert (DUR_ISSUE, DUR_CRAFT, DUR_BUILD) == (30, 30, 120)
     base = MacroSpec(spec.gd)
@@ -985,7 +988,8 @@ def test_the_job_settings_are_versioned_and_each_has_its_own_fingerprint_part(sp
         assert getattr(sp, name) is True and f"+{name.replace('_', '-')}" in sp.summary() and sp.to_json()[name] is True
         # the blob: the default's, plus ONE key of its own, "v<version>"
         blob = {"items": sp.items, "kinds": [k.name for k in sp.kinds], "hand": sp.hand, "techs": sp.techs, "n_actions": sp.n_actions,
-                "version": sp.gd.version, **{k: f"v{JOB_SETTINGS[k]}" for k in kw}}
+                "version": sp.gd.version, **{k: f"v{JOB_SETTINGS[k]}" for k in kw if k in JOB_SETTINGS},
+                **({"logistics": f"{kw['logistics']}/{LOGISTICS_LAYOUT}"} if kw.get("logistics") else {})}
         assert sp.fingerprint == hashlib.sha1(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:12]
         seen.add(sp.fingerprint)
     assert len(seen) == 1 + len(SETTINGS)
@@ -1003,12 +1007,16 @@ def test_the_job_settings_are_versioned_and_each_has_its_own_fingerprint_part(sp
                 with pytest.raises(ValueError, match="builder_jobs"):
                     MacroSpec(spec.gd, logistics=stage, **given)
                 continue
+            if given["builder_kinds"] and stage is None:  # the real builder's kinds exist only under logistics
+                with pytest.raises(ValueError, match="needs logistics"):
+                    MacroSpec(spec.gd, logistics=stage, **given)
+                continue
             valid += 1
             sp = MacroSpec(spec.gd, logistics=stage, **given)
             fps.add(sp.fingerprint)
             if not any(combo) and stage is None:
                 assert sp.fingerprint == "55897a13be6c"
-    assert len(fps) == valid == 3 * 20  # of the 32 combinations of the five, 12 ask for REMOVE or the bill without the builder
+    assert len(fps) == valid == 20 + 2 * 40  # of the 32 combinations of the first five, 12 ask for REMOVE or the bill without the builder; builder_kinds needs a stage
     # belts: CONNECT is part of the logistics key of the fingerprint
     for stage, (fp, size, obs) in BELTS_PINS.items():
         sp = MacroSpec(spec.gd, logistics=stage)

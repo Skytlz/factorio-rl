@@ -107,6 +107,9 @@ class ScriptedConfig:
     remove_reach: float = 0.5  # REMOVE a drill when every slot of its resource is taken, ore is left and the drills reach less than this many slots' worth
     bill_skip: float = 300.0  # under bill: a candidate whose bill stayed incomplete for bill_patience is left alone this long, so that other work goes on
     wait_long_busy: float = 90.0  # a long wait (60 s) only while the builder will be busy at least this long (else look again after 10 s)
+    # ---- the real builder beyond the furnaces (MacroSpec(builder_kinds=True); slice 1 of docs/LOGISTICS_RECONCILIATION.md).  Read only with job_materials.
+    job_bills: dict = field(default_factory=dict)  # kind name -> {item: count}: the bill of the builder's cell of the kind (exec_builder.RealBuilder.cell_bills),
+                                                   # claimed in place of the spec's port count; scripts/play.py fills it under --builder-kinds
 
 
 # ----------------------------------------------------------------------------- static tables
@@ -157,6 +160,10 @@ class _Tables:
             entry = min({k.machine for k in furn}, key=lambda m: float(s.item_value[s.item_index[m]]))
             for k in furn:
                 self.job_kind[k.index] = k.machine == entry
+        if getattr(s, "builder_kinds", False):  # the real builder walks these too (furnaces of every tier, assemblers with solid recipes, the lab)
+            from ..exec_builder import builder_kind_names
+            for name in builder_kind_names(s):
+                self.job_kind[s.kind_index[name]] = True
         # raw items and their base value (the convention of MacroSpec._item_values)
         self.raw = np.zeros(I, bool)
         self.raw_value = np.full(I, np.inf)
@@ -891,6 +898,10 @@ class ScriptedStrategist:
         ``bill``, and in the real game for the kinds its backend runs as jobs (a superset of what that job takes, see docs/SCRIPTED_EXECUTOR.md O)."""
         if not (self.spec.bill or (self.real_jobs and self.tb.job_kind[kind])):
             return []
+        cell = self.cfg.job_bills.get(self.spec.kinds[kind].name) if self.real_jobs else None
+        if cell:  # the builder's cell of the kind (its inserters carry the machine's full rate): its own bill, not the spec's port count
+            item, ix = self.spec.kind_item[kind], self.spec.item_index
+            return [(ix[it], float(n)) for it, n in cell.items() if it in ix and ix[it] != item and ix[it] != self.codec.bill_pole and n > 0]
         row, item = self.spec.kind_bill[kind], int(self.spec.kind_item[kind])
         return [(int(i), float(row[i])) for i in np.nonzero(row > 0)[0] if i != item and i != self.codec.bill_pole]
 
