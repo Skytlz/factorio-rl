@@ -224,7 +224,7 @@ coordinator measured on real maps with the executor (`scripts/slot_survey.py`, 1
 | share of a slot under a burner drill | 0.30-0.36 | 0.32-0.34 on every map and resource |
 | pole line to a patch | 3-13 poles; crude oil 26-75 | nearest slot 24-89 tiles away, poles on a 7-tile lattice; nearest well 179 / 260 / 396 tiles, first pumpjack roughly 26-75 poles |
 | oil wells | 8-24 (5-18 until issue 31) | with the executor's `min_wells` 8, 48 maps (`runs/pole_survey_minwells8_48maps.json`): 9 / 16.5 / 24 known wells (min 8; 13 maps at the executor's cap of 24), 9 / 16.5 / 24 with a pumpjack (one map 4: no pole line to its second field). With `min_wells` 3 it was 4 / 9 / 23 |
-| oil fields (`oil_fields`, opt-in) | one field (default); surveyed mix 35 / 46 / 17 / 2 % for 1 - 4 fields, line to a further field 25-110 poles | `scripts/pole_survey.py`, 48 maps: 1 / 2 / 3 / 4 fields on 17 / 22 / 8 / 1 maps; first field 1 / 4 / 10 wells; line to the first field 6 / 27 / 70 poles, to a later one 27 / 47 / 105 (max 168); wells known 4 / 8 / 21 |
+| oil fields (`oil_fields`, opt-in) | one field (default); surveyed mix 8 / 42 / 35 / 15 % for 1 - 4 fields (35 / 46 / 17 / 2 % until issue 37), line to a further field 25-110 poles | `scripts/pole_survey.py`, 48 maps, the executor's `min_wells` 8 (`runs/pole_survey_master_0d8dd60.json`; map for map the survey of the row above): 1 / 2 / 3 / 4 / 6 fields on 4 / 20 / 17 / 6 / 1 maps; first field 1 / 4 / 11 wells; line to the first field 6 / 28 / 70 poles, to a later one 29 / 57 / 103 (max 168); 1.6 poles for a pumpjack inside a field. With `min_wells` 3 (`runs/pole_survey.json`): 17 / 22 / 8 / 1 maps, first field 1 / 4 / 10 wells, later line 27 / 47 / 105 |
 | mean well yield | 130-170 % | 1.34 / 1.48 / 1.66 |
 | wood within reach | 3.5k-9k | 916 / 1908 / 2301 trees, 4 wood each |
 
@@ -232,15 +232,20 @@ coordinator measured on real maps with the executor (`scripts/slot_survey.py`, 1
 pole line, every later one a single pole.  On real maps the wells lie in one to four fields and
 the first pumpjack of each field needs a line of its own, longer than the first
 (`docs/PPO.md` section 13).  `SimConfig(oil_fields=SURVEYED_OIL_FIELDS)` (`--sim-cfg
-"oil_fields=(0.35,0.46,0.17,0.02)"`) draws the number of fields with those probabilities,
+"oil_fields=(0.08,0.42,0.35,0.15)"`) draws the number of fields with those probabilities,
 splits the wells among them at random (at least one each, filled in order), keeps
 `pole_line["crude-oil"]` for the first field and draws the line of every further field from
 `oil_field_line` (25-110).  `pole_need` of the pumpjack is then the line of the field the next
 pumpjack opens, and 1 inside a field; a field's line stays paid when its pumpjacks are destroyed.
-Without the setting nothing else is drawn, so a seed gives the same map as before.  Not modelled:
-the number of fields under `min_wells` 8 (1 / 2 / 3 / 4 / 6 fields on 4 / 20 / 17 / 6 / 1 of 48 maps; the mix above was
-surveyed with `min_wells` 3) and the line growing shorter
-as the factory spreads.
+Without the setting nothing else is drawn, so a seed gives the same map as before.  The mix was
+(0.35, 0.46, 0.17, 0.02) until issue 37, surveyed with the executor's `min_wells` 3; the runs
+trained with it (`runs/sim_oilf_s*`) keep it in their `run.json`, and it is still a valid value
+of the setting.  Not modelled: a fifth and sixth field (one map of 48 has six; it is counted as
+four), the size of the first field (1 / 4 / 11 wells on the maps, a random share of the wells
+here), and the line growing shorter as the factory spreads.
+
+**Oil well depletion** (`oil_depletion`, opt-in): wells lose yield as they are pumped, as in the
+game (section 6).  Off by default, so a seed gives the same game as before.
 
 `SimConfig.deterministic()` (= `randomize=False`) gives every env and every episode the midpoint
 of each range: iron 85 slots x 11k = 935k ore, copper 78 x 11k = 858k, coal 53 x 13k = 689k, stone
@@ -252,7 +257,7 @@ fallback, so `--sim-cfg "slot_ore={'default': (4e3, 6e3)}" oil_wells="(4, 4)"` w
 ## 6. Approximations and known differences from the real game
 
 Besides the differences listed in MACRO_SPEC section 7 (fluid flow instead of whole crafts in
-individual machines, constant well yield, hand-craft statistics; ore is no longer pooled per
+individual machines, constant well yield (by default; see the oil wells below), hand-craft statistics; ore is no longer pooled per
 resource, section 4):
 
 * **One-pass rationing.**  The shares of a scarce ingredient are proportional to what the
@@ -300,10 +305,54 @@ transfer runs; not modelled unless stated):
 * **Brown-outs**: the game's network reports a demand 16/15 of the nominal draw, so its
   `power_sat` reads 0.567 where machines really run at 0.605 of full speed; the simulator reports
   0.605 for both.
-* **Oil wells** lose yield in the game: by the prototype data (`infinite_depletion_amount` 10 of
-  `normal` 300000 per pumpjack cycle, `minimum` 60000) 12 percentage points of the base yield per
-  hour of pumping, down to 20 %.  Constant here, so a long game has more oil in its late phases
-  than the real one (a 150 % well is at 90 % after five hours).
+* **Oil wells** lose yield in the game.  Measured on 2026-12-07 with `scripts/oil_wells_measure.py`
+  (about 30 s): ten wells of 20 - 200 % on a fresh map, one powered pumpjack each, the oil taken
+  out every 20 s, 16 game hours, and the same wells in the simulator (`tests/test_oil_vs_game.py`
+  runs five of them for three hours).  A pumpjack makes one cycle
+  per second (mining speed 1, mining time 1).  Above 100 % a cycle gives 10 x yield crude oil and
+  takes `infinite_depletion_amount` (10) from the well; below 100 % a cycle gives 10 and takes 10,
+  but the cycles slow down in proportion to the yield.  A working pumpjack therefore makes
+  10 x yield crude oil per second either way, and its well loses **0.12 x min(yield, 1) per hour**
+  (0.12 = 10 x 3600 / `normal` 300 000): linearly above 100 % (a 150 % well is at 100 % after
+  4.2 hours), exponentially below it (half-life 5.8 hours).  The floor is not the prototype's
+  `minimum` (60 000, 20 %) alone but **max(minimum, starting amount x minimum / normal)**: a well
+  that started at 150 % stops at 30 %.  A well without a pumpjack, or whose pumpjack stands still
+  (no power, output full), keeps its yield.  The earlier note here (12 points per hour down to
+  20 %) was derived from the prototype alone, and both parts were wrong below 100 %.  The map-100
+  trace of `docs/PPO.md` section 13 agrees with the measurement: the summed yield of its three
+  pumped wells fell 0.35 per hour while all were above 100 % (0.36 predicted) and 0.185 per hour
+  in the last two hours, all below (0.188 predicted).
+
+  `SimConfig(oil_depletion=True)` (`--sim-cfg oil_depletion=True`; **off by default**) models
+  this.  Every env holds the yield of each of its wells (`well_y`, all at the episode's
+  `oil_yield` at reset).  The pumpjacks stand on the first wells in the order they were built and
+  make the summed yield of those wells, so a new pumpjack gets a fresh well.  After every step,
+  each occupied well loses 0.12 x min(yield, 1) per hour of the time the pumpjacks worked, down to
+  its floor.  That time is taken from the machine-seconds the sub-steps worked, so brown-outs and
+  a full stock slow the depletion as in the game.  `RawObs.ore` of crude oil is the summed yield
+  of all wells, as the real backend reports it (`macro.lua`: the wells the executor knows).
+  A pumpjack pollutes per second of work whatever the yield of its well, in the threat model as
+  in the game (prototype emissions; `ratemod` holds the yield the step's pumpjacks work at).
+  Against the 16-hour measurement every simulated well is within 0.006 yield of the game's, and
+  the oil pumped is the same (2 549 059 in the game, 2 549 063 in the simulator).
+  Not modelled: the wells of one map differ in yield (the simulator gives each the episode's
+  mean), and a pumpjack that is destroyed and rebuilt goes back to the last occupied well rather
+  than to the one it stood on.  Without the setting every well keeps its yield, so a long game
+  has more oil in its late phases than the real one: a 150 % well is at 90 % after five hours
+  of pumping and at 50 % after ten.
+
+  What it changes for the recipe's policies (2026-12-07; `sim_ac_s1` - `s4`, 256 simulated games
+  each under their own settings, the same maps with and without depletion;
+  `scripts/eval_sim_cfg.py RUNS --toggle oil_depletion [--sim-cfg "{'oil_wells': (4, 4)}"]`):
+
+  | wells per map | launched without depletion | launched with depletion | game hours |
+  |---|---|---|---|
+  | 8 - 24 (default) | 92.2 / 91.4 / 90.2 / 95.7 % | 91.0 / 94.5 / 89.8 / 96.1 % | the same |
+  | 4 (`oil_wells=(4, 4)`) | 90.6 / 93.4 / 90.6 / 96.1 % | 77.0 / 80.9 / 60.2 / 93.4 % | 0.5 - 1.8 longer |
+
+  With many wells the policies have oil to spare and the decay does not bind before the launch.
+  On few wells, where the real failures of `docs/PPO.md` section 13 came from, the default
+  simulator rates them as good as anywhere, and with depletion they lose up to 30 points.
 
 Not calibrated against the real game here (that is `docs/CALIBRATION.md`, with the real backend).
 
@@ -381,6 +430,18 @@ second research with `tech_progress` still filled; a fuzz of valid actions (peac
 defence under attack) in which no progress is lost; without a switch the variant plays the
 default game (same state, `RawObs` and default part of the observation, same reward); cpu =
 cuda; a codec or backend of another spec is refused.
+
+**Oil well depletion** (6 tests): the simulated wells follow the closed form of the measured law (200 %
+to 22 %, linear above 100 %, exponential below, the floors); only the wells under pumpjacks lose
+yield and a new pumpjack makes the oil of a fresh well; no power, no depletion, and with the stock
+at its cap the wells lose exactly what the oil pumped took; off by default, a reset makes the wells
+fresh, `set_state(wells=...)` refuses more wells than the simulator holds; `train_macro --sim-cfg
+oil_depletion=True` reaches the simulator; under `defence` a pumpjack on a depleting well pollutes
+as much per hour as on a fresh one.  `tests/test_oil_vs_game.py` (game, 7 s, through
+`scripts/oil_wells_measure.py`): five wells of 22 - 200 % in the running game and in the simulator
+for three hours, every half hour within
+0.005 yield, the two floors (20 %, and 30 % for a well the game made at 150 %) and the oil
+pumped within 1 %.
 
 `tests/test_scripted.py` (16 tests): section 10.
 
