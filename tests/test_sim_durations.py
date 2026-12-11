@@ -119,7 +119,7 @@ EVOLUTION_FLIPS = 8.0 * 2.0 ** -24
 # written out here, so that the games go on pinning the simulator's RULES against the recording while the default MAPS are free to
 # follow the real game.  ``oil_wells``: (5, 18) until issue 31, then (8, 24) (the wells the executor knows with ``min_wells`` 8);
 # ``PRE_SURVEY_MAPS``: the slots, ore per slot, oil yield and wood before the survey at the executor's radius (2026-12-10).
-REFERENCE_MAPS = dict(oil_wells=(5, 18), **PRE_SURVEY_MAPS)
+REFERENCE_MAPS = dict(oil_wells=(5, 18), oil_depletion=False, **PRE_SURVEY_MAPS)  # (wells that keep their yield: the default until issue 60)
 
 
 _WEIGHTS: dict = {}

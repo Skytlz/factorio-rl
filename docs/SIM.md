@@ -251,8 +251,9 @@ of the setting.  Not modelled: a fifth and sixth field (one map of 48 has six; i
 four), the size of the first field (1 / 4 / 11 wells on the maps, a random share of the wells
 here), and the line growing shorter as the factory spreads.
 
-**Oil well depletion** (`oil_depletion`, opt-in): wells lose yield as they are pumped, as in the
-game (section 6).  Off by default, so a seed gives the same game as before.
+**Oil well depletion** (`oil_depletion`, on by default since issue 60, 2026-12-11): wells lose yield as they are pumped, as in
+the game (section 6).  `--sim-cfg oil_depletion=False` gives the wells that keep their yield, the model of the games recorded
+before and of the policies trained before; the pinned reference games keep it (`ORIGIN_MAPS`, `REFERENCE_MAPS` in the tests).
 
 `SimConfig.deterministic()` (= `randomize=False`) gives every env and every episode the midpoint
 of each range: iron 445 slots x 38.5k = 17.1M ore, copper 338 x 38k = 12.8M, coal 318 x 43k = 13.7M,
@@ -332,7 +333,7 @@ transfer runs; not modelled unless stated):
   pumped wells fell 0.35 per hour while all were above 100 % (0.36 predicted) and 0.185 per hour
   in the last two hours, all below (0.188 predicted).
 
-  `SimConfig(oil_depletion=True)` (`--sim-cfg oil_depletion=True`; **off by default**) models
+  `SimConfig.oil_depletion` (**on by default** since issue 60, 2026-12-11; `--sim-cfg oil_depletion=False` turns it off) models
   this.  Every env holds the yield of each of its wells (`well_y`, all at the episode's
   `oil_yield` at reset).  The pumpjacks stand on the first wells in the order they were built and
   make the summed yield of those wells, so a new pumpjack gets a fresh well.  After every step,
@@ -443,7 +444,7 @@ cuda; a codec or backend of another spec is refused.
 **Oil well depletion** (6 tests): the simulated wells follow the closed form of the measured law (200 %
 to 22 %, linear above 100 %, exponential below, the floors); only the wells under pumpjacks lose
 yield and a new pumpjack makes the oil of a fresh well; no power, no depletion, and with the stock
-at its cap the wells lose exactly what the oil pumped took; off by default, a reset makes the wells
+at its cap the wells lose exactly what the oil pumped took; on by default (issue 60), a reset makes the wells
 fresh, `set_state(wells=...)` refuses more wells than the simulator holds; `train_macro --sim-cfg
 oil_depletion=True` reaches the simulator; under `defence` a pumpjack on a depleting well pollutes
 as much per hour as on a fresh one.  `tests/test_oil_vs_game.py` (game, 7 s, through

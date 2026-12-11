@@ -104,8 +104,9 @@ class SimConfig:
     # Wells lose yield as they are pumped, as in the game (measured, docs/SIM.md section 6): every second a pumpjack works takes
     # 0.12 x min(yield, 1) from its well (0.12 = infinite_depletion_amount x cycles per second / normal), down to 20 % of the well's
     # starting yield or 20 %, whichever is higher.  The pumpjacks stand on the first wells, and their output is the yield of those.
-    # False (the default): every well keeps its yield, the model the policies so far were trained on.
-    oil_depletion: bool = False
+    # True (the default since issue 60, agreed 2026-12-11; landed with the surveyed maps of issue 63).  False: every well keeps its yield,
+    # the model of the games recorded before (the pinned reference games keep it) and of the policies trained before.
+    oil_depletion: bool = True
     pole_line: dict = field(default_factory=_default_pole_line)  # poles to electrify each resource patch
     # Oil fields.  On real maps the wells lie in one to four fields (six on one map of 48), and the first pumpjack of every field needs a
     # pole line of its own (scripts/pole_survey.py, 48 maps, the executor's min_wells 8, 30 electric drills per ore placed first: 1 / 2 /

@@ -455,7 +455,9 @@ def test_turrets_are_wanted_in_proportion_and_placed_at_once(dspec):
 
 def test_defends_and_launches_the_rocket_with_enemies(dspec, defended):
     ep, trace = defended
-    assert ep["launched"] and ep["game_hours"] < 8.0 and ep["invalid"] == 0  # 5.0 h when this was written (4.1 h without enemies)
+    # 5.0 h when this was written (4.1 h without enemies); 6.2 h on the old maps before issues 63 and 60, 7.9 h on the surveyed maps (their ore
+    # per slot: 5.9 h with the old one; the game without enemies is 4.5 h on both), 8.1 h with oil depletion
+    assert ep["launched"] and ep["game_hours"] < 9.0 and ep["invalid"] == 0
     gun = dspec.build_slice.start + dspec.kind_index["gun-turret"]
     built = [t for t, a, *_ in trace if a == gun]
     assert len(built) >= 30 and built[0] < 3600.0  # the first turret stands before the first attacks (about an hour in)
