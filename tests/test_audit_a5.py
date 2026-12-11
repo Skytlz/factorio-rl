@@ -1134,6 +1134,14 @@ def test_11_a3_a_header_that_says_no_enemies_gains_nothing_on_old_evidence(dflt)
                 assert _balance(probs) == [], probs
             else:
                 assert _balance(probs), "the header says no enemies: the machines that left held no fluid, the gap is refused (opt-in or not)"
+    spec, tr = _lost_trace(dflt, lua=5, gone=gone, enemies=False)  # defence alone is enough: the old-evidence refusal fires and the old allowance holds with the opt-in
+    tr.meta = dict(tr.meta, defence=True)
+    n = len(_snaps(tr))
+    total = float(sum(tr.start['machines'].values()))
+    nk = sum(1 for v in tr.start['machines'].values() if v > 0)
+    fall = _log_counts(tr, {i: total - gone * nk + sum(1 for st in tr.steps if st.get('valid', True) and str(st['action']).startswith('build(') and float(st['after']['t']) <= float(_snaps(tr)[i]['t']) + 1e-6) for i in range(1, n)})
+    assert any('lost machines' in p for p in _floors(spec, tr, lie, log_machines=fall, notes=[]))
+    assert _balance(_floors(spec, tr, lie, log_machines=fall, allow_old_losses=True, notes=[])) == [], 'defence true, enemies false: the header says enemies'
 
 def test_11_fix2_the_weakened_checks_of_the_review_of_d2e24d0(dflt, logi, tmp_path, capsys, monkeypatch):
     """Review of d2e24d0, fix 2: mutants that survived.  M6 the tolerance of a builder field scaled by the record's value; M7 the valid REMOVE not subtracted in the 11-A3 rule; M10 the loss threshold of that rule
