@@ -1473,3 +1473,51 @@ def test_11_1_a_small_sum_difference_and_a_format_9_label_on_evidence_8_are_refu
     assert T.modlog_format_problems(recs) == []
     recs[0]["v"] = 9
     assert any("relabelled" in p for p in T.modlog_format_problems(recs))
+
+
+def test_11_a1_a_flamethrower_turret_holds_the_spec_s_turret_fluids():
+    """Eleventh review, 11-A1: the daemon fills a flamethrower turret (a box of 100, no filter, no recipe) with light, heavy or crude oil; ``kind_fluids`` gave it none, so the cap of the oil that left with
+    two turrets was 0 and an honest defence game was refused.  The fluids come from the spec's turret fluids; a gun turret (no fluid box) holds none."""
+    from factorio_rl.spec import MacroSpec as _MS
+    spec = _MS(defence=True)
+    kf = T.kind_fluids(spec)
+    by = {kd.machine: kf[k] for k, kd in enumerate(spec.kinds)}
+    assert by["flamethrower-turret"] == {"light-oil", "heavy-oil", "crude-oil"}, by["flamethrower-turret"]
+    assert by["gun-turret"] == set()
+
+
+@pytest.fixture(scope="module")
+def ddef():
+    import tempfile
+    from factorio_rl.spec import MacroSpec as _MS
+    from test_audit_a4 import _short_trace
+    spec = _MS(defence=True)
+    tr, _ = _short_trace(Path(tempfile.mkdtemp()), spec, hours=0.6)
+    return spec, tr
+
+
+def _turret_game(ddef, standing, lost_oil, lua=7):
+    """A defence trace with 4 flamethrower turrets at the start, ``standing`` of them after it; the daemon put 100 light oil into each (counters: daemon_inserted 400) and the mod noted ``lost_oil`` as gone with the turrets that left."""
+    spec, tr = ddef
+    _, tr = _lost_trace((spec, tr), lua=lua, lost={"light-oil": lost_oil} if lost_oil else None, gone=0)
+    name = next(k.name for k in spec.kinds if k.machine == "flamethrower-turret")
+    for s in _snaps(tr):
+        s["machines"] = dict(s["machines"])
+        s["machines"][name] = 4.0 if s is tr.start else float(standing)
+        if s is not tr.start:
+            s["evidence"]["held_fluid"] = dict(s["evidence"].get("held_fluid") or {}, **{"light-oil": 100.0 * standing})
+    counters = _honest(tr, spec)
+    for r in counters:
+        r["path"]["light-oil"] = dict(r["path"]["water"], produced=0.0, consumed=0.0, daemon_removed=0.0, daemon_inserted=400.0)
+    return spec, tr, counters
+
+
+def _oil(probs):
+    return [p for p in probs if "fluid boxes hold" in p and "light-oil" in p]
+
+
+def test_11_a1_two_or_three_lost_flamethrower_turrets_with_their_oil_are_accepted(ddef):
+    """11-A1, the reviewer's case: 4 turrets, 100 light oil in each, 2 or 3 lost and no other holder of the oil: accepted (the cap was 0)."""
+    for standing in (2, 1):
+        spec, tr, c = _turret_game(ddef, standing, 100.0 * (4 - standing))
+        assert _oil(_floors(spec, tr, c, log_machines=_log_counts(tr, {i: 10.0 for i in range(1, len(_snaps(tr)))}))) == [], standing
