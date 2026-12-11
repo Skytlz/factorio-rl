@@ -369,6 +369,66 @@ local function ensure_cover(P, fp, overlay, out, budget)
   return true
 end
 
+-- ------------------------------------------------------------------ what a pole line can reach
+--- The lattice nodes a pole line can reach from the spawn inside the square of `R` tiles around `o`: the 4-connected component, over
+--- nodes a pole can stand on, of the first usable node of the spiral of blocks (where the network's first pole goes).  Water is what
+--- cuts it: a node on water holds no pole, and `find_path` walks from node to node.  -> set [node key] = true, its size; nil when no
+--- node near the spawn can hold a pole (nothing is known about reach then)
+function plan.reach(P, o, R)
+  local seen, n = {}, 0
+  local qi, qj, head = {}, {}, 1
+  for k = 1, 121 do -- the root: the first usable node around the spawn
+    if node_usable(P, SPIRAL_I[k], SPIRAL_J[k]) then
+      qi[1], qj[1] = SPIRAL_I[k], SPIRAL_J[k]
+      seen[nkey(qi[1], qj[1])] = true
+      n = 1
+      break
+    end
+  end
+  if n == 0 then return nil end
+  while head <= #qi do
+    local i, j = qi[head], qj[head]
+    head = head + 1
+    for d = 1, 4 do
+      local a, c = i + (d == 1 and 1 or d == 2 and -1 or 0), j + (d == 3 and 1 or d == 4 and -1 or 0)
+      local key = nkey(a, c)
+      if not seen[key] then
+        local x, y = node_tile(P, a, c)
+        if abs(x - o.x) <= R and abs(y - o.y) <= R and node_usable(P, a, c) then
+          seen[key] = true
+          n = n + 1
+          qi[#qi + 1], qj[#qj + 1] = a, c
+        end
+      end
+    end
+  end
+  return seen, n
+end
+
+--- Can footprint `fp` be supplied by a pole line from the spawn, `reach` being `plan.reach`'s set?  The two ways of `ensure_cover`: a
+--- lattice node whose supply square touches it, or a pole on a free tile next to it that a lattice node is within wire reach of.
+function plan.reachable(P, reach, fp)
+  for _, nd in ipairs(cover_nodes(P, fp)) do
+    if reach[nkey(nd[1], nd[2])] then return true end
+  end
+  for x = fp[1] - 1, fp[3] + 1 do
+    for y = fp[2] - 1, fp[4] + 1 do
+      local ring = x < fp[1] or x > fp[3] or y < fp[2] or y > fp[4]
+      local on_lattice = (x - P.ox) % PITCH == 0 and (y - P.oy - NODE_DY) % PITCH == 0
+      if ring and not on_lattice and pole_tile_ok(P, x, y) then
+        local ci, cj = floor((x - P.ox) / PITCH), floor((y - P.oy - NODE_DY) / PITCH)
+        for i = ci, ci + 1 do
+          for j = cj, cj + 1 do
+            local nx, ny = node_tile(P, i, j)
+            if (nx - x) * (nx - x) + (ny - y) * (ny - y) <= WIRE2 and reach[nkey(i, j)] then return true end
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+
 -- ------------------------------------------------------------------ district classes
 --- Footprint class of a machine that only needs room: greedy packing of w x h slots into a
 --- 7x7 block around the node tile; footprints wider than 6 tiles take a square of blocks.

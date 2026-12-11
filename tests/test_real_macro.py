@@ -479,6 +479,34 @@ def test_no_pole_is_planned_inside_the_footprint_of_a_well(spec, codec):
         be.close()
 
 
+def test_a_well_the_pole_lattice_cannot_reach_across_water_is_not_a_well_the_executor_knows(spec, codec):
+    """Issue 36.  On seed 3006 the second ring holds 22 wells, and four of them stand on land that no chain of lattice nodes reaches
+    from the spawn (water lies between).  They used to count in `spots_free` and in the crude-oil `ore` until the strategist had built
+    on the 18 others, and then each BUILD found no pole line and gave one up: the policy was shown oil it could not have.  The survey
+    now floods the lattice from the spawn and keeps only the wells a pole line can reach, so every known well gets its pumpjack."""
+    be = RealBackend(spec, 1, instance_ids=[22], seed=3006, cfg=RealConfig(reseed=False))
+    try:
+        be.reset()
+        game = Game(be, codec)
+        info = be.reset_info[0]
+        wells = int(game.raw.spots_free[0, RESOURCES.index("crude-oil")])
+        assert (info["wells_found"], info["wells_unreachable"], info["wells"], wells) == (22, 4, 18, 18)
+        be.cheat(0, all_techs=True, items={"pumpjack": wells + 1, "small-electric-pole": 2000, "offshore-pump": 1, "boiler": 1,
+                                           "steam-engine": 2, "coal": 200, "lab": 1})
+        for kind in ("offshore-pump", "boiler", "steam-engine", "steam-engine", "lab"):
+            game.build(kind)
+        kp = "pumpjack:crude-oil"
+        built = 0
+        while game.valid("build", kp):
+            game.build(kp)
+            built += 1
+        got = json.loads(be.instances[0].command("/sc __factorio_rl_bridge__ " + POLES_IN_WELLS, timeout=60))
+        assert built == got["used"] == got["wells"] == wells == 18  # no well was given up for want of a pole line
+        assert game.raw.spots_free[0, RESOURCES.index("crude-oil")] == 0 and be.rejected_actions[0] == 0
+    finally:
+        be.close()
+
+
 def test_pumpjacks_on_the_22_wells_of_the_default_search(game, spec):
     """The same map with the executor's default search (`min_wells` 8): the survey reaches the second ring and knows 22 wells in
     several fields, so a later field costs a new pole line (129 poles for the 15th pumpjack).  The game is deterministic per seed,

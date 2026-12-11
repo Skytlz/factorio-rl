@@ -143,6 +143,18 @@ The survey (`macro_survey.lua`), all relative to the spawn:
   A map whose first ring holds 8 or more wells is surveyed exactly as before.  On 48 maps (seeds 3000 to 3094, even; default
   search) the executor knows at least 8 wells everywhere (p10 9, median 16 - 17, 13 maps at the cap of 24); two maps (3036, 3062)
   reach ring 32 only because of the change (reset 5.6 s to 10.4 s).  The search stops at ring 32 whether or not 8 wells were found.
+  **Only wells a line of the executor's pole lattice can reach are known (issue 36).**  A pole stands on a lattice node on land and a line walks from node to
+  node (section 5), so a well on land that water cuts off from the spawn's part of the lattice never gets a pumpjack.  Before the
+  wells of a ring are counted against `min_wells`, the survey floods the lattice from the first usable node at the spawn inside the
+  searched square (`plan.reach`) and drops every well that neither a lattice node of that part covers nor an off-lattice pole next
+  to it can be wired to (`plan.reachable`, the two ways of `ensure_cover`); `wells_found` and `wells_unreachable` of the reset
+  summary say how many there were.  The flood stops at the searched square, and `find_path` does not; the difference does not show
+  today, since the chunks beyond the square are not generated when the survey runs.  On the same 48 maps: 44 are surveyed exactly as before (the same wells, the same sequence of
+  pole needs), and four change.  Seed 3006: 18 wells known, was 22 with 4 that could not be built on; 3068: 17, was 18 with 1;
+  3062: 24 others of its 43 (11 unreachable), was 24 with 2; 3012: its second ring holds 14 wells of which 4 can be reached, so
+  the search goes on to ring 32 and knows 24 of 77 (29 unreachable).  All 817 known wells get a pumpjack from a small base (before:
+  795 of 812).  The flood costs under 0.2 s of the reset.  It hides the wells, which is a stopgap: the direction is that the policy
+  bridges the water with landfill (issue 36), and then the same wells count again.
 * **Solid ore** within 384 tiles (the first ring): totals per resource, drill slots on the
   block grid (section 5), and the 400 nearest tiles per resource for manual mining.
 * **Trees**: the nearest ones (up to 4000, searched in growing radii up to the whole
@@ -501,11 +513,13 @@ on the first command of a decision (RCON round trip 0.16 ms instead of 0.06 ms).
 * Oil, found with `min_wells` 8 (issue 18; for the owner of the pole lattice and the real-game evaluation, not changed here):
   (1) FIXED (issue 30, section 5): the pole planner could place a pole inside the footprint of a well that has no pumpjack yet, and
   the well was lost; on seed 1234 that was build 17, and 21 of the 22 wells could be built on.  The planner now keeps poles out of
-  every known well's footprint and all 22 are built (`test_pumpjacks_on_the_22_wells_of_the_default_search`).  Still open: wells
-  that no pole line reaches across water are counted in `spots_free` (issue 36).
+  every known well's footprint and all 22 are built (`test_pumpjacks_on_the_22_wells_of_the_default_search`).  Wells
+  that no line of the executor's pole lattice reaches across water are no longer known to the executor (issue 36, section 3: the survey floods the lattice).
   (2) Wells are built in order of distance from the spawn, not by pole cost, so more known wells can put a far-field well ahead of
-  cheap ones and keep BUILD masked while the pole stock is short of a long line (read from the code, not observed; the pole cap was 50 when this
-  was written and is 200 since issue 18).
+  cheap ones and keep BUILD masked while the pole stock is short of a long line (the pole cap was 50 when this
+  was written and is 200 since issue 18).  Seen once on 48 maps: on seed 3012 the fifth pumpjack, placed from a small base, needs a line of 296 poles (the
+  detour round the water), more than the cap.  A full game is not stopped by it: the scripted strategist's game on that map has four
+  pumpjacks from hour 2.2, the fifth at hour 11.8 and nine at its launch (12.9 h).
   (3) The stock cap of crude oil (CAP_FLUID 10 000) stops the daemon's drain when nothing consumes oil, so most pumpjacks read
   `waiting_for_space_in_destination` (17 of 21 in the test above, 60 % of the uncapped rate; the 30-tick drain itself keeps up).
   (4) Under the former pole cap of 50 seed 1234 stopped at 14 pumpjacks, because build 15 needs 129 poles (proposal 1 of issue 18, now `CAP_POLE` 200).

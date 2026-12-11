@@ -305,6 +305,10 @@ a refusal (the repo's `sim/durations.mismatch_warnings`): `run.json` records `Fa
 ranges; only for a run with a table, so the `run.json` of a default run has no new key), and a resume or an
 `--eval-only` compares it with the job model in use and prints and warns about every difference.  That is what
 lets a policy trained on the prior be evaluated on a measured table (`--eval-only --duration-table PATH`).
+One game of such a policy is played and traced by `scripts/play.py --backend sim` with the same options (issue 46;
+the header records `spec_flags` and `job_meta`); the real backend does not run the job settings yet, so
+`play.py --backend real` refuses them and `eval_real.py` has no such options.  When a checkpoint's fingerprint is
+not the one of the options given, `play.py` names the spec options of the `run.json` beside it.
 `eval.json` of an `--eval-only` carries the same `job_meta`, so every evaluation names the abstraction it was
 measured under.  `--duration-table` is stored as an absolute path, and the table is loaded once per run for
 the training, periodic-evaluation and final-evaluation envs.  A `run.json` without `job_meta` (a run from before

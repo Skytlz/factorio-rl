@@ -1292,9 +1292,16 @@ slice D2 fixes (MINE while busy, REMOVE of a drill, `working`, the table's rows)
 
 **Known limits of the reference (slice D3).**  The scripted defence strategist's decisions are no longer pinned to a recording (the
 platform-gated pin of `tests/test_scripted_jobs.py` is gone: those decisions change with the CPU's vector kernels); only the same-run guard
-remains, that the job settings left off do not change them.  Every defence mutation of the table rests on the one `defence+attack`
-game (it starts with repair packs and uses them, so the `repaired` counter and the two repair mutations of the fourth review are seen by it).  No reference game has a
-natural attack group (`threat.waves` stays 0; only injected attacks are played): the path from pollution to a wave rests on the unit tests of `tests/test_sim.py`.  The changes of the job
+remains, that the job settings left off do not change them.  The defence mutations of the table that need a fight rest on the `defence+attack`
+game (it starts with repair packs and uses them, so the `repaired` counter and the two repair mutations of the fourth review are seen by it), into which the attacks are
+injected.  The path from pollution to an attack group is played by a third game, `defence+waves` (issue 25, D6; `python tests/test_sim_durations.py --record-waves`):
+nothing is injected, the factory pollutes, and the 16 envs differ in `map_absorb`, `nest_approach`, `nest_share`, `wave_seconds`, `wave_min`, `cloud_seconds` and
+`pollution_scale`, with turrets from none to 30.  Its first episode lasts 170 decisions (about 1.5 game hours, so the nests' approach after the first expansion is
+played) and sends 381 groups, every env at least one; then every env starts anew for 50 decisions, which shows that a reset clears what the nests had absorbed.  Its
+`events` carry the count of groups (state `RawObs` does not have).  Of 23 one-line mistakes planted in `sim/threat.py` (cloud, absorption, approach, the nests' bank,
+the timing and size of a group, the emission, the evolution, the reset) the two origin defence games and `defence+attack` see 6 and `defence+waves` 21; the two it
+misses are an injected attack carried over (seen by `defence+attack`) and `due` as `late > 0`, which no env of the game reaches.  `raw.evolution` has its own
+tolerance (eight float32 spacings below 1: the value is `1 - 1/u` near `u = 1`).  The unit tests of `tests/test_sim.py` cover the same path.  The changes of the job
 path (a removed drill taking 1/(n+1) of the reach, the MINE gate, the housekeeping rate) are checked by unit tests only.
 
 **Two more layers (issue 25, 2026-12-04).**  A plain sum of a field over the batch and its columns cannot see a value that lands in the wrong env or the

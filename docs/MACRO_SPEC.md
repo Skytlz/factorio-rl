@@ -161,7 +161,8 @@ The ranges of the randomisation are measured on real maps (`scripts/slot_survey.
 * The wells of a real map lie in one to four fields, each with a pole line of its own (6 - 84
   poles to the first, up to 168 to a later one); the simulator's default is one field, and
   `SimConfig.oil_fields` models several (`docs/PPO.md` section 13).  The executor knows only the
-  wells of the first search ring that holds `min_wells` of them (8 by default; `--min-wells`; it was 3 until `min_wells` 8 became the default).
+  wells of the first search ring that holds `min_wells` of them (8 by default; `--min-wells`; it was 3 until `min_wells` 8 became the default), and of those only
+  the wells a line of the executor's pole lattice can reach from the spawn (issue 36: wells across water that the pole lattice cannot cross are not counted in `spots_free` or `ore`).
 * Steam engines count as soon as they are built in the simulator; in the game they need a
   supplied tile (see section 6).
 * The simulator delivers hand-crafted products at the end of the queue entry; the game also
@@ -364,7 +365,7 @@ what is simulated.
 * **CLI.**  `--logistics {inserters,belts}` in `scripts/play.py` and `scripts/eval_real.py`,
   `--logistics {none,inserters,belts}` in `train_macro` (`none` is the default MDP: it does NOT turn a resumed logistics run into a default one, the
   checkpoint's fingerprint differs and the load is refused; the choices are `LOGISTICS_SELECTABLE`, so `belts` appeared with slice N: the simulator
-  charges and completes a `CONNECT` only with `builder_jobs`, which no command line selects, and the real backend reports no route, so no `CONNECT` is ever legal from a command line).  The other settings of section 10.1 have no flag yet (a later part of slice N).
+  charges and completes a `CONNECT` only with `builder_jobs`, and the real backend reports no route, so no `CONNECT` is ever legal in the real game).  The job settings of section 10.1 are options of `train_macro` (`--builder-jobs`, `--remove`, `--bill`, `--cliffs`, `--caps-off`, `--duration-table`; `docs/PPO.md` section 5) and, for `--backend sim`, of `scripts/play.py` (issue 46: the trace header then records `spec_flags` and, with `builder_jobs`, the simulator's `job_meta`); `play.py --backend real` refuses them, and so `eval_real.py` has none, until the real backend runs them (the list below).
   The scripted strategist plays the variant (it ignores the new items and features).  `trace.spec_variants` knows every selectable variant (192, with the
   mask-only flags and the timing of section 11), `trace.spec_for_trace` rebuilds a spec with job settings from the header's `spec_flags` (section 10.8), and
   `scripts/audit_trace.py` goes through it.
@@ -554,7 +555,7 @@ Specs (`spec.to_json()` for the mod; every key below only when its setting is se
 `build_execute` (the bill's flows), `bill_feasible`, `connect_feasible`, `caps`; tables `spec.kind_bill [K, I]`, `spec.kind_removable [K]`, `spec.connect_mover [C]`, `spec.remove_slice`, `spec.connect_slice`, `spec.decode_action`.  `RawObs` constructors that omit the three new fields still work (they default to "not reported");
 `blank_raw` fills them with the shapes of the spec.
 
-What waits for the real backend and the executor: reading `connect_ok`, `connect_need` and `pending_job` in `RealBackend._parse`/`raw()` (`builder_busy` is read), the mod's decoding of the `remove` and `connect` verbs, the bill of the spec taken from the stock by the executor (the real furnace job takes the level-4 inventory today, 10.9 item 7), `caps_off` in `macro.lua`, and the CLI flags of `scripts/play.py`, `eval_real.py` and `train_macro.py` for the settings.  The settings need no `trace.VARIANT_AXES` rows: the trace header carries them as `spec_flags` (below).
+What waits for the real backend and the executor: reading `connect_ok`, `connect_need` and `pending_job` in `RealBackend._parse`/`raw()` (`builder_busy` is read), the mod's decoding of the `remove` and `connect` verbs, the bill of the spec taken from the stock by the executor (the real furnace job takes the level-4 inventory today, 10.9 item 7), `caps_off` in `macro.lua`, and with them the settings in the real game from a command line (`train_macro` and `play.py --backend sim` have the flags; `play.py --backend real` refuses them and `eval_real.py` has none).  The settings need no `trace.VARIANT_AXES` rows: the trace header carries them as `spec_flags` (below).
 
 **Traces and resumes.**  The five job settings are not rows of `trace.VARIANT_AXES` (five more booleans would multiply the product of variants by 32).  `record_episode` writes the spec's flags into the trace's `meta["spec_flags"]` only when a job setting is set, and `trace.spec_for_fingerprint(fp, flags=...)` / `trace.spec_for_trace(tr)` rebuild the spec from them and REFUSE a trace whose flags do not give its fingerprint; `trace.JOB_SETTING_FLAGS` is the table the guard test accepts as "recorded in the header, not enumerated".  `belts` is a value of the logistics axis (192 variants with the `craft_ticks` row of section 11: 30 and 120).  `train_macro._base_of_forced` passes the job settings through, so a run with them plus the mask-only flags of section 11 can be resumed from a checkpoint with fewer of those flags.  The scripts that load a trace (`audit_trace.py`, `logi_eval.py`, `logi_compare.py`) call `spec_for_trace(tr)`; a header whose flags do not give its fingerprint is REFUSED (exit status 2), and `logi_compare` also requires the two sets to share `spec_flags`.
 
