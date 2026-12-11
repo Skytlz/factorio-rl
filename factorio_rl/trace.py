@@ -1092,7 +1092,9 @@ def _deep_close(a, b) -> bool:
     if isinstance(a, bool) or isinstance(b, bool) or a is None or b is None:
         return a is b or a == b
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return a == b or abs(a - b) <= JOB_TEXT_TOL * max(1.0, abs(a))
+        if not (math.isfinite(a) and math.isfinite(b)):  # eleventh review, 11-A4: the tolerance is scaled by the LOGGED value; an infinity is never close (it was scaled by the record's own value, which passed -Infinity)
+            return False
+        return a == b or abs(a - b) <= JOB_TEXT_TOL * max(1.0, abs(b))
     if isinstance(a, dict) and isinstance(b, dict):
         return set(a) == set(b) and all(_deep_close(a[k], b[k]) for k in a)
     if isinstance(a, list) and isinstance(b, list):
@@ -1472,7 +1474,7 @@ def _log_machines(text: str | None) -> dict[float, float] | None:
 
 
 def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str | None = None, *, jobs: list[dict] | None = None,
-                   final_forced: bool = False, final_marked: bool = False, modlog: str | None = None, direct_trusted: bool | None = None, log_machines: dict[float, float] | None = None, **kw) -> list[str]:
+                   final_forced: bool = False, final_marked: bool = False, modlog: str | None = None, direct_trusted: bool | None = None, log_machines: dict[float, float] | None = None, allow_old_losses: bool = False, notes: list[str] | None = None, **kw) -> list[str]:
     """Every audit of a counters file, in one place (``scripts/audit_trace.py`` and LOGI-EVAL's audit status use it): moves in a scope
     declared real, the other keys against the declared abstractions, the minimum ``virtual_scope`` of the variant, the ``real_moves`` against the
     cells of the game (``audit_real_moves``), and the coverage of the game with the agreement against the trace's statistics, which includes the
@@ -1499,7 +1501,7 @@ def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str
     return (audit_scopes(declared_plus) + audit_cannot_occur(spec, counters) + audit_abstractions(counters)
             + audit_virtual_scope(spec, counters[-1]["virtual_scope"], step, **kw) + audit_skill_stub(counters, jobs) + audit_real_moves(spec, counters, cells)
             + audit_jobs_vs_trace(spec, tr, jobs) + audit_snapshot_counts(spec, tr)
-            + audit_coverage(spec, tr, counters, jobs=cells, final_forced=final_forced, final_marked=final_marked, direct_trusted=trusted, log_machines=log_machines if log_machines is not None else (_log_machines(modlog) if trusted else None))
+            + audit_coverage(spec, tr, counters, jobs=cells, final_forced=final_forced, final_marked=final_marked, direct_trusted=trusted, log_machines=log_machines if log_machines is not None else (_log_machines(modlog) if trusted else None), allow_old_losses=allow_old_losses, notes=notes)
             + (ml or []) + nolog
             + (modlog_downgrade(tr, modlog) if modlog is not None and rules_version(tr) < 3 else []))
 
@@ -1992,7 +1994,8 @@ def kind_fluids(spec: MacroSpec) -> dict[int, set]:
 
 
 def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: list[dict] | None = None, final_forced: bool = False,
-                   final_marked: bool = False, direct_trusted: bool = False, log_machines: dict[float, float] | None = None) -> list[str]:
+                   final_marked: bool = False, direct_trusted: bool = False, log_machines: dict[float, float] | None = None, allow_old_losses: bool = False,
+                   notes: list[str] | None = None) -> list[str]:
     """Problems that make counters unfit as evidence about THIS game (empty list: fine).
 
     * every report lies inside the game (``0 <= t <= trace end``), the first is at most 600 s from the start, consecutive reports at
@@ -2051,6 +2054,10 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
     elif use_stat and version >= 2 and snaps:
         problems += audit_statistics(spec, tr, snaps, counters)
     use_ev = version >= 3 and use_stat
+    if version >= 3:  # eleventh review, 11-A2: the recorder always writes the machine counts; without them the sum rule does not apply and the fluid balance, the removal floor and the solids' slot rule would switch off (have_machines)
+        no_tab = [n for n, s in enumerate(good) if not isinstance(s.get("machines"), dict)]
+        if no_tab:
+            problems.append(f"the trace is stamped snapshot_version 3 but {len(no_tab)} of its {len(good)} snapshots (the first: {no_tab[0]}) have no machines table: the recorder writes one in every snapshot, and the rules that size what machines hold need it")
     if version >= 3:
         bad_ev = [n for n, s in enumerate(good) if not (isinstance(s.get("evidence"), dict) and s["evidence"].get("lua_version") in EVIDENCE_LUA_VERSIONS)]
         if bad_ev:
@@ -2149,7 +2156,7 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
 
     def lost_allow(it: str, lo_s: dict, hi_s: dict) -> float:
         """What machines that left the game took with them of fluid ``it``, at most what the boxes of the machines that left could have held (``fluid_cap``).  Evidence of lua_version 6 and later says how much
-        (``lost_fluid``, ``lost_blind``).  Older evidence does not say: from the first logged fall of the machine count (``first_fall_t``) the boxes of the machines that can have left are allowed, before it
+        (``lost_fluid``, ``lost_blind``).  Older evidence does not say (in a game with enemies it is refused, 11-A3 below; the rest of this comment is the rule for a game without): from the first logged fall of the machine count (``first_fall_t``) the boxes of the machines that can have left are allowed, before it
         nothing (tenth review, 10-A1: the game data's volume of every machine that ever stood was allowed instead, 129 100 of each fluid against a measured 25 to 2 815)."""
         ev = hi_s.get("evidence") or {}
         bound = fluid_cap(it, hi_s)
@@ -2163,6 +2170,49 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
     # snapshot field ``losses`` is not in the log: a forger who writes one early loss into it would move the whole game to master's volume and hide a few percent of every fluid (review, finding 1).  Without
     # the log (a unit test that sets ``direct_trusted`` by hand) nothing falls; a log whose evidence lines carry no ``machines`` is no witness of the loss, and the game data's volume holds from the start.
     first_fall_t = first_machine_fall(snaps, log_machines)
+
+    # Eleventh review (11-A3, the decision of the maintainers): evidence older than lua_version 6 does not measure what left with machines the game LOST (destroyed by enemies, undone).  The allowance for it
+    # (``lost_allow``) is the boxes of the machines that can have left, and a forger who starts late in a game of many losses uses what has built up by then (3.7 to 44.5 % of a fluid's removal on the
+    # reviewer's 700-loss game, 99.99 % on one of 5 728 losses).  Such a game is refused, unless ``allow_old_losses`` (``audit_trace.py --allow-old-evidence-losses``) opts in.  A machine that left by a
+    # decision (a valid ``remove`` of its kind) is no loss: a game without enemies keeps its exit code.
+    remove_t: dict[str, list[float]] = {}
+    for s_ in tr.steps:
+        if s_.get("valid", True) and str(s_["action"]).startswith("remove(") and str(s_["action"]).endswith(")"):
+            remove_t.setdefault(str(s_["action"])[7:-1], []).append(float(s_["after"]["t"]))
+    for v_ in remove_t.values():
+        v_.sort()
+    old_loss: list[tuple[float, float, float, int]] = []  # (t, machines the decisions leave, machines the log counts, lua_version) of evidence older than 6 at which machines are gone that no decision removed
+    if log_machines and ((tr.meta or {}).get("enemies") or (tr.meta or {}).get("defence")):  # a game the header says has enemies (the header is the executor's word: a forger who writes enemies=false keeps the tenth review's allowance from the first fall, 5.16)
+        start_sum = sum(float(v) for v in (tr.start.get("machines") or {}).values())
+        for s in snaps:
+            ev_ = s.get("evidence")
+            if not isinstance(ev_, dict) or int(ev_.get("lua_version", 0)) >= 6:
+                continue
+            m_ = log_machines.get(round(float(ev_.get("t", s["t"])), 2))
+            if m_ is None:
+                continue
+            ht_ = float(s["t"]) + 1e-6
+            want_ = start_sum + sum(bisect.bisect_right(v_, ht_) for v_ in build_t.values()) - sum(bisect.bisect_right(v_, ht_) for v_ in remove_t.values())
+            if m_ < want_ - 0.5:
+                old_loss.append((float(s["t"]), want_, m_, int(ev_.get("lua_version", 0))))
+    if old_loss and not allow_old_losses:
+        t0_, want0, got0, v0 = old_loss[0]
+        problems.append(f"evidence of lua_version {v0} (a mod older than the one that measures what leaves with lost machines, lua_version 6) in a game that lost machines: at t={t0_:.0f}s the mod's log counts {got0:g} machines "
+                        f"where the decisions leave {want0:g} (no decision removed them), and from t={old_loss[0][0]:.0f}s on {len(old_loss)} of its snapshots are like that.  The fluid that left with them is not measured, "
+                        "and the allowance for it grows with the game (docs/LOGI_EVAL.md 5.15): the game is refused.  Record it again with the current mod, or audit it with --allow-old-evidence-losses, which "
+                        "prints what that allows per fluid")
+    elif old_loss and notes is not None:
+        last_ = max(snaps, key=lambda s: float(s["t"]))
+        per = {spec.items[i]: fluid_cap(spec.items[i], last_) for i in range(spec.n_items) if spec.is_fluid[i]}
+        notes.append(f"OLD EVIDENCE WITH LOSSES (opt-in): {len(old_loss)} snapshots of lua_version {old_loss[0][3]} after machines the game lost (from t={old_loss[0][0]:.0f}s); the fluid that may have left with them, at most, at the end: "
+                     + ", ".join(f"{k} {v:,.0f}" for k, v in sorted(per.items()) if v > 0))
+
+    def drill_pending(ii: int) -> float:
+        """What a mining drill holds that no slot the mod counts shows (issue 54, found in a game: ``tests/_probe`` of the eleventh review, 14 coal drills, chests full: the game's statistic of the item was 14 above
+        the chests plus the stockpile plus the consumption; the reviewer's 266 drills: 255).  A drill whose output chest is full keeps the one item it has mined (the statistic counted it when it was mined, the chest
+        has no room, the API shows it nowhere).  So each standing drill of a kind that makes the item can hold ONE item outside the counted slots: the most drills of those kinds that stood (``mach_max``).
+        A forger hides at most that many items of the removal in all (a constant, not a share that grows with the game)."""
+        return sum(mach_max.get(kind_names[k], 0.0) for k in makers[ii] if spec.kinds[k].role == "miner")
 
     def lost_items_allow(it: str, ii: int, hi_s: dict) -> float:
         """The items that left with machines that were destroyed or taken away (``lost_items``, evidence 7), at most one stack per machine of a kind that makes the item that can have left."""
@@ -2334,7 +2384,7 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
                     if have_machines:  # what stays in the machines' output slots has not been taken out yet: stack size x the machines that make the item
                         held = sum(mach_max.get(kind_names[k], 0.0) for k in makers[ii]) * float(spec.gd.items[it].stack_size)
                         if use_ev:  # version 3: what the mod measured in the output slots at the snapshots around the report (never more than the stack bound)
-                            held = min(held, max(float(s["evidence"]["held"].get(it, 0.0)) for s in (lo_s, hi_s))) + lost_items_allow(it, ii, hi_s)
+                            held = min(held, max(float(s["evidence"]["held"].get(it, 0.0)) for s in (lo_s, hi_s))) + lost_items_allow(it, ii, hi_s) + drill_pending(ii)
                         floor, why = (REMOVED_MARGIN_V3 if use_ev else REMOVED_MARGIN) * (left - held) - COUNT_ABS, f", their {held:g} output slots hold the rest"
                     else:
                         floor, why = REMOVED_LOWER * left - COUNT_ABS, " (the trace has no machine counts: a fraction of it is demanded)"
