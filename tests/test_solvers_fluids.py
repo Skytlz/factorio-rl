@@ -1349,16 +1349,112 @@ def test_one_params_that_serves_a_walled_grid_and_then_an_open_grid_labels_each_
     assert params._budget[0] <= after_first - 160 * 100 // 20          # and so did the second
 
 
-def test_a_fluid_plan_builds_a_few_labellings_not_one_per_mover_and_is_billed_for_each(gd, data):
-    """11-R6: a plan builds the labelling of the bare ground and one per distinct constraint (no underground in stock, no explosives, foreign pipes): at most 6, whatever the number of movers (docs/SOLVER_FLUIDS.md);
-    the plan is billed floods x W x H / 20 when it ends, so a plan costs its budget plus at most 6 x W x H / 20."""
+def _many_labellings_field(target):
+    """13-R1: the ``target``-th of a fixed series of advanced-oil fields with random cliffs and foreign pipes (the world and the stock are drawn exactly as the series draws them; only the plan
+    of ``target`` is run)."""
+    rng = random.Random(5)
+    ids = {"crude-oil": 6, "petroleum-gas": 9, "heavy-oil": 10, "light-oil": 11, "water": 12}
+    for it in range(target + 1):
+        g, wells = oil_world()
+        H, W = g.terrain.shape
+        for _ in range(rng.randrange(0, 6)):
+            x, y = rng.randrange(W - 12), rng.randrange(H - 6)
+            g.terrain[y:y + rng.randrange(1, 6), x:x + rng.randrange(1, 12)] = int(Terrain.CLIFF)
+        for _ in range(rng.randrange(0, 6)):
+            x, y = rng.randrange(W), rng.randrange(H)
+            if g.terrain[y, x] == 0 and g.own[y, x] == 0:
+                net(g, x, y, rng.choice([6, 9, 10, 11, 12, 13]))
+        for (x, y), nn in zip(((5, 5), (8, 5), (11, 5), (5, 38)), (9, 10, 11, 12)):
+            g.terrain[y, x] = 0
+            net(g, x, y, nn)
+        stock = rng.choice([None, {"pipe-to-ground": 0}, {"pipe-to-ground": 2}, {"pipe-to-ground": 4, "cliff-explosives": 1}, {"pipe-to-ground": 0, "cliff-explosives": 0}, {"cliff-explosives": 3}])
+        budget = rng.choice([20_000, 50_000, 200_000])
+    return g, wells, ids, stock, budget
+
+
+def test_a_fluid_plan_builds_one_labelling_per_hops_cliffs_fluid_key_at_most_four_times_the_fluids_plus_one(gd, data):
+    """13-R1: ``PartChecker`` builds one labelling per distinct (hops, cliffs, fluid) key: hops (an underground pair in stock or not) x cliffs (explosives, or a call grid that differs from the bare
+    one) x the fluid of the call (a fluid with foreign pipes on the grid; else the bare key), so a plan that carries F fluids builds at most 4 x (F + 1) of them (2 x (F + 1) on a grid with no
+    cliff, whose cliffs flag normalises to True), and is billed floods x W x H / 20 on top of its budget.  Advanced oil processing carries five fluids: at most 24.  (The eleventh review's
+    "2 to 6, at most 6 x W x H / 20" was measured with stock None only.)  Part one pins the maximum on the checker, part two a plan that builds more than six."""
+    import factorio_rl.solvers.fluids as F
+    from factorio_rl.solvers import CostModel, Mover
+    from factorio_rl.solvers.router import part_checker
+    n_fluids = 5
+    g = WorldGrid.empty(64, 40)
+    g.terrain[10:14, 20:40] = int(Terrain.CLIFF)
+    for i, f in enumerate((6, 9, 10, 11, 12)):
+        net(g, 3 + 3 * i, 30, f)
+    cost = CostModel.from_gamedata(gd)
+    pc = part_checker(g, Mover.pipe(gd), cost)
+    for hops in (True, False):
+        for cl in (True, False):
+            for fl in (None, 6, 9, 10, 11, 12):
+                pc.constrained((1, 1), (60, 38), hops=hops, cliffs=cl, fluid=fl)
+    assert pc.floods == 4 * (n_fluids + 1)
+    g0 = WorldGrid.empty(64, 40)
+    for i, f in enumerate((6, 9, 10, 11, 12)):
+        net(g0, 3 + 3 * i, 30, f)
+    pc0 = part_checker(g0, Mover.pipe(gd), cost)
+    for hops in (True, False):
+        for cl in (True, False):
+            for fl in (None, 6, 9, 10, 11, 12):
+                pc0.constrained((1, 1), (60, 38), hops=hops, cliffs=cl, fluid=fl)
+    assert pc0.floods == 2 * (n_fluids + 1)
+    g, wells, ids, stock, budget = _many_labellings_field(102)
+    params = F._with_budget(FluidParams(search_budget=budget))
+    sinks = {"petroleum-gas": FluidEnd((5, 6), N_), "heavy-oil": FluidEnd((8, 6), N_), "light-oil": FluidEnd((11, 6), N_)}
+    try:
+        plan_oil_field(g, data, gd, wells, "oil-refinery", "advanced-oil-processing", None, feeds={"water": FluidEnd((5, 37), S_)}, sinks=sinks, near=(30, 20), count=2, fluid_ids=ids,
+                       params=params, stock=stock)
+    except FluidError:
+        pass
+    floods = sum(c.floods for c in params._part["same"].values())
+    one = g.W * g.H // 20
+    assert 6 < floods <= 4 * (n_fluids + 1), floods
+    assert -(1 + floods * one) <= params._budget[0] <= budget - floods * one, (params._budget[0], floods)
+
+
+def test_a_params_that_comes_back_after_an_unproven_plan_starts_the_next_plan_with_no_unproven_candidates(gd, data):
+    """13-R4: ``_unproven`` belongs to a plan like the labellings do (11-R3).  On one params a plan that cut a candidate (``proven`` False) must not make the next plan, which cuts nothing, read
+    ``proven`` False: the line ``params._unproven.clear()`` of the 11-R3 fix was pinned by no test."""
+    import factorio_rl.solvers.fluids as F
+    g, near = _wall_map(13)
+    params = F._with_budget(FluidParams(search_budget=300))
+    first = plan_power(g, data, gd, engines=2, near=near, params=params)
+    assert first.proven is False and params._unproven
+    params._budget[0] = 6_000                    # the caller gives the next plan its own budget
+    second = plan_power(g, data, gd, engines=2, near=near, params=params)
+    assert second.proven is True, params._unproven
+
+
+def test_the_dead_site_probe_spends_nothing_of_the_plans_budget(gd, data):
+    """13-R4: a dead site asks ``_oil_field_at`` for a more specific verdict with NO work budget; given the plan's own list the probe would search the crude run and spend it (and every test
+    passed).  A plan whose only site is dead reads ``no_path`` and the list holds what it held, less the labelling the plan built."""
     import factorio_rl.solvers.fluids as F
     g = _walled_oil_world()
-    g.terrain[:, 74:86] = int(Terrain.FREE)
+    net(g, 5, 80, 9)
     ids = {"crude-oil": 6, "petroleum-gas": 9}
     params = F._with_budget(FluidParams(search_budget=50_000))
-    plan_oil_field(g, data, gd, [(150, 50)], "oil-refinery", "basic-oil-processing", None, sinks={"petroleum-gas": FluidEnd((154, 30), E_)}, near=(142, 50), count=1, fluid_ids=ids,
-                   params=params, stock={"pipe-to-ground": 0, "cliff-explosives": 0})
+    with pytest.raises(FluidError) as e:
+        plan_oil_field(g, data, gd, [(150, 50)], "oil-refinery", "basic-oil-processing", (142, 50, 0), sinks={"petroleum-gas": FluidEnd((6, 80), W_)}, count=1, fluid_ids=ids, params=params)
+    assert e.value.code == "no_path"
     floods = sum(c.floods for c in params._part["same"].values())
-    assert 1 <= floods <= 6, floods
-    assert params._budget[0] >= 50_000 - 50_000 - 6 * (g.W * g.H // 20)
+    assert floods >= 1 and params._budget[0] == 50_000 - floods * (g.W * g.H // 20), params._budget
+
+
+@pytest.mark.parametrize("budget", [2_000, 5_000, 50_000])
+def test_a_site_whose_pumpjacks_are_behind_a_water_wall_reads_no_path_at_every_budget(gd, data, budget):
+    """13-R2: the crude port is in the up-front check of a site (the pumpjack stands on its well: the port and every well in separate parts of the bare ground).  Wells behind a 12-wide wall
+    read ``search_cap`` at 2 000 and ``no_path`` only from 10 000 before (c63f29e: ``search_cap`` up to 50 000)."""
+    n = 256
+    g = WorldGrid.empty(n, n)
+    g.terrain[:, 122:134] = int(Terrain.WATER)
+    g.terrain[128, 20] = int(Terrain.ORE)
+    net(g, 250, 100, 9)
+    ids = {"crude-oil": 6, "petroleum-gas": 9}
+    with pytest.raises(FluidError) as e:
+        plan_oil_field(g, data, gd, [(20, 128)], "oil-refinery", "basic-oil-processing", None, sinks={"petroleum-gas": FluidEnd((249, 100), E_)}, near=(200, 128), count=1, fluid_ids=ids,
+                       params=FluidParams(search_budget=budget))
+    assert e.value.code == "no_path", (budget, e.value)
+    assert "any well" in e.value.reason
