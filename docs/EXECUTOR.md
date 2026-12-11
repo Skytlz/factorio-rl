@@ -1068,7 +1068,7 @@ the job (the mod writes them to `blocked`), where the arena has its ponds as sce
 
 **Counters.**  A cell's depot chest and output chest are served by the daemon (`serve_cell`): ore into the depot, products out of the
 output chest, fuel into the furnace; those moves are counted in `depot_hauling` (declared real by the variant) and the cell's own
-inserters carry the ore into the furnace and the plates out of it.  **`real_moves`** (logi-counters/3, docs/LOGI_EVAL.md 5.1) is emitted
+inserters carry the ore into the furnace and the plates out of it.  A cell whose product is at its stock cap is not fed (the depot chest gets no ore; refuelling goes on): `serve_cell` reads the same blocked rule as a flat crafter's `collect` (`products_blocked`), where before it fed the cell whatever the stock and the cell kept crafting into its own output chest past the cap (found by Skytlz, issue 61; game test `test_a_cell_over_its_products_cap_eats_no_ingredients_and_a_cell_under_it_is_fed`).  **`real_moves`** (logi-counters/3, docs/LOGI_EVAL.md 5.1) is emitted
 once a cell has stood and omitted in a game with none.  It is exact per cell from the furnace, with the API's own fields (`products_finished`,
 `is_crafting()`, the input and output inventories) and the recipe prototype's amounts: the ingredients delivered into the furnace are
 `(finished crafts + the craft in progress) x the ingredient amount + what still sits in the input slot`; the products taken out are

@@ -545,3 +545,33 @@ def test_a_flat_build_that_moves_the_character_during_a_job_does_not_stop_the_jo
     jgame.do("build", "burner-mining-drill:iron-ore")  # a flat build far away: the planner moves the character off its site
     rec = jgame.until_job_ends()
     assert rec["status"] == "connected" and rec["placements"] == 4 and be._drivers[0].rejected == 0, (rec, be._drivers[0].why, before, be._drivers[0].log[-6:], be._drivers[0].calls)
+
+
+@pytest.mark.factorio
+def test_a_cell_over_its_products_cap_eats_no_ingredients_and_a_cell_under_it_is_fed(jgame):
+    """Issue 61 (Skytlz): the daemon fed a job cell's input chest whatever the stock of the product, so the cell kept crafting into its own output chest
+    (not stock) at the cap.  A flat crafter is held by ``collect``'s ``blocked``; ``serve_cell`` now reads the same rule and skips the feeding, refuelling
+    still runs.  A cell under the cap is fed as before."""
+    be = jgame.be
+    jgame.power()
+    be.cheat(0, items={**CELL_ITEMS, "iron-ore": 3000})
+    jgame.do("build", KIND)
+    jgame.until_job_ends()
+    cap = float(be.info(0, caps=True)["caps"]["iron-plate"])
+
+    def fed():
+        return be.counters_report(0, force=True)["moved"]["depot_hauling"]["inserted"].get("iron-ore", 0)
+
+    jgame.do("wait_long", n=3)
+    before = fed()
+    jgame.do("wait_long", n=6)
+    assert fed() > before  # under the cap: the cell is fed
+    be.cheat(0, items={"iron-plate": cap + 20 - jgame.stock("iron-plate")})  # the product is over its cap
+    jgame.do("wait_long", n=2)  # (what the input chest already held is worked off)
+    over = fed()
+    jgame.do("wait_long", n=8)
+    assert jgame.stock("iron-plate") >= cap and fed() == over  # over the cap: not a single ore more
+    assert be.instances[0].call("macro_jobs", since=0)["flat"] == 0
+    be.cheat(0, items={"iron-plate": -jgame.stock("iron-plate")})  # under the cap again
+    jgame.do("wait_long", n=8)
+    assert fed() > over
