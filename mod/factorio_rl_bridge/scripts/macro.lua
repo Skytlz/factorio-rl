@@ -1790,7 +1790,7 @@ bridge.register("macro_canon_probe", function(req)
   return out
 end)
 
-local EVIDENCE_VERSION = 7 -- 7: `lost_items` (the items in the output slots and chests of machines that left the game); 6: `lost_fluid` / `lost_blind` (the fluid that left with machines that were destroyed or taken away); 5: `direct` never falls (the highest value of each consumer is kept, also across the loss of a consumer or of its maker); 4: `direct` / `direct_unmeasured` (the fluid that machines joined directly could pass, review of issue 40 fix 3: no `links`); 3 had `links` (fluid segment ids: unusable for machines); 2 had none
+local EVIDENCE_VERSION = 8 -- 8: `kinds` (the machines of each kind that stand, per kind name: the audit compares them with the trace's own per-kind counts, which a forger could otherwise move between kinds); 7: `lost_items` (the items in the output slots and chests of machines that left the game); 6: `lost_fluid` / `lost_blind` (the fluid that left with machines that were destroyed or taken away); 5: `direct` never falls (the highest value of each consumer is kept, also across the loss of a consumer or of its maker); 4: `direct` / `direct_unmeasured` (the fluid that machines joined directly could pass, review of issue 40 fix 3: no `links`); 3 had `links` (fluid segment ids: unusable for machines); 2 had none
 bridge.register("macro_evidence", function(req)
   local S = state()
   local held, held_fluid, n_m = {}, {}, 0
@@ -1819,7 +1819,9 @@ bridge.register("macro_evidence", function(req)
     for name, n in pairs(real_out) do real[name] = (real[name] or 0) + n end
   end
   local direct, direct_unmeasured = direct_scan(ents, S)
-  local res = { lua_version = EVIDENCE_VERSION, t = (game.tick - S.tick0) / 60, held = held, held_fluid = held_fluid, real = real, real_in = real_in, real_out = real_out, machines = n_m, direct = direct, direct_unmeasured = direct_unmeasured, lost_fluid = S.lost_fluid or {}, lost_blind = S.lost_blind or {}, lost_items = S.lost_items or {} }
+  local kinds = {}
+  for _, K in ipairs(S.kinds) do kinds[K.name] = K.n end
+  local res = { lua_version = EVIDENCE_VERSION, t = (game.tick - S.tick0) / 60, held = held, held_fluid = held_fluid, real = real, real_in = real_in, real_out = real_out, machines = n_m, kinds = kinds, direct = direct, direct_unmeasured = direct_unmeasured, lost_fluid = S.lost_fluid or {}, lost_blind = S.lost_blind or {}, lost_items = S.lost_items or {} }
   if S.mlog then
     local rec = { k = "evidence" }
     for k, v in pairs(res) do rec[k] = v end

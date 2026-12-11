@@ -367,6 +367,7 @@ class FluidParams:
     near_weight: float = 0.1
     search_budget: int | None = None      # router work units of one whole plan (every pipe run and every candidate of it share them); None: the router's SEARCH_BUDGET
     _budget: object = field(default=None, repr=False, compare=False)   # the one-item list of work units left, made by ``_with_budget`` at the entry of a plan
+    _part: object = field(default=None, repr=False, compare=False)     # the plan's labellings of the bare ground (``_same_for``): a dict made by ``_with_budget``
     _unproven: object = field(default=None, repr=False, compare=False)  # a list that a search of candidates appends to when a candidate that could win was cut (``FluidPlan.proven``)
 
 
@@ -375,7 +376,7 @@ def _with_budget(params: "FluidParams") -> "FluidParams":
     ``_connect`` had its own 1 000 000 units, so a plan's worst case was the number of candidates times several seconds (issue 10)."""
     if params._budget is not None:
         return params
-    return replace(params, _budget=[SEARCH_BUDGET if params.search_budget is None else int(params.search_budget)], _unproven=[])
+    return replace(params, _budget=[SEARCH_BUDGET if params.search_budget is None else int(params.search_budget)], _unproven=[], _part={})
 
 
 _FAIR_FLOOR = 100     # work units: the least a candidate's first search is guaranteed (the guarantee is budget / (2 x candidates); a hard one is cut and waits for a later round)
@@ -390,9 +391,9 @@ def _lb_per_tile(costs, mover) -> float:
 
 
 def _fair(params, items, run, cost_of=None, lb_of=None, first: bool = False) -> tuple:
-    """Search the candidates ``items`` (in the order given) with ``run(item, params2)`` so that no candidate can starve another of the plan's work budget (issue 11
+    """Search the candidates ``items`` (in the order given) with ``run(item, params2)`` so that no candidate can starve another of its guaranteed share of the plan's work budget (issue 11
     in the fluid planners).  The first pass gives each candidate about a quarter of the budget left, but at least ``budget / (2 x candidates)`` (the guarantee of every later candidate is set aside
-    first), so no number of hard candidates can starve an easy one, and the LAST candidate takes what the waiting ones could not use (``router.fair_first_share``: a lone
+    first), so no number of hard candidates can starve an easy one (a search spends at most what it was given: the planners' searches carry no gate of their own, the plan's ONE labelling of the bare ground, ``_same_for``, is charged once when the plan ends, tenth review 10-R1), and the LAST candidate takes what the waiting ones could not use (``router.fair_first_share``: a lone
     candidate gets the whole budget, not half of it); the candidates that ran out wait for later rounds, which share what is left among those that can use it
     (``router.fair_later_set``: the candidates whose last share is at most half of an equal share run, as before the fifth review; if there are none, the most that can each get twice their last
     share; if still none, the first that can get more than it had takes all that is left), so no budget stays unspent while a waiting candidate has had less than is left (a candidate that needs more than that was never going to be solved by a restart).  A nested plan receives the share that is left of its candidate, not a further fixed fraction.  ``params2`` carries the candidate's own budget list.
@@ -468,13 +469,41 @@ def _fair(params, items, run, cost_of=None, lb_of=None, first: bool = False) -> 
     return res, errs, cut
 
 
+def _owed(st: dict) -> int:
+    """W x H / 20 units for every labelling the plan built (``PartChecker.floods``: the bare one and one per distinct stock or foreign-pipe constraint)."""
+    g = st.get("grid")
+    return 0 if g is None else sum(c.floods for c in st.get("same", {}).values()) * (g.W * g.H // 20)
+
+
+def _same_for(params: "FluidParams", mover, costs):
+    """The plan's ONE labelling of the bare ground for ``mover`` (``router.part_checker``, built on first use and then asked by every search of the plan, 10-R1): a search that
+    the labelling cannot refuse needs no flood fill of its own.  None when the plan has no bare grid (the router then checks by itself).  Its cost, W x H / 20 units, is
+    charged to the plan's budget once, when the plan ends (and once more for every further labelling a call asks of it, ``PartChecker.constrained``: no underground in stock, no explosives, foreign pipes)."""
+    st = params._part
+    if not st or "grid" not in st:
+        return None
+    key = (mover.entity, mover.hop_entity, mover.hop_reach)
+    same = st.setdefault("same", {})
+    if key not in same:
+        same[key] = part_checker(st["grid"], mover, costs)
+    return same[key]
+
+
 def _proven(fn):
     """The public planners: one budget and one "unproven" list per plan, and ``FluidPlan.proven`` False when a candidate that could have been cheaper was cut."""
     @functools.wraps(fn)
     def wrapper(*a, **k):
-        params = _with_budget(k.get("params") or FluidParams())
+        given = k.get("params")
+        creator = given is None or given._budget is None          # a plan that another plan calls shares its budget and its labellings
+        params = _with_budget(given or FluidParams())
         k["params"] = params
-        plan = fn(*a, **k)
+        if params._part is not None and "grid" not in params._part:
+            params._part["grid"] = a[0] if a else k["grid"]        # the BARE grid of the plan: every grid a search sees later has more on it, never less ground
+        try:
+            plan = fn(*a, **k)
+        finally:
+            if creator and params._part:
+                params._budget[0] -= _owed(params._part)     # the labellings of ``_same_for``, charged once at the end: a plan costs its budget plus one W x H / 20 per mover
         return replace(plan, proven=False) if params._unproven else plan
     return wrapper
 
@@ -1051,7 +1080,7 @@ def _connect(grid, a: FluidEnd, b: FluidEnd, fid: int, mover: Mover, costs, stoc
     STATS["runs"] += 1
     try:
         r = find_route(grid, mover, a.tile, b.tile, costs=costs, stock=stock, banned=banned, fluid=fid,
-                       src_open=-1 if a.toward is None else a.toward, dst_open=b.toward, max_nodes=params._budget)
+                       src_open=-1 if a.toward is None else a.toward, dst_open=b.toward, max_nodes=params._budget, gate=_same_for(params, mover, costs) or True)
     except NoRoute as e:
         STATS["failed"] += 1
         raise FluidError(e.code, f"{label}: {e.reason}", e.needs)
@@ -1670,24 +1699,8 @@ def plan_oil_field(grid: WorldGrid, data: FluidProtos, gd, wells, entity: str, r
         sites = find_machine_sites(grid, data, gd, entity, recipe, centre, costs=costs, banned=banned, params=params, limit=params.site_candidates)
         if not sites:
             raise FluidError("no_site", f"no free site for {entity} with its port tiles")
-    same = part_checker(grid, Mover.pipe(gd), costs)     # 7-R2: a site whose port cannot reach its feed or sink on the bare ground reads no_path without a search or a share of the budget
-    ends = {**{f: e for f, e in (feeds or {}).items()}, **{f: e for f, e in (sinks or {}).items()}}
-    dead = {}
-    for i, st in enumerate(sites):
-        m = Placed(entity, st[0], st[1], st[2], recipe, None, "machine")
-        for p in data.ports(entity, st[2], recipe):
-            e = ends.get(p.fluid) if p.fluid else None
-            if e is not None and not same(_port_end(m, p).tile, e.tile):
-                dead[i] = FluidError("no_path", f"{entity} at {st[:2]}: the {p.fluid} port cannot reach {tuple(e.tile)} (no ground connects them, hops included)")
-                break
-    live = [i for i in range(len(sites)) if i not in dead]
-    res, errs, cut = {}, dict(dead), {}
-    if live:
-        r2, e2, c2 = _fair(params, [sites[i] for i in live], lambda st, p2: _oil_field_at(grid, data, gd, wells, entity, recipe, st, feeds, sinks, count, costs, stock, banned, p2, fluid_ids, pumpjack),
+    res, errs, cut = _fair(params, sites, lambda st, p2: _oil_field_at(grid, data, gd, wells, entity, recipe, st, feeds, sinks, count, costs, stock, banned, p2, fluid_ids, pumpjack),
                            first=True)
-        res.update({live[j]: v for j, v in r2.items()})
-        errs.update({live[j]: v for j, v in e2.items()})
-        cut = {live[j]: v for j, v in c2.items()}
     first = None
     for i in range(len(sites)):
         if i in res:

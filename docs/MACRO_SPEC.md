@@ -162,7 +162,7 @@ The ranges of the randomisation are measured on real maps (`scripts/slot_survey.
   poles to the first, up to 168 to a later one); the simulator's default is one field, and
   `SimConfig.oil_fields` models several (`docs/PPO.md` section 13).  The executor knows only the
   wells of the first search ring that holds `min_wells` of them (8 by default; `--min-wells`; it was 3 until `min_wells` 8 became the default), and of those only
-  the wells a pole line can reach from the spawn (issue 36: wells across water that the pole lattice cannot cross are not counted in `spots_free` or `ore`).
+  the wells a line of the executor's pole lattice can reach from the spawn (issue 36: wells across water that the pole lattice cannot cross are not counted in `spots_free` or `ore`).
 * Steam engines count as soon as they are built in the simulator; in the game they need a
   supplied tile (see section 6).
 * The simulator delivers hand-crafted products at the end of the queue entry; the game also
