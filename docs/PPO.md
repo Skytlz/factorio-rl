@@ -1300,6 +1300,23 @@ distribution is what holds it; what changed is the number of policies a game is 
 unanchored arms are single draws too (the spread of repeated draws is not measured).  It costs speed: 512 envs train at about
 46 000 decisions per second against about 135 000 (a continuation of 140 M took 51 minutes).
 
+**Pre-registered, 2026-12-10, before any run: fewer policies per game from scratch.**
+
+* Runs: the recipe with `--num-envs 512 --rollout-len 512`, seeds 1 - 12, 2.0e8 steps, snapshots every 1e7, a final evaluation
+  of 256 sampled games, then `scripts/select_checkpoint.py` (`runs/kl_fe0_s1..12`, `runs/kl_jobs/fe0.sh`).  Controls: the recipe
+  unchanged, seeds 1 - 12 (`runs/kl_ctrl_s1..8` above and new `runs/kl_ctrl_s9..12`, `runs/kl_jobs/ctrl.sh`).  The same code and
+  maps for all: branch `kl-anchor` on `master` a308bc0.  The runs are not paired, since the env count changes a run from its
+  first step.
+* Main measure: the median of the twelve 512 x 512 runs' final evaluations, against the median of the twelve controls' checkpoints
+  selected by `select_checkpoint.py` (their scores on fresh games): the new recipe as it ends against the old one as selection
+  deploys it.  Better if that median is higher and a one-sided Mann-Whitney test gives p < 0.05; no worse if it is at most 3
+  points lower; worse otherwise.
+* Second measure: the number of runs in each arm whose launch rate falls by more than 10 points from the selected checkpoint to
+  the last, both re-scored on one fresh set of 256 maps (the run's seed + 30 000, a fresh env for each, so the same maps;
+  `runs/kl_jobs/rescore.py`, results in `runs/kl_rescore/`).  Reported with a one-sided Fisher test; it decides nothing alone.
+* Also reported, deciding nothing: the selected checkpoints of the two arms against each other, decisions per game, game hours,
+  the gap between the training games and the final evaluation, wall-clock time.
+
 What it does not show.  One run per seed, eight seeds.  The six anchored policies keep a wider distribution (entropy at 200 M 1.8 -
 2.7 against 1.2 - 1.7 for the controls): the forward KL charges every action the reference still takes, so part of the gain may
 be what a larger entropy bonus would buy; that control is not run.  The real game is not tried.  The evaluations cost 2 - 3
