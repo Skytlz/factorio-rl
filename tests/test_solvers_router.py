@@ -2629,3 +2629,21 @@ def test_a_hop_of_exactly_the_maximum_length_is_in_the_forced_labelling_oracle(g
                 find_route(g, mv, a, b, costs=unit, gate=R.part_checker(g, mv, unit))
         finally:
             monkeypatch.setattr(R, "_parts", real)
+
+
+@pytest.mark.parametrize("kind", ["belt", "pipe"])
+def test_a_wall_of_cliffs_blasted_by_an_earlier_run_does_not_make_a_stock_with_no_explosives_read_stock(gd, unit, belt, kind):
+    """11-R6: the comparison of the call grid's cliffs with the bare grid's in ``cl_flag`` was not seen by any test (the blasted-cliff test always holds explosives).  A cliff wall wider than any hop
+    is gone from the later grid (an earlier run blasted it); with no explosives in stock the labelling of the bare grid would close the cliffs and refuse a run that exists."""
+    from factorio_rl.solvers.router import part_checker
+    mv = belt if kind == "belt" else Mover.pipe(gd)
+    bare = WorldGrid.empty(40, 12)
+    bare.terrain[:, 16:28] = int(Terrain.CLIFF)
+    later = bare.copy()
+    later.terrain[:, 16:28] = int(Terrain.FREE)
+    for st in ({EXPL: 0}, {EXPL: 0, mv.hop_entity: 0}):
+        r = find_route(later, mv, (3, 5), (36, 6), costs=unit, stock=st, gate=part_checker(bare, mv, unit))
+        assert r.cost == find_route(later, mv, (3, 5), (36, 6), costs=unit, stock=st).cost
+    with pytest.raises(NoRoute) as e:                      # the same grid with the wall still standing and no explosives: stock
+        find_route(bare, mv, (3, 5), (36, 6), costs=unit, stock={EXPL: 0}, gate=part_checker(bare, mv, unit))
+    assert e.value.code == "stock"
