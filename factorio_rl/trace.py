@@ -2148,6 +2148,12 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
     # Which fluids a machine kind's boxes can hold (tenth review, 10-A3): the fluids of its recipes (the spec's kind_in / kind_out) and the filters of its boxes (the water of a boiler, the steam of an engine, which the spec's tables
     # leave out).  The cap of the fluid that left with machines is the boxes of the machines that left of the kinds that can hold THAT fluid, not one number every fluid may claim.
     fl_kinds = kind_fluids(spec)
+    # Which machines can leave a game WITHOUT enemies (eleventh review, review of d2e24d0, fix 1): a mining drill picked up by ``relocate_drill`` (macro.lua: no ore left in reach and no free slot) and the
+    # machine of a job cell a failed job undoes, which is a crafter that holds no fluid (the cells are furnaces and assemblers on solid recipes).  Derived from the spec's roles and recipes, not from names.  The
+    # header's ``enemies`` / ``defence`` is the executor's word: a forger who writes both false must not gain by it, so for evidence older than 6 the machines that left count only from these kinds
+    # (none of which holds fluid: the fluid allowance of such a game is 0, and a game that really lost fluid machines to enemies fails the balance instead of passing).
+    enemies_hdr = bool((tr.meta or {}).get("enemies") or (tr.meta or {}).get("defence"))
+    leaves_without_enemies = [spec.kinds[k].role == "miner" or (spec.kinds[k].role == "crafter" and not fl_kinds[k]) for k in range(len(kind_names))]
 
     def fluid_cap(it: str, hi_s: dict) -> float:
         """The most fluid ``it`` the machines that can have left the game by snapshot ``hi_s`` can have held: their boxes, per kind that can hold ``it`` (game data)."""
@@ -2161,6 +2167,9 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
         ev = hi_s.get("evidence") or {}
         bound = fluid_cap(it, hi_s)
         if int(ev.get("lua_version", 0)) < 6:
+            if not enemies_hdr:  # the header says no enemies (the executor's word, not checked): only the kinds that can leave a game without enemies count, and they hold no fluid (11-A3, review of d2e24d0, fix 1)
+                left_ = kinds_left(hi_s)
+                bound = sum(left_[k] * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names)) if it in fl_kinds[k] and leaves_without_enemies[k])
             return bound if float(hi_s["t"]) >= first_fall_t else 0.0
         left = kinds_left(hi_s)
         blind = sum(min(float(n), left[kind_names.index(k)]) * fluid_vol_of.get(kind_names.index(k), 0.0) for k, n in (ev.get("lost_blind") or {}).items() if k in kind_names and it in fl_kinds[kind_names.index(k)])
@@ -2199,13 +2208,17 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
         t0_, want0, got0, v0 = old_loss[0]
         problems.append(f"evidence of lua_version {v0} (a mod older than the one that measures what leaves with lost machines, lua_version 6) in a game that lost machines: at t={t0_:.0f}s the mod's log counts {got0:g} machines "
                         f"where the decisions leave {want0:g} (no decision removed them), and from t={old_loss[0][0]:.0f}s on {len(old_loss)} of its snapshots are like that.  The fluid that left with them is not measured, "
-                        "and the allowance for it grows with the game (docs/LOGI_EVAL.md 5.15): the game is refused.  Record it again with the current mod, or audit it with --allow-old-evidence-losses, which "
+                        "and the allowance for it grows with the game (docs/LOGI_EVAL.md 5.16): the game is refused.  Record it again with the current mod, or audit it with --allow-old-evidence-losses, which "
                         "prints what that allows per fluid")
     elif old_loss and notes is not None:
         last_ = max(snaps, key=lambda s: float(s["t"]))
         per = {spec.items[i]: fluid_cap(spec.items[i], last_) for i in range(spec.n_items) if spec.is_fluid[i]}
         notes.append(f"OLD EVIDENCE WITH LOSSES (opt-in): {len(old_loss)} snapshots of lua_version {old_loss[0][3]} after machines the game lost (from t={old_loss[0][0]:.0f}s); the fluid that may have left with them, at most, at the end: "
                      + ", ".join(f"{k} {v:,.0f}" for k, v in sorted(per.items()) if v > 0))
+
+    prod_techs = sorted({str(x) for s_ in snaps for x in (s_.get("techs") or []) if "mining-productivity" in str(x)})
+    if prod_techs:  # a drill with mining productivity can hold more than the one item measured (15 for 14 drills with productivity 1 and 2 cheated in); the game data does not say how many, so the rule is not applied
+        problems.append(f"the trace researched {', '.join(prod_techs)}: with mining productivity a full drill holds more than the one item the removal floor allows per drill (docs/LOGI_EVAL.md 5.16), and the rule does not say how many; the game is not audited")
 
     def drill_pending(ii: int) -> float:
         """What a mining drill holds that no slot the mod counts shows (issue 54, found in a game: ``tests/_probe`` of the eleventh review, 14 coal drills, chests full: the game's statistic of the item was 14 above

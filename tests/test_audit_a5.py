@@ -973,11 +973,12 @@ def test_item4_a_trace_recorded_with_the_log_off_is_version_2_and_keeps_masters_
 
 
 # ------------------------------------------------------------------------------------------------ eighth review, 8-A1: fluid lost with a machine
-def _lost_trace(dflt, lost=None, blind=None, gone=0, lua=7, losses=None, items=None):
+def _lost_trace(dflt, lost=None, blind=None, gone=0, lua=7, losses=None, items=None, enemies=True):
     """A trace whose snapshots after the start show ``gone`` machines fewer of every kind that stood at the start (and no BUILD decision: so ``gone`` machines of each kind left the game)."""
     from test_audit_a4 import _with_pair
     spec, tr = dflt
     tr = _v3(_with_pair(tr, spec), lua_version=lua, direct={}, unmeasured=[], lost=lost, blind=blind)
+    tr.meta = dict(tr.meta or {}, enemies=bool(enemies))  # the header's word; the audit does not rest on it for evidence older than 6 (review of d2e24d0, fix 1)
     for s in _snaps(tr):
         s["losses"] = float(gone if losses is None else losses)
         if s is not tr.start:
@@ -1108,6 +1109,122 @@ def test_8a1_without_lost_fluid_in_the_evidence_the_measured_boxes_hold_until_th
     for s in _snaps(old):
         s["evidence"]["lost_fluid"] = {"water": 1e12}  # a lua_version 5 mod never wrote it: ignored
     assert _balance(_floors(spec, old, lie, log_machines=_log_counts(old))), "ignored, so no machine fell in the log: refused"
+
+def test_11_a3_a_header_that_says_no_enemies_gains_nothing_on_old_evidence(dflt):
+    """Review of d2e24d0, fix 1: the refusal of evidence older than 6 in a game with losses rests on the header's ``enemies`` / ``defence``; a forger who writes both false must gain nothing.  The machines that
+    left then count only from the kinds that can leave a game without enemies (a drill picked up by ``relocate_drill``, the machine of a job cell a failed job undoes: a crafter that holds no fluid), none of which
+    holds a fluid: the allowance of fluid is 0 and the gap the lost machines were to explain is refused, with or without ``allow_old_losses``.  The same trace with the header that says enemies is accepted
+    with the opt-in (the old rule) and refused without it."""
+    spec, tr = _lost_trace(dflt, lua=5, gone=0)
+    lie, gap = _gap_lie(spec, tr)
+    gone = int(gap / _water_boxes(spec, tr)) + 2
+    for enemies in (True, False):
+        spec, tr = _lost_trace(dflt, lua=5, gone=gone, enemies=enemies)
+        n = len(_snaps(tr))
+        total = float(sum(tr.start["machines"].values()))
+        nk = sum(1 for v in tr.start["machines"].values() if v > 0)
+        def nb(i, tr=tr):
+            ht = float(_snaps(tr)[i]["t"]) + 1e-6
+            return sum(1 for st in tr.steps if st.get("valid", True) and str(st["action"]).startswith("build(") and float(st["after"]["t"]) <= ht)
+        fall = _log_counts(tr, {i: total + nb(i) - gone * nk for i in range(1, n)})
+        for opt in (False, True):
+            probs = _floors(spec, tr, lie, log_machines=fall, allow_old_losses=opt, notes=[])
+            if enemies:
+                assert (not opt) == any("lost machines" in p for p in probs), probs
+                assert _balance(probs) == [], probs
+            else:
+                assert _balance(probs), "the header says no enemies: the machines that left held no fluid, the gap is refused (opt-in or not)"
+
+def test_11_fix2_the_weakened_checks_of_the_review_of_d2e24d0(dflt, logi, tmp_path, capsys, monkeypatch):
+    """Review of d2e24d0, fix 2: mutants that survived.  M6 the tolerance of a builder field scaled by the record's value; M7 the valid REMOVE not subtracted in the 11-A3 rule; M10 the loss threshold of that rule
+    loosened from 0.5 to 3.5 machines; M13 the drill allowance three times as large; M9 the miner-role filter of that allowance dropped; M11 / M12 the command line's flag ignored and the note never printed."""
+    # M6: a finite number that is far from the logged one is refused, whatever its own size (the tolerance scales by the logged 1 700, not by 1e30)
+    spec_l, tr_l = logi
+    plain = _full_jobs(spec_l)
+    _, log = _log8(spec_l, tr_l, [_builder_fields(j) for j in plain], v=9)
+    recs = T.parse_modlog(log)[0]
+    text = next(r["rc"] for r in recs if r.get("k") == "job" and r["job"] == plain[0]["job"])
+    assert T.job_text_problem({**_builder_fields(plain[0]), "builder_ticks": 1e30}, text, ext=True), "1e30 against a logged number of the order of 1 700"
+    assert not T._deep_close(1e30, 1700.0) and not T._deep_close(1700.0, 1e30)
+    # M7 and M10: the 11-A3 rule
+    spec, tr = _lost_trace(dflt, lua=5, gone=0)
+    tr.meta = dict(tr.meta or {}, enemies=True)
+    n = len(_snaps(tr))
+    total = float(sum(tr.start["machines"].values()))
+    kind = next(k for k, v in tr.start["machines"].items() if v > 0)
+    lie, gap = _gap_lie(spec, tr)
+    def lost_msgs(log_counts):
+        return [p for p in _floors(spec, tr, lie, log_machines=log_counts) if "lost machines" in p]
+    def nb(i):
+        ht = float(_snaps(tr)[i]["t"]) + 1e-6
+        return sum(1 for st in tr.steps if st.get("valid", True) and str(st["action"]).startswith("build(") and float(st["after"]["t"]) <= ht)
+    assert lost_msgs(_log_counts(tr, {i: total + nb(i) for i in range(1, n)})) == [], "the log counts what the decisions leave"
+    assert lost_msgs(_log_counts(tr, {i: total + nb(i) - 1 for i in range(1, n)})), "ONE machine fewer in the log than the decisions leave is a loss (threshold 0.5, not 3.5)"
+    removed = copy.deepcopy(tr)
+    for st in removed.steps[2:]:
+        st["action"], st["valid"] = f"remove({kind})", True  # three valid REMOVE decisions of a kind that stood at the start from the second step on
+    def rm(i):
+        ht = float(_snaps(removed)[i]["t"]) + 1e-6
+        return sum(1 for st in removed.steps if str(st["action"]).startswith("remove(") and float(st["after"]["t"]) <= ht)
+    def nb2(i):
+        ht = float(_snaps(removed)[i]["t"]) + 1e-6
+        return sum(1 for st in removed.steps if st.get("valid", True) and str(st["action"]).startswith("build(") and float(st["after"]["t"]) <= ht)
+    ok = _log_counts(removed, {i: total + nb2(i) - rm(i) for i in range(1, n)})
+    assert max(rm(i) for i in range(1, n)) >= 3
+    assert [p for p in _floors(spec, removed, lie, log_machines=ok) if "lost machines" in p] == [], "machines that left by valid REMOVE decisions are no loss (M7)"
+    # M13 and M9: one item per standing drill of a kind that makes the item, and no allowance for a crafter
+    from test_audit_a4 import _with_pair
+    spec, tr = dflt
+    tr = _with_pair(tr, spec)
+    def game(item, maker, produced, n=300):
+        ii = spec.item_index[item]
+        tr2 = _v3(tr, lua_version=7, direct={}, unmeasured=[])
+        held = n * float(spec.gd.items[item].stack_size)
+        for s in _snaps(tr2):
+            s["machines"] = {**s.get("machines", {}), maker: float(n)}
+            s["losses"] = 0.0
+            s["evidence"]["held"] = {item: held}
+            if s is not tr2.start:
+                s["produced"] = {**s["produced"], item: held + produced}
+        lie2 = _honest(tr2, spec)
+        for r in lie2:
+            d = r["path"][item]
+            d["produced"], d["daemon_removed"] = held + produced, 50.0
+        return [p for p in _floors(spec, tr2, lie2) if item in p and "daemon removed only" in p]
+    ore = "iron-ore"
+    miner = next(k.name for k in spec.kinds if k.role == "miner" and float(spec.kind_out[k.index, spec.item_index[ore]]) > 0)
+    assert game(ore, miner, 300) == [] and game(ore, miner, 600), "one item per drill (300), not two (M13)"
+    plate = "iron-plate"
+    crafter = next(k.name for k in spec.kinds if k.role == "crafter" and float(spec.kind_out[k.index, spec.item_index[plate]]) > 0)
+    assert game(plate, crafter, 300), "a crafter that makes the item has no allowance: the one-item rule is for drills (M9)"
+    # M11 / M12: the command line passes the flag on and prints the notes (the audit itself is replaced by a recorder: the script's own path is what is tried)
+    from test_audit_p2 import _game
+    from test_trace import _audit_main
+    spec, tr = _fluid_trace(dflt, v4=True, direct={}, unmeasured=[])
+    _, path = _game(tmp_path, tr, _honest(tr, spec))
+    seen = []
+    real = T.audit_counters
+    def recorder(*a, allow_old_losses=False, notes=None, **kw):
+        seen.append(allow_old_losses)
+        if notes is not None and allow_old_losses:
+            notes.append("OLD EVIDENCE WITH LOSSES (opt-in): a note")
+        return real(*a, allow_old_losses=allow_old_losses, notes=notes, **kw)
+    monkeypatch.setattr(T, "audit_counters", recorder)
+    _audit_main(path)
+    assert seen == [False] and "OLD EVIDENCE WITH LOSSES" not in capsys.readouterr().out
+    _audit_main(path, "--allow-old-evidence-losses")
+    assert seen == [False, True] and "OLD EVIDENCE WITH LOSSES (opt-in): a note" in capsys.readouterr().out
+
+
+def test_11_a6_a_game_that_researched_mining_productivity_is_not_audited_by_the_one_item_rule(dflt):
+    """Review of d2e24d0: with mining productivity a full drill holds more than the one item measured (15 for 14 drills with productivity 1 and 2 cheated in); the spec's tech list has no such technology today,
+    and the rule must not be applied silently if a trace names one: it is a finding."""
+    spec, tr = _lost_trace(dflt, lua=7, gone=0)
+    assert not any("mining-productivity" in p for p in _floors(spec, tr, _honest(tr, spec), log_machines=_log_counts(tr)))
+    tr2 = copy.deepcopy(tr)
+    _snaps(tr2)[-1]["techs"] = list(_snaps(tr2)[-1].get("techs") or []) + ["mining-productivity-1"]
+    assert any("mining-productivity-1" in p for p in _floors(spec, tr2, _honest(tr2, spec), log_machines=_log_counts(tr2)))
+
 
 def test_8a5_the_items_that_left_with_a_machine_are_added_to_the_output_slots_up_to_the_stack(dflt):
     """Opus review, finding 3: ore inside a drill that biters destroy is neither held nor removed.  The mod's ``lost_items`` (evidence 7) is added to the held items; the cap is one stack per machine of a
