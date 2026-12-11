@@ -113,8 +113,8 @@ def test_a3_the_mods_job_lines_witness_the_job_log_and_a_different_log_is_refuse
     assert any("is not what the mod logged" in p for p in T.audit_modlog(spec, v3, log, other))
     failed = [{**jobs[0], "status": "failed"}] + jobs[1:]
     assert T.audit_modlog(spec, v3, log, failed)
-    # fewer records than lines is a job that ended after the last collection: allowed
-    assert T.audit_modlog(spec, v3, log, jobs[:-1]) == []
+    # fewer records than lines: a dropped record (tenth review, 10-A2; fifth review allowed it as "a job that ended after the last collection": the final collection reads it)
+    assert any("dropped" in p for p in T.audit_modlog(spec, v3, log, jobs[:-1])) and not T.jobs_witness(v3, jobs[:-1], log)[0]
     # the counters audit refuses the forged file when the log is given
     assert any("never logged" in p for p in audit_counters(spec, v3, _honest(v3, spec), jobs=extra, modlog=log))
 
@@ -390,15 +390,25 @@ def test_fix2_every_edit_of_a_job_record_that_the_credit_rests_on_is_refused(log
     assert T.modlog_jobs_problems(T.parse_modlog(log)[0], [{**jobs[0], "ideal": 0.999, "job_eta": 0.25 / 0.999}] + jobs[1:], spec)
 
 
+def _builder_fields(j):
+    """A real-builder record's own fields (what ``macro_builder.lua`` puts into the record beyond the format), made up."""
+    return {**j, "executor": "e3", "planned": {"walk": 120, "place": 30, "walk_straight_tiles": 4.5}, "actual": {"walk": 118, "place": 31, "other": 4}, "counts": {"walk": 2, "place": 3},
+            "steplog": [[1, "walk", 120, 118, "walk"], [2, "place", 30, 31, "place"]], "builder_ticks": 1700, "return_walk_ticks": 40, "walk_straight_tiles": 4.5, "stuck": "stuck at (1, 2)", "steps_done": 5,
+            "steps_planned": 6, "side_steps": 1, "adjust_steps": 2, "unstuck": 1, "unstuck_log": [[1.5, 2.5, "tree", 1.0, 2.0]], "reactive": 1, "stuck_near": [["tree", "tree", 1.25, 2.5]], "adjust_timeouts": 1}
+
+
 def _log8(spec, tr, jobs, text=None, v=8):
     """The mod's log of format 8: the job line carries ``rc``, the canonical text the mod built, and ``rh``, its hash (``text`` replaces the text of a job, as the game prints it)."""
     import hashlib
+    import json
     v3, log = _log3(spec, tr, jobs, v=6)
     recs = T.parse_modlog(log)[0]
     recs[0]["v"] = v
     for r in recs:
         if r.get("k") == "job":
-            rc = (text or {}).get(r["job"]) or T.job_canon(next(j for j in jobs if j["job"] == r["job"]), machine_status=True, executor=True)
+            j_ = next(j for j in jobs if j["job"] == r["job"])
+            ext_ = ("|" + (json.dumps({k: j_[k] for k in T.JOB_EXT_KEYS if j_.get(k) is not None}) if any(j_.get(k) is not None for k in T.JOB_EXT_KEYS) else "-")) if v >= 9 else ""
+            rc = (text or {}).get(r["job"]) or T.job_canon(j_, machine_status=True, executor=True) + ext_
             r["rc"], r["rh"] = rc, hashlib.sha256(rc.encode("utf-8")).hexdigest()
     return v3, _chain(recs)
 
@@ -435,6 +445,38 @@ def test_9_the_hash_covers_a_text_the_mod_logs_and_every_field_of_it_is_checked_
     assert T.job_text_problem(noisy, text) is None, "the game's JSON differs from its text by about 1e-14: not a finding"
     assert T.job_text_problem({**jobs[0], "flow": jobs[0]["flow"] * (1 + 1e-7)}, text), "a number 1e-7 off is refused: the tolerance lets through changes under 1e-9 of the number"
 
+
+def test_10a4_the_real_builders_own_fields_are_in_the_hash_from_format_9(logi):
+    """Tenth review, 10-A4: ``planned``, ``actual``, ``steplog``, ``side_steps`` ... were in no hash (any value passed, and the jobs table reports from them).  Format 9 puts them into the logged text as the game's
+    JSON; the record must equal it (numbers within the tolerance, tables key for key)."""
+    spec, tr = logi
+    jobs = [_builder_fields(j) for j in _full_jobs(spec)]
+    v3, log = _log8(spec, tr, jobs, v=9)
+    recs = T.parse_modlog(log)[0]
+    assert recs[0]["v"] == 9 and T.modlog_jobs_problems(recs, jobs, spec) == []
+    text = next(r["rc"] for r in recs if r.get("k") == "job" and r["job"] == jobs[0]["job"])
+    assert T.job_text_problem(jobs[0], text, ext=True) is None
+    edits = {
+        "planned": lambda j: {**j, "planned": {**j["planned"], "walk": 60}}, "actual": lambda j: {**j, "actual": {**j["actual"], "walk": 10}}, "counts": lambda j: {**j, "counts": {"walk": 9}},
+        "steplog": lambda j: {**j, "steplog": j["steplog"][:1]}, "steplog value": lambda j: {**j, "steplog": [[1, "walk", 120, 1, "walk"], j["steplog"][1]]}, "builder_ticks": lambda j: {**j, "builder_ticks": 100},
+        "return_walk_ticks": lambda j: {**j, "return_walk_ticks": 0}, "walk_straight_tiles": lambda j: {**j, "walk_straight_tiles": 0.5}, "stuck": lambda j: {**j, "stuck": "not stuck"},
+        "steps_done": lambda j: {**j, "steps_done": 6}, "steps_planned": lambda j: {**j, "steps_planned": 3}, "side_steps": lambda j: {**j, "side_steps": 0}, "adjust_steps": lambda j: {**j, "adjust_steps": 0},
+        "unstuck": lambda j: {**j, "unstuck": 0}, "unstuck_log": lambda j: {**j, "unstuck_log": []}, "reactive": lambda j: {**j, "reactive": 9}, "stuck_near": lambda j: {**j, "stuck_near": []},
+        "adjust_timeouts": lambda j: {**j, "adjust_timeouts": 9}, "a field added": lambda j: {k: v for k, v in j.items() if k != "reactive"}, "a field dropped": lambda j: {**j, "stuck": None},
+    }
+    assert set(edits) >= {k for k in T.JOB_EXT_KEYS if k != "steplog"}
+    for what, edit in edits.items():
+        forged = [edit(jobs[0])] + jobs[1:]
+        assert T.job_text_problem(forged[0], text, ext=True), what
+        assert any("job record 0" in p for p in T.modlog_jobs_problems(recs, forged, spec)), what
+    noisy = {**jobs[0], "planned": {**jobs[0]["planned"], "walk_straight_tiles": 4.5 * (1 + 1e-13)}, "actual": {}, "counts": {}}
+    plain = _builder_fields(jobs[0])
+    assert T.job_text_problem({**plain, "planned": noisy["planned"]}, text, ext=True) is None, "noise of the game's JSON is not a finding"
+    stripped = copy.deepcopy(recs)
+    for r in stripped:
+        if r.get("k") == "job":
+            r["rc"] = r["rc"].rsplit("|", 1)[0]  # a text of format 8 under the label of format 9
+    assert T.modlog_jobs_problems(stripped, jobs, spec)
 
 def test_9_a_text_the_game_prints_otherwise_than_python_does_is_no_chance_refusal_of_an_honest_record(logi):
     """The game's ``%.14g`` of 1/179 is 0.005586592178771 where python's is 0.0055865921787709.  Format 7 hashes a text python re-renders, so an honest record with that number is refused (the chance
@@ -1028,25 +1070,44 @@ def _log_counts(tr, counts=None):
     return {round(float(s["evidence"].get("t", s["t"])), 2): float((counts or {}).get(i, base)) for i, s in enumerate(_snaps(tr)) if isinstance(s.get("evidence"), dict)}
 
 
-def test_8a1_without_lost_fluid_in_the_evidence_the_held_fluid_stops_at_the_first_loss(dflt):
-    """Opus review, finding 2, and the confirmation review's finding 1: a biter game recorded with the mod of master (evidence lua_version 5, no lost_fluid) is not refused for fluid that left with a machine.
-    The measured figure of the boxes bounds the balance up to the first snapshot at which the LOGGED machine count of the evidence falls, the game data's volume after it; the snapshot field ``losses``
-    (not in the log) moves nothing."""
+def test_8a1_without_lost_fluid_in_the_evidence_the_measured_boxes_hold_until_the_logged_fall_and_the_boxes_that_left_after_it(dflt):
+    """Opus review finding 2, the confirmation review's finding 1 and the tenth review's 10-A1: a biter game recorded with the mod of master (evidence lua_version 5, no lost_fluid) is not refused for fluid that
+    left with a machine.  The measured ``held_fluid`` bounds the balance as before; from the first snapshot at which the LOGGED machine count falls, the boxes of the machines that can have left
+    (``kinds_left`` x the boxes of the kinds that can hold the fluid) are added to it: not the game data's volume of every machine that ever stood (129 100 of each fluid on the reviewer's game against a
+    measured 25 to 2 815).  The snapshot field ``losses`` (not in the log) moves nothing."""
     spec, tr = _lost_trace(dflt, lua=5, gone=0)
     lie, gap = _gap_lie(spec, tr)
+    per = _water_boxes(spec, tr)
     n = len(_snaps(tr))
     flat = _log_counts(tr)
     assert _balance(_floors(spec, tr, lie, log_machines=flat)), "no loss in the log: the measured (empty) boxes bound the balance, the gap is refused"
     for s in _snaps(tr):  # a forger writes losses into the snapshots: the log still says nothing was lost
         s["losses"] = 3.0 if s["t"] > 0 else 0.0
     assert _balance(_floors(spec, tr, lie, log_machines=flat)), "a faked ``losses`` gains nothing: the log's machine count did not fall"
-    fall = _log_counts(tr, {i: float(sum(tr.start["machines"].values())) - 1 for i in range(1, n)})
-    assert _balance(_floors(spec, tr, lie, log_machines=fall)) == [], "after the logged fall: master's volume (the game data's boxes of the machines that stood)"
-    assert _balance(_floors(spec, tr, lie, log_machines={})) == [], "a log without machine counts is no witness: the game data's volume holds"
+    gone = int(gap / per) + 2  # machines of each water kind that left: their boxes could have held more than the gap
+    spec, tr = _lost_trace(dflt, lua=5, gone=gone)
+    total = float(sum(tr.start["machines"].values()))
+    def nb(i):  # the machines built by snapshot i (the logged count holds them; the snapshots of this synthetic trace do not move with them)
+        ht = float(_snaps(tr)[i]["t"]) + 1e-6
+        return sum(1 for st in tr.steps if st.get("valid", True) and str(st["action"]).startswith("build(") and float(st["after"]["t"]) <= ht)
+    nk = sum(1 for v in tr.start["machines"].values() if v > 0)  # the trace's snapshots show `gone` fewer of EVERY kind: the logged count falls by `gone` per kind
+    fall = _log_counts(tr, {i: total + nb(i) - gone * nk for i in range(1, n)})
+    assert _balance(_floors(spec, tr, lie, log_machines=fall)) == [], "after the logged fall, with machines gone: the boxes of the machines that left are allowed"
+    assert _balance(_floors(spec, tr, lie, log_machines=_log_counts(tr))), "machines gone in the trace but no fall in the log: nothing is allowed"
+    big = copy.deepcopy(lie)
+    for r in big:  # a gap of 30 000 beside boxes of 13 200 for one machine of each kind (50 stood: the game data's volume of all of them is 660 000)
+        r["path"]["water"]["consumed"] += 30000.0
+    spec, tr = _lost_trace(dflt, lua=5, gone=1)
+    fall1 = _log_counts(tr, {i: total + nb(i) - nk for i in range(1, n)})
+    assert _balance(_floors(spec, tr, big, log_machines=fall1)), "one machine fell: its boxes are all that is allowed, not the volume of every machine that ever stood (10-A1)"
+    spec, tr = _lost_trace(dflt, lua=5, gone=4)
+    assert _balance(_floors(spec, tr, big, log_machines=_log_counts(tr, {i: total + nb(i) - 4 * nk for i in range(1, n)}))) == [], "four machines fell: their boxes cover the gap"
+    assert _balance(_floors(spec, tr, lie, log_machines={})) == [], "a log without machine counts is no witness: the boxes of the machines that left hold from the start"
+    spec, tr = _lost_trace(dflt, lua=5, gone=gone)
     old = copy.deepcopy(tr)
     for s in _snaps(old):
         s["evidence"]["lost_fluid"] = {"water": 1e12}  # a lua_version 5 mod never wrote it: ignored
-    assert _balance(_floors(spec, old, lie, log_machines=fall)) == []
+    assert _balance(_floors(spec, old, lie, log_machines=_log_counts(old))), "ignored, so no machine fell in the log: refused"
 
 def test_8a5_the_items_that_left_with_a_machine_are_added_to_the_output_slots_up_to_the_stack(dflt):
     """Opus review, finding 3: ore inside a drill that biters destroy is neither held nor removed.  The mod's ``lost_items`` (evidence 7) is added to the held items; the cap is one stack per machine of a
@@ -1116,6 +1177,104 @@ def test_8a5_no_rule_caps_inserted_items_against_consumed_so_lost_inputs_need_no
         r["moved"]["ingredients"]["inserted"]["iron-plate"] = r["moved"]["ingredients"]["inserted"].get("iron-plate", 0.0) + 5000.0
     probs = _floors(spec, tr, extra)
     assert not [p for p in probs if "iron-plate" in p and ("put in" in p or "inserted" in p)], probs
+
+def test_10_the_first_fall_of_the_logged_machine_count(dflt):
+    """Tenth review, the low item: the three details of ``first_machine_fall`` each die: the FIRST fall counts (a later one does not move it), a fall is below the count before it (a rise is not one, a count that stays is not one), and a snapshot the log has no line for is skipped; a log without machine counts is no witness (0.0), no log at all no fall (inf)."""
+    spec, tr = dflt
+    snaps = [{"t": float(t), "evidence": {"t": float(t)}} for t in (0, 10, 20, 30, 40, 50)]
+    at = lambda counts: {float(t): c for t, c in zip((0, 10, 20, 30, 40, 50), counts)}  # noqa: E731
+    f = T.first_machine_fall
+    assert f(snaps, at([10, 10, 10, 10, 10, 10])) == float("inf"), "no fall"
+    assert f(snaps, at([10, 12, 12, 12, 12, 12])) == float("inf"), "a rise is no fall"
+    assert f(snaps, at([10, 10, 12, 11, 10, 9])) == 30.0, "the FIRST fall, not the last"
+    assert f(snaps, at([10, 12, 10, 12, 12, 12])) == 20.0, "a fall below the highest count so far"
+    assert f(snaps, at([10, 12, 12, 12, 12, 11])) == 50.0
+    assert f(snaps, {t: c for t, c in at([10, 10, 9, 9, 9, 9]).items() if t != 10.0}) == 20.0, "a snapshot with no line in the log is skipped, not read as zero"
+    assert f(snaps, {}) == 0.0 and f(snaps, None) == float("inf")
+    shuffled = list(reversed(snaps))
+    assert f(shuffled, at([10, 10, 9, 9, 9, 9])) == 20.0, "in time order, whatever the order of the list"
+
+
+def test_10_the_end_line_is_demanded_on_the_path_the_audit_script_takes(dflt):
+    """Tenth review, the low item: ``audit_counters`` (what ``scripts/audit_trace.py`` calls) reads the log as a FINISHED game's: a log of format 6 or later without its ``end`` line is refused there (it is a prefix
+    of a longer log, or its last lines were dropped); with the line it is not.  (The line itself can be forged with one SHA-256, the chain has no secret: 7-A5 closes a careless cut only, docs/LOGI_EVAL.md 5.12.)"""
+    spec, tr = dflt
+    v3 = _v3(tr, lua_version=7, direct={}, unmeasured=[])
+    recs = _modlog_records(spec, v3)
+    assert recs[-1]["k"] == "end"
+    ok = audit_counters(spec, v3, _honest(v3, spec), modlog=_chain(recs))
+    assert not any("end line" in p for p in ok), ok
+    cut = audit_counters(spec, v3, _honest(v3, spec), modlog=_chain(recs[:-1]))
+    assert any("no end line" in p for p in cut), cut
+
+
+def test_10_lost_blind_is_counted_per_kind_up_to_the_machines_that_left_and_only_for_kinds_that_can_hold_the_fluid(dflt):
+    """Tenth review, the low item and 10-A3: ``lost_blind`` (machines whose fluid could not be read, per kind) allows the boxes of THAT many machines of the kind, at most the machines that left, and only for a fluid
+    the kind''s boxes can hold.  Dropped: refused.  Counted as the machines that left (the number ignored): refused.  Claimed for a kind that holds no water: refused."""
+    kn = "chemical-plant:sulfuric-acid"  # its boxes hold water and sulfuric acid
+    other = "oil-refinery:basic-oil-processing"  # crude oil and petroleum gas: no water
+    spec, tr0 = _lost_trace(dflt, gone=2)
+    k = spec.kind_index[kn]
+    vol = sum(float(b.volume or 0.0) for b in spec.gd.fluid_boxes.get(spec.kinds[k].machine, ()))
+    assert "water" in T.kind_fluids(spec)[k] and "water" not in T.kind_fluids(spec)[spec.kind_index[other]] and "crude-oil" in T.kind_fluids(spec)[spec.kind_index[other]]
+    assert vol > 0
+
+    def refused(blind, gap):
+        spec_, tr = _lost_trace(dflt, blind=blind, gone=2)
+        lie = _honest(tr, spec_)
+        for r in lie:
+            r["path"]["water"]["consumed"] += gap
+        return bool(_balance(_floors(spec_, tr, lie)))
+    assert refused({}, 0.5 * vol), "blind dropped: refused"
+    assert not refused({kn: 1}, 0.5 * vol), "one machine unreadable: its boxes explain half of them"
+    assert refused({kn: 1}, 1.5 * vol), "ONE machine unreadable: not two machines of boxes (the count is used)"
+    assert not refused({kn: 100}, 1.5 * vol), "a count above the machines that left is cut to the two that left, whose boxes explain 1.5"
+    assert refused({kn: 100}, 2.5 * vol), "a count above the machines that left is cut to the two that left: 2.5 boxes are more than they held"
+    assert refused({other: 2}, 0.5 * vol), "a kind that holds no water does not explain water that left"
+    # the same per fluid: the battery plant (5 of them stood at the start and left) holds sulfuric acid and no water; only the kinds that hold water add their boxes to the cap of water
+    bat = "chemical-plant:battery"
+    kb = spec.kind_index[bat]
+    assert "water" not in T.kind_fluids(spec)[kb]
+    volb = sum(float(b.volume or 0.0) for b in spec.gd.fluid_boxes.get(spec.kinds[kb].machine, ()))
+
+    def refused_bat(lost, blind, gap):
+        spec_, tr = _lost_trace(dflt, lost=lost, blind=blind, gone=2)
+        for s in _snaps(tr):
+            s["machines"] = {**s["machines"], bat: 5.0 if s is tr.start else 0.0}
+        lie = _honest(tr, spec_)
+        for r in lie:
+            r["path"]["water"]["consumed"] += gap
+        return bool(_balance(_floors(spec_, tr, lie)))
+    water_cap = sum(2.0 * sum(float(b.volume or 0.0) for b in spec.gd.fluid_boxes.get(kd.machine, ())) for kd in spec.kinds if "water" in T.kind_fluids(spec)[kd.index] and tr0.start["machines"].get(kd.name, 0.0) > 0)
+    assert not refused_bat({"water": 1e12}, {}, water_cap - 1.0), "the claim is allowed up to the boxes of the water kinds that left"
+    assert refused_bat({"water": 1e12}, {}, water_cap + 0.5 * volb), "the cap of water is per fluid: the battery plants that left cannot have held water, their boxes are not added"
+    assert refused_bat({}, {bat: 5}, 0.5 * volb), "a blind battery plant (no water in its boxes) does not explain water"
+    assert not refused_bat({}, {kn: 2}, 0.5 * vol)
+
+def test_10_the_version_gates_of_the_lost_tables(dflt):
+    """Tenth review, the low item: ``lost_items`` is read from lua_version 7 only, ``lost_fluid`` and ``lost_blind`` from 6: a table that an older mod never wrote is no allowance."""
+    from test_audit_a4 import _with_pair
+    spec, tr = dflt
+    tr = _with_pair(tr, spec)
+    item = next(it for it in spec.items if not spec.gd.items[it].is_fluid and (spec.kind_out[:, spec.item_index[it]] > 0).any() and it in ("iron-plate", "copper-plate", "iron-gear-wheel"))
+    makers = [kd.name for kd in spec.kinds if float(spec.kind_out[kd.index, spec.item_index[item]]) > 0]
+    stack = float(spec.gd.items[item].stack_size)
+
+    def refused(lua):
+        tr2 = _v3(tr, lua_version=max(lua, 6), direct={}, unmeasured=[])
+        for s in _snaps(tr2):
+            s["machines"] = {**s.get("machines", {}), **{kn: (5.0 if s is tr2.start else 0.0) for kn in makers}}
+            s["losses"] = 0.0 if s is tr2.start else 5.0
+            s["evidence"]["lua_version"] = lua
+            s["evidence"]["lost_items"] = {item: 0.9 * min(float(_snaps(tr2)[-1]["produced"].get(item, 0.0)), stack * 5 * len(makers))}
+        honest = _honest(tr2, spec)
+        lie = copy.deepcopy(honest)
+        gap = 0.9 * min(float(_snaps(tr2)[-1]["produced"].get(item, 0.0)), stack * 5 * len(makers))
+        for r in lie:
+            r["path"][item]["daemon_removed"] = max(0.0, r["path"][item]["produced"] - gap)
+        return any(item in p and "daemon removed only" in p for p in _floors(spec, tr2, lie))
+    assert refused(6), "lost_items of evidence 6 is no allowance"
+    assert not refused(7), "lost_items of evidence 7 is"
 
 def test_8a1_the_lost_fluid_tables_are_validated(dflt):
     spec, tr = _lost_trace(dflt, lost={"water": 1.0})
@@ -1237,3 +1396,128 @@ def test_8d_move_aside_leaves_the_suffixes_it_is_told_to_skip(tmp_path):
     assert (tmp_path / "x.log").exists()
     src = (Path(__file__).resolve().parent.parent / "scripts" / "play.py").read_text(encoding="utf-8")
     assert "FRL_LOG_HELD" in src and "FRL_LOG_HELD" in (Path(__file__).resolve().parent.parent / "scripts" / "logi_eval.py").read_text(encoding="utf-8")
+
+
+def _logged_with_counts(spec, tr, lua=5, fix=None):
+    """The log of ``tr`` as the mod writes it from format 5: every evidence line carries the registry's ``machines`` (and, from evidence 8, the machines per kind in ``kinds``)."""
+    from test_audit_m3 import _chain, _modlog_records
+    recs = _modlog_records(spec, tr)
+    snaps = _snaps(tr)
+    it = iter(snaps)
+    for r in recs:
+        if r.get("k") == "evidence":
+            s = next(it)
+            r["machines"] = float(sum(s["machines"].values()))
+            if lua >= 8:
+                r["kinds"] = {k: float(v) for k, v in s["machines"].items()}
+            if fix:
+                fix(r, s)
+    return _chain(recs)
+
+
+def test_11_1_the_machines_per_kind_of_a_snapshot_add_up_to_the_count_the_mod_logged(dflt):
+    """Eleventh review, item 1: the per-kind machine counts of a snapshot are the trace's own; ``kinds_left`` reads them to size what left the game.  Their sum is a line of the hash-chained log (``machines``): a snapshot whose
+    kinds are zeroed or moved so that they add up to something else is a finding."""
+    spec, tr = _lost_trace(dflt, lua=5, gone=0)
+    log = _logged_with_counts(spec, tr, 5)
+    assert T.audit_modlog(spec, tr, log) == []
+    forged = copy.deepcopy(tr)
+    for s in _snaps(forged)[1:]:
+        s["machines"] = {k: 0.0 for k in s["machines"]}  # the forger's trick: every kind gone, so that every box "left"
+    assert any("add up to" in p for p in T.audit_modlog(spec, forged, log)), "zeroed kinds do not add up to the logged count"
+    moved = copy.deepcopy(tr)
+    for s in _snaps(moved)[1:]:  # a sum-preserving shuffle is not seen by the sum check: for evidence older than 8 it can move what left to the kinds with the largest boxes, up to what the logged sum allows (LOGI_EVAL 5.15); from evidence 8 the kinds are logged
+        ks = list(s["machines"])
+        s["machines"][ks[0]], s["machines"][ks[1]] = s["machines"][ks[1]], s["machines"][ks[0]]
+    assert T.audit_modlog(spec, moved, log) == []
+
+
+def test_11_2_kind_fluids_includes_the_filters_of_the_boxes(dflt):
+    """Mutant N4 of the eleventh review: ``kind_fluids`` without the box filters left a boiler without water and an engine without steam (neither is in the recipe tables)."""
+    spec, _ = dflt
+    kf = T.kind_fluids(spec)
+    by = {}
+    for k, kd in enumerate(spec.kinds):
+        by.setdefault(kd.machine, set()).update(kf[k])
+    assert {"water", "steam"} <= by.get("boiler", {"water", "steam"}) and by.get("steam-engine", {"steam"}) == {"steam"} and by.get("offshore-pump", {"water"}) == {"water"}
+    assert any("water" in v for v in kf.values())
+
+
+def test_11_1_evidence_8_witnesses_the_machines_per_kind(dflt):
+    """From evidence 8 the log holds the machines per kind: a snapshot whose kinds differ from them (even with the same sum) is a finding, and a log line without ``kinds`` is too."""
+    spec, tr = _lost_trace(dflt, lua=8, gone=0)
+    log = _logged_with_counts(spec, tr, 8)
+    assert T.audit_modlog(spec, tr, log) == []
+    moved = copy.deepcopy(tr)
+    for s in _snaps(moved)[1:]:
+        ks = [k for k in s["machines"] if s["machines"][k] > 0]
+        s["machines"][ks[0]] -= 1.0
+        s["machines"][ks[1]] += 1.0
+    assert any("per kind are not what the mod logged" in p for p in T.audit_modlog(spec, moved, log)), "the sum is the same, the kinds are not"
+    bare = _logged_with_counts(spec, tr, 8, fix=lambda r, s: r.pop("kinds"))
+    assert any("per kind are not what the mod logged" in p for p in T.audit_modlog(spec, tr, bare))
+
+
+def test_11_1_a_small_sum_difference_and_a_format_9_label_on_evidence_8_are_refused(dflt):
+    """Mutants S2 (a sum tolerance of 10) and S6 (evidence 8 under a log labelled format 9) of the confirmation review."""
+    from test_audit_m3 import _modlog_records
+    spec, tr = _lost_trace(dflt, lua=5, gone=0)
+    log = _logged_with_counts(spec, tr, 5)
+    off = copy.deepcopy(tr)
+    for s in _snaps(off)[1:]:
+        k = next(k for k, v in s["machines"].items() if v > 0)
+        s["machines"][k] += 3.0  # three machines more than the log says: far inside a tolerance of 10, outside the count
+    assert any("add up to" in p for p in T.audit_modlog(spec, off, log))
+    spec, tr8 = _lost_trace(dflt, lua=8, gone=0)
+    recs = _modlog_records(spec, tr8)
+    assert T.modlog_format_problems(recs) == []
+    recs[0]["v"] = 9
+    assert any("relabelled" in p for p in T.modlog_format_problems(recs))
+
+
+def test_11_a1_a_flamethrower_turret_holds_the_spec_s_turret_fluids():
+    """Eleventh review, 11-A1: the daemon fills a flamethrower turret (a box of 100, no filter, no recipe) with light, heavy or crude oil; ``kind_fluids`` gave it none, so the cap of the oil that left with
+    two turrets was 0 and an honest defence game was refused.  The fluids come from the spec's turret fluids; a gun turret (no fluid box) holds none."""
+    from factorio_rl.spec import MacroSpec as _MS
+    spec = _MS(defence=True)
+    kf = T.kind_fluids(spec)
+    by = {kd.machine: kf[k] for k, kd in enumerate(spec.kinds)}
+    assert by["flamethrower-turret"] == {"light-oil", "heavy-oil", "crude-oil"}, by["flamethrower-turret"]
+    assert by["gun-turret"] == set()
+
+
+@pytest.fixture(scope="module")
+def ddef():
+    import tempfile
+    from factorio_rl.spec import MacroSpec as _MS
+    from test_audit_a4 import _short_trace
+    spec = _MS(defence=True)
+    tr, _ = _short_trace(Path(tempfile.mkdtemp()), spec, hours=0.6)
+    return spec, tr
+
+
+def _turret_game(ddef, standing, lost_oil, lua=7):
+    """A defence trace with 4 flamethrower turrets at the start, ``standing`` of them after it; the daemon put 100 light oil into each (counters: daemon_inserted 400) and the mod noted ``lost_oil`` as gone with the turrets that left."""
+    spec, tr = ddef
+    _, tr = _lost_trace((spec, tr), lua=lua, lost={"light-oil": lost_oil} if lost_oil else None, gone=0)
+    name = next(k.name for k in spec.kinds if k.machine == "flamethrower-turret")
+    for s in _snaps(tr):
+        s["machines"] = dict(s["machines"])
+        s["machines"][name] = 4.0 if s is tr.start else float(standing)
+        if s is not tr.start:
+            s["evidence"]["held_fluid"] = dict(s["evidence"].get("held_fluid") or {}, **{"light-oil": 100.0 * standing})
+    counters = _honest(tr, spec)
+    for r in counters:
+        r["path"]["light-oil"] = dict(r["path"]["water"], produced=0.0, consumed=0.0, daemon_removed=0.0, daemon_inserted=400.0)
+    return spec, tr, counters
+
+
+def _oil(probs):
+    return [p for p in probs if "fluid boxes hold" in p and "light-oil" in p]
+
+
+def test_11_a1_two_or_three_lost_flamethrower_turrets_with_their_oil_are_accepted(ddef):
+    """11-A1, the reviewer's case: 4 turrets, 100 light oil in each, 2 or 3 lost and no other holder of the oil: accepted (the cap was 0)."""
+    for standing in (2, 1):
+        spec, tr, c = _turret_game(ddef, standing, 100.0 * (4 - standing))
+        assert _oil(_floors(spec, tr, c, log_machines=_log_counts(tr, {i: 10.0 for i in range(1, len(_snaps(tr)))}))) == [], standing
