@@ -242,6 +242,25 @@ def snapshot(spec: MacroSpec, raw: RawObs, i: int = 0) -> dict:
     return out
 
 
+def header_spec_problems(spec: MacroSpec, tr: "Trace") -> list[str]:
+    """Thirteenth review, 13-A1: the header's flags against the spec the fingerprint names.  ``defence`` and the other constructor flags of the spec (the rows of ``VARIANT_AXES`` and the job settings) are
+    carried by the fingerprint; a header that says otherwise was edited (the forged trace kept the defence spec's fingerprint and said ``defence: false``).  The comparison is derived from the spec's own
+    attributes.  ``enemies`` is carried by no fingerprint and is not compared here."""
+    meta = tr.meta or {}
+    out: list[str] = []
+    for flag in [a.flag for a in VARIANT_AXES] + list(JOB_SETTING_FLAGS):
+        if flag not in meta:
+            continue
+        want, got = getattr(spec, flag, None), meta[flag]
+        same = bool(got) == bool(want) if isinstance(want, bool) else (got or None) == (want or None)
+        if not same:
+            out.append(f"the header says {flag}={got!r} but the spec its fingerprint names has {flag}={want!r}")
+    sf = meta.get("spec_flags")
+    if sf is not None and dict(sf) != spec_flags(spec):
+        out.append(f"the header's spec_flags {dict(sf)!r} are not the flags of the spec its fingerprint names ({spec_flags(spec)!r})")
+    return out
+
+
 def _evidence_block(ev: dict) -> dict:
     """The mod's ``macro_evidence`` as the snapshot keeps it: its own ``lua_version``, the game time it was taken at, and the nonzero ``held`` / ``held_fluid`` tables
     (numbers rounded to 0.1; an empty table is a measured zero)."""
@@ -2054,6 +2073,7 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
     elif use_stat and version >= 2 and snaps:
         problems += audit_statistics(spec, tr, snaps, counters)
     use_ev = version >= 3 and use_stat
+    problems += header_spec_problems(spec, tr)
     if version >= 3:  # eleventh review, 11-A2: the recorder always writes the machine counts; without them the sum rule does not apply and the fluid balance, the removal floor and the solids' slot rule would switch off (have_machines)
         no_tab = [n for n, s in enumerate(good) if not isinstance(s.get("machines"), dict)]
         if no_tab:
@@ -2149,16 +2169,32 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
     # leave out).  The cap of the fluid that left with machines is the boxes of the machines that left of the kinds that can hold THAT fluid, not one number every fluid may claim.
     fl_kinds = kind_fluids(spec)
     # Which machines can leave a game WITHOUT enemies (eleventh review, review of d2e24d0, fix 1): a mining drill picked up by ``relocate_drill`` (macro.lua: no ore left in reach and no free slot) and the
-    # machine of a job cell a failed job undoes, which is a crafter that holds no fluid (the cells are furnaces and assemblers on solid recipes).  Derived from the spec's roles and recipes, not from names.  The
+    # machine of a job cell a failed job undoes, which is a crafter that holds no fluid (the cells are furnaces only; the set here, every crafter without fluid, is wider than that).  Derived from the spec's roles and recipes, not from names.  The
     # header's ``enemies`` / ``defence`` is the executor's word: a forger who writes both false must not gain by it, so for evidence older than 6 the machines that left count only from these kinds
-    # (none of which holds fluid: the fluid allowance of such a game is 0, and a game that really lost fluid machines to enemies fails the balance instead of passing).
-    enemies_hdr = bool((tr.meta or {}).get("enemies") or (tr.meta or {}).get("defence"))
+    # (none of which holds fluid: the fluid allowance of such a game is 0; the fluid that really left with destroyed machines can then be hidden only by lowering two counters together, which the other rules bound to what an
+    # honest evidence-8 game allows, 1.3 to 2.4 % of a fluid's removal on the reviewer's measure, thirteenth review 13-A1: it is not that such a game fails the balance).
+    # Thirteenth review (13-A1): ``defence`` is the spec's (its fingerprint; a header that contradicts it is a finding above), ``enemies`` is the header's word: no fingerprint and, for evidence older than 6, no line of the
+    # mod's log shows whether the map had enemies.  A game recorded with the defence spec counts as a game with enemies whatever its header says.
+    enemies_hdr = bool(spec.defence or (tr.meta or {}).get("enemies"))
     leaves_without_enemies = [spec.kinds[k].role == "miner" or (spec.kinds[k].role == "crafter" and not fl_kinds[k]) for k in range(len(kind_names))]
 
     def fluid_cap(it: str, hi_s: dict) -> float:
         """The most fluid ``it`` the machines that can have left the game by snapshot ``hi_s`` can have held: their boxes, per kind that can hold ``it`` (game data)."""
         left = kinds_left(hi_s)
         return sum(left[k] * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names)) if it in fl_kinds[k])
+
+    def unexplained(s: dict) -> float | None:
+        """The machines the decisions leave at snapshot ``s`` (start + valid BUILDs - valid REMOVEs) minus the machines the mod's log counts then: at most the machines that left the game with no decision (the real builds are
+        at most the valid ones).  None without a log line (``log_machines``) for the snapshot."""
+        if not log_machines:
+            return None
+        ev_ = s.get("evidence")
+        m_ = log_machines.get(round(float((ev_ or {}).get("t", s["t"])), 2)) if isinstance(ev_, dict) else None
+        if m_ is None:
+            return None
+        ht_ = float(s["t"]) + 1e-6
+        want_ = sum(float(v) for v in (tr.start.get("machines") or {}).values()) + sum(bisect.bisect_right(v_, ht_) for v_ in build_t.values()) - sum(bisect.bisect_right(v_, ht_) for v_ in remove_t.values())
+        return max(0.0, want_ - m_)
 
     def lost_allow(it: str, lo_s: dict, hi_s: dict) -> float:
         """What machines that left the game took with them of fluid ``it``, at most what the boxes of the machines that left could have held (``fluid_cap``).  Evidence of lua_version 6 and later says how much
@@ -2167,6 +2203,9 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
         ev = hi_s.get("evidence") or {}
         bound = fluid_cap(it, hi_s)
         if int(ev.get("lua_version", 0)) < 6:
+            d_ = unexplained(hi_s)
+            if d_ is not None:  # 13-A4: the per-kind counts of evidence below 8 are the trace's own; the machine TOTAL is the log's.  No more machines left than the decisions leave minus what the log counts, each with the largest box that holds ``it``
+                bound = min(bound, d_ * max([fluid_vol_of.get(k, 0.0) for k in range(len(kind_names)) if it in fl_kinds[k]] or [0.0]))
             if not enemies_hdr:  # the header says no enemies (the executor's word, not checked): only the kinds that can leave a game without enemies count, and they hold no fluid (11-A3, review of d2e24d0, fix 1)
                 left_ = kinds_left(hi_s)
                 bound = sum(left_[k] * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names)) if it in fl_kinds[k] and leaves_without_enemies[k])
@@ -2176,14 +2215,16 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
         return min(float((ev.get("lost_fluid") or {}).get(it, 0.0)) + blind, bound)
 
     # The first loss is read from what the mod LOGGED: the evidence's ``machines`` (the registry's machine count, a line of the hash-chained log, ``log_machines``) falling from one snapshot to the next.  The
-    # snapshot field ``losses`` is not in the log: a forger who writes one early loss into it would move the whole game to master's volume and hide a few percent of every fluid (review, finding 1).  Without
-    # the log (a unit test that sets ``direct_trusted`` by hand) nothing falls; a log whose evidence lines carry no ``machines`` is no witness of the loss, and the game data's volume holds from the start.
+    # snapshot field ``losses`` is not in the log: a forger who writes one early loss into it would have the allowance from the start of the game instead of from the first logged fall (review, finding 1; since the
+    # tenth review the allowance is the boxes of the machines that can have left, not the volume of every machine that ever stood).  Without the log (a unit test that sets ``direct_trusted`` by hand) nothing falls;
+    # a log whose evidence lines carry no ``machines`` is no witness of the loss, and the allowance (the boxes of the machines that can have left) holds from the start.
     first_fall_t = first_machine_fall(snaps, log_machines)
 
     # Eleventh review (11-A3, the decision of the maintainers): evidence older than lua_version 6 does not measure what left with machines the game LOST (destroyed by enemies, undone).  The allowance for it
     # (``lost_allow``) is the boxes of the machines that can have left, and a forger who starts late in a game of many losses uses what has built up by then (3.7 to 44.5 % of a fluid's removal on the
     # reviewer's 700-loss game, 99.99 % on one of 5 728 losses).  Such a game is refused, unless ``allow_old_losses`` (``audit_trace.py --allow-old-evidence-losses``) opts in.  A machine that left by a
-    # decision (a valid ``remove`` of its kind) is no loss: a game without enemies keeps its exit code.
+    # decision (a valid ``remove`` of its kind) is no loss.  Thirteenth review: the game must have enemies by the SPEC (``defence``, the fingerprint) or by the header's ``enemies`` (no fingerprint and no line of an old log
+    # carries it), and the trace's own counts must show a machine that holds a fluid gone (13-A3: a drill picked up or a furnace undone loses no fluid).
     remove_t: dict[str, list[float]] = {}
     for s_ in tr.steps:
         if s_.get("valid", True) and str(s_["action"]).startswith("remove(") and str(s_["action"]).endswith(")"):
@@ -2191,7 +2232,8 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
     for v_ in remove_t.values():
         v_.sort()
     old_loss: list[tuple[float, float, float, int]] = []  # (t, machines the decisions leave, machines the log counts, lua_version) of evidence older than 6 at which machines are gone that no decision removed
-    if log_machines and ((tr.meta or {}).get("enemies") or (tr.meta or {}).get("defence")):  # a game the header says has enemies (the header is the executor's word: a forger who writes enemies=false keeps the tenth review's allowance from the first fall, 5.16)
+    old_gone: list[tuple[float, float, float, int]] = []  # the same, whatever kind (13-A3: only the snapshots at which the trace's own counts show a machine that holds fluid gone make the game refused)
+    if log_machines and enemies_hdr:  # a game with enemies: the spec's ``defence`` or the header's ``enemies`` (13-A1; the header's word is all there is for a game of the default spec)
         start_sum = sum(float(v) for v in (tr.start.get("machines") or {}).values())
         for s in snaps:
             ev_ = s.get("evidence")
@@ -2203,18 +2245,15 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
             ht_ = float(s["t"]) + 1e-6
             want_ = start_sum + sum(bisect.bisect_right(v_, ht_) for v_ in build_t.values()) - sum(bisect.bisect_right(v_, ht_) for v_ in remove_t.values())
             if m_ < want_ - 0.5:
-                old_loss.append((float(s["t"]), want_, m_, int(ev_.get("lua_version", 0))))
+                old_gone.append((float(s["t"]), want_, m_, int(ev_.get("lua_version", 0))))
+                if any(kl_ > 0.5 and fl_kinds[k_] for k_, kl_ in kinds_left(s).items()):  # 13-A3: a machine that holds a fluid is gone (a drill picked up or a furnace undone holds none: no fluid left with it)
+                    old_loss.append(old_gone[-1])
     if old_loss and not allow_old_losses:
         t0_, want0, got0, v0 = old_loss[0]
         problems.append(f"evidence of lua_version {v0} (a mod older than the one that measures what leaves with lost machines, lua_version 6) in a game that lost machines: at t={t0_:.0f}s the mod's log counts {got0:g} machines "
                         f"where the decisions leave {want0:g} (no decision removed them), and from t={old_loss[0][0]:.0f}s on {len(old_loss)} of its snapshots are like that.  The fluid that left with them is not measured, "
                         "and the allowance for it grows with the game (docs/LOGI_EVAL.md 5.16): the game is refused.  Record it again with the current mod, or audit it with --allow-old-evidence-losses, which "
                         "prints what that allows per fluid")
-    elif old_loss and notes is not None:
-        last_ = max(snaps, key=lambda s: float(s["t"]))
-        per = {spec.items[i]: fluid_cap(spec.items[i], last_) for i in range(spec.n_items) if spec.is_fluid[i]}
-        notes.append(f"OLD EVIDENCE WITH LOSSES (opt-in): {len(old_loss)} snapshots of lua_version {old_loss[0][3]} after machines the game lost (from t={old_loss[0][0]:.0f}s); the fluid that may have left with them, at most, at the end: "
-                     + ", ".join(f"{k} {v:,.0f}" for k, v in sorted(per.items()) if v > 0))
 
     prod_techs = sorted({str(x) for s_ in snaps for x in (s_.get("techs") or []) if "mining-productivity" in str(x)})
     if prod_techs:  # a drill with mining productivity can hold more than the one item measured (15 for 14 drills with productivity 1 and 2 cheated in); the game data does not say how many, so the rule is not applied
@@ -2231,9 +2270,21 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
         """The items that left with machines that were destroyed or taken away (``lost_items``, evidence 7), at most one stack per machine of a kind that makes the item that can have left."""
         ev = hi_s.get("evidence") or {}
         if int(ev.get("lua_version", 0)) < 7:
-            return 0.0
+            if not (allow_old_losses and enemies_hdr):  # 13-A2: below evidence 7 nothing says what the machines that were destroyed held; only under the opt-in flag, in a game with enemies, at most one stack per machine that left (no more machines than the log's total says)
+                return 0.0
+            d_ = unexplained(hi_s)
+            left = kinds_left(hi_s)
+            n_ = sum(left[k] for k in makers[ii])
+            return (min(n_, d_) if d_ is not None else n_) * float(spec.gd.items[it].stack_size)
         left = kinds_left(hi_s)
         return min(float((ev.get("lost_items") or {}).get(it, 0.0)), sum(left[k] for k in makers[ii]) * float(spec.gd.items[it].stack_size))
+    if old_gone and allow_old_losses and notes is not None:
+        last_ = max(snaps, key=lambda s: float(s["t"]))
+        per = {spec.items[i]: lost_allow(spec.items[i], last_, last_) for i in range(spec.n_items) if spec.is_fluid[i]}
+        sol = {spec.items[i]: lost_items_allow(spec.items[i], i, last_) for i in range(spec.n_items) if not spec.is_fluid[i]}
+        notes.append(f"OLD EVIDENCE WITH LOSSES (opt-in): {len(old_gone)} snapshots of lua_version {old_gone[0][3]} after machines the game lost (from t={old_gone[0][0]:.0f}s); UPPER BOUNDS of what may have left with them, at the end of the game "
+                     "(no more machines than the log's total says, each with the largest box or one stack): fluids: " + (", ".join(f"{k} {v:,.0f}" for k, v in sorted(per.items()) if v > 0) or "none")
+                     + "; solids: " + (", ".join(f"{k} {v:,.0f}" for k, v in sorted(sol.items(), key=lambda kv: -kv[1]) if v > 0) or "none"))
     rock_max: dict[str, float] = {}  # the most one cleared rock can have given of an item (the game data's rocks; the counters do not say which rock)
     for c in spec.gd.clearables.values():
         if c["kind"] == "rock":
