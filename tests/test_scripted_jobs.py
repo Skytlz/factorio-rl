@@ -341,3 +341,17 @@ def test_an_unobtainable_bill_part_is_still_claimed_from_the_stock(jspec, table)
     mask = sim.codec.action_mask(raw)[0].numpy()
     a, _, _ = agent._build(v, ts, mask, cands, {}, True, agent._memory(0, v))
     assert jspec.decode_action(a) == ("build", FURNACE)
+
+
+# ----------------------------------------------------------------------------- issue 61: the chests' wood is mined at once
+def test_real_game_a_wood_shortfall_for_the_chests_is_mined_at_once(rspec_real):
+    """Issue 61 (b): inserters in stock, no chest and no wood: the claim mines the wood itself (as bill v3 does), where master blocked on the
+    shortfall and left the mining to the first blocked candidate of the decision.  Job play only: the plain game decides as before."""
+    sp = rspec_real
+    kw = rich(sp, inserter=3.0, wood=0.0, **{"wooden-chest": 0.0})
+    agent = ScriptedStrategist(sp, ScriptedConfig(job_materials=True))
+    sim, raw = state(sp, agent, None, **kw)
+    got, _ = decide_many(sp, agent, sim, raw, [FURNACE])
+    assert got is not None and got[0] == "mine" and "wood" in str(got), got
+    plain = ScriptedStrategist(sp)
+    assert decide_many(sp, plain, sim, raw, [FURNACE])[0] != got  # (the default game never looks at the bill)
