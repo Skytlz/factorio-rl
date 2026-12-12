@@ -1198,3 +1198,17 @@ def test_the_connect_labelling_cache_is_4_megabytes_an_array_on_1024_by_1024(kit
     sizes = [C._components(w, c, h).nbytes for c in (False, True) for h in (False, True)]
     assert all(4.0e6 < s < 4.3e6 for s in sizes), sizes
     assert sum(sizes) < 17e6
+
+
+@pytest.mark.parametrize("stock", [None, {UG: 0}, {"cliff-explosives": 0}])
+def test_a_grid_with_no_cliff_builds_one_labelling_of_the_ground_whatever_the_explosives(kit, stock):
+    """13-R3: with stock None CONNECT built ``('comp', True, True)`` and ``('comp', False, True)``, identical on a grid with no cliff (+0.3 s on 512 x 512, +0.4 s on 1024 x 1024 per new
+    world): ``_components`` takes ``cliff_ok`` as True when the grid has no cliff.  A grid with a cliff keeps both."""
+    w = build(kit, blank(128, 64), [(FURNACE, (4, 4)), (GEAR, (60, 4), {"utilisation": 0.2})])
+    plan_connect(w, "iron-plate", stock=stock)
+    assert len([k for k in w.index.cache if isinstance(k, tuple) and k[0] == "comp" and k[2]]) == 1, list(w.index.cache)
+    assert C._components(w, False, True) is C._components(w, True, True)
+    g = blank(128, 64)
+    g.terrain[:, 30:33] = int(Terrain.CLIFF)
+    w2 = build(kit, g, [(FURNACE, (4, 4)), (GEAR, (60, 4), {"utilisation": 0.2})])
+    assert C._components(w2, False, True) is not C._components(w2, True, True)

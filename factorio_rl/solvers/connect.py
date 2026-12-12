@@ -328,8 +328,12 @@ def _components(world: ConnectWorld, cliff_ok: bool, hops_ok: bool = True) -> np
     water, foreign, enemy and unexplored ground, and cliffs unless explosives are in stock), joined across any straight gap of at most the underground
     reach.  It over-approximates the router (an underground really needs its gap free of an own underground of the same axis and so on), so two ends in
     different parts surely have no run: the search for them, which explores the whole grid before it says no, is skipped.  Cached per world."""
-    key = ("comp", cliff_ok, hops_ok)
     c = world.index.cache
+    if not cliff_ok:        # 13-R3: on a grid with no cliff the labelling without cliffs is the one with them (as ``PartChecker.has_cliff``): one flood fill, not two
+        if "has_cliff" not in c:
+            c["has_cliff"] = bool((world.grid.terrain == int(Terrain.CLIFF)).any())
+        cliff_ok = not c["has_cliff"]
+    key = ("comp", cliff_ok, hops_ok)
     if key in c:
         return c[key]
     g, kit = world.grid, world.kit
