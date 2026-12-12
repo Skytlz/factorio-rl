@@ -1349,16 +1349,169 @@ def test_one_params_that_serves_a_walled_grid_and_then_an_open_grid_labels_each_
     assert params._budget[0] <= after_first - 160 * 100 // 20          # and so did the second
 
 
-def test_a_fluid_plan_builds_a_few_labellings_not_one_per_mover_and_is_billed_for_each(gd, data):
-    """11-R6: a plan builds the labelling of the bare ground and one per distinct constraint (no underground in stock, no explosives, foreign pipes): at most 6, whatever the number of movers (docs/SOLVER_FLUIDS.md);
-    the plan is billed floods x W x H / 20 when it ends, so a plan costs its budget plus at most 6 x W x H / 20."""
+def _small_oil_fields(seed, n):
+    """13-R1: small oil worlds (1 to 3 wells, each maybe in a pocket ringed by water, cliffs, trees, rocks or a mix; lakes; stocks of pipe-to-ground and explosives; basic or advanced
+    processing), drawn from one seed; the reviewer's generator of the thirteenth review.  Yields (grid, wells, recipe, feeds, sinks, near, stock, fluid ids)."""
+    ids = {"crude-oil": 6, "petroleum-gas": 9, "heavy-oil": 10, "light-oil": 11, "water": 12}
+    rng = random.Random(seed)
+    for it in range(n):
+        W, H = rng.randint(44, 72), rng.randint(36, 56)
+        g = WorldGrid.empty(W, H)
+        g.names = ("tree-01", "big-rock")
+        for _ in range(rng.randrange(0, 5)):
+            lx, ly = rng.randrange(W), rng.randrange(H)
+            g.terrain[ly:ly + rng.randrange(2, 9), lx:lx + rng.randrange(2, 9)] = int(rng.choice([Terrain.WATER, Terrain.CLIFF, Terrain.TREE]))
+        wells, kinds = [], []
+        for _ in range(rng.randrange(1, 4)):
+            wx, wy = rng.randrange(W // 2 + 4, W - 4), rng.randrange(4, H - 4)
+            if rng.random() < 0.6:
+                r, t = rng.randrange(3, 7), rng.randrange(1, 13)
+                mat = rng.choice(["water", "cliff", "tree", "rock", "mix", "water", "cliff"])
+                y0, y1, x0, x1 = max(0, wy - r - t), min(H, wy + r + t + 1), max(0, wx - r - t), min(W, wx + r + t + 1)
+                if mat == "mix":
+                    blk = np.random.default_rng(seed * 7919 + it).choice([int(Terrain.WATER), int(Terrain.CLIFF), int(Terrain.TREE), int(Terrain.ROCK)], size=(y1 - y0, x1 - x0))
+                    g.terrain[y0:y1, x0:x1] = blk
+                else:
+                    g.terrain[y0:y1, x0:x1] = int({"water": Terrain.WATER, "cliff": Terrain.CLIFF, "tree": Terrain.TREE, "rock": Terrain.ROCK}[mat])
+                if rng.random() < 0.3:          # a gap in the ring on one side
+                    side = rng.randrange(4)
+                    gy = rng.randrange(max(0, wy - r), min(H, wy + r + 1))
+                    if side == 0:
+                        g.terrain[gy:gy + 2, x0:wx] = 0
+                    elif side == 1:
+                        g.terrain[gy:gy + 2, wx:x1] = 0
+                    elif side == 2:
+                        g.terrain[y0:wy, wx:wx + 2] = 0
+                    else:
+                        g.terrain[wy:y1, wx:wx + 2] = 0
+                kinds.append((mat, t))
+            g.terrain[max(0, wy - r if kinds and len(kinds) == len(wells) + 1 else wy - 2):wy + 3, max(0, wx - 2):wx + 3] = 0
+            if kinds and len(kinds) == len(wells) + 1:
+                g.terrain[max(0, wy - r):wy + r + 1, max(0, wx - r):wx + r + 1] = 0
+            else:
+                kinds.append(("open", 0))
+            g.terrain[wy, wx] = int(Terrain.ORE)
+            wells.append((wx, wy))
+        g.proto[g.terrain == int(Terrain.TREE)] = 0
+        g.proto[g.terrain == int(Terrain.ROCK)] = 1
+        ob = (g.terrain == int(Terrain.TREE)) | (g.terrain == int(Terrain.ROCK))
+        g.entity_id[ob] = np.arange(1, int(ob.sum()) + 1)
+        sy = rng.randrange(3, H - 13)
+        g.terrain[max(0, sy - 2):sy + 12, 0:10] = 0
+        adv = rng.random() < 0.3
+        net(g, 5, sy, 9)
+        sinks, feeds, recipe = {"petroleum-gas": FluidEnd((6, sy), W_)}, None, "basic-oil-processing"
+        if adv:
+            recipe = "advanced-oil-processing"
+            net(g, 5, sy + 3, 10)
+            net(g, 5, sy + 6, 11)
+            net(g, 5, sy + 9, 12)
+            sinks.update({"heavy-oil": FluidEnd((6, sy + 3), W_), "light-oil": FluidEnd((6, sy + 6), W_)})
+            feeds = {"water": FluidEnd((6, sy + 9), W_)}
+        stock = rng.choice([None, None, {"pipe-to-ground": 0}, {"pipe-to-ground": 2}, {"cliff-explosives": 0}, {"cliff-explosives": 4}, {"pipe-to-ground": 0, "cliff-explosives": 0}])
+        near = (rng.randrange(W // 2, W - 8), rng.randrange(6, H - 6))
+        yield g, wells, recipe, feeds, sinks, near, stock, ids
+
+
+def _labellings_of_the_plan(gd, data, field, budget=400_000):
+    import factorio_rl.solvers.fluids as F
+    g, wells, recipe, feeds, sinks, near, stock, ids = field
+    params = F._with_budget(FluidParams(search_budget=budget))
+    try:
+        plan_oil_field(g, data, gd, wells, "oil-refinery", recipe, None, feeds=feeds, sinks=sinks, near=near, count=len(wells), fluid_ids=ids, params=params, stock=stock)
+    except FluidError:
+        pass
+    return sum(c.floods for c in params._part["same"].values()), params
+
+
+def test_a_fluid_plan_builds_one_labelling_per_hops_cliffs_fluid_key_at_most_four_times_the_fluids_plus_one(gd, data):
+    """13-R1: ``PartChecker`` builds one labelling per distinct (hops, cliffs, fluid) key: hops (an underground pair in stock or not) x cliffs (explosives, or a call grid that differs from the bare
+    one) x the fluid of the call (a fluid with foreign pipes on the grid; else the bare key).  Called directly it reaches 4 x (F + 1) (24 for the five fluids of advanced oil, 12 on a grid with no
+    cliff).  A PLAN reaches at most 2 F + 1: every run gets the plan's one stock (the hops flag is fixed, the cliffs flag changes only by blasting), and ``find_route`` asks at most two keys per
+    fluid, its own and the diagnosis key (hops and cliffs open), plus the bare key of the endpoint check: 11 for advanced oil (the reviewer's seed 1, field 2, ``{pipe-to-ground: 0}``), 5 for basic
+    oil.  The plan is billed floods x W x H / 20 on top of its budget (+ 1).  (The eleventh review's "2 to 6, at most 6 x W x H / 20" was measured with stock None only.)  Part one pins the
+    ceiling on the checker, part two a plan that builds 11 and none above over 16 fields."""
+    import factorio_rl.solvers.fluids as F
+    from factorio_rl.solvers import CostModel, Mover
+    from factorio_rl.solvers.router import part_checker
+    n_fluids = 5
+    g = WorldGrid.empty(64, 40)
+    g.terrain[10:14, 20:40] = int(Terrain.CLIFF)
+    for i, f in enumerate((6, 9, 10, 11, 12)):
+        net(g, 3 + 3 * i, 30, f)
+    cost = CostModel.from_gamedata(gd)
+    pc = part_checker(g, Mover.pipe(gd), cost)
+    for hops in (True, False):
+        for cl in (True, False):
+            for fl in (None, 6, 9, 10, 11, 12):
+                pc.constrained((1, 1), (60, 38), hops=hops, cliffs=cl, fluid=fl)
+    assert pc.floods == 4 * (n_fluids + 1)
+    g0 = WorldGrid.empty(64, 40)
+    for i, f in enumerate((6, 9, 10, 11, 12)):
+        net(g0, 3 + 3 * i, 30, f)
+    pc0 = part_checker(g0, Mover.pipe(gd), cost)
+    for hops in (True, False):
+        for cl in (True, False):
+            for fl in (None, 6, 9, 10, 11, 12):
+                pc0.constrained((1, 1), (60, 38), hops=hops, cliffs=cl, fluid=fl)
+    assert pc0.floods == 2 * (n_fluids + 1)
+    # a PLAN asks find_route for at most two keys per fluid f: its own (hops of the plan's stock, cliffs of the plan's stock, f) and the diagnosis key (hops, cliffs open, f), plus the bare key
+    # of the endpoint check: at most 2 F + 1 (every run of a plan gets the same stock, the hops flag is fixed, the cliffs flag changes only by blasting, which needs explosives)
+    top, one = 0, None
+    for k, field in enumerate(_small_oil_fields(1, 16)):
+        floods, params = _labellings_of_the_plan(gd, data, field)
+        top = max(top, floods)
+        assert floods <= (2 * n_fluids + 1 if field[2] == "advanced-oil-processing" else 2 * 2 + 1), (k, floods)
+        if k == 2:                  # the reviewer's field (seed 1, index 2): advanced oil, {pipe-to-ground: 0}: all five fluids at both keys
+            g = field[0]
+            assert floods == 2 * n_fluids + 1, floods
+            one = g.W * g.H // 20
+            assert -(1 + floods * one) <= params._budget[0] <= 400_000 - floods * one, (params._budget[0], floods)
+    assert top == 2 * n_fluids + 1
+
+
+
+
+def test_a_params_that_comes_back_after_an_unproven_plan_starts_the_next_plan_with_no_unproven_candidates(gd, data):
+    """13-R4: ``_unproven`` belongs to a plan like the labellings do (11-R3).  On one params a plan that cut a candidate (``proven`` False) must not make the next plan, which cuts nothing, read
+    ``proven`` False: the line ``params._unproven.clear()`` of the 11-R3 fix was pinned by no test."""
+    import factorio_rl.solvers.fluids as F
+    g, near = _wall_map(13)
+    params = F._with_budget(FluidParams(search_budget=300))
+    first = plan_power(g, data, gd, engines=2, near=near, params=params)
+    assert first.proven is False and params._unproven
+    params._budget[0] = 6_000                    # the caller gives the next plan its own budget
+    second = plan_power(g, data, gd, engines=2, near=near, params=params)
+    assert second.proven is True, params._unproven
+
+
+def test_the_dead_site_probe_spends_nothing_of_the_plans_budget(gd, data):
+    """13-R4: a dead site asks ``_oil_field_at`` for a more specific verdict with NO work budget; given the plan's own list the probe would search the crude run and spend it (and every test
+    passed).  A plan whose only site is dead reads ``no_path`` and the list holds what it held, less the labelling the plan built."""
     import factorio_rl.solvers.fluids as F
     g = _walled_oil_world()
-    g.terrain[:, 74:86] = int(Terrain.FREE)
+    net(g, 5, 80, 9)
     ids = {"crude-oil": 6, "petroleum-gas": 9}
     params = F._with_budget(FluidParams(search_budget=50_000))
-    plan_oil_field(g, data, gd, [(150, 50)], "oil-refinery", "basic-oil-processing", None, sinks={"petroleum-gas": FluidEnd((154, 30), E_)}, near=(142, 50), count=1, fluid_ids=ids,
-                   params=params, stock={"pipe-to-ground": 0, "cliff-explosives": 0})
+    with pytest.raises(FluidError) as e:
+        plan_oil_field(g, data, gd, [(150, 50)], "oil-refinery", "basic-oil-processing", (142, 50, 0), sinks={"petroleum-gas": FluidEnd((6, 80), W_)}, count=1, fluid_ids=ids, params=params)
+    assert e.value.code == "no_path"
     floods = sum(c.floods for c in params._part["same"].values())
-    assert 1 <= floods <= 6, floods
-    assert params._budget[0] >= 50_000 - 50_000 - 6 * (g.W * g.H // 20)
+    assert floods >= 1 and params._budget[0] == 50_000 - floods * (g.W * g.H // 20), params._budget
+
+
+@pytest.mark.parametrize("budget", [2_000, 5_000, 50_000])
+def test_a_site_whose_pumpjacks_are_behind_a_water_wall_reads_no_path_at_every_budget(gd, data, budget):
+    """13-R2: the crude port is in the up-front check of a site (the pumpjack stands on its well: the port and every well in separate parts of the bare ground).  Wells behind a 12-wide wall
+    read ``search_cap`` at 2 000 and ``no_path`` only from 10 000 before (c63f29e: ``search_cap`` up to 50 000)."""
+    n = 256
+    g = WorldGrid.empty(n, n)
+    g.terrain[:, 122:134] = int(Terrain.WATER)
+    g.terrain[128, 20] = int(Terrain.ORE)
+    net(g, 250, 100, 9)
+    ids = {"crude-oil": 6, "petroleum-gas": 9}
+    with pytest.raises(FluidError) as e:
+        plan_oil_field(g, data, gd, [(20, 128)], "oil-refinery", "basic-oil-processing", None, sinks={"petroleum-gas": FluidEnd((249, 100), E_)}, near=(200, 128), count=1, fluid_ids=ids,
+                       params=FluidParams(search_budget=budget))
+    assert e.value.code == "no_path", (budget, e.value)
+    assert "any well" in e.value.reason

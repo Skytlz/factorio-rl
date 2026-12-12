@@ -1714,14 +1714,20 @@ def plan_oil_field(grid: WorldGrid, data: FluidProtos, gd, wells, entity: str, r
         m = Placed(entity, st[0], st[1], st[2], recipe, None, "machine")
         for p in data.ports(entity, st[2], recipe):
             e = ends.get(p.fluid) if p.fluid else None
-            if e is not None and not same(_port_end(m, p).tile, e.tile):
-                dead[i] = FluidError("no_path", f"{entity} at {st[:2]}: the {p.fluid} port cannot reach {tuple(e.tile)} (no ground connects them, hops included)")
-                try:        # a more specific verdict of the site (10-R3: ``blocked``, ``missing_endpoint``, ``recipe``) comes before the runs; ``stock`` does not (a dead site is dead whatever the stock): ask with no work budget, so no run is searched
-                    _oil_field_at(grid, data, gd, wells, entity, recipe, st, feeds, sinks, count, costs, stock, banned, replace(params, _budget=[0], _unproven=[]), fluid_ids, pumpjack)
-                except FluidError as ex:
-                    if ex.code not in ("no_path", "search_cap"):
-                        dead[i] = ex
-                break
+            why = None
+            if p.fluid == crude and p.group == "input" and wells and not any(same(_port_end(m, p).tile, (int(w[0]), int(w[1]))) for w in wells):
+                why = f"{entity} at {st[:2]}: the {crude} port cannot reach any well (no ground connects them, hops included)"      # 13-R2: a pumpjack stands on its well
+            elif e is not None and not same(_port_end(m, p).tile, e.tile):
+                why = f"{entity} at {st[:2]}: the {p.fluid} port cannot reach {tuple(e.tile)} (no ground connects them, hops included)"
+            if why is None:
+                continue
+            dead[i] = FluidError("no_path", why)
+            try:        # a more specific verdict of the site (10-R3: ``blocked``, ``missing_endpoint``, ``recipe``) comes before the runs; ``stock`` does not (a dead site is dead whatever the stock): ask with no work budget, so no run is searched
+                _oil_field_at(grid, data, gd, wells, entity, recipe, st, feeds, sinks, count, costs, stock, banned, replace(params, _budget=[0], _unproven=[]), fluid_ids, pumpjack)
+            except FluidError as ex:
+                if ex.code not in ("no_path", "search_cap"):
+                    dead[i] = ex
+            break
     live = [i for i in range(len(sites)) if i not in dead]
     res, errs, cut = {}, dict(dead), {}
     if live:
