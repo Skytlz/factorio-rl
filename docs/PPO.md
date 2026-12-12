@@ -1317,6 +1317,50 @@ unanchored arms are single draws too (the spread of repeated draws is not measur
 * Also reported, deciding nothing: the selected checkpoints of the two arms against each other, decisions per game, game hours,
   the gap between the training games and the final evaluation, wall-clock time.
 
+**Result, 2026-12-12: worse.**  Launch rates in the simulator on 256 sampled games each (`runs/kl_fe0_s1..12`,
+`runs/kl_ctrl_s1..12`, `runs/kl_rescore/`; the numbers below by `runs/kl_jobs/fe0_result.py`).  "Final" is the evaluation at
+2.0e8, "selected" the checkpoint `select_checkpoint.py` picks, scored on its fresh games, and "drop" the fall from the selected
+checkpoint to the last one on the re-scoring maps:
+
+| seed | 512 x 512: final | selected (step) | drop | recipe: selected (step) | final | drop |
+|---|---|---|---|---|---|---|
+| 1 | 82.8 % | 91.0 % (144 M) | 3.5 | 55.5 % (80 M) | 44.5 % | 7.4 |
+| 2 | 0.0 % | 91.0 % (52 M) | 93.0 | 93.0 % (170 M) | 85.2 % | 11.3 |
+| 3 | 66.4 % | 79.3 % (180 M) | 10.2 | 94.5 % (200 M) | 96.1 % | 0.0 |
+| 4 | 0.0 % | 74.6 % (50 M) | 81.2 | 51.6 % (144 M) | 30.9 % | 19.5 |
+| 5 | 0.0 % | 98.0 % (100 M) | 97.7 | 95.3 % (180 M) | 95.7 % | 3.1 |
+| 6 | 63.3 % | 86.3 % (150 M) | 26.6 | 53.5 % (180 M) | 56.6 % | -1.2 |
+| 7 | 0.0 % | 78.1 % (46 M) | 79.7 | 57.0 % (60 M) | 39.1 % | 17.6 |
+| 8 | 31.6 % | 39.8 % (50 M) | 4.7 | 6.2 % (190 M) | 7.0 % | 2.0 |
+| 9 | 8.2 % | 82.0 % (80 M) | 73.0 | 85.5 % (200 M) | 85.5 % | 0.0 |
+| 10 | 100.0 % | 99.2 % (200 M) | 0.0 | 42.2 % (50 M) | 0.0 % | 39.1 |
+| 11 | 0.0 % | 79.7 % (70 M) | 86.7 | 67.2 % (50 M) | 17.2 % | 55.9 |
+| 12 | 73.8 % | 79.7 % (200 M) | 0.0 | 89.1 % (200 M) | 89.5 % | 0.0 |
+| median | 19.9 % | 80.9 % (90 M) | | 62.1 % (175 M) | 50.6 % | |
+
+Main measure: the median final evaluation of the 512 x 512 runs, 19.9 %, is 42.2 points below the median of the controls'
+selected checkpoints, 62.1 % (one-sided Mann-Whitney for higher: U = 40, p = 0.97).  By the rule set before the runs, worse.  Five
+of the twelve end at 0 % and one at 8.2 %, each with games that run into the 20 000-decision limit in 3.4 - 8.8 game hours: the
+hand-craft drift of section 12.  Second measure: 8 of the 12 runs fall by more than 10 points from the selected checkpoint to the
+last, against 5 of the 12 controls (one-sided Fisher for fewer in the new arm: p = 0.95; for more: p = 0.21); six of the eight
+fall by 73 - 98 points, the largest fall of a control is 56.
+
+Also reported, deciding nothing.  The selected checkpoints of the new arm are better than the controls' (median 80.9 % against
+62.1 %, Mann-Whitney p = 0.12), launch in fewer decisions (median 4 373 against 5 887 per game) and in shorter games (9.3 against
+10.4 game hours), and are found earlier (median 90 M against 175 M): the 512 x 512 runs learn the launch sooner and higher, and
+then lose it more often and more completely than the recipe.  Their training games agree with their final evaluations (the last
+40 updates minus the final evaluation: within 1 point in eight runs, at most +19 and -20; the drifted runs read 0 - 7 % in their
+training games too), so here the drift is visible to the learner and happens anyway.  The reading above, that a drift survives
+because the training games are played by 120 - 250 policies and hide it, is therefore not what keeps a run from recovering; at
+most it is one of the things that hide it.  Training took 70 - 110 minutes per run against 21 - 34 for the controls, plus 11 - 41
+minutes of checkpoint selection in either arm (the 512 x 512 runs and controls 9 - 12 under the same CPU load).
+
+Why the continuations held and the runs from scratch do not is not tested.  The continuations started at 140 M, where the
+learning rate is down to 37 % of its start and the entropy bonus to 0.0044; the runs from scratch drift after peaks at 46 -
+100 M, where the learning rate is still 55 - 80 % of its start.  And a batch of 512 x 512 decisions comes from 512 games where
+the recipe's comes from 4 096.  Either could explain it.  The recipe is unchanged, and checkpoint selection (section 12) stays
+the defence against the drift.
+
 What it does not show.  One run per seed, eight seeds.  The six anchored policies keep a wider distribution (entropy at 200 M 1.8 -
 2.7 against 1.2 - 1.7 for the controls): the forward KL charges every action the reference still takes, so part of the gain may
 be what a larger entropy bonus would buy; that control is not run.  The real game is not tried.  The evaluations cost 2 - 3
