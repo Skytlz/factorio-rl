@@ -55,6 +55,52 @@ logistics.count = count
 logistics.relocate = nil -- function(S, machine), called for a drill without ore
 logistics.lost = nil -- function(S, machine), called for a machine whose entity is gone
 
+-- ------------------------------------------------------------------ the hand window
+-- cfg.hand_window > 0 (seconds): what came into the stockpile from a machine, a drill chest or a depot within the last hand_window
+-- seconds is held back from the machines' ingredients (feed, a depot's input chest); hand crafts and builds may take it first.  The
+-- simulator's machines see a product one sub-step (SimConfig.substep_seconds, 5 s) after it is made, so at every decision its stock
+-- holds about that much of every flow; without the window the daemon hands a product on within its run (half a second), and a hand
+-- craft that needs a whole set of a scarce item (ten plates for a drill) waits for as long as machines draw on it (issue 62).
+-- Fuel, boiler water, ammunition and repairs are not held back.
+local function held(S, item)
+  local H = S.hold
+  return H and H.held[item] or 0
+end
+
+local function hold(S, item, n)
+  local H = S.hold
+  if H then
+    local slot = H.ring[H.pos]
+    slot[item] = (slot[item] or 0) + n
+    H.held[item] = (H.held[item] or 0) + n
+  end
+end
+
+--- What of `item` the machines may take: the stock less what is held back.
+local function free(S, stock, item)
+  return max(0, (stock[item] or 0) - held(S, item))
+end
+
+--- A run starts: the oldest slot of the window is released.
+local function age_hold(S)
+  local w = S.cfg.hand_window or 0
+  if w <= 0 then return end
+  local H = S.hold
+  if not H then
+    local k = max(1, floor(w * 60 / S.period + 0.5)) -- runs per window
+    H = { ring = {}, pos = 1, held = {}, k = k }
+    for i = 1, k do H.ring[i] = {} end
+    S.hold = H
+    return
+  end
+  H.pos = H.pos % H.k + 1
+  for item, n in pairs(H.ring[H.pos]) do
+    local left = H.held[item] - n
+    H.held[item] = left > 1e-6 and left or nil
+  end
+  H.ring[H.pos] = {}
+end
+
 local function pick_fuel(S, stock)
   for _, f in ipairs(S.fuel_priority) do
     if (stock[f] or 0) >= 1 then return f end
@@ -106,6 +152,7 @@ local function collect(S, m, stock, fluid, inv, cap)
           if ins > 0 then
             out.remove{ name = p, count = ins }
             stock[p] = (stock[p] or 0) + ins
+            hold(S, p, ins)
             m.moved = m.moved + ins
             count(S, "products", "removed", p, ins)
           end
@@ -154,6 +201,7 @@ local function serve_cell(S, m, stock, fluid, inv, cap)
             if ins > 0 then
               out_inv.remove{ name = p, count = ins }
               stock[p] = (stock[p] or 0) + ins
+              hold(S, p, ins)
               m.moved = m.moved + ins
               count(S, "depot_hauling", "removed", p, ins)
             end
@@ -167,7 +215,7 @@ local function serve_cell(S, m, stock, fluid, inv, cap)
     for _, g in ipairs(m.ing) do
       local need = ceil(4 * m.cyc * g[2] - c.in_inv.get_item_count(g[1]) - 1e-9)
       if need > 0 then
-        local n = min(need, stock[g[1]] or 0)
+        local n = min(need, free(S, stock, g[1]))
         if n > 0 then
           local ins = c.in_inv.insert{ name = g[1], count = n }
           if ins > 0 then
@@ -197,7 +245,7 @@ local function feed(S, m, stock, fluid, inv, cycles)
       avail = h + fluid[g[1]]
     else
       h = inp.get_item_count(g[1])
-      avail = h + (stock[g[1]] or 0)
+      avail = h + free(S, stock, g[1])
     end
     have[k] = h
     local c = floor(avail / g[2] + 1e-9)
@@ -319,6 +367,7 @@ function logistics.run(S)
   local machines = S.mach
   local n = #machines
   local dt = S.period / 60
+  age_hold(S)
 
   -- water from offshore pumps
   if S.n_offshore > 0 then
@@ -361,6 +410,7 @@ function logistics.run(S)
             if ins > 0 then
               chest.remove{ name = p, count = ins }
               stock[p] = (stock[p] or 0) + ins
+              hold(S, p, ins)
               m.moved = m.moved + ins
               count(S, "drill_output", "removed", p, ins)
             end

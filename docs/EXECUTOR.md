@@ -179,6 +179,17 @@ second or fourth run.
   use until its next service (twice that, at least one craft), and only if *every* ingredient
   of a whole craft is available, so scarce items are not parked in machines that cannot use
   them.
+* **The hand window** (`cfg.hand_window`, seconds; 0 by default, `scripts/play.py --hand-window`).
+  What came into the stockpile from a machine, a drill chest or a depot within the last
+  `hand_window` seconds is not fed to machines yet (a ring of `hand_window / period` runs);
+  hand crafts and builds may take it first.  Fuel, boiler water, ammunition and repairs are not
+  held back.  Without it the daemon hands each product on within its run, so a scarce item that
+  machines draw on (iron plates under the gear and science assemblers) is near zero at every
+  decision and a hand craft that needs a whole set of it (ten plates for a drill) waits as long
+  as they do.  The simulator's machines see a product one 5 s sub-step late, which leaves the
+  hand that window (docs/SIM.md section 3; issue 62); `hand_window = 5` mirrors it.  The machines lose
+  only the delay (`tests/test_hand_window_game.py`: 0-2 plates in stock without the window,
+  12-14 with it, the same gears per second).
 * **Fuel**: an empty fuel slot of a burner drill, stone/steel furnace or boiler receives the
   first fuel of `FUEL_PRIORITY` that is in stock (one or two items: what it burns in two
   service intervals).

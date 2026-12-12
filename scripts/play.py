@@ -48,6 +48,8 @@ def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Name
             executor["ore_radius"] = a.ore_radius
         if a.min_wells:
             executor["min_wells"] = a.min_wells
+        if a.hand_window:
+            executor["hand_window"] = a.hand_window
         return RealBackend(spec, 1, instance_ids=[a.instance], seed=a.seed,
                            cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics), record_log=not getattr(a, "no_record_log", False),  # record_log: the mod's evidence and its own chained log, for the audit
                                           builder=(BuilderConfig(place_ticks=getattr(a, "place_ticks", None)) if getattr(a, "real_builder", False) else None)))
@@ -122,6 +124,9 @@ def main() -> int:
                     help="real backend: the executor widens its oil search until it knows this many wells (0: its default, 8; "
                          "docs/PPO.md section 13)")
     ap.add_argument("--ore-radius", type=int, default=0, help="real backend: override the executor's ore survey radius (0: its default, which widens by itself)")
+    ap.add_argument("--hand-window", type=float, default=0.0, metavar="SECONDS",
+                    help="real backend: products that came into the stockpile within the last SECONDS are not fed to machines yet, so hand crafts can take "
+                         "them first, as in the simulator (5: its sub-step; 0, the default: the logistics daemon hands them on at once; docs/EXECUTOR.md section 4)")
     ap.add_argument("--defence", action="store_true", help="use the defence MDP, MacroSpec(defence=True) (needed for policies trained with --defence)")
     ap.add_argument("--research-switch", action="store_true",
                     help="use the MDP with research switching, MacroSpec(research_switch=True) (needed for policies trained with "
@@ -168,6 +173,8 @@ def main() -> int:
                     help="with --real-builder: game ticks a placement is charged (a header parameter; default: the data file's designed value, 30)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
+    if a.hand_window and a.backend != "real":
+        ap.error("--hand-window is a setting of the real backend's executor")
     if a.place_ticks is not None and not a.real_builder:
         ap.error("--place-ticks needs --real-builder")
     if a.real_builder and not a.job_materials:
@@ -284,6 +291,8 @@ def main() -> int:
             tr.meta["ground_ore"] = ground
         if a.backend == "sim" and spec.builder_jobs:  # the job model the game was played under (table hash and label, the ranges): not part of the fingerprint
             tr.meta["job_meta"] = backend.job_meta()
+        if a.hand_window:  # a setting of the real executor's logistics daemon (cfg hand_window), off by default
+            tr.meta["hand_window"] = a.hand_window
         if a.logistics:  # the executor step and its pieces (docs/SCRIPTED_EXECUTOR.md 7.2: R1, slice E); nothing for the default game
             from factorio_rl.trace import scripted_pieces
 
