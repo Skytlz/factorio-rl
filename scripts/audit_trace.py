@@ -60,7 +60,9 @@ daemon's moves);
 trace has no counters, or ANY trace has an empty counters file, or the game's final-report marker exists: it is UNAUDITED (the evidence is incomplete,
 nothing is claimed wrong), which is not a pass and must not be quoted as one (scripts/logi_eval.py gives the same verdict for the same files); 4 if the counters passed only
 under the version-1 rules (above; 0 with ``--allow-v1``).  A game that lost machines (the mod's log counts fewer than the decisions leave) and was recorded with a mod
- older than lua_version 6 is exit 1 (the fluid that left with them is not measured); ``--allow-old-evidence-losses`` audits it as before and prints the allowance per fluid.
+ older than lua_version 6 is exit 1 when the game has enemies (the spec is the defence spec, or the header says ``enemies``) and the trace's own counts show a machine that holds a fluid gone (the fluid that left with
+ it is not measured); ``--allow-old-evidence-losses`` audits it as before and prints, on a separate line before the executor step, upper bounds of what may have left with the lost machines (per fluid, and the
+ solids that destroyed machines held).  A header that contradicts the spec the fingerprint names is a finding.
 """
 from __future__ import annotations
 
