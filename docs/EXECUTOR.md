@@ -190,6 +190,45 @@ second or fourth run.
   hand that window (docs/SIM.md section 3; issue 62); `hand_window = 5` mirrors it.  The machines lose
   only the delay (`tests/test_hand_window_game.py`: 0-2 plates in stock without the window,
   12-14 with it, the same gears per second).
+* **Fair shares** (`cfg.fair_share`; off by default, `scripts/play.py --fair-share`).  Without
+  them a machine takes whole crafts on its turn while they last, first come first served, so
+  one whose craft is large starves beside many whose crafts are small: one sulfur plant (30
+  petroleum gas a craft) beside three plastic plants (20) under one refinery got no gas for
+  1.4 game hours (issue 62).  With them the machines are fed after every product of
+  the run has been collected.  A machine measures its ask on its turn (whole crafts up to its
+  buffer, a depot chest its level, less what it holds), and the ask stands until its next
+  turn.  An ingredient is short when the free stock is less than all the asks together; then,
+  in every run, every machine that asks for it gains an entitlement (up to one ask): the stock
+  not yet claimed by entitlements, times the machine's part of the weights of the askers.  A
+  machine's weight is what it draws of the item per second at full speed (its kind's rate times
+  the amount a craft takes), as the simulator shares a short item in proportion to
+  `want @ A_in`; a lab's weight is its ask (packs go to labs alone).  The asks themselves would
+  favour the slow machines, since a buffer is at least one craft: a red-pack assembler (0.1
+  gear/s) asks one gear every 2 s, an inserter assembler (1 gear/s) two every second, and a
+  gear shortage went 64 % to the red packs (26 % in the simulator), so that the real game banked
+  red packs and starved the green ones where the simulator did the opposite (issue 62).
+  On its turn the machine is given what it is entitled to, in whole items and
+  whole units of fluid (at least one while the entitlement is positive), even if that is not
+  yet a whole craft, as an inserter or a pipe would fill it; its plentiful ingredients still
+  come in whole crafts only.  A cell with several input chests (`c.ins`, one per input
+  inserter) asks for the sum of what each chest lacks of its part of the buffer, and what it
+  is given is spread over the chests, the emptiest first.  `macro_builder.lua`'s `attach`
+  keeps those chests only on the `builder-kinds` branch (issue 64); on `master` it keeps one
+  chest per cell, so that part does not run there yet.  Since every
+  machine that asks gains, served this run or not, the machines that share a producer's turn
+  do not see every fresh product first, and since nothing is set aside, what is not handed out
+  stays in the stock for the hand.  Two simpler rules failed: credits earmarked in the stock
+  until they made a whole craft (eight labs each held a quarter of the two packs in stock and
+  research stopped at 90 %), and entitlements that only let a machine take whole crafts (the
+  small crafts took every plate before eight were in stock); and fractional units of fluid
+  (a rocket fuel assembler held 9.9999 light oil for a craft of 10, which the engine never
+  starts, and the whole factory stood behind it).  `tests/test_fair_share_game.py`: 2.5
+  plates/s for three pipe assemblers (1 plate a craft) and one iron-chest assembler (8): first
+  come first served, the chest assembler gets no plate until the pipe stock is full; with fair
+  shares it gets 0.72 of them (the simulator: 8 of 11 plates/s at full speed, 0.73; weighted by
+  the asks it got 0.67).  And 9 petroleum gas/s for three plastic plants and one sulfur plant: first
+  come first served, the sulfur plant gets none; with fair shares a third (the simulator: 30 of
+  90), every unit used.
 * **Fuel**: an empty fuel slot of a burner drill, stone/steel furnace or boiler receives the
   first fuel of `FUEL_PRIORITY` that is in stock (one or two items: what it burns in two
   service intervals).

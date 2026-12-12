@@ -44,6 +44,8 @@ local DEFAULT_CFG = {
   period = 30, -- ticks between two runs of the logistics daemon
   hand_window = 0, -- seconds: what entered the stockpile from a machine within this window is not fed to machines yet (hand crafts may take
   -- it first, as in the simulator, whose machines see a product one 5 s sub-step late; macro_logistics.lua); 0: handed on at once
+  fair_share = false, -- true: an ingredient the stock cannot give every machine is shared in proportion to what each draws at full speed, as in the
+  -- simulator (macro_logistics.lua, fair_feed); false: whole crafts in rotating order, first come first served
   oil_radius_chunks = { 12, 20, 32 }, -- generate the map in rings until oil is found
   min_wells = 8, -- widen the oil search until this many wells are known (3 until the PPO oil survey, docs/PPO.md section 13)
   max_wells = 24,

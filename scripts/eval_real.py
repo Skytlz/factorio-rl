@@ -52,6 +52,8 @@ def main() -> int:
                     help="--policy scripted with --logistics inserters: the strategist crafts a furnace cell's bill so that furnace BUILDs run as jobs (opt-in; docs/EXECUTOR.md 14.4)")
     ap.add_argument("--hand-window", type=float, default=0.0, metavar="SECONDS",
                     help="passed to play.py: the executor holds products back from machines this long, for hand crafts (0, the default: not at all)")
+    ap.add_argument("--fair-share", action="store_true",
+                    help="passed to play.py: the executor shares a short ingredient among the machines in proportion to what each draws at full speed")
     ap.add_argument("--min-wells", type=int, default=0,
                     help="the executor widens its oil search until it knows this many wells (0: its default, 8)")
     ap.add_argument("--craft-ticks", type=int, default=None, metavar="TICKS",
@@ -108,6 +110,8 @@ def main() -> int:
                 cmd += ["--min-wells", str(a.min_wells)]
             if a.hand_window:
                 cmd += ["--hand-window", str(a.hand_window)]
+            if a.fair_share:
+                cmd += ["--fair-share"]
             log = open(ROOT / "runs" / "play" / f"{name}.log", "w")
             running[seed] = (subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT), inst, time.time())
         time.sleep(1.0)
