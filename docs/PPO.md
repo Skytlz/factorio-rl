@@ -1229,7 +1229,7 @@ What it shows.  From scratch the anchor does no harm; a gain is not established.
 reference drifted, but the two drifted controls it seems to rescue are weak evidence: seed 7 took its first reference at 60 M,
 the very policy step 2 started from, so it largely repeats step 2's seed-7 arm (84.0 % against 80.9 %); and for seed 1 step 2's
 unanchored continuation from the same peak ended at 69.1 %, above the anchored run's 63.3 %.  Seed 6's anchor acted only from
-180 M on.  One drift in eight against three is p = 0.29 (Fisher, one-sided).  The anchor holds a selection by evaluation, so
+180 M on.  One drift in eight against three is p = 0.28 (Fisher, one-sided).  The anchor holds a selection by evaluation, so
 its fair comparator is the control plus `select_checkpoint.py`: over the six pairs with a reference the anchored end is 7.2
 points above the control's selected checkpoint (+7.8, +0.8, +3.9, -1.2, +5.1, +27.0 for seeds 1, 2, 3, 5, 6, 7) and the anchored
 run's own selected checkpoint 6.0 points above it, most of it seed 7.  The criterion was a no-harm test: its drift count asks
