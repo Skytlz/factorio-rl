@@ -22,7 +22,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv  # noqa: E402
-from factorio_rl.spec import LOGISTICS_SELECTABLE, MacroCodec, MacroSpec  # noqa: E402
+from factorio_rl.spec import JOB_SETTINGS, LOGISTICS_SELECTABLE, MacroCodec, MacroSpec  # noqa: E402
 from factorio_rl.trace import SIDECAR_SUFFIXES, move_aside, record_episode, sidecar_path  # noqa: E402
 
 
@@ -30,7 +30,15 @@ def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Name
     if kind == "sim":
         from factorio_rl.sim.factory_sim import FactorySim
 
-        return FactorySim(spec, 1, codec.device, None, seed=a.seed)
+        table = None
+        if spec.builder_jobs:  # the simulator's jobs take the time of a duration table (docs/SIM.md section 14), as in train_macro
+            from factorio_rl.sim.durations import DurationTable
+
+            try:
+                table = DurationTable.load(a.duration_table)  # None: the shipped prior
+            except (OSError, ValueError) as e:  # a missing file, bad JSON, a DurationError
+                raise SystemExit(f"--duration-table {a.duration_table or '(the shipped prior)'}: {e}") from e
+        return FactorySim(spec, 1, codec.device, None, seed=a.seed, **({"duration_table": table} if table is not None else {}))
     if kind == "real":
         from factorio_rl.envs.real_backend import RealBackend, RealConfig
         from factorio_rl.exec_builder import BuilderConfig
@@ -44,6 +52,27 @@ def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Name
                            cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics), record_log=not getattr(a, "no_record_log", False),  # record_log: the mod's evidence and its own chained log, for the audit
                                           builder=(BuilderConfig(place_ticks=getattr(a, "place_ticks", None)) if getattr(a, "real_builder", False) else None)))
     raise ValueError(kind)
+
+
+def trained_with(ckpt: str) -> str:
+    """The spec options of the run a checkpoint belongs to, from the ``run.json`` beside it ('' when there is none): what to say when the
+    checkpoint's fingerprint is not the one of the options given (issue 46: a run with job settings named nothing but two hashes)."""
+    import json
+
+    try:
+        st = json.loads((Path(ckpt).parent / "run.json").read_text()).get("settings") or {}
+    except (OSError, ValueError):
+        return ""
+    flags = ("defence", "research_switch", "force_research", "craft_cap", "force_launch", *JOB_SETTINGS)
+    opts = ["--" + n.replace("_", "-") for n in flags if st.get(n)]
+    if st.get("logistics") not in (None, "none"):
+        opts.append(f"--logistics {st['logistics']}")
+    if st.get("craft_ticks") is not None:
+        opts.append(f"--craft-ticks {st['craft_ticks']}")
+    said = f"its run.json names the spec options {' '.join(opts)}" if opts else "its run.json names no spec option (the default MDP)"
+    if any(st.get(n) for n in JOB_SETTINGS):
+        said += "; job settings play with --backend sim only (the real backend does not run them yet)"
+    return f"\n{said}"
 
 
 def make_policy(name: str, spec: MacroSpec, env: MacroVecEnv, a: argparse.Namespace):
@@ -61,7 +90,12 @@ def make_policy(name: str, spec: MacroSpec, env: MacroVecEnv, a: argparse.Namesp
     if name.startswith("ckpt:"):
         from factorio_rl.agent.model import Policy
 
-        pol = Policy.load(name[5:], device=env.device, spec=spec, seed=a.seed)
+        try:
+            pol = Policy.load(name[5:], device=env.device, spec=spec, seed=a.seed)
+        except ValueError as e:
+            if "was trained for spec" not in str(e):
+                raise
+            raise SystemExit(f"{name[5:]}: {e}{trained_with(name[5:])}") from e
         if pol.obs_dim is not None and pol.obs_dim != env.obs_dim:
             hint = {1: "it was trained with --env-cfg step_limit_terminal=True: add --step-limit-terminal",
                     -1: "it was trained without step_limit_terminal: drop --step-limit-terminal"}.get(pol.obs_dim - env.obs_dim, "")
@@ -106,6 +140,17 @@ def main() -> int:
     ap.add_argument("--craft-ticks", type=int, default=None, metavar="TICKS",
                     help="MacroSpec(craft_ticks=TICKS): game ticks a CRAFT decision lasts (policies trained with "
                          "--craft-ticks; default 30)")
+    ap.add_argument("--builder-jobs", action="store_true",
+                    help="simulator: MacroSpec(builder_jobs=True), BUILD, REMOVE and CONNECT are jobs of one builder (policies trained with "
+                         "--builder-jobs; docs/MACRO_SPEC.md section 10).  The real backend does not run the job settings yet")
+    ap.add_argument("--remove", action="store_true", help="simulator, with --builder-jobs: MacroSpec(remove=True), the REMOVE actions")
+    ap.add_argument("--bill", action="store_true", help="simulator, with --builder-jobs: MacroSpec(bill=True), a BUILD is charged the bill of its cell")
+    ap.add_argument("--cliffs", action="store_true", help="simulator: MacroSpec(cliffs=True), cliff explosives join the vocabulary")
+    ap.add_argument("--caps-off", action="store_true", help="simulator: MacroSpec(caps_off=True), no stock caps")
+    ap.add_argument("--duration-table", default=None, metavar="PATH",
+                    help="simulator, with --builder-jobs: the duration table (JSON, factorio_rl/sim/durations.py) of the jobs; default: the shipped "
+                         "prior.  The table is not part of the spec: a policy may be played on another table than it was trained on, and the "
+                         "trace header records which (job_meta)")
     ap.add_argument("--step-limit-terminal", action="store_true",
                     help="EnvConfig(step_limit_terminal=True): the decision budget used is part of the observation (policies "
                          "trained with --env-cfg step_limit_terminal=True; play them with the --max-steps of their training)")
@@ -133,6 +178,16 @@ def main() -> int:
         ap.error(f"--name {a.name!r} must be a plain file name: no path separator, no '..'")
     if a.job_materials and not (a.backend == "real" and a.logistics == "inserters" and a.policy == "scripted"):
         ap.error("--job-materials needs --backend real --logistics inserters --policy scripted (the simulator's jobs are the spec's builder_jobs)")
+    jobs = {n: bool(getattr(a, n)) for n in JOB_SETTINGS}
+    jobs_set = ", ".join("--" + n.replace("_", "-") for n in JOB_SETTINGS if jobs[n])
+    if jobs_set and a.backend == "real":
+        # docs/MACRO_SPEC.md section 10 ("what waits for the real backend"): the mod does not decode REMOVE or CONNECT, the executor does not take the
+        # spec's bill from the stock, has no use for cliff explosives and keeps its stock caps, and the backend reports no pending job.  A game
+        # recorded under such a spec would carry the settings in its header and have played none of them.
+        ap.error(f"{jobs_set}: the real backend does not run the job settings yet (docs/MACRO_SPEC.md section 10).  Play the policy with "
+                 f"--backend sim, or evaluate it with python -m factorio_rl.train_macro --resume <run> --eval-only")
+    if a.duration_table is not None and not a.builder_jobs:
+        ap.error("--duration-table is the duration table of --builder-jobs: without --builder-jobs the simulator has none")
     if a.research_switch and a.policy == "scripted":
         # ScriptedStrategist._research takes the best technology the mask offers and counts on a mask that offers
         # none while a research runs.  With research switching it offers one at nearly every decision.
@@ -140,9 +195,14 @@ def main() -> int:
                  "running research at almost every decision.  Its baseline is the game without --research-switch (it "
                  "never switches a research).")
 
-    spec = MacroSpec(defence=a.defence, research_switch=a.research_switch, logistics=a.logistics,
-                     force_research=a.force_research, craft_cap=a.craft_cap, force_launch=a.force_launch,
-                     **({"craft_ticks": a.craft_ticks} if a.craft_ticks is not None else {}))
+    try:
+        spec = MacroSpec(defence=a.defence, research_switch=a.research_switch, logistics=a.logistics,
+                         force_research=a.force_research, craft_cap=a.craft_cap, force_launch=a.force_launch, **jobs,
+                         **({"craft_ticks": a.craft_ticks} if a.craft_ticks is not None else {}))
+    except ValueError as e:  # --remove or --bill without --builder-jobs
+        if not jobs_set:
+            raise
+        ap.error(f"invalid combination of {jobs_set}: {e}")
     device = "cpu"
     codec = MacroCodec(spec, device)
     backend = make_backend(a.backend, spec, codec, a)
@@ -222,6 +282,8 @@ def main() -> int:
             sidecars = backend.write_sidecars(out)
         if ground:
             tr.meta["ground_ore"] = ground
+        if a.backend == "sim" and spec.builder_jobs:  # the job model the game was played under (table hash and label, the ranges): not part of the fingerprint
+            tr.meta["job_meta"] = backend.job_meta()
         if a.logistics:  # the executor step and its pieces (docs/SCRIPTED_EXECUTOR.md 7.2: R1, slice E); nothing for the default game
             from factorio_rl.trace import scripted_pieces
 

@@ -1185,3 +1185,180 @@ def test_fair_charges_the_whole_overspend_of_a_candidate_to_the_shared_budget(gd
     params = F._with_budget(FluidParams(search_budget=100_000))
     res, errs, cut = F._fair(params, [0], run, first=True)
     assert sorted(res) == [0] and params._budget[0] == 100_000 - seen[0] - 500, (params._budget, seen)
+
+
+# ------------------------------------------------------------------------------------------------ tenth review (issue 39)
+def _walled_oil_world():
+    """160 x 100, a 12-wide water wall at x 74..85; the well and the refinery site are east of it, a petroleum-gas network east too (reachable), another at the far west (behind the wall)."""
+    g = WorldGrid.empty(160, 100)
+    g.terrain[:, 74:86] = int(Terrain.WATER)
+    g.terrain[50, 150] = int(Terrain.ORE)
+    net(g, 155, 30, 9)
+    net(g, 5, 50, 6)
+    return g
+
+
+def test_plan_oil_field_checks_the_crude_port_the_plan_really_uses_not_a_given_feed_it_replaces(gd, data):
+    """10-R2: ``_oil_field_at`` replaces ``feeds["crude-oil"]`` by the pumpjack's output, so a crude feed that cannot be reached (here: behind the wall) must not make the plan ``no_path``:
+    e74ec1b plans it, the site check of 7-R2 said ``no_path``."""
+    g = _walled_oil_world()
+    ids = {"crude-oil": 6, "petroleum-gas": 9}
+    plan = plan_oil_field(g, data, gd, [(150, 50)], "oil-refinery", "basic-oil-processing", None, feeds={"crude-oil": FluidEnd((6, 50), E_)},
+                          sinks={"petroleum-gas": FluidEnd((154, 30), E_)}, near=(142, 50), count=1, fluid_ids=ids)
+    ok(g, plan, data, gd, wells=plan.info["wells"], fluid_ids=ids)
+
+
+@pytest.mark.parametrize("budget", [2_000, 20_000, 400_000])
+def test_a_dead_site_keeps_the_more_specific_verdict_ahead_of_no_path(gd, data, budget):
+    """10-R3: a site that does not fit (``blocked``) or a recipe whose water feed is not given (``missing_endpoint``) says so even when the sink is unreachable; ``no_path`` comes from the
+    search of the run (the planner's labelling is asked by ``find_route`` after its endpoint checks), as before the labelling existed."""
+    g = _walled_oil_world()
+    g.terrain[44:56, 138:150] = int(Terrain.WATER)
+    ids = {"crude-oil": 6, "petroleum-gas": 9}
+    with pytest.raises(FluidError) as e:
+        plan_oil_field(g, data, gd, [(150, 50)], "oil-refinery", "basic-oil-processing", (142, 50, 0), sinks={"petroleum-gas": FluidEnd((6, 50), W_)}, count=1, fluid_ids=ids,
+                       params=FluidParams(search_budget=budget))
+    assert e.value.code == "blocked", e.value
+    g2 = _walled_oil_world()
+    ids2 = {"crude-oil": 6, "petroleum-gas": 9, "heavy-oil": 10, "light-oil": 11, "water": 12}
+    with pytest.raises(FluidError) as e:
+        plan_oil_field(g2, data, gd, [(150, 50)], "oil-refinery", "advanced-oil-processing", None, sinks={"petroleum-gas": FluidEnd((6, 50), W_)}, near=(142, 50), count=1,
+                       fluid_ids=ids2, params=FluidParams(search_budget=budget))
+    assert e.value.code == "missing_endpoint", e.value
+
+
+def test_a_plan_pays_one_labelling_of_the_bare_ground_and_its_searches_spend_at_most_the_budget(gd, data, monkeypatch):
+    """10-R1 / 10-R3: the planners label the BARE grid once per mover (``_same_for``; the searches carry no gate of their own), the labelling costs W x H / 20 units and is charged to the plan's
+    list when the plan ends: the list ends at budget - (what the searches spent) - W x H / 20, and the searches spent at most the budget."""
+    import factorio_rl.solvers.fluids as F
+    g = WorldGrid.empty(160, 100)
+    g.terrain[50, 150] = int(Terrain.ORE)
+    net(g, 5, 50, 6)
+    spent = []
+    real = F.find_route
+
+    def spy(*a, **k):
+        b = k["max_nodes"]
+        b0 = b[0]
+        try:
+            return real(*a, **k)
+        finally:
+            spent.append(b0 - b[0])
+    monkeypatch.setattr(F, "find_route", spy)
+    params = F._with_budget(FluidParams(search_budget=50_000))
+    plan_pumpjacks(g, data, gd, [(150, 50)], FluidEnd((6, 50), W_), count=1, fluid_ids={"crude-oil": 6}, params=params)
+    assert spent and sum(spent) <= 50_000
+    assert params._budget[0] == 50_000 - sum(spent) - 160 * 100 // 20, params._budget          # a plan that starts on a params of its own labels its ground and pays for it (11-R3)
+    params2 = FluidParams(search_budget=50_000)
+    spent.clear()
+    box = []
+    orig = F._with_budget
+    monkeypatch.setattr(F, "_with_budget", lambda p: (box.append(orig(p)), box[-1])[1])
+    plan_pumpjacks(g, data, gd, [(150, 50)], FluidEnd((6, 50), W_), count=1, fluid_ids={"crude-oil": 6}, params=params2)
+    assert box and box[0]._budget[0] == 50_000 - sum(spent) - 160 * 100 // 20, (box[0]._budget, spent)
+
+
+@pytest.mark.parametrize("finite", [False, True])
+@pytest.mark.parametrize("n", [160, 256])
+@pytest.mark.parametrize("budget", [2_100, 12_500, 50_000, 400_000])
+def test_a_band_of_foreign_pipes_across_the_field_reads_no_path_at_every_budget(gd, data, n, budget, finite):
+    """Opus fix 2 (tenth review): a band of 8 columns of foreign-fluid pipes is crossable by a pipe-to-ground on the bare ground (the labelling of the plan saw only the pipes), but nothing may
+    stand beside it, so no run exists: ``search_cap`` up to 400 000 units with the plan's bare labelling alone, ``no_path`` from 100 000 on c63f29e and e74ec1b.  The labelling with the neighbours of
+    other fluids removed says it at once."""
+    g = WorldGrid.empty(n, n)
+    g.own[:, n // 2 - 4:n // 2 + 4] = int(Own.PIPE)
+    g.own_fluid[:, n // 2 - 4:n // 2 + 4] = 77
+    g.terrain[n // 2, n - 10] = int(Terrain.ORE)
+    net(g, 5, n // 2, 9)
+    with pytest.raises(FluidError) as e:
+        plan_oil_field(g, data, gd, [(n - 10, n // 2)], "oil-refinery", "basic-oil-processing", None, sinks={"petroleum-gas": FluidEnd((6, n // 2), W_)}, near=(n - 18, n // 2), count=1,
+                       fluid_ids={"crude-oil": 6, "petroleum-gas": 9}, params=FluidParams(search_budget=budget), stock={"pipe-to-ground": 40} if finite else None)
+    assert e.value.code == "no_path", e.value
+
+
+def test_a_plan_pays_one_flood_fill_per_distinct_labelling(gd, data, monkeypatch):
+    """Opus fixes 1 and 2, the bound: the plan's list ends at budget - (what the searches spent) - W x H / 20 for EVERY labelling the plan built (``PartChecker.floods``: the bare one, and one for the foreign
+    pipes of a given fluid), the searches themselves spent at most the budget."""
+    import factorio_rl.solvers.fluids as F
+    n = 160
+    g = WorldGrid.empty(n, n)
+    g.own[:, n // 2 - 1:n // 2 + 1] = int(Own.PIPE)
+    g.own_fluid[:, n // 2 - 1:n // 2 + 1] = 77
+    g.terrain[n // 2, n - 10] = int(Terrain.ORE)
+    net(g, 5, n // 2, 9)
+    spent = []
+    real = F.find_route
+
+    def spy(*a, **k):
+        b = k["max_nodes"]
+        b0 = b[0]
+        try:
+            return real(*a, **k)
+        finally:
+            spent.append(b0 - b[0])
+    monkeypatch.setattr(F, "find_route", spy)
+    box = []
+    orig = F._with_budget
+    monkeypatch.setattr(F, "_with_budget", lambda p: (box.append(orig(p)), box[-1])[1])
+    try:
+        plan_oil_field(g, data, gd, [(n - 10, n // 2)], "oil-refinery", "basic-oil-processing", None, sinks={"petroleum-gas": FluidEnd((6, n // 2), W_)}, near=(n - 18, n // 2), count=1,
+                       fluid_ids={"crude-oil": 6, "petroleum-gas": 9}, params=FluidParams(search_budget=100_000))
+    except FluidError:
+        pass
+    floods = sum(c.floods for c in box[0]._part["same"].values())
+    assert floods >= 2 and spent and sum(spent) <= 100_000
+    assert box[0]._budget[0] == 100_000 - sum(spent) - floods * (n * n // 20), (box[0]._budget, spent, floods)
+
+
+@pytest.mark.parametrize("n", [256, 512])
+@pytest.mark.parametrize("budget", [2_000, 5_000, 50_000])
+def test_a_dead_site_reads_no_path_up_front_at_every_budget(gd, data, n, budget):
+    """11-R2: a site whose port cannot reach its sink on the bare ground (the sink is behind a water wall) reads ``no_path`` before any run is searched.  With the well far from the site the crude run
+    is searched first and cut by a small budget: ``search_cap`` at 2 000 on 256 x 256 and 512 x 256 (c63f29e: ``no_path`` from 2 000)."""
+    W, H = n, 256
+    g = WorldGrid.empty(W, H)
+    g.terrain[:, W // 2 - 6:W // 2 + 6] = int(Terrain.WATER)
+    g.terrain[H - 10, W - 10] = int(Terrain.ORE)
+    net(g, 5, H // 2 + 30, 9)
+    ids = {"crude-oil": 6, "petroleum-gas": 9}
+    with pytest.raises(FluidError) as e:
+        plan_oil_field(g, data, gd, [(W - 10, H - 10)], "oil-refinery", "basic-oil-processing", None, sinks={"petroleum-gas": FluidEnd((6, H // 2 + 30), W_)}, near=(W // 2 + 20, 8), count=1,
+                       fluid_ids=ids, params=FluidParams(search_budget=budget))
+    assert e.value.code == "no_path", (n, budget, e.value)
+
+
+def test_one_params_that_serves_a_walled_grid_and_then_an_open_grid_labels_each_grid_and_pays_for_each(gd, data):
+    """11-R3: ``FluidParams`` that already carry a budget list kept the grid and the labellings of the first plan: the second plan read the stale ``no_path`` of the walled grid and was never charged for
+    its own labelling.  A plan that starts on a params no other plan is running with starts afresh."""
+    import factorio_rl.solvers.fluids as F
+    walled = WorldGrid.empty(160, 100)
+    walled.terrain[:, 74:86] = int(Terrain.WATER)
+    walled.terrain[50, 150] = int(Terrain.ORE)
+    net(walled, 5, 50, 6)
+    open_ = WorldGrid.empty(160, 100)
+    open_.terrain[50, 150] = int(Terrain.ORE)
+    net(open_, 5, 50, 6)
+    params = F._with_budget(FluidParams(search_budget=400_000))
+    with pytest.raises(FluidError) as e:
+        plan_pumpjacks(walled, data, gd, [(150, 50)], FluidEnd((6, 50), W_), count=1, fluid_ids={"crude-oil": 6}, params=params)
+    assert e.value.code == "no_path"
+    after_first = params._budget[0]
+    assert after_first <= 400_000 - 160 * 100 // 20          # the first plan paid for its labelling
+    plan = plan_pumpjacks(open_, data, gd, [(150, 50)], FluidEnd((6, 50), W_), count=1, fluid_ids={"crude-oil": 6}, params=params)
+    assert plan.placements
+    assert params._budget[0] <= after_first - 160 * 100 // 20          # and so did the second
+
+
+def test_a_fluid_plan_builds_a_few_labellings_not_one_per_mover_and_is_billed_for_each(gd, data):
+    """11-R6: a plan builds the labelling of the bare ground and one per distinct constraint (no underground in stock, no explosives, foreign pipes): at most 6, whatever the number of movers (docs/SOLVER_FLUIDS.md);
+    the plan is billed floods x W x H / 20 when it ends, so a plan costs its budget plus at most 6 x W x H / 20."""
+    import factorio_rl.solvers.fluids as F
+    g = _walled_oil_world()
+    g.terrain[:, 74:86] = int(Terrain.FREE)
+    ids = {"crude-oil": 6, "petroleum-gas": 9}
+    params = F._with_budget(FluidParams(search_budget=50_000))
+    plan_oil_field(g, data, gd, [(150, 50)], "oil-refinery", "basic-oil-processing", None, sinks={"petroleum-gas": FluidEnd((154, 30), E_)}, near=(142, 50), count=1, fluid_ids=ids,
+                   params=params, stock={"pipe-to-ground": 0, "cliff-explosives": 0})
+    floods = sum(c.floods for c in params._part["same"].values())
+    assert 1 <= floods <= 6, floods
+    assert params._budget[0] >= 50_000 - 50_000 - 6 * (g.W * g.H // 20)

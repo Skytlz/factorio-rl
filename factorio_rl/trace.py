@@ -20,7 +20,7 @@ import numpy as np
 import torch
 
 from .envs.macro_vec import MacroVecEnv
-from .spec import DUR_BUILD, DUR_CRAFT, IDLE_CAUSES, JOB_SETTINGS, LOGISTICS_LAYOUT, LOGISTICS_SELECTABLE, RESOURCES, SKILL_RECORD, MacroSpec, RawObs
+from .spec import DUR_BUILD, DUR_CRAFT, IDLE_CAUSES, JOB_SETTINGS, LOGISTICS_LAYOUT, LOGISTICS_SELECTABLE, RESOURCES, SKILL_RECORD, TURRET_FLUID_PRIORITY, MacroSpec, RawObs
 
 PolicyFn = Callable[[RawObs, torch.Tensor, torch.Tensor], torch.Tensor]  # (raw, mask, obs) -> actions [B]
 
@@ -199,8 +199,8 @@ def _logistics_block(spec: MacroSpec, raw: RawObs, i: int) -> dict:
 # is written by the recorder, not by whoever writes the counters file, so the audit holds the counters to what the game measured instead of to the stack size x machines
 # and fluid box volume bounds (docs/LOGI_EVAL.md 5.6).  A stamp of 3 with a snapshot that lacks ``evidence`` is a finding; a trace of an older mod stays version 2.
 SNAPSHOT_VERSION = 3
-EVIDENCE_LUA_VERSION = 7  # the format of the mod's report that this reader knows (the mod bumps it whenever the table changes; 1 had a differently split `real_in`/`real_out`; 3 added `links`; 4 `direct` / `direct_unmeasured`; 5 `direct` never falls: the mod keeps each consumer's highest value)
-EVIDENCE_LUA_VERSIONS = (2, 3, 4, 5, 6, 7)  # the formats this reader accepts: 2 and 3 do not measure the fluid that machines pass on directly (3 recorded fluid segments, which the API does not give for machine boxes: unused), so a
+EVIDENCE_LUA_VERSION = 8  # the format of the mod's report that this reader knows (the mod bumps it whenever the table changes; 8 `kinds` (per kind machine counts, compared with the snapshot's); 1 had a differently split `real_in`/`real_out`; 3 added `links`; 4 `direct` / `direct_unmeasured`; 5 `direct` never falls: the mod keeps each consumer's highest value)
+EVIDENCE_LUA_VERSIONS = (2, 3, 4, 5, 6, 7, 8)  # the formats this reader accepts: 2 and 3 do not measure the fluid that machines pass on directly (3 recorded fluid segments, which the API does not give for machine boxes: unused), so a
 #   fluid's direct passing is held to the unmeasured floor; 4 measures it per fluid (``direct``: what the machines joined to a maker consumed; ``direct_unmeasured``: fluids with a pipe or a consumer without a recipe in the way)
 
 
@@ -1030,11 +1030,13 @@ def rules_version(tr: "Trace") -> int:
 
 
 # ------------------------------------------------------------------------------------------------ the mod's own log (snapshot version 3)
-MODLOG_FORMAT = 8  # 8: the job line carries ``rc``, the exact canonical text of the record that ``rh`` hashes (no float is re-rendered by python: the game's "%.14g" is not correctly rounded, so a re-rendering fails on about 1 % of honest job records); 7: the evidence of lua_version 7 (``lost_items``: the items in the output slots and chests of the machines that left); 6: the evidence of lua_version 6 (``lost_fluid``, ``lost_blind``: fluid that left with machines destroyed or taken away, eighth review 8-A1); the first line of the mod's log says which format it is (scripts/macro_log.lua); 2 adds the job_start / job lines (fifth review, A3); 3 the hash of the whole job record; 4 the hash also covers machine_status, job_skill carries window and level (confirmation review of issue 40)
+MODLOG_FORMAT = 10  # 10: the evidence line carries the machines per kind (``kinds``, evidence 8: eleventh review, item 1); 9: the logged text also holds the real builder's own fields of the record (``JOB_EXT_KEYS``, as JSON, the last field: tenth review 10-A4); 8: the job line carries ``rc``, the exact canonical text of the record that ``rh`` hashes (no float is re-rendered by python: the game's "%.14g" is not correctly rounded, so a re-rendering fails on about 1 % of honest job records); 7: the evidence of lua_version 7 (``lost_items``: the items in the output slots and chests of the machines that left); 6: the evidence of lua_version 6 (``lost_fluid``, ``lost_blind``: fluid that left with machines destroyed or taken away, eighth review 8-A1); the first line of the mod's log says which format it is (scripts/macro_log.lua); 2 adds the job_start / job lines (fifth review, A3); 3 the hash of the whole job record; 4 the hash also covers machine_status, job_skill carries window and level (confirmation review of issue 40)
 #   (``rh`` of the job line, ``job_canon``) and the job_skill lines (review of issue 40, fix 2)
-MODLOG_FORMATS = (1, 2, 3, 4, 5, 6, 7, 8)
+MODLOG_FORMATS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+JOB_EXT_KEYS = ("planned", "actual", "counts", "steplog", "builder_ticks", "return_walk_ticks", "walk_straight_tiles", "stuck", "steps_done", "steps_planned", "side_steps", "adjust_steps", "unstuck", "unstuck_log", "reactive",
+                "stuck_near", "adjust_timeouts")  # the real builder's own fields of a job record (docs/EXECUTOR.md 15; ``skills/jobs.py`` copies them): in the hash from log format 9
 JOB_TEXT_TOL = 1e-9  # a number of the record against the number the mod logged in ``rc`` (relative to max(1, |logged|)): the record went through the game's JSON printer (about 15 digits) and the log text has 14, so honest differences are below 1e-13; a forged value hides behind it only if it changes the number by less than 1e-9 of itself (a flow of 0.5 by 5e-10, a time of 5000 s by 5e-6 s, a count by under 1e-9)
-MODLOG_MIN_FORMAT = {4: 4, 5: 5, 6: 6, 7: 7}  # the log format a mod writes when its evidence is of this lua_version: evidence of a version above the log's format means the log was relabelled
+MODLOG_MIN_FORMAT = {4: 4, 5: 5, 6: 6, 7: 7, 8: 10}  # the log format a mod writes when its evidence is of this lua_version: evidence of a version above the log's format means the log was relabelled
 DIRECT_MEASURED_LUA = 5  # the evidence lua_version from which `direct` is monotone and measured (4: a consumer lost and rebuilt restarted the count): older evidence keeps the flat floor
 MODLOG_JOB_TOL_S = 0.05  # a job record's t_start / t_end against the mod's job line (both are tick / 60: the same number)
 MODLOG_TICK_TOL = 1.0  # s: an action's game time against the end of the decision before it
@@ -1085,13 +1087,31 @@ def job_canon(j: dict, machine_status: bool = True, executor: bool = False) -> s
                     + ([str(j.get("executor") or "-")] if executor else []))  # log format 6 (seventh review 7-A4): the executor of the record is part of what the mod vouches for
 
 
-def job_text_problem(j: dict, text: str, machine_status: bool = True, executor: bool = True) -> str | None:
+def _deep_close(a, b) -> bool:
+    """The record's value against the value in the logged JSON: words equal, numbers within ``JOB_TEXT_TOL``, tables key for key; an empty list and an empty table are the same (the game prints an empty table as a list)."""
+    if isinstance(a, bool) or isinstance(b, bool) or a is None or b is None:
+        return a is b or a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        if not (math.isfinite(a) and math.isfinite(b)):  # eleventh review, 11-A4: the tolerance is scaled by the LOGGED value; an infinity is never close (it was scaled by the record's own value, which passed -Infinity)
+            return False
+        return a == b or abs(a - b) <= JOB_TEXT_TOL * max(1.0, abs(b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return set(a) == set(b) and all(_deep_close(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_deep_close(x, y) for x, y in zip(a, b))
+    if isinstance(a, (list, dict)) and isinstance(b, (list, dict)):
+        return not a and not b
+    return a == b
+
+
+def job_text_problem(j: dict, text: str, machine_status: bool = True, executor: bool = True, ext: bool = False) -> str | None:
     """Log format 8: the record ``j`` of ``X.jobs.jsonl`` against ``text``, the canonical text the mod built itself, hashed (``rh``) and logged (``rc``).  Python never re-renders a float to
     match bytes: the text is split into its fields (the order of ``canon_job`` in ``macro_skill.lua``), the words (kind, status, fail_reason, executor, the item and status names) must be equal,
     and every number of the record must lie within ``JOB_TEXT_TOL`` of the number logged.  None when they agree, else what differs."""
-    parts = text.split("|")
-    if len(parts) != 24 + (1 if machine_status else 0) + (1 if executor else 0):
-        return f"the logged text has {len(parts)} fields, not the {24 + (1 if machine_status else 0) + (1 if executor else 0)} of a job record"
+    want = 24 + (1 if machine_status else 0) + (1 if executor else 0) + (1 if ext else 0)
+    parts = text.split("|", want - 1) if ext else text.split("|")  # (the last field of format 9 is JSON, which may hold a bar)
+    if len(parts) != want:
+        return f"the logged text has {len(parts)} fields, not the {want} of a job record"
 
     def close(logged: str, value) -> bool:
         x, y = float(logged), float(value)
@@ -1133,12 +1153,27 @@ def job_text_problem(j: dict, text: str, machine_status: bool = True, executor: 
         k += 1
     if executor and parts[k] != str(j.get("executor") or "-"):
         return f"executor is {j.get('executor')!r}, the mod logged {parts[k]!r}"
+    if ext:  # log format 9: the real builder's own fields
+        import json as _json
+        k += 1
+        try:
+            logged = {} if parts[k] == "-" else _json.loads(parts[k])
+        except ValueError:
+            return "the logged builder fields are not JSON"
+        if not isinstance(logged, dict):
+            return "the logged builder fields are not a table"
+        have = {key: j[key] for key in JOB_EXT_KEYS if j.get(key) is not None}
+        if set(logged) != set(have):
+            return f"the builder fields of the record are {sorted(have)}, the mod logged {sorted(logged)}"
+        for key in have:
+            if not _deep_close(have[key], logged[key]):
+                return f"the builder field {key} is {str(have[key])[:80]}, the mod logged {str(logged[key])[:80]}"
     return None
 
 
 def modlog_jobs_problems(recs: list[dict], jobs: list[dict], spec: "MacroSpec | None" = None) -> list[str]:
     """The job log (X.jobs.jsonl) against the job lines of the mod's log (fifth review A3; whole record from log format 3): every record of the file is the job, kind, status and
-    times the mod logged when that job ended, and began with a job_start line.  The file may hold FEWER jobs than the log (a job that ended after the last collection), never
+    times the mod logged when that job ended, and began with a job_start line.  The file may hold NO fewer jobs than the log has job lines (tenth review, 10-A2: a record dropped from the file together with its job line is what a cut game looks like; a job that ends after the last collection is a job the final collection reads), never
     more or different ones.  The job records are the python side's copy of what the mod's skill wrote; with the log they are witnessed, without it they are not.
 
     Log format 3 (review of issue 40, fix 2) covers the WHOLE record: the job line's ``rh`` is the SHA-256 the mod computed of the record's canonical text (``job_canon``: items_spent,
@@ -1155,6 +1190,8 @@ def modlog_jobs_problems(recs: list[dict], jobs: list[dict], spec: "MacroSpec | 
     ver = recs[0].get("v", 0) if recs else 0
     full = bool(recs) and ver >= 3
     out: list[str] = list(out0)
+    if len(jobs) < len(lines):
+        out.append(f"the job log has {len(jobs)} records but the mod's log has {len(lines)} job lines: records were dropped from the job log")
     if len(jobs) > len(lines):
         out.append(f"the job log has {len(jobs)} records but the mod's log has {len(lines)} job lines: records the mod never logged")
     bad = 0
@@ -1181,7 +1218,7 @@ def modlog_jobs_problems(recs: list[dict], jobs: list[dict], spec: "MacroSpec | 
                 if not isinstance(rc, str) or hashlib.sha256(rc.encode("utf-8")).hexdigest() != ln.get("rh"):
                     why = "the job line of the mod's log carries no text whose hash is its rh"
                 else:
-                    diff = job_text_problem(j, rc)
+                    diff = job_text_problem(j, rc, ext=ver >= 9)
                     if diff:
                         why = f"its content is not the record whose hash the mod logged ({diff})"
             elif hashlib.sha256(job_canon(j, machine_status=ver >= 4, executor=ver >= 6).encode("utf-8")).hexdigest() != ln.get("rh"):
@@ -1278,7 +1315,7 @@ def jobs_witness(tr: "Trace", jobs: list[dict] | None, modlog: str | None, spec:
         return False, "the job log disagrees with the mod's log"
     late = modlog_late_starts(recs)
     v = recs[0].get("v", 0)
-    return True, (f"{late} job starts were logged at the end of the job (the real builder's): not evidence of when it started; " if late else "") + (f"every job record is the whole record the mod logged (format {v}: the hash covers the record's counts, walk, clearing, flow, window_s and machine_status); the skill_hash, window and level are ASSERTED BY THE EXECUTOR (job_skill line), not measured by the mod; the real builder's extra fields (planned, actual, steplog, ...) are not covered" if v >= 4
+    return True, (f"{late} job starts were logged at the end of the job (the real builder's): not evidence of when it started; " if late else "") + (f"every job record is the whole record the mod logged (format {v}: the hash covers the record's counts, walk, clearing, flow, window_s and machine_status); the skill_hash, window and level are ASSERTED BY THE EXECUTOR (job_skill line), not measured by the mod; the real builder's extra fields (planned, actual, steplog, ...) " + ("are covered (format 9)" if v >= 9 else "are NOT covered below format 9") if v >= 4
                   else "every job record is the record the mod logged (format 3: the hash covers the record's counts, walk, clearing, flow and window_s, NOT machine_status; the skill_hash is asserted by the executor, window and level are not covered)" if v >= 3
                   else "every job record is a job the mod logged (format 2: kind, status and times only)")
 
@@ -1352,6 +1389,7 @@ def audit_modlog(spec: MacroSpec, tr: "Trace", text: str, jobs: list[dict] | Non
             problems.append(f"the evidence blocks of the mod's log are not in time order (a block of t={float(b['t']):.1f}s comes after one of t={float(a['t']):.1f}s)")
             break
     miss = 0
+    sum_bad: list[int] = []
     ptr = 0  # the next snapshot's block is looked for from the block the last one matched: the blocks come in time order
     for n, s in enumerate([tr.start] + [x["after"] for x in tr.steps]):
         ev = s.get("evidence")
@@ -1368,6 +1406,7 @@ def audit_modlog(spec: MacroSpec, tr: "Trace", text: str, jobs: list[dict] | Non
                 break
         if hit is not None:
             ptr = hit
+            problems += _kinds_sum_problem(n, s, evs[hit], sum_bad)
             continue
         miss += 1
         if miss <= 3:
@@ -1379,7 +1418,31 @@ def audit_modlog(spec: MacroSpec, tr: "Trace", text: str, jobs: list[dict] | Non
             problems.append(f"snapshot {n} (t={st:.1f}s): the evidence in the trace (t={ev.get('t')}): {why}")
     if miss > 3:
         problems.append(f"... {miss} snapshots in all carry evidence the mod's log does not have")
+    if len(sum_bad) > 3:
+        problems.append(f"... {len(sum_bad)} snapshots in all have per-kind machine counts that are not the count the mod logged")
     return problems
+
+
+def _kinds_sum_problem(n: int, s: dict, rec: dict, bad: list[int]) -> list[str]:
+    """A snapshot's per-kind machine counts (``machines``, the trace's own and unwitnessed) must add up to the registry's machine count the mod LOGGED at that time (``rec["machines"]``, a line of the hash-chained
+    log): counts moved between kinds or zeroed to enlarge the machines that "left the game" are a finding (eleventh review, item 1).  From evidence 8 the log also holds the count per kind (``kinds``), and each must equal."""
+    out: list[str] = []
+    ms = s.get("machines")
+    if not isinstance(ms, dict):
+        return out
+    logged = rec.get("machines")
+    if isinstance(logged, (int, float)) and not isinstance(logged, bool):
+        if abs(sum(float(v) for v in ms.values()) - float(logged)) >= 0.5:
+            bad.append(n)
+            if len(bad) <= 3:
+                out.append(f"snapshot {n} (t={float(s['t']):.1f}s): its machines per kind add up to {sum(float(v) for v in ms.values()):g}, the mod logged {float(logged):g} machines then")
+    if int(rec.get("lua_version", 0)) >= 8:
+        ks = rec.get("kinds")
+        if not isinstance(ks, dict) or any(abs(float(ks.get(k, 0.0)) - float(v)) >= 0.5 for k, v in ms.items()) or any(k not in ms and float(v) >= 0.5 for k, v in ks.items()):
+            bad.append(n)
+            if len(bad) <= 3:
+                out.append(f"snapshot {n} (t={float(s['t']):.1f}s): its machines per kind are not what the mod logged per kind")
+    return out
 
 
 def modlog_downgrade(tr: "Trace", modlog: str) -> list[str]:
@@ -1411,7 +1474,7 @@ def _log_machines(text: str | None) -> dict[float, float] | None:
 
 
 def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str | None = None, *, jobs: list[dict] | None = None,
-                   final_forced: bool = False, final_marked: bool = False, modlog: str | None = None, direct_trusted: bool | None = None, log_machines: dict[float, float] | None = None, **kw) -> list[str]:
+                   final_forced: bool = False, final_marked: bool = False, modlog: str | None = None, direct_trusted: bool | None = None, log_machines: dict[float, float] | None = None, allow_old_losses: bool = False, notes: list[str] | None = None, **kw) -> list[str]:
     """Every audit of a counters file, in one place (``scripts/audit_trace.py`` and LOGI-EVAL's audit status use it): moves in a scope
     declared real, the other keys against the declared abstractions, the minimum ``virtual_scope`` of the variant, the ``real_moves`` against the
     cells of the game (``audit_real_moves``), and the coverage of the game with the agreement against the trace's statistics, which includes the
@@ -1438,7 +1501,7 @@ def audit_counters(spec: MacroSpec, tr: "Trace", counters: list[dict], step: str
     return (audit_scopes(declared_plus) + audit_cannot_occur(spec, counters) + audit_abstractions(counters)
             + audit_virtual_scope(spec, counters[-1]["virtual_scope"], step, **kw) + audit_skill_stub(counters, jobs) + audit_real_moves(spec, counters, cells)
             + audit_jobs_vs_trace(spec, tr, jobs) + audit_snapshot_counts(spec, tr)
-            + audit_coverage(spec, tr, counters, jobs=cells, final_forced=final_forced, final_marked=final_marked, direct_trusted=trusted, log_machines=log_machines if log_machines is not None else (_log_machines(modlog) if trusted else None))
+            + audit_coverage(spec, tr, counters, jobs=cells, final_forced=final_forced, final_marked=final_marked, direct_trusted=trusted, log_machines=log_machines if log_machines is not None else (_log_machines(modlog) if trusted else None), allow_old_losses=allow_old_losses, notes=notes)
             + (ml or []) + nolog
             + (modlog_downgrade(tr, modlog) if modlog is not None and rules_version(tr) < 3 else []))
 
@@ -1898,8 +1961,41 @@ def audit_snapshot_counts(spec: MacroSpec, tr: "Trace") -> list[str]:
     return out
 
 
+def first_machine_fall(snaps: list[dict], log_machines: dict[float, float] | None) -> float:
+    """The game time of the first snapshot at which the machine count of the mod's LOGGED evidence (``log_machines``: the evidence line's ``machines`` by its time) is below the count of the snapshot
+    before it: the first loss of a game whose evidence is older than lua_version 6 (tenth review: from it the boxes of the machines that can have left are allowed).  ``inf``: no fall (or no log: a unit test
+    that sets ``direct_trusted`` by hand); ``0.0``: the log's evidence lines carry no ``machines`` (no witness, the allowance holds from the start)."""
+    if log_machines == {}:
+        return 0.0
+    if not log_machines:
+        return float("inf")
+    top = None
+    for s in sorted((s for s in snaps if isinstance(s.get("evidence"), dict)), key=lambda s: float(s["t"])):
+        m = log_machines.get(round(float(s["evidence"].get("t", s["t"])), 2))
+        if m is None:
+            continue
+        if top is not None and m < top:
+            return float(s["t"])
+        top = m  # (until the first fall the counts never fall, so the last count is the highest)
+    return float("inf")
+
+def kind_fluids(spec: MacroSpec) -> dict[int, set]:
+    """Per machine kind index, the fluids its boxes can hold: those of its recipes (``kind_in`` / ``kind_out``) and the filters of its boxes (the water of a boiler and the steam of an engine are in no table of
+    the spec); a kind with neither (a drill, an assembler on a recipe without fluids) holds no fluid (tenth review, 10-A3)."""
+    out: dict[int, set] = {}
+    for k, kd in enumerate(spec.kinds):
+        boxes = spec.gd.fluid_boxes.get(kd.machine, ())
+        names = {spec.items[i] for i in range(spec.n_items) if spec.is_fluid[i] and (float(spec.kind_in[k, i]) > 0 or float(spec.kind_out[k, i]) > 0)}
+        names |= {str(b.filter) for b in boxes if getattr(b, "filter", None)}
+        if boxes and getattr(kd, "role", None) == "turret":  # a flamethrower turret (a turret with a fluid box): the daemon fills it with the spec's turret fluids (``TURRET_FLUID_PRIORITY``), its box has no filter (eleventh review, 11-A1)
+            names |= {f for f in TURRET_FLUID_PRIORITY if f in spec.item_index}
+        out[k] = names
+    return out
+
+
 def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: list[dict] | None = None, final_forced: bool = False,
-                   final_marked: bool = False, direct_trusted: bool = False, log_machines: dict[float, float] | None = None) -> list[str]:
+                   final_marked: bool = False, direct_trusted: bool = False, log_machines: dict[float, float] | None = None, allow_old_losses: bool = False,
+                   notes: list[str] | None = None) -> list[str]:
     """Problems that make counters unfit as evidence about THIS game (empty list: fine).
 
     * every report lies inside the game (``0 <= t <= trace end``), the first is at most 600 s from the start, consecutive reports at
@@ -1958,6 +2054,10 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
     elif use_stat and version >= 2 and snaps:
         problems += audit_statistics(spec, tr, snaps, counters)
     use_ev = version >= 3 and use_stat
+    if version >= 3:  # eleventh review, 11-A2: the recorder always writes the machine counts; without them the sum rule does not apply and the fluid balance, the removal floor and the solids' slot rule would switch off (have_machines)
+        no_tab = [n for n, s in enumerate(good) if not isinstance(s.get("machines"), dict)]
+        if no_tab:
+            problems.append(f"the trace is stamped snapshot_version 3 but {len(no_tab)} of its {len(good)} snapshots (the first: {no_tab[0]}) have no machines table: the recorder writes one in every snapshot, and the rules that size what machines hold need it")
     if version >= 3:
         bad_ev = [n for n, s in enumerate(good) if not (isinstance(s.get("evidence"), dict) and s["evidence"].get("lua_version") in EVIDENCE_LUA_VERSIONS)]
         if bad_ev:
@@ -2045,36 +2145,87 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
                                for k, kn in enumerate(kind_names)}
         return left_cache[key]
 
-    def lost_allow(it: str, lo_s: dict, hi_s: dict) -> float:
-        """What machines that left the game took with them of fluid ``it`` (zero beside evidence older than lua_version 6), at most what the fluid boxes of the machines that left could have held (per kind, from the game data)."""
-        ev = hi_s.get("evidence") or {}
-        if int(ev.get("lua_version", 0)) < 6:
-            return 0.0
+    # Which fluids a machine kind's boxes can hold (tenth review, 10-A3): the fluids of its recipes (the spec's kind_in / kind_out) and the filters of its boxes (the water of a boiler, the steam of an engine, which the spec's tables
+    # leave out).  The cap of the fluid that left with machines is the boxes of the machines that left of the kinds that can hold THAT fluid, not one number every fluid may claim.
+    fl_kinds = kind_fluids(spec)
+    # Which machines can leave a game WITHOUT enemies (eleventh review, review of d2e24d0, fix 1): a mining drill picked up by ``relocate_drill`` (macro.lua: no ore left in reach and no free slot) and the
+    # machine of a job cell a failed job undoes, which is a crafter that holds no fluid (the cells are furnaces and assemblers on solid recipes).  Derived from the spec's roles and recipes, not from names.  The
+    # header's ``enemies`` / ``defence`` is the executor's word: a forger who writes both false must not gain by it, so for evidence older than 6 the machines that left count only from these kinds
+    # (none of which holds fluid: the fluid allowance of such a game is 0, and a game that really lost fluid machines to enemies fails the balance instead of passing).
+    enemies_hdr = bool((tr.meta or {}).get("enemies") or (tr.meta or {}).get("defence"))
+    leaves_without_enemies = [spec.kinds[k].role == "miner" or (spec.kinds[k].role == "crafter" and not fl_kinds[k]) for k in range(len(kind_names))]
+
+    def fluid_cap(it: str, hi_s: dict) -> float:
+        """The most fluid ``it`` the machines that can have left the game by snapshot ``hi_s`` can have held: their boxes, per kind that can hold ``it`` (game data)."""
         left = kinds_left(hi_s)
-        bound = sum(left[k] * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names)))  # (every kind with fluid boxes: the spec's kind_in / kind_out leave out the water of a boiler and the steam of an engine)
-        blind = sum(min(float(n), left[kind_names.index(k)]) * fluid_vol_of.get(kind_names.index(k), 0.0) for k, n in (ev.get("lost_blind") or {}).items() if k in kind_names)
+        return sum(left[k] * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names)) if it in fl_kinds[k])
+
+    def lost_allow(it: str, lo_s: dict, hi_s: dict) -> float:
+        """What machines that left the game took with them of fluid ``it``, at most what the boxes of the machines that left could have held (``fluid_cap``).  Evidence of lua_version 6 and later says how much
+        (``lost_fluid``, ``lost_blind``).  Older evidence does not say (in a game with enemies it is refused, 11-A3 below; the rest of this comment is the rule for a game without): from the first logged fall of the machine count (``first_fall_t``) the boxes of the machines that can have left are allowed, before it
+        nothing (tenth review, 10-A1: the game data's volume of every machine that ever stood was allowed instead, 129 100 of each fluid against a measured 25 to 2 815)."""
+        ev = hi_s.get("evidence") or {}
+        bound = fluid_cap(it, hi_s)
+        if int(ev.get("lua_version", 0)) < 6:
+            if not enemies_hdr:  # the header says no enemies (the executor's word, not checked): only the kinds that can leave a game without enemies count, and they hold no fluid (11-A3, review of d2e24d0, fix 1)
+                left_ = kinds_left(hi_s)
+                bound = sum(left_[k] * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names)) if it in fl_kinds[k] and leaves_without_enemies[k])
+            return bound if float(hi_s["t"]) >= first_fall_t else 0.0
+        left = kinds_left(hi_s)
+        blind = sum(min(float(n), left[kind_names.index(k)]) * fluid_vol_of.get(kind_names.index(k), 0.0) for k, n in (ev.get("lost_blind") or {}).items() if k in kind_names and it in fl_kinds[kind_names.index(k)])
         return min(float((ev.get("lost_fluid") or {}).get(it, 0.0)) + blind, bound)
 
     # The first loss is read from what the mod LOGGED: the evidence's ``machines`` (the registry's machine count, a line of the hash-chained log, ``log_machines``) falling from one snapshot to the next.  The
     # snapshot field ``losses`` is not in the log: a forger who writes one early loss into it would move the whole game to master's volume and hide a few percent of every fluid (review, finding 1).  Without
     # the log (a unit test that sets ``direct_trusted`` by hand) nothing falls; a log whose evidence lines carry no ``machines`` is no witness of the loss, and the game data's volume holds from the start.
-    first_fall_t = 0.0 if log_machines == {} else float("inf")
-    if log_machines:
-        top = None
-        for s_ in sorted((s for s in snaps if isinstance(s.get("evidence"), dict)), key=lambda s: float(s["t"])):
-            m_ = log_machines.get(round(float(s_["evidence"].get("t", s_["t"])), 2))
+    first_fall_t = first_machine_fall(snaps, log_machines)
+
+    # Eleventh review (11-A3, the decision of the maintainers): evidence older than lua_version 6 does not measure what left with machines the game LOST (destroyed by enemies, undone).  The allowance for it
+    # (``lost_allow``) is the boxes of the machines that can have left, and a forger who starts late in a game of many losses uses what has built up by then (3.7 to 44.5 % of a fluid's removal on the
+    # reviewer's 700-loss game, 99.99 % on one of 5 728 losses).  Such a game is refused, unless ``allow_old_losses`` (``audit_trace.py --allow-old-evidence-losses``) opts in.  A machine that left by a
+    # decision (a valid ``remove`` of its kind) is no loss: a game without enemies keeps its exit code.
+    remove_t: dict[str, list[float]] = {}
+    for s_ in tr.steps:
+        if s_.get("valid", True) and str(s_["action"]).startswith("remove(") and str(s_["action"]).endswith(")"):
+            remove_t.setdefault(str(s_["action"])[7:-1], []).append(float(s_["after"]["t"]))
+    for v_ in remove_t.values():
+        v_.sort()
+    old_loss: list[tuple[float, float, float, int]] = []  # (t, machines the decisions leave, machines the log counts, lua_version) of evidence older than 6 at which machines are gone that no decision removed
+    if log_machines and ((tr.meta or {}).get("enemies") or (tr.meta or {}).get("defence")):  # a game the header says has enemies (the header is the executor's word: a forger who writes enemies=false keeps the tenth review's allowance from the first fall, 5.16)
+        start_sum = sum(float(v) for v in (tr.start.get("machines") or {}).values())
+        for s in snaps:
+            ev_ = s.get("evidence")
+            if not isinstance(ev_, dict) or int(ev_.get("lua_version", 0)) >= 6:
+                continue
+            m_ = log_machines.get(round(float(ev_.get("t", s["t"])), 2))
             if m_ is None:
                 continue
-            if top is not None and m_ < top:
-                first_fall_t = float(s_["t"])
-                break
-            top = m_ if top is None else max(top, m_)
+            ht_ = float(s["t"]) + 1e-6
+            want_ = start_sum + sum(bisect.bisect_right(v_, ht_) for v_ in build_t.values()) - sum(bisect.bisect_right(v_, ht_) for v_ in remove_t.values())
+            if m_ < want_ - 0.5:
+                old_loss.append((float(s["t"]), want_, m_, int(ev_.get("lua_version", 0))))
+    if old_loss and not allow_old_losses:
+        t0_, want0, got0, v0 = old_loss[0]
+        problems.append(f"evidence of lua_version {v0} (a mod older than the one that measures what leaves with lost machines, lua_version 6) in a game that lost machines: at t={t0_:.0f}s the mod's log counts {got0:g} machines "
+                        f"where the decisions leave {want0:g} (no decision removed them), and from t={old_loss[0][0]:.0f}s on {len(old_loss)} of its snapshots are like that.  The fluid that left with them is not measured, "
+                        "and the allowance for it grows with the game (docs/LOGI_EVAL.md 5.16): the game is refused.  Record it again with the current mod, or audit it with --allow-old-evidence-losses, which "
+                        "prints what that allows per fluid")
+    elif old_loss and notes is not None:
+        last_ = max(snaps, key=lambda s: float(s["t"]))
+        per = {spec.items[i]: fluid_cap(spec.items[i], last_) for i in range(spec.n_items) if spec.is_fluid[i]}
+        notes.append(f"OLD EVIDENCE WITH LOSSES (opt-in): {len(old_loss)} snapshots of lua_version {old_loss[0][3]} after machines the game lost (from t={old_loss[0][0]:.0f}s); the fluid that may have left with them, at most, at the end: "
+                     + ", ".join(f"{k} {v:,.0f}" for k, v in sorted(per.items()) if v > 0))
 
-    def held_fluid_ok(lo_s: dict, hi_s: dict) -> bool:
-        """May the mod's ``held_fluid`` bound the boxes' volume at this report?  Evidence of lua_version 6 and later notes the fluid that left with a machine (``lost_fluid``), so yes.  Older evidence does
-        not: a game that lost a machine holds less than it made and consumed, so (the audit-only rule of the co-owner) the measured figure is used only up to the first snapshot with a loss, and the
-        game data's volume (master's rule) after it."""
-        return all(int((s.get("evidence") or {}).get("lua_version", 0)) >= 6 or float(s["t"]) < first_fall_t for s in (lo_s, hi_s))
+    prod_techs = sorted({str(x) for s_ in snaps for x in (s_.get("techs") or []) if "mining-productivity" in str(x)})
+    if prod_techs:  # a drill with mining productivity can hold more than the one item measured (15 for 14 drills with productivity 1 and 2 cheated in); the game data does not say how many, so the rule is not applied
+        problems.append(f"the trace researched {', '.join(prod_techs)}: with mining productivity a full drill holds more than the one item the removal floor allows per drill (docs/LOGI_EVAL.md 5.16), and the rule does not say how many; the game is not audited")
+
+    def drill_pending(ii: int) -> float:
+        """What a mining drill holds that no slot the mod counts shows (issue 54, found in a game: ``tests/_probe`` of the eleventh review, 14 coal drills, chests full: the game's statistic of the item was 14 above
+        the chests plus the stockpile plus the consumption; the reviewer's 266 drills: 255).  A drill whose output chest is full keeps the one item it has mined (the statistic counted it when it was mined, the chest
+        has no room, the API shows it nowhere).  So each standing drill of a kind that makes the item can hold ONE item outside the counted slots: the most drills of those kinds that stood (``mach_max``).
+        A forger hides at most that many items of the removal in all (a constant, not a share that grows with the game)."""
+        return sum(mach_max.get(kind_names[k], 0.0) for k in makers[ii] if spec.kinds[k].role == "miner")
 
     def lost_items_allow(it: str, ii: int, hi_s: dict) -> float:
         """The items that left with machines that were destroyed or taken away (``lost_items``, evidence 7), at most one stack per machine of a kind that makes the item that can have left."""
@@ -2178,7 +2329,7 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
                     di, dr = float(d.get("daemon_inserted", 0.0)), float(d.get("daemon_removed", 0.0))
                     if have_machines:  # what machines made and the daemon did not take out is what machines consumed without the daemon (adjacent machines whose fluid connections join pass a fluid on directly), up to what the fluid boxes hold
                         vol = sum(mach_max.get(kind_names[k], 0.0) * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names)))
-                        if fl_ev and held_fluid_ok(lo_s, hi_s):  # version 3, log-consistent: the fluid the mod measured in the machines' boxes (the balance's residual IS what the boxes hold), and what left with the machines
+                        if fl_ev:  # version 3, log-consistent: the fluid the mod measured in the machines' boxes (the balance's residual IS what the boxes hold), and what left with the machines
                             vol = min(vol, max(float(s["evidence"]["held_fluid"].get(it, 0.0)) for s in (lo_s, hi_s))) + lost_allow(it, lo_s, hi_s)
                         if abs((pp - dr) - (pc - di)) > vol + COUNT_ABS:
                             cons_bad.append(f"{it}: path.produced - daemon_removed = {pp - dr:g} but path.consumed - daemon_inserted = {pc - di:g}: the two should agree (the fluid that machines pass on directly) within the "
@@ -2215,7 +2366,7 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
                     if fl_ev and have_machines and it in made_by_machines:
                         plo_f = float(lo_s["produced"].get(it, 0.0))
                         vol_b = sum(mach_max.get(kind_names[k], 0.0) * fluid_vol_of.get(k, 0.0) for k in range(len(kind_names)))
-                        if use_ev and held_fluid_ok(lo_s, hi_s):
+                        if use_ev:
                             vol_b = min(vol_b, float(lo_s["evidence"]["held_fluid"].get(it, 0.0))) + lost_allow(it, lo_s, hi_s)
                         if dr < floor_share * (plo_f - vol_b - min(pass_lo, plo_f)) - COUNT_ABS:
                             cons_bad.append(f"{it}: the machines made {plo_f:g} by t={float(lo_s['t']):.0f}s (the game's statistic), their boxes hold at most {vol_b:g} and at most {pass_lo:g} passed directly, but the daemon took out only {dr:g}: the daemon's moves of it are hidden")
@@ -2246,7 +2397,7 @@ def audit_coverage(spec: MacroSpec, tr: "Trace", counters: list[dict], *, jobs: 
                     if have_machines:  # what stays in the machines' output slots has not been taken out yet: stack size x the machines that make the item
                         held = sum(mach_max.get(kind_names[k], 0.0) for k in makers[ii]) * float(spec.gd.items[it].stack_size)
                         if use_ev:  # version 3: what the mod measured in the output slots at the snapshots around the report (never more than the stack bound)
-                            held = min(held, max(float(s["evidence"]["held"].get(it, 0.0)) for s in (lo_s, hi_s))) + lost_items_allow(it, ii, hi_s)
+                            held = min(held, max(float(s["evidence"]["held"].get(it, 0.0)) for s in (lo_s, hi_s))) + lost_items_allow(it, ii, hi_s) + drill_pending(ii)
                         floor, why = (REMOVED_MARGIN_V3 if use_ev else REMOVED_MARGIN) * (left - held) - COUNT_ABS, f", their {held:g} output slots hold the rest"
                     else:
                         floor, why = REMOVED_LOWER * left - COUNT_ABS, " (the trace has no machine counts: a fraction of it is demanded)"
