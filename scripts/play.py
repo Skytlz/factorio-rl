@@ -236,7 +236,7 @@ def main() -> int:
 
     def on_step(i: int, step: dict) -> None:
         if step["action"].startswith("build("):
-            step["refused"] = backend.last_refused[0] if a.backend == "real" else None  # null, or why the executor refused this BUILD (builder busy, enemies on the site)
+            step["refused"] = backend.last_refused[0] if a.backend == "real" else None  # null, or why the executor refused this BUILD: "blocked: ..." (builder busy, enemies on the site) or its fail() reason
         if a.quiet:
             return
         now = time.time()

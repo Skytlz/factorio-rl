@@ -162,7 +162,9 @@ class RealBackend:
         self.rejected_actions = [0] * self.num_envs  # actions the executor refused (should stay 0)
         self.blocked_actions = [0] * self.num_envs  # builds that enemy units on the site prevented (enemy mode)
         self.busy_refusals = [0] * self.num_envs  # BUILDs refused because the builder was busy with a job (kept apart from blocked_actions)
-        self.last_refused: list[str | None] = [None] * self.num_envs  # why the last BUILD step was refused (None: it was not)
+        # why the last step was refused (None: it was not): a "blocked: ..." refusal (builder busy, enemies on the site), or the reason the executor
+        # refused an action the mask allowed (its fail(), e.g. "build K: needs 2 electric poles"; also counted in rejected_actions); play.py writes it on BUILD steps
+        self.last_refused: list[str | None] = [None] * self.num_envs
         self.env_ticks = [0] * self.num_envs  # game ticks run by step(), per env
         self.env_step_seconds = [0.0] * self.num_envs  # wall-clock time spent in step(), per env
         # sections of the observation string (see _parse); the per-technology progress is the last one
@@ -384,6 +386,7 @@ class RealBackend:
             else:
                 self.rejected_actions[i] += 1
                 self.last_reject[i] = f"{self.spec.describe_action(action)}: {res.get('err')}"
+                self.last_refused[i] = err  # the trace's `refused` (docs/LOGI_EVAL.md 5.4): a BUILD the executor refused was not accepted, whatever the reason
         before = self._obs[i]["tick"]
         obs = self._read_obs(i, req["ticks"])
         dt = time.perf_counter() - t0
