@@ -206,8 +206,8 @@ How each daemon class goes (the "step" column names the step in section 9):
     - 300 kW;
     - a sector scan of 10 MJ reveals chunks up to 14 chunks (448 tiles) away;
     - the 3 nearest chunks are revealed continuously;
-    - the `radar` recipe is unlocked by the `radar` technology, which the scripted strategist researches on the rocket path (piece 2
-      M1, `docs/RUNG2_PIECE2.md`).
+    - the `radar` recipe is unlocked by the `radar` technology, which is in the default technology closure of the rocket
+      (`"radar" in MacroSpec().techs`).
   - Radar is not a kind of the vocabulary: adding it changes the shared `spec.py`.
 - **Simulator:** it has no map. Its survey-drawn distances need an "unknown until charted" term.
 
