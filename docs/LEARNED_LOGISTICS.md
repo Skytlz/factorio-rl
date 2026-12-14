@@ -1158,13 +1158,8 @@ on at each step are in `docs/SCRIPTED_EXECUTOR.md` sections 7 and 8; this is the
   on a mid-scale environment stays a candidate against the planner's anchors, which are the baseline to
   beat.
 
-**Wave 3: trains** (**[designed]**; named only, no design here).  Rails, signals and train stops need a
-scripted solver of their own and a variant (`logistics="trains"`); a technology list, a router for
-curved rails and the train scheduler are open design work, and a solver for them is not in the first
-realistic game.  `docs/SCRIPTED_EXECUTOR.md` section 8.3 holds the entry.
-
-**Wave 4: robots, stamps and the remaining abstractions** (**[designed]**; this was wave 3 before
-2026-12-02).  The robot track R1 - R3 and the `logistics="robots"` variant: roboports and chests,
+**Wave 3: robots, stamps and the remaining abstractions** (**[designed]**; wave 3 until 2026-12-02, wave 4 from
+then to 2026-12-13, wave 3 again since robots come before trains, `docs/LEDGER.md` 2026-12-13).  The robot track R1 - R3 and the `logistics="robots"` variant: roboports and chests,
 ghost mode, repair by construction robots in the defence variant (the point where the virtual class
 `repairs` can finally go in a game with enemies), ammunition by inserters (robots fill a turret only
 through requester or buffer chests, which need `logistic-system`; the first slice of the robot track
@@ -1174,6 +1169,11 @@ and offered to the skill as macro-actions, compared with entity-by-entity placem
 every piece-table row is `scripted` or `learned:<hash>` and the strategist is retrained for the full
 variant, with LOGI-EVAL published for all stages side by side.  Hand mining is real from E6 in
 the scripted executor and becomes a learned skill only by rule 3.7.1.  Megabase and Space Age stay on the list of `DESIGN.md` section 10.
+
+**Wave 4: trains** (**[designed]**; named only, no design here; wave 3 until 2026-12-13).  Rails, signals and train stops need a
+scripted solver of their own and a variant (`logistics="trains"`); a technology list, a router for
+curved rails and the train scheduler are open design work, and a solver for them is not in the first
+realistic game.  `docs/SCRIPTED_EXECUTOR.md` section 8.3 holds the entry.
 
 ### Open design items for wave 2
 

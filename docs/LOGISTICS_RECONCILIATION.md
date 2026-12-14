@@ -103,7 +103,8 @@ water to the stockpile, passes steam from boilers to engines, feeds labs and the
 damaged entities at 120 hp/s while repair packs last (`docs/EXECUTOR.md` sections 4 and 11.6). `trace.FLOW_SCOPES` names its 11
 movement classes. The other 16 classes of `virtual_scope` name the remaining shortcuts: flat build time, free clearing, free drill
 moves, the indestructible character, the inventory bonus, hand mining as bookkeeping, hand crafting from the stockpile, stock caps,
-pole healing, the stockpile hub, and the scripted deciders.
+pole healing, the stockpile hub, and the scripted deciders. One more shortcut is in no class yet: **map knowledge**, the executor
+seeing the whole generated map (section 3, step MK).
 
 ### 1.2 How much it moves
 
@@ -189,6 +190,26 @@ How each daemon class goes (the "step" column names the step in section 9):
 | `ammunition` | courier refills, then an ammunition belt loop, then requester chests or robot item requests | R3, R4, R6 |
 | `repairs` | none ("no repairs" label), then construction robots | R4, R6a |
 | `depot_hauling` | an artefact of R1 (depot chests that the daemon fills); gone once rows have belts | R4 |
+| *map knowledge* (not a daemon class, and in no class of `virtual_scope` yet) | the executor reads only charted chunks (`LuaForce.is_chunk_charted`); the character charts by exploring; radars chart sectors (see below); the simulator's survey-drawn distances get an "unknown until charted" term | MK (section 9), not started |
+
+**Map knowledge, today and real.**
+
+- **Today** [measured in the code]:
+  - `macro_survey.lua` generates rings of 384, 640 and 1 024 tiles around the spawn (`ore_radius`, `ore_radius_more`) and reads ore,
+    wells and trees with `find_entities_filtered`.
+  - `macro_defence.lua` re-lists the nests within `nest_radius` 700 every 18 000 ticks (5 game minutes).
+  - The mod never calls `is_chunk_charted` or `chart`. A player knows only the chunks it has charted.
+- **Real:**
+  - The executor reads only chunks that `LuaForce.is_chunk_charted` reports (2.1 API, checked with `tools/apidoc.py`).
+  - The character charts by walking. Whether a character with no player charts at all is a probe, **[unverified]**.
+  - Radars chart too **[measured]** in the dump:
+    - 300 kW;
+    - a sector scan of 10 MJ reveals chunks up to 14 chunks (448 tiles) away;
+    - the 3 nearest chunks are revealed continuously;
+    - the `radar` recipe is unlocked by the `radar` technology, which the scripted strategist researches on the rocket path (piece 2
+      M1, `docs/RUNG2_PIECE2.md`).
+  - Radar is not a kind of the vocabulary: adding it changes the shared `spec.py`.
+- **Simulator:** it has no map. Its survey-drawn distances need an "unknown until charted" term.
 
 ## 4. The unit of building: rows rather than single cells
 
@@ -606,6 +627,7 @@ Every step is an opt-in setting, every result prints its `virtual_scope` and pie
 | **R6b** | logistic robots, provider and storage chests for the mall; personal logistics if the probe allows | courier busy share falls; launch time measured | both |
 | **R6c** | requester chests (turrets, machines) | optional for the first rocket | both |
 | **R7** | rails: rail mover, outpost template, one train per line, `OUTPOST(resource)` | optional for the first rocket; needed past it | both |
+| **MK** | map knowledge (section 3): survey and nest reads limited to charted chunks; charting by the character and by radars (radar as a kind, shared `spec.py`); a `virtual_scope` class for the full-map reads until then; the simulator's "unknown until charted" term. Not started; its place in the order is open | no executor read outside charted chunks (a counter of such reads is 0); the launch rate on the 16 maps against the full-map game | both (the mod's reads and radars: Yunushan's executor area, issue first; the simulator term: Skytlz; radar as a kind: shared) |
 
 **Slice 1 (local, 2026-12-11, `local/logistics-overlay` `90e0794` + `f679a79`; `docs/EXECUTOR.md` 15.11).**  The R2-finish row for the solid kinds:
 steel and electric furnaces, the 80 solid assembler kinds and the lab are builder jobs (`MacroSpec(builder_kinds=True)`), the builder is

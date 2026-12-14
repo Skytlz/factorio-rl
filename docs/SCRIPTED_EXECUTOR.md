@@ -540,10 +540,12 @@ logs from R3.
 
 ### 8.3 Later waves, named
 
-**Wave 3, rails and trains** (numbered before the owners answer open question 4; pending Q4; an opt-in variant of its own): a rail router on the rail grid, a train layout planner, stations, signals and
-schedules, locomotive fuel; the first learning pieces (levels) for it.  Placed before robots because the distances in `docs/MAP_SURVEY.md`
-(second iron patch 150 to 200 tiles, nearest oil 208 to 503 tiles) are where belts get long.  **Wave 4, robots**: roboports, ghost mode,
-repairs by construction robots (R6), the requester chest rule checked in the game first.  Neither is scoped here.
+**Wave 3, robots**: roboports, ghost mode, repairs by construction robots (R6), the requester chest rule checked in the game first.
+**Wave 4, rails and trains** (an opt-in variant of its own): a rail router on the rail grid, a train layout planner, stations, signals
+and schedules, locomotive fuel; the first learning pieces (levels) for it.  Neither is scoped here.  The order was trains first (open
+question 4, answered as recommended on 2026-12-03); Skytlz reversed it on 2026-12-13 (`docs/LEDGER.md`), standing unless Yunushan
+objects: rails are not needed for the first rocket (`docs/LOGISTICS_RECONCILIATION.md` 5.5), and construction robots remove the
+one-builder bottleneck and do the repairs of the defence variant.
 ## 9. The small-environment learning track
 
 Skill training is deferred behind the scripted executor (ledger, 2026-12-02).  Nothing here is designed in detail or run; this section only maps what the owners named onto the levels that
@@ -556,7 +558,7 @@ environments".  The arenas are those environments, and the scripted solvers are 
 |---|---|---|
 | "insert into an assembler or furnace" | furnace: `level-3u` (burner chain, no shaping), `level-4` (inserter geometry, chest to furnace to chest), `level-5` (powered cell); each has an oracle that scores 2 048 of 2 048 and a random policy that scores 0 of 16 384 (`docs/MICRO_ORACLES.md` section 4, one seed, point results) | an assembler: no level.  The engine has no recipe for a placed machine (`Placement` has none, no action sets one, no plane shows one: `docs/MICRO_LEVELS.md` section 5), which also blocks levels 12, 13, 15 and F2.  I suggest a level 12a, chest-fed gear assembler with one inserter in and one out, before the belt-fed 12 (**[designed]**) |
 | "run power poles to outposts" | `level-5` teaches poles from a free source at the arena edge to a cell in a 16 x 16 window, with the `PoleNet` oracle | an outpost: a run longer than the window, over water.  Needs an arena larger than the window (the level 11 stub) and a level "5b" with a water gap and a wire span; `CONNECT(power)` of level 11; F1 (steam) lacks a reward source that counts energy delivered |
-| "set up train networks" | none | the whole track: no rail entity in the arena vocabulary and no rail-grid placement.  Named in wave 3, not scoped |
+| "set up train networks" | none | the whole track: no rail entity in the arena vocabulary and no rail-grid placement.  Named in wave 4, not scoped |
 
 ### 9.2 Skytlz's order of replacement against the ladder
 
@@ -600,9 +602,9 @@ Each is something only an owner can settle.  The recommendation is mine.
    enemy games, because it names the loss instead of hiding it, and ask whether a character with a player can be created in the headless server
    (an E0 probe, **[unverified]**) before deciding on a scripted repair.
 4. **Trains before robots?**  *Recommendation:* trains first: the distances to the second iron patch (150 to 200 tiles) and to oil (208 to 503
-   tiles, `docs/MAP_SURVEY.md`) are where belts get long, and robots remove only `repairs` from the header.  The waves are already numbered
-   with trains as wave 3 in this document and in `docs/LEARNED_LOGISTICS.md` section 8; both are **pending Q4** and are renumbered if the answer
-   differs.
+   tiles, `docs/MAP_SURVEY.md`) are where belts get long, and robots remove only `repairs` from the header.  **Answered** as recommended on
+   2026-12-03, then **reversed** on 2026-12-13 (`docs/LEDGER.md`: robots before trains, standing unless Yunushan objects).  Robots are wave 3
+   and trains wave 4 in this document (8.3) and in `docs/LEARNED_LOGISTICS.md` section 8.
 5. **Do full games have cliffs?**  Every map the repo generates has cliffs off (`map_gen_settings(cliffs=False)`).  The cost switch has nothing to
    do until they are on, and explosives sit behind oil.  *Recommendation:* cliffs stay off through R3, and are turned on from R4 as an opt-in
    `cliffs` map and spec setting, so the explosives decision is a real one.
