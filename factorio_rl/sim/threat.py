@@ -107,8 +107,25 @@ class ThreatModel:
         self.p_lo, self.p_hi = t([a for a, _ in spans]), t([b for _, b in spans])
         self.ix = {n: i for i, n in enumerate(THREAT_PARAMS)}
         self.P = torch.zeros(B, len(THREAT_PARAMS), device=dev)
+        self.cover_hill = float(cfg.cover_hill)
+        if not self.cover_hill > 0:
+            raise ValueError(f"SimConfig.cover_hill must be positive (1 = the share law): {cfg.cover_hill!r}")
         self._gen = torch.Generator(device="cpu")
         self._gen.manual_seed(sim.seed * 1_000_003 + 0x7EA7)
+        # opt-in factor on nest_share per episode (SimConfig.intake_scale), from a stream of its own so the draws above keep their layout
+        self.intake_scale = None
+        self.intake = torch.ones(B, device=dev)  # the factor each env drew (1 without intake_scale)
+        if cfg.intake_scale is not None:
+            v = cfg.intake_scale
+            lo, hi = (float(v), float(v)) if not isinstance(v, (tuple, list)) else (float(v[0]), float(v[1]))
+            if not 0.0 < lo <= hi:
+                raise ValueError(f"SimConfig.intake_scale must be None, a positive number or a (lo, hi) range with 0 < lo <= hi: {v!r}")
+            if getattr(cfg, "nests", False):
+                raise ValueError("SimConfig.intake_scale is refused with SimConfig.nests on: the nest model owns the intake "
+                                 "(docs/SIM.md 12.5)")
+            self.intake_scale = (lo, hi)
+            self._intake_gen = torch.Generator(device="cpu")
+            self._intake_gen.manual_seed(sim.seed * 1_000_003 + 0x1A7E)
 
         # ---- pollution: per machine-second of every kind; boilers through the heat they deliver
         boiler = np.isin(np.arange(K), s.boiler_kinds)
@@ -248,6 +265,12 @@ class ThreatModel:
         else:
             u = torch.full((n, self.p_lo.numel()), 0.5, device=dev)
         self.P[ids] = self.p_lo + u * (self.p_hi - self.p_lo)
+        if self.intake_scale is not None:  # log-uniform in [lo, hi]; the geometric midpoint without randomisation
+            lo, hi = self.intake_scale
+            v = torch.rand(n, generator=self._intake_gen).to(dev) if self.sim.cfg.randomize else torch.full((n,), 0.5, device=dev)
+            f = torch.exp(np.log(lo) + v * (np.log(hi) - np.log(lo)))
+            self.intake[ids] = f
+            self.P[ids, self.ix["nest_share"]] *= f
         for x in (self.emitted, self.cloud, self.bank, self.evo_extra, self.kills, self.losses, self.engaged, self.loose,
                   self.pending, self.held, self.wound, self.absorbed, self.sent, self.waves, self.last_wave, self.damage,
                   self.repaired, self.emit_rate):
@@ -401,6 +424,17 @@ class ThreatModel:
         self.held = held + move
         S[:, self.ammo_cols] = stock - move
 
+    def cover(self, armed: torch.Tensor, machines: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+        """The share of an attack that ``armed`` turrets put under fire at once, in a factory of ``machines``
+        (not turrets), for the parameter rows ``p``: ``a^n / (a^n + h^n)`` with ``h = turret_cover x (machines / 100) ^
+        cover_exponent`` and ``n = SimConfig.cover_hill`` (1: ``a / (a + h)``)."""
+        ix = self.ix
+        half = p[:, ix["turret_cover"]] * (machines.clamp(min=1.0) / 100.0).pow(p[:, ix["cover_exponent"]])
+        if self.cover_hill == 1.0:
+            return armed / (armed + half)
+        # in log space, so that neither power overflows; no armed turret: log 0 = -inf, cover 0
+        return torch.sigmoid(self.cover_hill * (torch.log(armed) - torch.log(half)))
+
     def _fight(self, ids: torch.Tensor, dt: torch.Tensor, W: torch.Tensor, ks: torch.Tensor) -> None:
         """Attackers present or arriving in the envs ``ids``: turret fire, damage, repairs, losses."""
         sim, ix, NA, NFL = self.sim, self.ix, self.NA, self.NFL
@@ -426,8 +460,7 @@ class ThreatModel:
             first = has & (has.cumsum(1) == 1)  # the best fluid in stock
             flames = ks[:, 4] * has.any(1)
             armed = armed + flames
-        half = p[:, ix["turret_cover"]] * (ks[:, 5].clamp(min=1.0) / 100.0).pow(p[:, ix["cover_exponent"]])
-        cover = armed / (armed + half)
+        cover = self.cover(armed, ks[:, 5], p)
 
         # ---- loose attackers: they come under fire where turrets cover, or leave after a while
         F = self.engaged[ids] + cover * W

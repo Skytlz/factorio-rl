@@ -142,6 +142,17 @@ class SimConfig:
     spitter_share: float | tuple = (0.2, 0.4)  # share of the nests that are spitter spawners
     turret_cover: float | tuple = (3.0, 6.0)  # armed turrets that put half of an attack under fire (factory of 100 machines)
     cover_exponent: float | tuple = 1.0  # turret_cover grows with (machines / 100) ** cover_exponent
+    # steepness n of the cover law, cover = a^n / (a^n + h^n) for a armed turrets and h = turret_cover x (machines / 100) ^ cover_exponent
+    # (one number, not drawn per episode).  1 (the default): the share law of 27 Nov, under which a constant share of every attack is
+    # loose however many turrets are armed.  Above 1 the cover saturates: enough armed turrets put the whole attack under fire, too few
+    # let most of it through, with the same half point (opt-in; docs/SIM.md 12.5)
+    cover_hill: float = 1.0
+    # a factor on nest_share per episode: attack intensity per emission is a property of the map (5-8 times apart between real maps,
+    # docs/SIM.md 12.5), which the threat ranges alone do not give.  None (the default): nothing is drawn, the default game bit
+    # for bit.  (lo, hi): drawn log-uniform per episode from a random stream of its own (the threat draws keep their layout), and
+    # multiplied into nest_share; onsets (map_absorb) are unchanged.  Refused with SimConfig.nests on, whose nest model owns the intake
+    # (opt-in; docs/SIM.md 12.5)
+    intake_scale: tuple | None = None
     engage_seconds: float | tuple = (20.0, 60.0)  # s until a loose attacker comes under fire where turrets cover
     turret_duty: float | tuple = (0.15, 0.4)  # share of the armed turrets firing at the attackers under fire at any moment
     ammo_overkill: float | tuple = (1.0, 1.8)  # bullets fired per bullet needed
