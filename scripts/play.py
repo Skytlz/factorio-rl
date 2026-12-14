@@ -49,7 +49,7 @@ def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Name
         if a.min_wells:
             executor["min_wells"] = a.min_wells
         return RealBackend(spec, 1, instance_ids=[a.instance], seed=a.seed,
-                           cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics), record_log=not getattr(a, "no_record_log", False),  # record_log: the mod's evidence and its own chained log, for the audit
+                           cfg=RealConfig(map_gen={"enemies": a.enemies}, map_preset=getattr(a, "map_preset", None), executor=executor, measure_logistics=bool(spec.logistics), record_log=not getattr(a, "no_record_log", False),  # record_log: the mod's evidence and its own chained log, for the audit
                                           builder=(BuilderConfig(place_ticks=getattr(a, "place_ticks", None)) if getattr(a, "real_builder", False) else None)))
     raise ValueError(kind)
 
@@ -155,6 +155,9 @@ def main() -> int:
                     help="EnvConfig(step_limit_terminal=True): the decision budget used is part of the observation (policies "
                          "trained with --env-cfg step_limit_terminal=True; play them with the --max-steps of their training)")
     ap.add_argument("--enemies", action="store_true", help="real backend: generate the map with biters and leave pollution on")
+    ap.add_argument("--map-preset", default=None, metavar="NAME",
+                    help="real backend: one of the game's map presets (e.g. death-world, rail-world; the dump's map-gen-presets), applied "
+                         "over this project's map generator (factorio_rl/map_presets.py); the trace header records it")
     ap.add_argument("--no-record-log", action="store_true", help="real backend: do not record the mod's evidence and chained log (the trace is then of snapshot version 2; the header says record_log false)")
     ap.add_argument("--render", action="store_true", help="real backend: save a picture of the final factory")
     ap.add_argument("--render-radius", type=int, default=600)
@@ -203,6 +206,13 @@ def main() -> int:
         if not jobs_set:
             raise
         ap.error(f"invalid combination of {jobs_set}: {e}")
+    if a.map_preset is not None:
+        if a.backend != "real":
+            ap.error("--map-preset is a real-backend option (the simulator has no map presets)")
+        from factorio_rl.map_presets import preset_names
+
+        if a.map_preset not in preset_names(spec.gd):
+            ap.error(f"--map-preset {a.map_preset!r}: the game has {preset_names(spec.gd)}")
     device = "cpu"
     codec = MacroCodec(spec, device)
     backend = make_backend(a.backend, spec, codec, a)
@@ -274,7 +284,9 @@ def main() -> int:
 
         tr = record_episode(env, policy, backend_name=a.backend, max_steps=a.max_steps,
                             meta={"policy": a.policy, "seed": a.seed, "max_hours": a.max_hours, "enemies": bool(a.enemies),
-                                 "defence": bool(getattr(a, "defence", False)), "logistics": a.logistics}, on_step=on_step)
+                                 "defence": bool(getattr(a, "defence", False)), "logistics": a.logistics,
+                                 **({"map_preset": a.map_preset, "map_gen": backend._map_gen, "map_settings": backend._map_settings}
+                                    if a.backend == "real" else {})}, on_step=on_step)
         sidecars: dict = {}
         if a.backend == "real":  # the counters (and jobs) of the game, beside the trace: docs/LOGI_EVAL.md section 5, scripts/audit_trace.py.  FIRST: this ends a job still
             # running with its record, so that job's skill_hash and statistics are in the meta below (read before, the piece table and job_stats missed it)
