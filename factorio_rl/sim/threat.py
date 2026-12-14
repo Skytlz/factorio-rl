@@ -450,6 +450,9 @@ class ThreatModel:
             hp = (mix @ self.unit_hp_fire) / cost  # health per pollution worth
             burn = flames * duty * self.fluid_rate  # fluid per second of fire
             secs = torch.minimum(torch.minimum(dt, (first * fl).sum(1) / burn.clamp(min=_TINY)), alive * hp / dps.clamp(min=_TINY))
+            # no flamethrower turret fires: no time of flame fire (until 2026-12-13 this was the whole step whenever a turret fluid
+            # was in stock, since neither bound above acts without a turret, and the attackers under fire dealt damage all that time)
+            secs = torch.where(flames > 0, secs, torch.zeros_like(secs))
             alive = (alive - dps * secs / hp).clamp_(min=0.0)
             spent[:, NA:NA + NFL] = first * (burn * secs).unsqueeze(1)
             stock[:, NA:NA + NFL] -= spent[:, NA:NA + NFL]

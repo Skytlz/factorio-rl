@@ -1648,6 +1648,22 @@ def test_turrets_without_ammunition_do_not_help(dspec):
     assert results[2][0] < 0.5 * results[0][0] and results[2][1] > 6
 
 
+def test_oil_in_stock_does_not_lengthen_a_fight_without_flamethrower_turrets(dspec):
+    """Turret fluids in the stockpile matter only to flamethrower turrets.  Without one, a fight with crude and light oil in stock is the
+    fight without them.  (Until 2026-12-13 the flame pass counted the whole step as time under fire whenever a turret fluid was in
+    stock: no turret burnt, so neither the fluid nor the attackers bounded it, and the attackers under fire dealt damage for half the
+    step whatever the guns did.)"""
+    def fight(oil):
+        sim = make(dspec)
+        sim.set_state(stock={"iron-ore": 5000, "coal": 500, "firearm-magazine": 300, "crude-oil": oil, "light-oil": oil},
+                      machines={**DISTRICT, "gun-turret": 10}, next_wave=1e9, attack=small_biters(dspec, 30))
+        act(sim, "wait_long")
+        raw = sim.raw()
+        return float(sim.threat.damage[0]), float(raw.kills[0]), float(raw.losses[0])
+    without, with_oil = fight(0.0), fight(5000.0)
+    assert with_oil == without and without[1] > 25
+
+
 def test_turrets_are_loaded_from_the_stockpile_with_the_best_magazines(dspec, dcodec):
     sim = make(dspec)
     fm, pm = threat_item(sim, "firearm-magazine"), threat_item(sim, "piercing-rounds-magazine")
