@@ -276,13 +276,34 @@ Game facts **[measured]** in the dump, rates measured in the arena (`docs/MICRO.
 
 Every type has `filter_count` 5. The stack inserter has no recipe in the base game.
 
+**On belts [measured]**, by the inserter belt probes (issue #77, 2026-12-14): items/s into a chest from a full moving yellow belt (both
+lanes, and the far lane alone), and from a chest onto a moving belt. Columns are a hand of one (no research) and full research (hand 3,
+bulk hand 12). "(belt)" marks a rate the belt set: the inserter took every item that reached it.
+
+| type | hand 1: chest to chest / from belt / far lane only / onto belt | full research: chest to chest / from belt / far lane only / onto belt |
+|---|---|---|
+| burner inserter | 0.80 / 0.83 / 0.82 / 0.80 | 2.35 / 2.05 / 2.23 / 2.15 |
+| inserter | 0.85 / 0.93 / 0.87 / 0.85 | 2.55 / 2.25 / 2.45 / 2.30 |
+| long-handed | 1.25 / 1.20 / 1.17 / 1.25 | 3.75 / 3.40 / 3.40 / 3.20 |
+| fast | 2.50 / 2.82 / 2.50 / 2.50 | 7.50 / 7.50 / 6.75 / 5.65 |
+| bulk | 2.50 / 2.82 / 2.50 / 2.50 | 30.0 / 15.0 (belt) / 7.5 (belt) / 7.00 |
+
+* **From a belt.** With a hand of one, taking from a belt is as fast as chest to chest or a little faster. The long-handed inserter is
+  slightly slower. The far lane alone is slower, most of all for the fast inserter. The near lane alone gives the both-lanes rate.
+* **Onto a belt.** With a hand of one, it is the chest rate. As the hand grows, dropping onto a belt falls well below the chest rate: the
+  fast inserter at a hand of 3 gives 5.65 against 7.50, and the bulk inserter at a hand of 12 gives 7.0 against 30.
+* **Hand size.** Rates grow with the hand, but less than in proportion when taking from a belt. At full research one bulk inserter
+  empties a whole yellow belt (15/s), or one lane (7.5/s).
+* **Moving or standing belt.** No single factor holds. At a hand of 2, a moving belt is 6-9 % slower than a standing one for the
+  burner, basic and fast inserters; at hands of 1 and 3 it is within a few per cent, or faster.
+
 * **Script.** The cell and row solvers already choose inserter types from `solvers/data/rates.json` (`docs/SOLVER_CELLS.md` 2). What
   they still need: (a) **sizing**: enough inserters per port for the machine's full rate (one basic inserter caps a gear assembler at
   about 42 %, `docs/LEARNED_LOGISTICS.md` 2.3), or a faster type when it is in stock (the switch of 5.3); (b) long-handed inserters
   for a second belt; (c) filters on an output that holds two products (refinery solid outputs are not a case in the base game;
-  mixed-lane pack belts are); (d) burner inserters refuelling themselves is not verified in 2.1 (`allow_burner_leech` is absent from
-  the prototype; **[unverified]**), so the fuel lane rule must keep coal within their reach, or they must not be used where nothing
-  feeds them.
+  mixed-lane pack belts are); (d) a burner inserter that moves fuel fuels itself (**[measured]** by the inserter belt probes: one built
+  with an empty fuel slot took coal from the belt it worked and kept moving at 0.83/s). Only a coal belt was probed, so where a burner
+  inserter moves anything else, the fuel lane rule must still keep coal within its reach.
 * **Strategist.** Sees inserters only as bill items (`MacroCodec` bill, `bill: v5`) and as stock. It decides whether to make fast
   inserters (CRAFT, BUILD an assembler kind of `fast-inserter`), not where they go. Under the `"inserters"` vocabulary that is
   already possible.
@@ -295,6 +316,30 @@ Every type has `filter_count` 5. The stack inserter has no recipe in the base ga
 Facts **[measured]**: yellow / fast / express belt speeds 0.03125 / 0.0625 / 0.09375 tiles per tick, which is 15 / 30 / 45 items/s
 (yellow measured 15.0 in the arena). Underground `max_distance` 5 / 7 / 9. Splitters run at the same speeds. Belt: 1 plate + 1 gear
 for 2. Underground: 10 plates + 5 belts for 2 (`logistics`, 20 red). Splitter: 5 circuits + 5 plates + 4 belts (`logistics`).
+
+**Splitters [measured]**, by the splitter probes (issue #77, 2026-12-14; yellow belts, rates held over the last 30 s of a 60 s window):
+* **Throughput.** A splitter passes a full belt with no loss. Both outputs taking: 7.5 + 7.5/s. One output standing: all 15/s on the
+  other.
+* **Priority.**
+  - Output priority sends everything to its side while that side takes.
+  - Once that side backs up, the other output gets items within 24 ticks. Once it frees, the overflow stops within 16 ticks.
+  - Input priority with the preferred input full starves the other input completely (0/s).
+  - Without priority, two full inputs into one output merge 7.5 + 7.5/s.
+* **Filter.**
+  - The filtered item goes only to the priority side, everything else only to the other side, and neither ever spills.
+  - When the filtered side backs up, every lane that carries the filtered item stops, with everything behind it. A lane that carries
+    only other items keeps its full 7.5/s.
+  - **A belt mixed within its lanes stops completely** once the filtered item reaches the splitter on both lanes: about 14 s after the
+    side backed up, in the probe.
+* **Merges and lanes.**
+  - A splitter compresses lane by lane and never moves an item across lanes.
+  - Two half belts on opposite lanes merge into one full belt (15/s). On the same lane they give only 7.5/s.
+  - 3 + 10/s spread over both lanes passes all 13/s.
+  - The reverse: one full belt splits into two half belts, each lane half full.
+* **Lane numbering.**
+  - `LuaEntity.get_transport_line(1)` is the **left** lane: north on a belt running east.
+  - A splitter facing east calls its north tile `left`.
+  - A loader fed slowly puts every item on line 1.
 
 * **Script.** `solvers/router.py` (Dijkstra over tile, heading and layer, with an underground hop) and `solvers/connect.py` (runs,
   merges, power lines; the mask budget; `connect_need`) exist and pass their pure tests. Missing, in order:
@@ -693,7 +738,7 @@ scope's recommendations, as `CLAUDE.md` asks.
 
 ## What was not verified
 
-* Every **[unverified]** item above: lab-to-lab pack passing in 2.1; burner inserter refuelling; belt-flow reading through
+* Every **[unverified]** item above: lab-to-lab pack passing in 2.1; belt-flow reading through
   `LuaTransportLine`; logistic sections on a character without a player (its personal roboport works: `docs/CHARACTER_CONTROL.md` 9.1); ammunition item requests on a
   scripted ghost.
 * The peak-to-average ratio of the flows in section 1.2 (only game averages were computed).
