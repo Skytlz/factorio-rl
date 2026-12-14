@@ -839,6 +839,16 @@ bit.
   before the fit: p90 / p10 at least 4, at least 7 of the 8 real values inside the model's 5 - 95 % band, median within 0.5 - 2x
   real.  (0.5, 3.5): median 29.4, p90 / p10 5.14, 7 of 8 inside (band 10.1 - 82.9); on a second replay seed 34.2, 5.76, 7 of 8.
 
+**Correction (2026-12-14).**  Both fits above used a replay that stepped at a fixed 10 s and copied the real trace's magazine stock,
+which left newly built turrets without ammunition.  On simulator games with known losses it gave a median 1.41x those losses
+(0.75 - 9.02).  A step per decision with the model's own ammunition stock gives 1.06x (1.00 - 1.26).  So n = 4 and (0.5, 3.5) are
+fitted against inflated losses.  A refit with the corrected replay, on 40 real games (these 8, and 16 default and 16 Rail World games
+of the map-presets test), found no (n, range) that reproduces the onset of the decline.  Its fallback, n = 2 with (0.25, 0.77), never
+declines in the matched games (32 hold, 0 wiped out; 30 machines lost per hour against 66 - 263).  V1 declines too early out of
+sample: onset 3.47 / 3.40 / 0.75 h against 4.51 / 4.81 / 3.76 h on 16 new maps per group (default / Rail World / Death World).  The
+values above are kept as the better of the two, labelled as fitted on that replay; a per-map term in the attack model is a separate
+item.
+
 **Games (2026-12-13).**  V1 = `cover_hill` 4 + `intake_scale` (0.5, 3.5) against B0 = the default model after the flame-time fix, on
 the 8 matched maps x 4 simulator seeds, scripted strategist, `--defence`, 14 h cap; criteria fixed before any of these games:
 
