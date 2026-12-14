@@ -139,7 +139,8 @@ raw material**. Fast belts, bulk inserters and trains are conveniences for it, n
 
 The simulator side: `sim/durations.py` (slice M) draws build durations from a table indexed by kind and machine count, and one
 pending-job slot per environment carries the builder, under `builder_jobs`. The table is still a **prior** computed by the trips
-solver, because no real job log of R3 or later exists. No capacity model exists: the simulator's flows are never limited by
+solver, because no real job log of R3 or later exists. **Correction (2026-12-13):** a measured table from the slice-2 real job logs
+exists locally (`docs/SIM.md` 16, local); it counts a partial job as built. No capacity model exists: the simulator's flows are never limited by
 inserters or belts.
 
 ## 2. What "reconciled" means
