@@ -58,7 +58,7 @@ step. **Correction (2026-12-13).** Since the agreement of 2026-12-11 both owners
      in stock. The mechanism is a scripted fast-replace (`create_entity{fast_replace=true, character=...}`) or, with robots,
      `order_upgrade` (section 5.3).
    - **Rails are not needed for the first rocket.** Ore lies within 384-640 tiles on most maps, and oil wells at a median of 427
-     tiles (pipes with one pump per 320 tiles, `default_pipeline_extent`). Rails are a late, optional step (R7): one shuttle train
+     tiles (pipes with a pump wherever a segment's extent would pass 320 tiles, `default_pipeline_extent`, section 5.4). Rails are a late, optional step (R7): one shuttle train
      per outpost and no signals at first. `railway` and the `rail` item are already in the default vocabulary because production
      science uses rails (section 5.5).
    - **Robots**: construction robots come first. They make building parallel, which removes the one-builder bottleneck. They make
@@ -184,7 +184,7 @@ How each daemon class goes (the "step" column names the step in section 9):
 | `products` | output inserter to a belt (production) or to a mall chest (construction items); direct insertion into the next machine | R3 inside a cell, R4 between cells |
 | `ingredients` | belt or chest, then inserter, then machine | R3 / R4 |
 | `fuel` | coal on one lane of the ore belt into furnace rows; a coal belt with inserters for boilers; burner drills feeding each other | R3 by the courier, R4 by belt |
-| `boiler_water`, `steam` | offshore pump, pipe, boilers, engines (a 1:20:40 block: pump 1 200/s, boiler 60 steam/s, engine 30/s **[measured]** in the dump) | R4 |
+| `boiler_water`, `steam` | offshore pump, pipe, boilers, engines (the solver's block of 1 pump, 20 boilers and 40 engines is a designed cap: the pump's 1 200 water/s would feed 200 boilers, each turning 6 water/s into 60 steam/s for two engines of 30 steam/s, **[measured]** in the game, section 5.4) | R4 |
 | `lab_packs` | a belt with two pack types per belt, inserters into a lab row, labs passing packs to the next lab by inserter (**[unverified]** in 2.1) | R4 |
 | `silo_parts` | belts of processing units, low density structures and rocket fuel into the silo (100 parts of 10 + 10 + 10, **[measured]**) | R4 |
 | `ammunition` | courier refills, then an ammunition belt loop, then requester chests or robot item requests | R3, R4, R6 |
@@ -342,15 +342,25 @@ an entity for upgrade (apidoc).
 ### 5.4 Pipes, underground pipes, pumps and the fluid blocks
 
 Facts **[measured]**: pipe volume 100; pipe-to-ground reach 10; pump 1 200 units/s (`pumping_speed` 20 per tick), needs `fluid-handling`
-(in the default closure); storage tank 25 000; **`default_pipeline_extent` 320** (a fluid segment longer than 320 tiles needs a
-pump). Offshore pump 1 200/s, boiler 1.8 MW = 60 steam/s, steam engine 30 steam/s: one pump feeds 20 boilers and 40 engines
-**[derived]**. Oil wells lie at 208 / 427 / 503 tiles (p10 / median / p90, `docs/MAP_SURVEY.md`), so the median oil line needs one
-pump.
+(in the default closure); storage tank 25 000; **`default_pipeline_extent` 320**. Measured in the game by the fluid probes (issue #77,
+2026-12-14):
+* **The extent rule [measured].** A fluid segment whose extent (its bounding box) passes 320 tiles carries nothing, and nothing warns.
+  No pump pushes into it and no pump draws from it, even when it is full. A pump splits it, and each part then carries the full flow.
+  The length does not count: an L-shaped line of 501 tiles within 251 x 251 carries a pump's 1 200/s.
+* **Power [measured].** Offshore pump 1 200/s. A boiler (1.8 MW) turns 6 water/s into 60 steam/s (the dump's heat capacities give the
+  same: water 2 kJ, steam 0.2 kJ). A steam engine uses 30 steam/s. So one offshore pump feeds 200 boilers and 400 engines; the solver's
+  block of 20 boilers is a designed cap.
+* **Throughput [measured].** No limit was found up to one pump's 1 200/s: not from length (to 300 tiles), not from how full the segment
+  is (10-100 %). A flow above one pump's rate was not measured.
 
-* **Script.** `solvers/fluids.py` (slice Q) plans the power block, refinery and chemical plant ports and the oil field. Before any
-  pipe is placed in the real game, the eight probes of `docs/SOLVER_FLUIDS.md` 7 must run: items 1-5 at least (spare ports, pump
-  direction, boiler water and pipe throughput, steam by adjacency, pipe-to-ground rules). Missing on top of that: pumps on lines over
-  320 tiles; the **oil block's controller** (5.7); boiler fuel by belt (coal lane) instead of the daemon.
+Oil wells lie at 208 / 427 / 503 tiles (p10 / median / p90, `docs/MAP_SURVEY.md`), so the median oil line needs one pump.
+
+* **Script.** `solvers/fluids.py` (slice Q) plans the power block, refinery and chemical plant ports and the oil field. The probes of
+  `docs/SOLVER_FLUIDS.md` 7, items 1-6, have run in our version (issue #77, 2026-12-14). The solver's rules hold in the game: the pump
+  rule, steam by adjacency, the pipe-to-ground rules, and pipes on ore. A pipe at a refinery's spare port is harmless (the solver's
+  refusal is safe and only costs layouts). Missing on top of that: pumps wherever a segment's extent would pass 320 tiles (the solver's
+  `max_run_tiles` does not enforce the rule); the **oil block's controller** (5.7); boiler fuel by belt (coal lane) instead of the
+  daemon.
 * **Strategist.** No change. Fluids are reached through BUILD of the fluid kinds and `CONNECT(water)` / `CONNECT(<fluid>)`. Steam is
   not a CONNECT target and stays inside the power block (`docs/MACRO_SPEC.md` 10.5).
 * **Simulator.** Oil today is a flow model plus caps that stand in for blocking. A refinery whose product backs up stops in the game.
@@ -601,8 +611,8 @@ one when it wins on LOGI-EVAL, and skill training is deferred behind the scripte
    **Correction (2026-12-13):** probed since (`docs/CHARACTER_CONTROL.md` 9.1, and E0 on `master`): a player-less character crafts while
    walking; its personal roboport builds, deconstructs and repairs; it dies and leaves a corpse that a new character recovers by mining; it
    cannot repair by hand. Logistic sections are still unverified.
-3. **2.x fluids.** Throughput depends on how full a segment is, and segments are capped at 320 tiles. The fluid probes come before
-   any pipe in the real game.
+3. **2.x fluids.** A segment whose extent passes 320 tiles carries nothing, and nothing warns, so every long line needs its pumps
+   placed by rule (section 5.4, measured). The probes found no throughput limit from fill or length up to one pump's rate.
 4. **Layout lock-in.** A row-and-bus executor is a strong baseline that learned pieces must beat. If the owners want learned layout to
    look different, rule 3.7.1 already judges by outcomes, not by agreement with the script, so this does not lock anything in.
 5. **Simulator fidelity of capacity.** `T_i` treats all lines of an item as one pool. A starved row next to a saturated one is a
@@ -620,7 +630,7 @@ Every step is an opt-in setting, every result prints its `virtual_scope` and pie
 | **R2 finish** | real-builder step 2 (every kind the cell solver plans is a job kind, `docs/EXECUTOR.md` 15.9); 80-slot inventory; release the builder at the last placement | scripted strategist launches on 16/16 maps under `--real-builder`; job log has every solid kind | Yunushan (executor); Skytlz runs the real-game evaluation |
 | **R3** | courier hauling, refuelling, restocking (housekeeping jobs); `REMOVE`; `caps_off` read by the mod; courier ammunition refills (defence) | as above, plus `virtual_scope` without `inventory_bonus`, `hand_craft_from_stockpile`, `free_clearing`; durations table refitted; simulator within the real spread | Yunushan (executor), Skytlz (simulator refit, calibration) |
 | **Q1 decision** | rows/fields/columns against cells (section 4) | R3 job log: CONNECT per machine, job seconds per machine, poles per machine | both (issue first; Yunushan's area) |
-| **R4** | `connect` and `remove` verbs in the mod; router plans executed; splitters and lanes; mining fields onto belts; furnace columns with coal lanes; power block; fluid probes then oil block with the cracking controller template; pumps beyond 320 tiles; ammunition belts; stock-driven switches | scripted strategist launches under `--logistics belts` with `virtual_scope` = `hand_mining_bookkeeping` (+ `repairs` with defence, unless "no repairs"); simulator capacity model added and calibrated | Yunushan (solvers, mod), Skytlz (capacity model in `FactorySim`, `RawObs` fields via the shared spec) |
+| **R4** | `connect` and `remove` verbs in the mod; router plans executed; splitters and lanes; mining fields onto belts; furnace columns with coal lanes; power block; fluid probes then oil block with the cracking controller template; pumps wherever a segment's extent would pass 320 tiles; ammunition belts; stock-driven switches | scripted strategist launches under `--logistics belts` with `virtual_scope` = `hand_mining_bookkeeping` (+ `repairs` with defence, unless "no repairs"); simulator capacity model added and calibrated | Yunushan (solvers, mod), Skytlz (capacity model in `FactorySim`, `RawObs` fields via the shared spec) |
 | **PPO retrain** | the strategist trained under the R3/R4 variant with the fitted overlay; then real games | a policy that launches on most of the 16 maps; compared with the scripted strategist on the same maps | Skytlz |
 | **R5** | real hand mining; character death and respawn | no physics class left without enemies | Yunushan |
 | **R6a** | construction robots: ghosts, roboport planner, rebuild by `create_ghost_on_entity_death`, robot repairs; k-builder simulator | `repairs` real; defence games without virtual physics | both |
