@@ -122,7 +122,7 @@ class ThreatModel:
                 raise ValueError(f"SimConfig.intake_scale must be None, a positive number or a (lo, hi) range with 0 < lo <= hi: {v!r}")
             if getattr(cfg, "nests", False):
                 raise ValueError("SimConfig.intake_scale is refused with SimConfig.nests on: the nest model owns the intake "
-                                 "(docs/SIM.md 12.4)")
+                                 "(docs/SIM.md 12.5)")
             self.intake_scale = (lo, hi)
             self._intake_gen = torch.Generator(device="cpu")
             self._intake_gen.manual_seed(sim.seed * 1_000_003 + 0x1A7E)

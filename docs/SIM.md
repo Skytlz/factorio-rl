@@ -695,7 +695,7 @@ calibration parameter (table below).
    magazines with it.  Armed turrets = turrets x (magazines held / (turrets x turret_magazines)),
    plus flamethrower turrets while a turret fluid is in stock.  The share of an attack that armed
    turrets put under fire at once is `cover = armed / (armed + turret_cover x (machines / 100) ^
-   cover_exponent)` (steeper with the opt-in `cover_hill`, 12.4); the others are *loose* and come under fire at the rate `cover /
+   cover_exponent)` (steeper with the opt-in `cover_hill`, 12.5); the others are *loose* and come under fire at the rate `cover /
    engage_seconds`.  Attackers under fire are killed at `armed gun turrets x turret_duty x shots per
    second x (1 + shooting-speed research)` bullets per second; a kill takes `ceil(hp / damage)`
    bullets, damage = `magazine damage x (1 + bullet-damage research)(1 + gun-turret-damage research)`
@@ -803,7 +803,7 @@ dies at the analytic rate, slots are freed, the survivors produce at their rate;
 hold and use magazines in proportion to kills; unarmed turrets change nothing; loading, upgrading
 and losing magazines; piercing rounds and damage / speed research in a fight the turrets cannot
 finish; repair packs; silo and drill losses; parameters by name and their ranges; two fuzz runs
-with an attack group every minute (and one on cuda).  The opt-in fields of 12.4 have four more: the steep cover law and its half
+with an attack group every minute (and one on cuda).  The opt-in fields of 12.5 have four more: the steep cover law and its half
 point; `intake_scale` off by default, and a factor of exactly 1 playing the default game bit for bit; refused with `nests` on and
 outside its domain; drawn log-uniform in its range at every episode, from its own stream.
 
@@ -814,7 +814,7 @@ per second with enemies off, 288 - 400 k with enemies on and nobody attacking (i
 238 - 335 k with attackers in 92 % of the envs (10 - 36 % more time per step); cpu, 1024 envs:
 111 - 114 k, 88 - 101 k and 78 - 85 k.  The peaceful spec runs the same code as before.
 
-### 12.4 Opt-in: a saturating cover and an attack intensity per map (`cover_hill`, `intake_scale`)
+### 12.5 Opt-in: a saturating cover and an attack intensity per map (`cover_hill`, `intake_scale`)
 
 Measured against the 8 real B1-on biter games of #62 step 2 (scripted strategist with its own defence, `--defence --enemies`, maps
 100-800), with simulator games on maps matched to them (drill slots, ore, oil wells, oil depletion).  The real factories either hold
@@ -832,7 +832,7 @@ bit.
   machines intercepted every small wave (a / h 1.6 - 3.1: cover 0.86 - 0.99 under n = 4, 0.61 - 0.76 under the share law).
 * **`intake_scale`** (lo, hi) (default None): a factor on `nest_share` per episode, drawn log-uniform in [lo, hi] from a random
   stream of its own (the threat draws keep their layout; the geometric midpoint without randomisation), kept per env in
-  `ThreatModel.intake`; a single number is a fixed factor.  Refused with `SimConfig.nests` on, whose nest model owns the intake.
+  `ThreatModel.intake`; a single number is a fixed factor.  Refused with `SimConfig.nests` on (the opt-in nest model, #66, not yet on `master`), which owns the intake.
   The real attack intensity is a property of the map: kills per 1000 pollution emitted, up to the onset or the end, run from 11.9
   to 92.9 over the 8 games (median 30.6, p90 / p10 4.96), in the same order in all four real arms; the threat ranges alone give
   2.7x.  Fit by replaying the 8 real games' emission through the model (32 draws per map, n = 4), against three criteria fixed

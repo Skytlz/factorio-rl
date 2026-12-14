@@ -1704,7 +1704,7 @@ def intake_game(dspec, **cfg):
 
 
 def test_intake_scale_is_off_by_default_and_a_factor_of_one_is_the_default_game(dspec):
-    """SimConfig.intake_scale (opt-in; docs/SIM.md 12.4).  None, the default, draws nothing.  A factor of exactly 1,
+    """SimConfig.intake_scale (opt-in; docs/SIM.md 12.5).  None, the default, draws nothing.  A factor of exactly 1,
     drawn from its own stream, plays the default game to the bit: the threat draws and every other stream keep their layout.  A factor
     of 2 plays another game."""
     assert SimConfig().intake_scale is None and SimConfig.deterministic().intake_scale is None
