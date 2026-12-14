@@ -356,6 +356,9 @@ Facts **[measured]**:
   plates against about 350 000 in a game **[derived]**. Players launch first rockets without trains.
 * **When it is needed.** When the near ore runs out (longer games, a megabase, `DESIGN.md` 10), or when a resource is beyond
   belt-building time. Both arrive after the first rocket.
+* **Order (2026-12-13).** Robots come before trains: R7 rails follow the robot steps R6a and R6b. This reverses the owners' 2026-12-03
+  decision (4) in `docs/LEDGER.md` ("trains before robots"); Skytlz decided it on 2026-12-13, and under the owners' rule it stands unless
+  Yunushan objects.
 * **Script** **[designed]**, step R7:
   1. A **rail mover** in the router. 2.x rails have eight directions and curves of fixed shape, so the search state is (node,
      heading) on the 2-tile rail grid, with the four piece types as moves. Restricting the first version to orthogonal straights
@@ -632,7 +635,7 @@ scope's recommendations, as `CLAUDE.md` asks.
 | Q1 | Unit of building: per-machine cells joined by CONNECT, or rows, fields and columns off a bus, with cells only for singletons? | Rows (section 4). Decide on the R3 job log. |
 | Q2 | Stock-driven solver switches (belt and inserter tier, pole tier, explosives) as the way tiers enter the game, with no strategist verb? | Yes; it extends the cliff switch that already exists. |
 | Q3 | Circuit controllers as scripted templates of the solvers, listed in the piece table and not in `virtual_scope`? | Yes; only the oil cracking controller is needed for the first rocket, and it needs no combinator. |
-| Q4 | Trains outside the first rocket's scope (R7 after robots)? | Yes (section 5.5). |
+| Q4 | Trains outside the first rocket's scope (R7 after robots)? | Yes (section 5.5). This reverses the owners' 2026-12-03 decision (4) in `docs/LEDGER.md` ("trains before robots"): Skytlz decided on 2026-12-13 for robots before trains, and under the owners' rule it stands unless Yunushan objects. |
 | Q5 | Repairs: "no repairs" until construction robots, rather than declaring `repairs` virtual? | Yes, option B of `docs/SCRIPTED_EXECUTOR.md` open question 3: it makes R5 the first step without virtual physics even with enemies. |
 | Q6 | `RawObs.stock` under real logistics = inventory + mall + storage + line-end chests (shared `spec.py`)? | Yes; items on belts and in machines are not stock. |
 | Q7 | A `place_ticks` bracket (for example 6, 15 and 30 ticks) in every realistic-game result instead of one guessed value? | Yes; it is the largest unmeasured number in the game time. |
