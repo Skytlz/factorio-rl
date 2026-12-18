@@ -85,7 +85,8 @@ def make_policy(name: str, spec: MacroSpec, env: MacroVecEnv, a: argparse.Namesp
 
         from factorio_rl.baselines.scripted import ScriptedConfig
 
-        strat = ScriptedStrategist(spec, ScriptedConfig(job_materials=bool(getattr(a, "job_materials", False))))
+        strat = ScriptedStrategist(spec, ScriptedConfig(job_materials=bool(getattr(a, "job_materials", False)),
+                                                        bill_idle_patience=bool(getattr(a, "bill_idle_patience", False))))
         return lambda raw, mask, obs: strat.act(raw, mask)
     if name.startswith("ckpt:"):
         from factorio_rl.agent.model import Policy
@@ -161,6 +162,9 @@ def main() -> int:
     ap.add_argument("--job-materials", action="store_true",
                     help="real backend, --logistics inserters, --policy scripted: the strategist crafts a furnace cell's bill and waits for the builder, so that furnace "
                          "BUILDs run as jobs (docs/SCRIPTED_EXECUTOR.md 8, O).  Off by default: not yet shown to launch in 20 h games (docs/EXECUTOR.md 14.4)")
+    ap.add_argument("--bill-idle-patience", action="store_true",
+                    help="with --job-materials: the strategist's patience for a job's bill counts from the builder's last busy decision, not while the builder "
+                         "works (ScriptedConfig.bill_idle_patience, bill_wait_cap; docs/SCRIPTED_EXECUTOR.md section 8).  Off by default")
     ap.add_argument("--real-builder", action="store_true",
                     help="real backend, with --job-materials: a furnace cell's BUILD is built by the character walking, mining and placing it, from a plan of the "
                          "cell and trip solvers on the map around the site (docs/EXECUTOR.md 15, slice E3).  Off by default: the R1 job")
@@ -170,6 +174,8 @@ def main() -> int:
     a = ap.parse_args()
     if a.place_ticks is not None and not a.real_builder:
         ap.error("--place-ticks needs --real-builder")
+    if a.bill_idle_patience and not a.job_materials:
+        ap.error("--bill-idle-patience needs --job-materials (it changes how long the strategist waits for a job's bill)")
     if a.real_builder and not a.job_materials:
         ap.error("--real-builder needs --job-materials (the jobs it builds are the furnace cells' BUILDs)")
     if a.craft_ticks is not None and a.craft_ticks < 1:  # as train_macro.py: 0 is not a way to say "the default"
@@ -289,6 +295,9 @@ def main() -> int:
 
             if a.job_materials:
                 tr.meta["job_materials"] = True
+            if getattr(a, "bill_idle_patience", False):  # docs/SCRIPTED_EXECUTOR.md section 8: written only when set, so a default trace's bytes do not change
+                from factorio_rl.baselines.scripted import ScriptedConfig as _SC
+                tr.meta["bill_idle_patience"] = {"patience": _SC().bill_patience, "cap": _SC().bill_wait_cap}
             if getattr(a, "real_builder", False):
                 # slice E3: still executor_step R1 below (no virtual scope is dropped), the furnace cells' jobs are physical.  The settings of the builder and what its
                 # planning did (prepared, planned, refused by reason, errors apart) for the tools that read the trace
