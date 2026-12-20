@@ -74,6 +74,7 @@ def main() -> int:
     free = list(range(a.instance_base, a.instance_base + a.parallel))
     walls: dict[int, float] = {}
     t0 = time.time()
+    (ROOT / "runs" / "play").mkdir(parents=True, exist_ok=True)  # each game's .log goes here; a fresh checkout or worktree has no runs/
     while pending or running:
         while pending and free:
             seed, inst = pending.pop(0), free.pop(0)
