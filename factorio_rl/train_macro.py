@@ -29,6 +29,9 @@ from .agent import PPO, Policy, PPOConfig, evaluate, summarize_episodes
 from .agent.ppo import SNAPSHOT_DIR
 
 TOY_BACKENDS = ("toy-techtree", "toy-sometimes", "toy-rate", "dummy")
+# added to the run's seed: the maps of the anchor's evaluations (PPOConfig.anchor_eval_steps), the same maps every time.  The final and
+# periodic evaluations use seed + 10 000, scripts/select_checkpoint.py + 10 000 and + 20 000.
+ANCHOR_SEED = 30_000
 
 
 # ---------------------------------------------------------------------------- arguments
@@ -412,6 +415,8 @@ def main(argv: list[str] | None = None) -> dict:
         trainer.load(ckpt_path, strict_spec=not _base_of_forced(env, ckpt_path))
         job_meta = _check_job_meta(saved.get("job_meta"), env, table, f"resume {ckpt_path}")
         print(f"resumed {ckpt_path} at step {trainer.global_step} (update {trainer.update_idx})", flush=True)
+        if trainer.anchor_model is not None:
+            print(f"anchor: the checkpoint's reference (from step {trainer.anchor_info.get('step')})", flush=True)
         if trainer.global_step >= cfg.total_steps:
             idle = (run_dir / "run.json").exists()  # nothing is trained, so what the run says it was trained under stays
             print(f"nothing to do: --total-steps {cfg.total_steps} is not beyond the checkpoint's {trainer.global_step} steps"
@@ -420,6 +425,11 @@ def main(argv: list[str] | None = None) -> dict:
             t0 = time.time()
             n = trainer.warm_up(given["resume_warmup"])
             print(f"warm-up: {n} rollouts of {cfg.rollout_len} decisions per env without learning ({time.time() - t0:.0f} s)", flush=True)
+    if trainer.anchor_model is None and cfg.anchor_ref:  # (a checkpoint's own reference comes first: the evaluations may have moved it)
+        trainer.load_anchor(_resolve_checkpoint(cfg.anchor_ref))
+        print(f"anchor: reference {cfg.anchor_ref} (step {trainer.anchor_info['step']}), coefficient {cfg.anchor_coef}", flush=True)
+    if cfg.anchor_coef > 0 and trainer.anchor_model is None and cfg.anchor_eval_steps <= 0:
+        print("warning: --anchor-coef without --anchor-ref or --anchor-eval-steps: no reference, the anchor never acts", flush=True)
     run_dir.mkdir(parents=True, exist_ok=True)
     run_json = {"settings": settings, "ppo": dataclasses.asdict(cfg), "device": str(device), "argv": list(sys.argv if argv is None else argv)}
     if table is not None:  # only then: a default run.json has no new key.  The table is simulator data, not in the fingerprint
@@ -456,6 +466,51 @@ def main(argv: list[str] | None = None) -> dict:
         (run_dir / "eval_log.json").write_text(json.dumps(eval_log, indent=1))
         return entry
 
+    anchor_log_path = run_dir / "anchor_log.json"
+    anchor_log: list[dict] = json.loads(anchor_log_path.read_text()) if ckpt_path is not None and anchor_log_path.exists() else []
+    anchor_log = [e for e in anchor_log if e["steps"] <= trainer.global_step]
+
+    def anchor_evaluate(policy: Policy) -> dict:
+        """``anchor_eval_episodes`` sampled games on the anchor's maps (a fresh env each time: the same maps every time)."""
+        n = cfg.anchor_eval_episodes
+        aenv = build_env(settings, n, device, cfg.seed + ANCHOR_SEED, evaluation=True, duration_table=table)
+        t0 = time.perf_counter()
+        try:
+            s = summarize_episodes(evaluate(aenv, policy.seed(cfg.seed + ANCHOR_SEED), n))
+        finally:
+            aenv.close()
+        s["seconds"] = time.perf_counter() - t0
+        return s
+
+    def anchor_step(tr: PPO, row: dict) -> None:
+        """Every anchor_eval_steps decisions: evaluate the policy; it becomes the reference if it launches in anchor_start of the
+        games and, once there is a reference, in anchor_margin more than the reference did (PPOConfig, docs/PPO.md section 14)."""
+        n = cfg.anchor_eval_steps
+        if n <= 0 or tr.global_step // n <= (tr.global_step - tr.buffer.size) // n:
+            return
+        train_rate = row.get("episode/launched_rate", float("nan"))
+        if tr.anchor_model is None and cfg.anchor_eval_gate > 0 and not train_rate >= cfg.anchor_eval_gate:  # (NaN: no game ended yet)
+            return
+        if tr.anchor_model is not None and "launched_rate" not in tr.anchor_info:  # a reference from --anchor-ref: score it once
+            ref_policy = Policy(tr.anchor_model, value_denorm=tr.value_denorm, spec_fingerprint=tr.spec_fingerprint)
+            tr.anchor_info.update({k: v for k, v in anchor_evaluate(ref_policy).items() if k != "seconds"})
+        s = anchor_evaluate(tr.policy)
+        ref = dict(tr.anchor_info) if tr.anchor_model is not None else None
+        take = s["launched_rate"] >= cfg.anchor_start and (ref is None or s["launched_rate"] >= ref["launched_rate"] + cfg.anchor_margin)
+        if take:
+            tr.set_anchor(tr.model, {"step": tr.global_step, **{k: s[k] for k in ("launched_rate", "return_mean", "game_hours_mean",
+                                                                                    "length_mean")}})
+        entry = {"steps": tr.global_step, "update": tr.update_idx, "train_launched_rate": train_rate, **s,
+                 "ref_step": ref.get("step") if ref else None, "ref_launched_rate": ref.get("launched_rate") if ref else None,
+                 "taken": bool(take)}
+        anchor_log.append(entry)
+        anchor_log_path.write_text(json.dumps(anchor_log, indent=1))
+        tr.logger.scalars(tr.global_step, {f"anchor_eval/{k}": v for k, v in s.items()} | {"anchor_eval/taken": float(take)})
+        print(f"anchor eval @ {tr.global_step}: launched {s['launched_rate']:.3f} return {s['return_mean']:.2f} decisions "
+              f"{s['length_mean']:.0f} hours {s['game_hours_mean']:.2f} ({s['seconds']:.0f} s) | reference "
+              + (f"step {ref.get('step')} launched {ref['launched_rate']:.3f}" if ref else "none")
+              + (" -> the policy is the new reference" if take else ""), flush=True)
+
     codec = getattr(env, "codec", None)
     ramp = codec is not None and codec.rw.action_cost_final > 0
 
@@ -467,6 +522,7 @@ def main(argv: list[str] | None = None) -> dict:
 
     def callback(tr: PPO, row: dict):
         set_cost(tr)
+        anchor_step(tr, row)
         if given["eval_interval"] > 0 and tr.update_idx % given["eval_interval"] == 0:
             run_eval(f"eval @ {tr.global_step}")
 

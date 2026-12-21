@@ -103,8 +103,15 @@ hand-crafting planner equals the game's crafting queue).
 # with enemies (the defence MDP; --enemies switches bases, pollution and expansion on in the real game)
 .venv/bin/python scripts/sim_scripted.py --defence --seeds 10                  # scripted defender in the simulator, threat timeline
 .venv/bin/python scripts/eval_real.py --policy scripted --defence --enemies --seeds 200 400 --parallel 2 --max-hours 16 --max-steps 16000 --tag biters
+# training with enemies has no working recipe yet (docs/PPO.md section 11); the command below is the run `sim_defence_v1` of that
+# section, which ended every episode on its 9000 decisions and never launched
 .venv/bin/python -m factorio_rl.train_macro --backend sim --defence --num-envs 4096 --total-steps 2.4e8 --max-steps 9000 --run-name sim_defence
 .venv/bin/python scripts/real_threat.py --seeds 200 202 204 --hours 5 --no-heal   # what biters do to an undefended factory
+
+# the game's map presets on the real backend (factorio_rl/map_presets.py: read from the dump, applied over this project's
+# map generator; the trace header records the preset and both settings dicts; refused: the simulator, presets that change prices)
+.venv/bin/python scripts/eval_real.py --policy scripted --defence --enemies --map-preset death-world --seeds 200 --tag death
+.venv/bin/python scripts/eval_real.py --policy scripted --map-preset rail-world --seeds 200 --tag rail
 
 # research switching (opt-in MDP variant: RESEARCH may replace a running research, which keeps its progress),
 # with the same recipe (DESIGN.md sections 7.5 and 7.6)

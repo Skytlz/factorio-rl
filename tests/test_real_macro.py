@@ -1552,6 +1552,20 @@ def test_without_research_switching_the_executor_refuses_a_second_research(game,
     be.rejected_actions[0] = 0
 
 
+def test_a_build_the_executor_refuses_carries_its_reason_for_the_trace(game, spec):
+    """Issue 64: a BUILD the executor refuses through its fail() (here one past the mask, with no machine in stock) is not accepted, so its
+    reason is ``last_refused``, the field play.py writes as the trace's ``refused`` (docs/LOGI_EVAL.md 5.4), not only the "blocked: ..." ones;
+    the next step clears it.  The mod's own text, as the game answered it."""
+    be, kind = game.be, "rocket-silo:rocket-part"
+    assert game.stock("rocket-silo") == 0 and not game.valid("build", kind)
+    be.do(0, "build", kind)  # (past the mask)
+    why = f"build {kind}: no rocket-silo in stock"
+    assert be.rejected_actions[0] == 1 and be.last_refused[0] == why and be.last_reject[0] == f"build({kind}): {why}"
+    assert be.busy_refusals[0] == 0 and be.blocked_actions[0] == 0
+    be.do(0, "wait")
+    assert be.last_refused[0] is None and be.rejected_actions[0] == 1
+    be.rejected_actions[0] = 0
+
 def test_with_research_switching_the_executor_refuses_what_the_mask_excludes(switch_game, sspec):
     """The variant's rule - a laboratory, an available technology, not the current research - is checked by the
     executor on the game's own state.  What breaks it is refused and changes nothing: not the research, not the

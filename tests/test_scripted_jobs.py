@@ -231,7 +231,7 @@ def test_the_job_materials_are_off_by_default_and_change_the_plain_inserters_gam
         spec = MacroSpec(**kw)
         from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv
 
-        sim = FactorySim(spec, seq_baseline.B, "cpu", SimConfig(), seed=seed)
+        sim = FactorySim(spec, seq_baseline.B, "cpu", SimConfig(**seq_baseline.ORIGIN_MAPS), seed=seed)  # the stored games' maps
         env = MacroVecEnv(sim, MacroCodec(spec), EnvConfig(max_steps=600))
         agent = ScriptedStrategist(spec, cfg)
         _, mask = env.reset()
@@ -355,6 +355,29 @@ def test_real_game_a_wood_shortfall_for_the_chests_is_mined_at_once(rspec_real):
     assert got is not None and got[0] == "mine" and "wood" in str(got), got
     plain = ScriptedStrategist(sp)
     assert decide_many(sp, plain, sim, raw, [FURNACE])[0] != got  # (the default game never looks at the bill)
+
+
+def test_real_game_a_wood_shortfall_for_a_pole_is_mined_at_once(rspec_real):
+    """The deadlock of PR #70's checks (real game, inserters, job materials, real builder, hand window and fair shares, seeds 700 and 800: 13 h of
+    waits): the first candidate, a pumpjack, is short of steel; the steel furnace that would make it needs a pole; the pole needs wood and there is
+    none.  ``_hand_mine`` sees the first shortfall of the decision only (steel, whose ore the stock covers), so the wood was never mined.  Job play now
+    mines a pole's wood at once, as fix (b) does for the chests' wood; the plain game keeps master's path (the cycle, rebuilt here)."""
+    sp = rspec_real
+    steel, pumpjack = sp.kind_index["stone-furnace:steel-plate"], sp.kind_index["pumpjack:crude-oil"]
+    kw = rich(sp, inserter=3.0, wood=0.0, **{"wooden-chest": 2.0, "small-electric-pole": 0.0, "steel-plate": 0.0, "iron-ore": 100.0})
+    for agent, want in ((ScriptedStrategist(sp, ScriptedConfig(job_materials=True)), ("mine", "wood")), (ScriptedStrategist(sp), None)):
+        sim, raw = state(sp, agent, None, **kw)
+        raw.pole_need[:, steel] = 1.0  # the steel furnace's inserters need power: one pole (the real backend reports it per kind)
+        raw.site_ok[:, pumpjack] = True  # a well is known
+        v, ts = view(agent, raw)
+        mask = sim.codec.action_mask(raw)[0].numpy()
+        assert mask[agent.tb.mine_action[sp.item_index["wood"]]]  # wood can be mined
+        mem = agent._memory(0, v)
+        a, why, short = agent._build(v, ts, mask, [_Cand(pumpjack, 0.0, 0, 1), _Cand(steel, 0.0, 0, 1)], {}, True, mem)
+        assert {sp.items[i]: float(short[i]) for i in np.nonzero(short > 0)[0]} == {"steel-plate": 5.0}  # the pumpjack's, the first of the decision
+        assert (sp.decode_action(a) if a is not None else None) == want, why
+        if want is None:  # master's cycle: nothing to build and nothing to mine for the steel, so the decision waits
+            assert agent._hand_mine(v, ts, mask, short, mem) is None
 
 
 def test_real_game_a_chest_that_hand_crafting_cannot_make_is_not_waited_for(rspec_real):

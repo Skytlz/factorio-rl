@@ -180,6 +180,56 @@ second or fourth run.
   use until its next service (twice that, at least one craft), and only if *every* ingredient
   of a whole craft is available, so scarce items are not parked in machines that cannot use
   them.
+* **The hand window** (`cfg.hand_window`, seconds; 0 by default, `scripts/play.py --hand-window`).
+  What came into the stockpile from a machine, a drill chest or a depot within the last
+  `hand_window` seconds is not fed to machines yet (a ring of `hand_window / period` runs);
+  hand crafts and builds may take it first.  Fuel, boiler water, ammunition and repairs are not
+  held back.  Without it the daemon hands each product on within its run, so a scarce item that
+  machines draw on (iron plates under the gear and science assemblers) is near zero at every
+  decision and a hand craft that needs a whole set of it (ten plates for a drill) waits as long
+  as they do.  The simulator's machines see a product one 5 s sub-step late, which leaves the
+  hand that window (docs/SIM.md section 3; issue 62); `hand_window = 5` mirrors it.  The machines lose
+  only the delay (`tests/test_hand_window_game.py`: 0-2 plates in stock without the window,
+  12-14 with it, the same gears per second).
+* **Fair shares** (`cfg.fair_share`; off by default, `scripts/play.py --fair-share`).  Without
+  them a machine takes whole crafts on its turn while they last, first come first served, so
+  one whose craft is large starves beside many whose crafts are small: one sulfur plant (30
+  petroleum gas a craft) beside three plastic plants (20) under one refinery got no gas for
+  1.4 game hours (issue 62).  With them the machines are fed after every product of
+  the run has been collected.  A machine measures its ask on its turn (whole crafts up to its
+  buffer, a depot chest its level, less what it holds), and the ask stands until its next
+  turn.  An ingredient is short when the free stock is less than all the asks together; then,
+  in every run, every machine that asks for it gains an entitlement (up to one ask): the stock
+  not yet claimed by entitlements, times the machine's part of the weights of the askers.  A
+  machine's weight is what it draws of the item per second at full speed (its kind's rate times
+  the amount a craft takes), as the simulator shares a short item in proportion to
+  `want @ A_in`; a lab's weight is its ask (packs go to labs alone).  The asks themselves would
+  favour the slow machines, since a buffer is at least one craft: a red-pack assembler (0.1
+  gear/s) asks one gear every 2 s, an inserter assembler (1 gear/s) two every second, and a
+  gear shortage went 64 % to the red packs (26 % in the simulator), so that the real game banked
+  red packs and starved the green ones where the simulator did the opposite (issue 62).
+  On its turn the machine is given what it is entitled to, in whole items and
+  whole units of fluid (at least one while the entitlement is positive), even if that is not
+  yet a whole craft, as an inserter or a pipe would fill it; its plentiful ingredients still
+  come in whole crafts only.  A cell with several input chests (`c.ins`, one per input
+  inserter) asks for the sum of what each chest lacks of its part of the buffer, and what it
+  is given is spread over the chests, the emptiest first.  `macro_builder.lua`'s `attach`
+  keeps those chests only on the `builder-kinds` branch (issue 64); on `master` it keeps one
+  chest per cell, so that part does not run there yet.  Since every
+  machine that asks gains, served this run or not, the machines that share a producer's turn
+  do not see every fresh product first, and since nothing is set aside, what is not handed out
+  stays in the stock for the hand.  Two simpler rules failed: credits earmarked in the stock
+  until they made a whole craft (eight labs each held a quarter of the two packs in stock and
+  research stopped at 90 %), and entitlements that only let a machine take whole crafts (the
+  small crafts took every plate before eight were in stock); and fractional units of fluid
+  (a rocket fuel assembler held 9.9999 light oil for a craft of 10, which the engine never
+  starts, and the whole factory stood behind it).  `tests/test_fair_share_game.py`: 2.5
+  plates/s for three pipe assemblers (1 plate a craft) and one iron-chest assembler (8): first
+  come first served, the chest assembler gets no plate until the pipe stock is full; with fair
+  shares it gets 0.72 of them (the simulator: 8 of 11 plates/s at full speed, 0.73; weighted by
+  the asks it got 0.67).  And 9 petroleum gas/s for three plastic plants and one sulfur plant: first
+  come first served, the sulfur plant gets none; with fair shares a third (the simulator: 30 of
+  90), every unit used.
 * **Fuel**: an empty fuel slot of a burner drill, stone/steel furnace or boiler receives the
   first fuel of `FUEL_PRIORITY` that is in stock (one or two items: what it burns in two
   service intervals).
@@ -332,9 +382,16 @@ who changes the mod.
 * A character **without a player** crafts normally, and the ingredients of its finished
   crafts are counted as consumed, but the **products are not counted** in the production
   statistics and do not fire `craft-item` **trigger technologies**.  The executor counts the
-  products itself (intermediates included, when each craft leaves the queue) and completes
+  products itself (intermediates included, when each craft leaves the queue: `sync_crafts`, at
+  every daemon run, every observation and every `macro_counters` report) and completes
   trigger technologies as MACRO_SPEC defines them (prerequisites done and enough produced);
-  machine crafts trigger them natively.
+  machine crafts trigger them natively.  Because of the next point, and because every
+  observation falls on the tick of a daemon run, the observation and `macro_counters` add what
+  `sync_crafts` counted in the same tick (`logistics.made_now`); before that, a hand craft that
+  finished during a decision was in `stock` at its end and in `produced` one decision later
+  (issue 72).  The trigger check still reads the statistic alone, so a `craft-item` trigger
+  reached by a hand craft (the first lab: `automation-science-pack`) completes at the first
+  check after the tick in which the craft is counted, as it did before.
 * `LuaFlowStatistics.on_flow` becomes visible one tick later; `set_input_count` at once.
 * `can_place_entity`: `script` checks nothing at all; `manual` is the player's rule set
   (blocked by trees, rocks, water, entities, the character; a drill needs ore under it, a
@@ -917,7 +974,7 @@ so a game that clears many rocks is poorer in stone than a player's would be).
 **What `path.*` contains, per source.**  `consumed` and `produced` are the game's own item and fluid statistics (the same numbers as the
 observation) and are NOT purely the game's: the scripts add to them (`on_flow`) in exactly four places.  (1) `produced`: hand-craft products
 when the craft queue finishes a craft (`sync_crafts`: the game does not count items a script makes, and a hand craft that is begun and
-finished by the script is accounted here); (2) `produced`: the yield of MINE (`other_moves.mine`); (3) `produced` of water: the
+finished by the script is accounted here; the report adds what was counted in its own tick, section 6); (2) `produced`: the yield of MINE (`other_moves.mine`); (3) `produced` of water: the
 offshore pump's credit to the stockpile's water pool (the same number as `boiler_water.removed`); (4) `consumed`: the repair packs the repair
 step spends (the same number as `repairs.inserted`).  Everything else (drills, furnaces, assemblers, labs, boilers, pumpjacks, rockets)
 is the game's native count.  The known-layout tests therefore check the scopes against quantities that the scripts do not write: the

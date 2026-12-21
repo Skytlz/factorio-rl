@@ -171,8 +171,10 @@ Full specification: `docs/MACRO_SPEC.md`.  Summary:
   seconds instead of 0.999 so that the launch is not too far out to matter, and charges a small
   cost for every decision that is not a WAIT (section 7.6, `docs/PPO.md` section 12).
 * **Pipeline**: (1) pre-train in the simulator with domain-randomised maps; (2) validate the
-  simulator against the real game with a scripted strategist (`docs/CALIBRATION.md`);
-  (3) run and fine-tune the same policy in the real game through the executor.
+  simulator against the real game with a scripted strategist (`docs/SIM.md` sections 5 and 6,
+  `docs/PPO.md` section 13);
+  (3) run the same policy in the real game through the executor.  Fine-tuning in the real game
+  was planned as part of this stage and has not been built.
 * **Skill level**: the same PPO code trains a spatial policy in the micro environment
   directly in the real engine (`docs/MICRO.md`).
 
@@ -180,12 +182,16 @@ Full specification: `docs/MACRO_SPEC.md`.  Summary:
 
 | component | size | verified by |
 |---|---|---|
-| launcher, RCON, bridge mod, API lookup (`factorio_rl/instance.py`, `rcon.py`, `mod/factorio_rl_bridge/scripts/bridge.lua`, `tools/apidoc.py`) | 0.9 k lines | `tests/test_instance.py`; exact tick stepping at ≈ 170 000 ticks/s on a fresh map |
-| game data + MDP contract (`factorio_rl/gamedata`, `spec.py`, `envs/macro_vec.py`) | 1.4 k | every numeric table equals the running game's prototypes (`test_spec_vs_game.py`); the hand-crafting planner equals the game's crafting queue in 216 random trials (`test_handcraft_vs_game.py`) |
-| surrogate simulator + scripted strategist (`factorio_rl/sim`, `baselines`) | 1.8 k | 60 tests; 180 k–280 k env-steps/s at 4096 envs on one RTX 4070 S |
-| real-game executor (`mod/factorio_rl_bridge/scripts/macro*.lua`, `envs/real_backend.py`) | 2.7 k | 20 tests in the running game; all 116 build kinds work; deterministic; 27 000–100 000 ticks/s |
-| PPO (`factorio_rl/agent`, `train_macro.py`) | 2.0 k | 26 tests |
-| skill-level environment (`mod/factorio_rl_micro`, `envs/micro_env.py`) | 1.6 k | 22 tests in the running game; 13 000 episodes/s |
+| launcher, RCON, bridge mod, API lookup (`factorio_rl/instance.py`, `rcon.py`, `mod/factorio_rl_bridge/scripts/bridge.lua`, `tools/apidoc.py`) | 1.0 k lines | `tests/test_instance.py`; exact tick stepping at ≈ 170 000 ticks/s on a fresh map |
+| game data + MDP contract (`factorio_rl/gamedata`, `spec.py`, `envs/macro_vec.py`) | 2.5 k | every numeric table equals the running game's prototypes (`test_spec_vs_game.py`); the hand-crafting planner equals the game's crafting queue in 216 random trials (`test_handcraft_vs_game.py`) |
+| surrogate simulator + scripted strategist (`factorio_rl/sim`, `baselines`) | 4.4 k | 104 tests (`tests/test_sim.py`, `tests/test_scripted.py`); 180 k–280 k env-steps/s at 4096 envs on one RTX 4070 S |
+| real-game executor (`mod/factorio_rl_bridge/scripts/macro*.lua`, `envs/real_backend.py`) | 6.9 k | 44 tests in the running game (`tests/test_real_macro.py`); all 116 build kinds work; deterministic; 27 000–100 000 ticks/s |
+| PPO (`factorio_rl/agent`, `train_macro.py`) | 2.2 k | 33 tests (`tests/test_ppo.py`) |
+| skill-level environment (`mod/factorio_rl_micro`, `envs/micro_env.py`) | 4.3 k | 161 tests, 68 of them in the running game (`tests/test_micro*.py`); 13 000 episodes/s |
+
+Sizes and test counts of this table are those of `master` on 2026-12-07 (the throughput numbers are the original measurements).  The whole
+suite then has 1477 tests without the game and 222 in the running game; the solvers, the job protocol, the trace and its audit, which
+came later, are described in their own documents under `docs/`.
 
 ## 7. Results
 
@@ -599,8 +605,11 @@ launch used 19 801 and 9 952; 2 802 gun turrets made, 1 159 standing at the end;
 killed, 2 338 machines lost, the silo never; 100 rocket parts in the twelve minutes after the
 silo stood.  The other seven games of that series ended without a rocket, three of them on
 the 45 000 decisions.  That is the open problem.
-A trained policy decides every one to two game seconds, in the real game about twice as often
-as in the simulator; the limit on decisions is then what ends its games, and in training a
+A trained policy decides every few game seconds, in the real game somewhat more often than in
+the simulator (measured for the two policies that have both evaluations: the defence policy
+`sim_defence_v7` `ckpt_best` every 3.3 s in the simulator and 2.7 s in the real game, the recipe
+policy `sim_ac_s2` every 6.0 s and 4.2 s; an earlier version of this sentence said "twice as
+often"); the limit on decisions is then what ends its games, and in training a
 limit that the policy can reach at will, with the value of the cut-off state taken from the
 critic, is an invitation to drift there: five times a policy that launched in 51 - 95 % of the
 simulated games lost half or more of its launches within 50 - 100 M further decisions

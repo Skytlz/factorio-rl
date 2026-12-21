@@ -14,7 +14,7 @@ import torch
 
 from factorio_rl.baselines import ScriptedStrategist
 from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv
-from factorio_rl.sim import FactorySim, SimConfig
+from factorio_rl.sim import PRE_SURVEY_MAPS, FactorySim, SimConfig
 from factorio_rl.spec import MacroCodec, MacroSpec
 
 DATA = Path(__file__).parent / "data" / "scripted_sequences.json.gz"
@@ -26,8 +26,9 @@ CASES = {  # name -> (MacroSpec kwargs, seed, max decisions per env)
 }
 B = 2
 # The stored sequences were played on the default maps of the origin.  A default range of SimConfig that has changed since is written out
-# here, so that the strategist is still compared with the origin's decisions on the origin's maps (issue 31: ``oil_wells`` was (5, 18)).
-ORIGIN_MAPS = dict(oil_wells=(5, 18))
+# here, so that the strategist is still compared with the origin's decisions on the origin's maps (issue 31: ``oil_wells`` was (5, 18);
+# 2026-12-10: the slots, ore per slot, oil yield and wood before the survey at the executor's radius, ``PRE_SURVEY_MAPS``).
+ORIGIN_MAPS = dict(oil_wells=(5, 18), oil_depletion=False, **PRE_SURVEY_MAPS)  # (wells that keep their yield: the default until issue 60)
 
 
 def record(name: str, cfg=None, cap: int | None = None) -> list[list[int]]:
