@@ -51,6 +51,10 @@ def main() -> int:
     ap.add_argument("--force-launch", action="store_true", help="MacroSpec(force_launch=True) (policies trained with --force-launch)")
     ap.add_argument("--job-materials", action="store_true",
                     help="--policy scripted with --logistics inserters: the strategist crafts a furnace cell's bill so that furnace BUILDs run as jobs (opt-in; docs/EXECUTOR.md 14.4)")
+    ap.add_argument("--hand-window", type=float, default=0.0, metavar="SECONDS",
+                    help="passed to play.py: the executor holds products back from machines this long, for hand crafts (0, the default: not at all)")
+    ap.add_argument("--fair-share", action="store_true",
+                    help="passed to play.py: the executor shares a short ingredient among the machines in proportion to what each draws at full speed")
     ap.add_argument("--bill-idle-patience", action="store_true",
                     help="passed to play.py (with --job-materials): the strategist's bill patience counts from the builder's last busy decision (docs/SCRIPTED_EXECUTOR.md section 8)")
     ap.add_argument("--min-wells", type=int, default=0,
@@ -114,6 +118,10 @@ def main() -> int:
                 cmd += ["--craft-ticks", str(a.craft_ticks)]
             if a.min_wells:
                 cmd += ["--min-wells", str(a.min_wells)]
+            if a.hand_window:
+                cmd += ["--hand-window", str(a.hand_window)]
+            if a.fair_share:
+                cmd += ["--fair-share"]
             log = open(ROOT / "runs" / "play" / f"{name}.log", "w")
             running[seed] = (subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT), inst, time.time())
         time.sleep(1.0)
