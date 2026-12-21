@@ -115,6 +115,21 @@ STOCK_FLIPS = 2.0
 # of ``defence+waves``, 0.72 of the general tolerance of that series).  Its tolerance is eight spacings, 4.8e-7; a pollution factor off by 1 %
 # moves the sum of that game by 2e-5.
 EVOLUTION_FLIPS = 8.0 * 2.0 ** -24
+# A DEFENDED game (a case whose name starts with ``defence``) sums far more float32 terms per step than a peaceful one (the attack model
+# and its turrets, ammunition and losses act on every machine), so a CPU with another vector width adds them in another order and its
+# sums move further.  On GitHub's runners from 2026-12-20, ``raw.power_demand`` of ``defence+waves`` came out 1.12e-6 (relative) away from
+# the recording at 2 of 220 steps (17813588.28 against 17813568.28 at step 103), with the masks, flags and actions still byte-equal;
+# every run up to 2026-12-18 had passed.  The owners' rule of 2026-12-03 (docs/LEDGER.md, CLAUDE.md "Platform facts") is that defended
+# games are not reproducible game by game across platforms.  Their float sums are compared to DEFENDED_RTOL, of which the largest gap
+# seen uses a quarter (it used 1.22 of SUM_RTOL); the integer layer stays exact, and the peaceful games keep SUM_RTOL.
+DEFENDED_RTOL = 4e-6
+
+
+def case_rtol(name):
+    """The relative tolerance of the float sums of the recorded case ``name``: DEFENDED_RTOL for a defended game, SUM_RTOL otherwise."""
+    return DEFENDED_RTOL if name.startswith("defence") else SUM_RTOL
+
+
 # The reference games are played on the maps they were recorded on.  A default range of SimConfig that has changed since the recording is
 # written out here, so that the games go on pinning the simulator's RULES against the recording while the default MAPS are free to
 # follow the real game.  ``oil_wells``: (5, 18) until issue 31, then (8, 24) (the wells the executor knows with ``min_wells`` 8);
@@ -240,25 +255,27 @@ def tolerance_share(got, ref):
 
 
 def assert_trace_matches(got, ref, what):
-    """``got`` (a full ``trace``) against a recorded reference: the integer state exactly, the float sums at every step to SUM_RTOL."""
+    """``got`` (a full ``trace``) against a recorded reference: the integer state exactly, the float sums at every step to SUM_RTOL
+    (DEFENDED_RTOL when ``what`` names a defended case, see ``case_rtol``)."""
+    rtol = case_rtol(what)
     assert got["exact"] == ref["exact"], f"{what}: the masks, flags and actions of the game differ from the recorded one"
     assert got.get("events") == ref.get("events"), f"{what}: another count of episodes, launches or research completions"
     assert set(got["sums"]) == set(ref["sums"]), f"{what}: another set of fields"
     for name, r in sorted(ref["sums"].items()):
         s = np.asarray(got["sums"][name], np.float64)
         assert s.shape == np.shape(r), f"{what}: {name} has another number of steps"
-        np.testing.assert_allclose(s, r, rtol=SUM_RTOL, atol=series_atol(name, ref), err_msg=f"{what}: {name}")
+        np.testing.assert_allclose(s, r, rtol=rtol, atol=series_atol(name, ref), err_msg=f"{what}: {name}")
     if "wsums" not in got:  # (a test that builds the plain layer by hand)
         return
     assert "wsums" in ref and "stock_env" in ref, f"{what}: the reference has no position-weighted layer (record it: --record-weighted)"
     assert set(got["wsums"]) == set(ref["wsums"]), f"{what}: another set of weighted fields"
     for name, r in sorted(ref["wsums"].items()):  # the weights are below 2: twice the plain sum's tolerance
-        np.testing.assert_allclose(np.asarray(got["wsums"][name], np.float64), r, rtol=SUM_RTOL, atol=2.0 * series_atol(name, ref),
+        np.testing.assert_allclose(np.asarray(got["wsums"][name], np.float64), r, rtol=rtol, atol=2.0 * series_atol(name, ref),
                                    err_msg=f"{what}: {name}, weighted by position (a value in another env or column?)")
     r, s = np.asarray(ref["stock_env"], np.float64), np.asarray(got["stock_env"], np.float64)
     assert s.shape == r.shape, f"{what}: the stock per env has another shape"
     for e in range(r.shape[1]):
-        np.testing.assert_allclose(s[:, e], r[:, e], rtol=SUM_RTOL, atol=stock_env_atol(r[:, e]),
+        np.testing.assert_allclose(s[:, e], r[:, e], rtol=rtol, atol=stock_env_atol(r[:, e]),
                                    err_msg=f"{what}: the stock of env {e} (fractions included; one item is far outside the tolerance)")
 
 
