@@ -7,6 +7,7 @@ batched tensors on ``env.device``, automatic resets, ``info["terminated"/"trunca
 """
 from __future__ import annotations
 
+import copy
 import math
 import os
 import time
@@ -18,6 +19,7 @@ from typing import Callable
 import torch
 from torch import nn
 
+from . import distributions as D
 from .logger import RunLogger
 from .model import ActorCritic, Policy, check_model, model_class_name
 from .normalizers import ReturnScaler
@@ -94,6 +96,25 @@ class PPOConfig:
     # the training episodes, which lag the policy, so it can miss the peak; scripts/select_checkpoint.py evaluates the snapshots and
     # keeps the best one (docs/PPO.md section 5).
     snapshot_steps: int = 0
+    # ---- anchor (docs/PPO.md section 14): a KL term towards a reference policy, against the slow drift of section 12
+    # The clipped surrogate bounds each update, not where some hundred normal updates lead: a drifted run moves no faster per
+    # update than a healthy one (approx_kl 0.005 - 0.015 in both) and still walks from 30 % to 85 % hand crafts.  The anchor adds
+    # anchor_coef * KL to the policy loss, on the states of the batch.  "forward" is KL(reference || policy), the cross-entropy to the
+    # reference: it charges an action the reference takes for losing its probability (the erosions of section 12: WAIT, late
+    # RESEARCH); "reverse" is KL(policy || reference).  With a reference and anchor_coef 0 the KL is only measured (anchor/kl_*).
+    anchor_coef: float = 0.0
+    anchor_kl: str = "forward"  # forward | reverse
+    anchor_ref: str = ""  # checkpoint whose policy is the reference from the start ("" = none until the evaluations pick one)
+    # train_macro: every anchor_eval_steps env decisions the policy plays anchor_eval_episodes simulated games, always on the same
+    # maps; it becomes the reference once it launches in at least anchor_start of them and, after that, whenever it launches in
+    # anchor_margin more than the reference did.  The evaluations start once the training episodes launch in anchor_eval_gate of
+    # their games (they lag the policy, so this only skips evaluations that could not pick a reference; <= 0: from the start).
+    # anchor_eval_steps 0 = no evaluations: the reference is anchor_ref, fixed.
+    anchor_eval_steps: int = 0
+    anchor_eval_episodes: int = 256
+    anchor_eval_gate: float = 0.1
+    anchor_start: float = 0.5
+    anchor_margin: float = 0.03
 
     def model_kwargs(self) -> dict:
         return dict(hidden_size=self.hidden_size, num_layers=self.num_layers, activation=self.activation,
@@ -312,6 +333,13 @@ class PPO:
         if cfg.clip_vloss and cfg.value_expectile != 0.5:
             raise ValueError("value_expectile applies to the plain value loss, not to clip_vloss")
         self._log_lambda = math.log(cfg.gae_lambda) if cfg.gae_lambda > 0 else -math.inf
+        if cfg.anchor_kl not in ("forward", "reverse"):
+            raise ValueError(f"anchor_kl must be 'forward' or 'reverse', not {cfg.anchor_kl!r}")
+        if cfg.anchor_coef < 0:
+            raise ValueError("anchor_coef must be >= 0")
+        # the reference of the anchor (set_anchor): a frozen copy of the network, and what is known about it (plain data)
+        self.anchor_model: nn.Module | None = None
+        self.anchor_info: dict = {}
 
         self.global_step, self.update_idx, self.episodes_total = 0, 0, 0
         self.best_return = -math.inf
@@ -450,14 +478,28 @@ class PPO:
         mb = max(1, min(cfg.minibatch_size, N))
         clip = cfg.clip_coef
         params = list(model.parameters())
-        sums = torch.zeros(5, device=self.device)  # policy loss, value loss, entropy, clip fraction, grad norm
+        sums = torch.zeros(6, device=self.device)  # policy loss, value loss, entropy, clip fraction, grad norm, anchor KL
         n_steps, last_kl, kl_stop = 0, 0.0, False
+        anchor = self.anchor_model
+        use_anchor = anchor is not None and cfg.anchor_coef > 0
+        meter = self._anchor_meter(data, mb) if anchor is not None else {}
         model.train()
         for _ in range(cfg.update_epochs):
             perm = torch.randperm(N, device=self.device, generator=self.gen)
             for start in range(0, N, mb):
                 idx = perm[start:start + mb]
-                logp, entropy, value = model.evaluate_actions(data["obs"][idx], data["mask"][idx], data["actions"][idx])
+                if use_anchor:  # the full distribution is needed: model(obs) -> (logits, value), as evaluate_actions computes it
+                    obs_mb = data["obs"][idx]
+                    logits, value = model(obs_mb)
+                    logp_all, m = D.masked_log_probs(logits, data["mask"][idx])
+                    logp = logp_all.gather(-1, data["actions"][idx].unsqueeze(-1)).squeeze(-1)
+                    entropy = D.entropy(logp_all, m)
+                    with torch.no_grad():
+                        ref_all = D.masked_log_probs(anchor(obs_mb)[0], m)[0]
+                    a_kl = (D.kl(ref_all, logp_all, m) if cfg.anchor_kl == "forward" else D.kl(logp_all, ref_all, m)).mean()
+                else:
+                    logp, entropy, value = model.evaluate_actions(data["obs"][idx], data["mask"][idx], data["actions"][idx])
+                    a_kl = torch.zeros((), device=self.device)
                 log_ratio = logp - data["log_probs"][idx]
                 ratio = log_ratio.exp()
                 a = adv[idx]
@@ -474,6 +516,8 @@ class PPO:
                     v_loss = 0.5 * ((value - ret) ** 2).mean()
                 ent = entropy.mean()
                 loss = pg_loss + cfg.vf_coef * v_loss - ent_coef * ent
+                if use_anchor:
+                    loss = loss + cfg.anchor_coef * a_kl
                 with torch.no_grad():
                     approx_kl = ((ratio - 1.0) - log_ratio).mean()
                     clip_frac = ((ratio - 1.0).abs() > clip).float().mean()
@@ -492,14 +536,62 @@ class PPO:
                 else:
                     grad_norm = torch.zeros((), device=self.device)
                 self.optimizer.step()
-                sums += torch.stack([pg_loss.detach(), v_loss.detach(), ent.detach(), clip_frac, grad_norm.detach()])
+                sums += torch.stack([pg_loss.detach(), v_loss.detach(), ent.detach(), clip_frac, grad_norm.detach(), a_kl.detach()])
                 n_steps += 1
             if kl_stop:
                 break
         model.eval()
-        pl, vl, en, cf, gn = (sums / max(n_steps, 1)).tolist()
-        return {"policy_loss": pl, "value_loss": vl, "entropy": en, "clip_frac": cf, "grad_norm": gn,
-                "approx_kl": last_kl, "kl_stop": float(kl_stop), "minibatches": n_steps, "explained_var": explained_var}
+        pl, vl, en, cf, gn, ak = (sums / max(n_steps, 1)).tolist()
+        out = {"policy_loss": pl, "value_loss": vl, "entropy": en, "clip_frac": cf, "grad_norm": gn,
+               "approx_kl": last_kl, "kl_stop": float(kl_stop), "minibatches": n_steps, "explained_var": explained_var}
+        if use_anchor:
+            out["anchor_kl"] = ak  # the KL term of the loss, averaged over the minibatches (in the direction of anchor_kl)
+        out["anchor_meter"] = meter
+        return out
+
+    @torch.no_grad()
+    def _anchor_meter(self, data: dict, n: int) -> dict:
+        """KL between the rollout policy and the reference in both directions, on ``n`` states of the batch taken at a fixed stride
+        (all time steps and envs, no random draw), before the update: the size of the drift away from the reference.  Also the
+        share of each action group in the two distributions (``action_groups``)."""
+        N = int(data["obs"].shape[0])
+        idx = torch.arange(0, N, max(1, N // max(1, n)), device=self.device)[:n]
+        obs, mask = data["obs"][idx], data["mask"][idx]
+        logp, m = D.masked_log_probs(self.model(obs)[0], mask)
+        ref = D.masked_log_probs(self.anchor_model(obs)[0], m)[0]
+        out = {"kl_fwd": float(D.kl(ref, logp, m).mean()), "kl_rev": float(D.kl(logp, ref, m).mean())}
+        if self.action_groups:
+            p, q = logp.exp(), ref.exp()
+            for name, (a, b) in self.action_groups.items():
+                out[f"p_{name}"] = float(p[:, a:b].sum(-1).mean())
+                out[f"ref_{name}"] = float(q[:, a:b].sum(-1).mean())
+        return out
+
+    # ------------------------------------------------------------------ anchor
+    @property
+    def anchor_configured(self) -> bool:
+        """True if this run has (or may get) a reference: then progress.csv carries the anchor columns."""
+        c = self.cfg
+        return self.anchor_model is not None or c.anchor_coef > 0 or bool(c.anchor_ref) or c.anchor_eval_steps > 0
+
+    def set_anchor(self, source: nn.Module | dict, info: dict | None = None) -> None:
+        """Make a frozen copy of ``source`` (a network like the trainer's, or its ``state_dict``) the reference of the anchor.
+        ``info`` (plain data: the step it comes from, its evaluation) is kept with it and stored in checkpoints."""
+        ref = copy.deepcopy(self.model)
+        ref.load_state_dict(source if isinstance(source, dict) else source.state_dict())
+        ref.eval()
+        ref.requires_grad_(False)
+        self.anchor_model, self.anchor_info = ref, dict(info or {})
+
+    def load_anchor(self, path: str | Path) -> dict:
+        """Take the policy of the checkpoint ``path`` as the reference (its network must be the trainer's)."""
+        ckpt = torch.load(Path(path), map_location=self.device, weights_only=True)
+        stored = ckpt.get("model_class", model_class_name(ActorCritic))
+        if stored != model_class_name(self.model) or ckpt["model_kwargs"] != self.model.config_dict():
+            raise ValueError(f"anchor reference {path}: network {stored} {ckpt['model_kwargs']} does not match the trainer's "
+                             f"{model_class_name(self.model)} {self.model.config_dict()}")
+        self.set_anchor(ckpt["model"], {"source": str(path), "step": int(ckpt.get("global_step", 0))})
+        return ckpt
 
     # ------------------------------------------------------------------ training loop
     def hyper(self, total_steps: int | None = None) -> tuple[float, float]:
@@ -556,6 +648,15 @@ class PPO:
         row["reward/scale"] = self.reward_scale
         row.update({f"loss/{k}": float(upd[k]) for k in ("policy_loss", "value_loss", "entropy", "approx_kl", "clip_frac",
                                                           "explained_var", "grad_norm", "kl_stop", "minibatches")})
+        if self.anchor_configured:  # every column from the first row on (progress.csv fixes its columns then); NaN without a reference
+            nan = float("nan")
+            keys = ["kl_fwd", "kl_rev"] + [f"{w}_{g}" for g in (self.action_groups or {}) for w in ("p", "ref")]
+            meter = upd["anchor_meter"]
+            row["loss/anchor_kl"] = float(upd.get("anchor_kl", nan))
+            row.update({f"anchor/{k}": float(meter.get(k, nan)) for k in keys})
+            row["anchor/coef"] = self.cfg.anchor_coef
+            row["anchor/ref_step"] = float(self.anchor_info.get("step", nan)) if self.anchor_model is not None else nan
+            row["anchor/ref_launched_rate"] = float(self.anchor_info.get("launched_rate", nan)) if self.anchor_model is not None else nan
         row["opt/lr"], row["opt/ent_coef"] = lr, ent_coef
         row["value/mean_raw"] = float(buf.values.mean()) * self.value_denorm
         row["policy/valid_actions"] = float(buf.mask.sum(-1, dtype=torch.float32).mean())
@@ -642,6 +743,8 @@ class PPO:
             "best_return": self.best_return,
             "wall_s": self._wall,
             "recent_episodes": list(self.recent),
+            **({"anchor": {"model": self.anchor_model.state_dict(), "info": dict(self.anchor_info)}}
+               if self.anchor_model is not None else {}),
         }
 
     def snapshot(self) -> dict:
@@ -649,6 +752,7 @@ class PPO:
         enough to resume from (with a fresh optimiser).  About a third of the size of a checkpoint."""
         state = self.checkpoint()
         del state["optimizer"], state["recent_episodes"]
+        state.pop("anchor", None)  # a snapshot is a policy; a run trained on from it names its reference again (anchor_ref)
         state["snapshot"] = True
         return state
 
@@ -690,6 +794,10 @@ class PPO:
         self._wall = float(ckpt.get("wall_s", 0.0))
         self.recent.clear()
         self.recent.extend(ckpt.get("recent_episodes", []))
+        if "anchor" in ckpt:
+            self.set_anchor(ckpt["anchor"]["model"], ckpt["anchor"]["info"])
+        else:
+            self.anchor_model, self.anchor_info = None, {}
         self.gen.manual_seed(self.cfg.seed + self.update_idx)  # env state is not restored; continue with fresh noise
         self._obs = self._mask = None
         return ckpt

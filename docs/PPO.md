@@ -244,6 +244,8 @@ policy is measured on the minibatch; if it exceeds `1.5 * target_kl` (0.03) the 
 | `separate_value_trunk`, `policy_head_gain` | True, 0.01 | |
 | `seed`, `stat_window`, `log_interval`, `save_interval` | 0, 512, 1, 25 | episode statistics are means over the last `stat_window` episodes |
 | `snapshot_steps` | 0 (off) | keep the policy each time the step counter passes a multiple of this (section 5) |
+| `anchor_coef`, `anchor_kl`, `anchor_ref` | 0 (off), forward, none | KL term towards a reference policy, its direction, a checkpoint as the fixed reference (section 14) |
+| `anchor_eval_steps`, `anchor_eval_episodes`, `anchor_eval_gate`, `anchor_start`, `anchor_margin` | 0 (off), 256, 0.1, 0.5, 0.03 | `train_macro` picks the reference by evaluation (section 14) |
 
 These defaults are reasoned, verified on the toy tasks, and were used unchanged for the one
 training run on the simulator (section 9), where they were sufficient.  They have **not** been
@@ -934,7 +936,8 @@ the decision limit as a real end took seeds 5 and 6 from 61.7 % and 28.5 % to 97
 and seeds 3 and 4 from 92.6 % and 98.4 % to 0.4 % and 46.9 %.  A change has to be judged on
 many runs; two prove nothing here.  The curve of the training games is no guide either: it
 counts the games that end, lags the policy by a game's length times the number of envs, and
-read 64 % for the run that evaluated at 0.4 %.
+read 64 % for the run that evaluated at 0.4 %.  Section 14 bounds the drift with a KL anchor towards a reference chosen by evaluation
+(eight seeds: one drift against three, a no-harm result from scratch; continued from a drifted peak it clearly helps).
 
 The decision limit as a real end was the fix a reading of the code suggested.  Both limits are
 truncations: the return of a cut game is bootstrapped from the critic (section 3.3), and the
@@ -1087,3 +1090,284 @@ making the wider search the default are changes to the default game (the cap is 
 the simulator's reference games change with it); they were proposed separately (issue 18) and agreed by both owners on 2026-12-04: `CAP_POLE = 200` in
 `spec.py` (no part of a fingerprint, so checkpoints load as before), and `min_wells` 8 in the executor.  24 of 24 is one
 checkpoint per policy on 24 maps: it says these two causes are gone, not that every map launches.
+
+## 14. The KL anchor
+
+Section 12 leaves one run in three of the recipe drifting after its peak.  The drift is not a jump: in
+`progress.csv` the KL of every update to its rollout policy (`loss/approx_kl`) is the same in healthy and drifted runs
+(median 0.009, 0.003 - 0.033; after 40 M decisions one KL early stop in `sim_slt_s3` and one in `kl_ctrl_s8`), while a drifted policy walks over some 400 such updates from 31 % to 86 %
+hand crafts and from 10 % to 0.2 % WAIT (`sim_slt_s3`, 60 M to 160 M).  The clipped surrogate bounds each step, not where the
+steps lead, and finding 7 says the advantages along that walk are flat.  The anchor is a bound on where they lead: a KL term
+towards a reference policy in the policy loss,
+
+```
+loss = PPO loss + anchor_coef * mean over the batch of KL(reference || policy)      (anchor_kl "forward"; "reverse": KL(policy || reference))
+```
+
+over the valid actions of each state (`distributions.kl`).  The forward direction is the cross-entropy to the reference: it charges
+an action the reference takes for losing its probability, which is how the drifts of section 12 look (WAIT, late RESEARCH,
+seed 5's inserter assemblers); the reverse direction charges almost nothing for dropping an action.  With advantages normalised
+to unit spread, a KL-regularised policy settles near log(policy / reference) = A / `anchor_coef`, so a coefficient of 0.1 lets a
+flat-direction nudge of 0.02 standard deviations move a probability by about a fifth of itself and a real advantage of 0.5
+through.  It costs one forward pass of the reference per minibatch.
+
+**Which reference.**  A reference that follows the policy (a lagged copy, an average of its weights) slows every movement by the
+same factor, good and bad: it bounds speed, not destination.  (That is a reason, not a result: the slower policy of section 12
+finding 6, `--lr 1.5e-4`, moved only about 15 % less per update - median `loss/approx_kl` 0.007 against 0.008, summed over 100 M
+to 200 M 2.6 - 2.8 nats against 3.0 - 3.3 for the recipe - so a lagged reference is untested, not rejected.)  So the reference
+is fixed and moves only when an evaluation says the policy is better:
+
+* `--anchor-ref CKPT`: the policy of that checkpoint, fixed (a continuation from a snapshot names it again; snapshots do not carry
+  the reference).
+* `--anchor-eval-steps N`: every N decisions (with the snapshots, `--snapshot-steps N`, these are the same policies) the policy
+  plays `--anchor-eval-episodes` (256) simulated games on fixed maps (seed + 30 000, the same maps every time, so scores compare
+  without the noise of different maps).  The first policy that launches in `--anchor-start` (0.5) of them becomes the reference;
+  after that a policy replaces it when it launches in `--anchor-margin` (3 points, the noise of 256 games) more than the reference
+  did.  The evaluations start once the training games launch in `--anchor-eval-gate` (0.1) of their games.  With both options the
+  given reference is scored once on the same maps before the first comparison.
+
+The reference and its scores are stored in the checkpoints (`anchor`), so a resume keeps it; `anchor_log.json` lists every
+evaluation (`taken` when the policy became the reference).  Whenever a reference exists, `progress.csv` carries a drift meter
+measured before each update on states of the batch: `anchor/kl_fwd`, `anchor/kl_rev` and the share of each action group under
+the policy and the reference (`anchor/p_craft`, `anchor/ref_craft`, ...), also with `--anchor-coef 0`, where training is
+unchanged (the meter draws no random numbers; `tests/test_anchor.py`).  An anchor evaluation takes about as long as its longest
+game (2 - 4 minutes on the RTX 4070 SUPER), so evaluating every 1e7 decisions adds about half an hour to a run of 2e8.
+
+`scripts/drift_kl.py RUN A B` measures how far a policy moved between two checkpoints (both KLs on the states each of them
+visits, by action group and game hour), and `scripts/anchor_report.py RUN...` puts a set of runs side by side: final evaluation,
+peak by `scripts/select_checkpoint.py` on fresh games, the drop between them, the references.
+
+### Results (2026-12-08 / 09)
+
+Simulator results under the logistics abstraction, all with the recipe, 2.0e8 steps and a final evaluation of 256 sampled games
+(`runs/kl_*`; the peak and the drop are those of `scripts/anchor_report.py`: the best policy by `select_checkpoint.py` on fresh
+games against the final evaluation, a drop of more than 10 points counts as a drift).
+
+**Step 0: how far a drift goes.**  `drift_kl.py` between the peak and the last checkpoint of the old drifted runs: `sim_rec_s6`
+(138 M to 200 M) KL(peak || last) 2.4 and KL(last || peak) 1.8 nats; `sim_ac_s5` (157 M to 200 M) 1.9 and 1.5; `sim_slt_s3` (66 M
+to 200 M) 3.9 and 2.4 on the peak's states and 7.0 and 3.5 on the last's, where the peak policy would build in 68 % and hand
+craft in 24 % of the decisions and the last builds in 6 % and hand crafts in 90 % (`runs/kl_step0/`).  The KL between the two checkpoints is about the sum of the per-update KLs
+between them (`loss/approx_kl` summed: 1.65 nats for `sim_rec_s6`, 1.05 for `sim_ac_s5`, 4.21 for `sim_slt_s3`).  That is what a
+random walk of ordinary steps accumulates; steps that kept one direction would add up to far more, since the KL grows with the
+square of the displacement.  A drift is not a steady push but a wandering that ends somewhere bad, and a healthy run wanders as
+much (below).
+
+**Step 1: eight controls** (`runs/kl_ctrl_s1..8`, the recipe unchanged, seeds 1 - 8):
+
+| seed | end | peak (fresh games) | drop | decisions | game hours |
+|---|---|---|---|---|---|
+| 1 | 44.5 % | 55.5 % at 80 M | 10.9 (drift) | 12 192 | 11.3 |
+| 2 | 85.2 % | 93.0 % at 170 M | 7.8 | 8 440 | 8.9 |
+| 3 | 96.1 % | 94.5 % at 200 M | -1.6 | 5 538 | 7.7 |
+| 4 | 30.9 % | 51.6 % at 144 M | 20.7 (drift) | 14 094 | 11.6 |
+| 5 | 95.7 % | 95.3 % at 180 M | -0.4 | 5 986 | 8.7 |
+| 6 | 56.6 % | 53.5 % at 180 M | -3.1 | 10 892 | 10.6 |
+| 7 | 39.1 % | 57.0 % at 60 M | 18.0 (drift) | 9 773 | 11.5 |
+| 8 | 7.0 % | 6.2 % at 190 M | -0.8 | 10 598 | 12.0 |
+
+Three drift, three are healthy and two learn late: seed 6 never reaches half of its training games, seed 8 has researched
+everything by 60 M and launches only from 185 M.  Median end 50.6 %, median 10.95 game hours.
+
+The drop compares a peak on one set of maps (seed + 20 000) with an end on another (seed + 10 000).  On one set, the selection's own
+scores of every snapshot, the drops are 12.1, 14.1, 23.0 and 19.5 points for seeds 1, 2, 4 and 7: by that measure four controls
+drift, seed 2 among them.  The scores also swing: after 100 M two snapshots 10 M apart differ by 4.4 - 19.3 points on average
+(seed 8, which hardly launches, 1.0; at most 37 points), on the same 256 maps (the noise of 256 games is about 3 points).  Where a run
+stands at 200 M is in part the phase of a swing.
+
+On the code of section 12 the recipe reached 91 - 98 % in four runs of six (median 92 %); here, on `master` of 2026-12-08, three
+of eight reach 85 % or more (median 50.6 %).  With these numbers the difference is not significant (Mann-Whitney, two-sided
+p = 0.23), and a seed carries nothing from one code version to the next: seeds 1, 4 and 5 gave 91.4, 98.4 and 61.7 % then and
+44.5, 30.9 and 95.7 % now.  The two sets are not reconciled.
+
+**Step 2: the coefficient, from the peaks of the drifted controls.**  Each drifted control continued from its peak (seed 4 from
+`ckpt_best.pt` at 144 M, seed 7 from its 60 M snapshot, seed 1 from its 80 M one) to 2.0e8, anchored to that checkpoint
+(`--anchor-ref`, fixed), four times (`runs/kl_scr_sS_bB`; a continuation keeps the run's seed, so the final evaluation plays the
+control's maps):
+
+| source (peak) | `anchor_coef` 0 | 0.03 | 0.1 | 0.3 |
+|---|---|---|---|---|
+| seed 4 (51.6 %) | 44.9 % | 91.0 % | 88.7 % | 80.5 % |
+| seed 7 (57.0 %) | 52.3 % | 80.9 % | 76.6 % | 70.7 % |
+| seed 1 (55.5 %) | 69.1 % | 82.0 % | 63.3 % | 64.1 % |
+| mean | 55.4 % | 84.6 % | 76.2 % | 71.7 % |
+
+Without the anchor the policy walks away from the peak again (the meter: KL(reference || policy) median 1.3 and 1.9 nats, at most
+2.2 and 5.6, seeds 4 and 7); with 0.03 it stays within 0.19 - 0.23 nats (median, at most 0.40) and ends 13 - 46 points above
+the unanchored arm and 24 - 39 points above the reference it is tied to.  A stronger anchor gains less, and on seed 1 0.1 and
+0.3 end below no anchor.  The sources were chosen because their controls ended low, and the unanchored arms themselves
+ended 13 - 25 points above those controls (69.1 % against 44.5 %, 44.9 % against 30.9 %, 52.3 % against 39.1 %): a continuation
+from a peak, with new games, is a new draw.  Gains over the controls or over the reference mix the anchor with that; the clean
+comparison is within a source, against the unanchored arm.  The rule fixed before step 2 (the coefficient of 0.03, 0.1, 0.3 with the best mean, ties to the
+smaller, `runs/kl_step3_beta.json`) chose 0.03.
+
+**Step 3: from scratch, with the ratchet** (`runs/kl_anc_s1..8`: the recipe and `--anchor-coef 0.03 --anchor-eval-steps 1e7`,
+the defaults otherwise, the same seeds as the controls).  Until the first reference an anchored run is its control (the
+evaluations draw none of the training's random numbers; both reach half of their training games at the same step), so each
+pair differs by the anchor only:
+
+| seed | control end | anchored end | anchored peak | drop | decisions | game hours | references taken at (score on the anchor's maps) |
+|---|---|---|---|---|---|---|---|
+| 1 | 44.5 % | 63.3 % | 65.6 % at 150 M | 2.3 | 5 831 | 10.7 | 90 M (52 %), 130 M (63 %) |
+| 2 | 85.2 % | 93.8 % | 87.9 % at 180 M | -5.9 | 3 707 | 8.3 | 90, 100, 170 M (69, 86, 90 %) |
+| 3 | 96.1 % | 98.4 % | 95.3 % at 197 M | -3.1 | 4 206 | 7.7 | 100, 110, 120, 140 M (67 - 94 %) |
+| 4 | 30.9 % | 30.9 % | 51.6 % at 144 M | 20.7 (drift) | 14 094 | 11.6 | none |
+| 5 | 95.7 % | 94.1 % | 92.6 % at 170 M | -1.6 | 5 249 | 8.9 | 120, 130, 160, 170 M (59 - 94 %) |
+| 6 | 56.6 % | 58.6 % | 60.9 % at 200 M | 2.3 | 9 896 | 10.7 | 180, 190, 200 M (50 - 59 %) |
+| 7 | 39.1 % | 84.0 % | 82.4 % at 200 M | -1.6 | 4 058 | 9.3 | 60, 80, 130, 160, 180 M (58 - 85 %) |
+| 8 | 7.0 % | 7.0 % | 6.2 % at 190 M | -0.8 | 10 598 | 12.0 | none |
+
+Against the criterion fixed before the runs:
+
+| criterion | controls | anchored | |
+|---|---|---|---|
+| at most 1 of 8 drops more than 10 points from its peak | 3 | 1 | met |
+| median end not more than 3 points below the controls | 50.6 % | 73.6 % | met |
+| median game hours not more than 0.5 h above | 10.95 h | 10.00 h | met |
+| half of the training games launch not much later | | the same step (seed 7: 69 M against 71 M; seed 6: 197 M, the control never) | met |
+
+What it shows.  From scratch the anchor does no harm; a gain is not established.  None of the runs whose anchor took a
+reference drifted, but the two drifted controls it seems to rescue are weak evidence: seed 7 took its first reference at 60 M,
+the very policy step 2 started from, so it largely repeats step 2's seed-7 arm (84.0 % against 80.9 %); and for seed 1 step 2's
+unanchored continuation from the same peak ended at 69.1 %, above the anchored run's 63.3 %.  Seed 6's anchor acted only from
+180 M on.  One drift in eight against three is p = 0.28 (Fisher, one-sided).  The anchor holds a selection by evaluation, so
+its fair comparator is the control plus `select_checkpoint.py`: over the six pairs with a reference the anchored end is 7.2
+points above the control's selected checkpoint (+7.8, +0.8, +3.9, -1.2, +5.1, +27.0 for seeds 1, 2, 3, 5, 6, 7) and the anchored
+run's own selected checkpoint 6.0 points above it, most of it seed 7.  The criterion was a no-harm test: its drift count asks
+mostly whether a reference was taken, its median is a bound from below.  What the anchor measurably does is damp the swings:
+after 100 M two snapshots 10 M apart differ by 2.7 - 7.7 points on average (seeds 1, 2, 3, 5 and 7, all anchored by 120 M),
+against 4.4 - 19.3 for the controls.  The decisions per game fall with it (median 5 540 against 10 190).  The one drift left, seed 4, is the control again: its policy never launched in
+half of the anchor's games (44, 16, 37, 34, 45, 20, 2, 12, 31 % from 120 M to 200 M), so `anchor_start` never let a reference in;
+seed 8 never got near it.  The anchor protects a peak only once the peak reaches `anchor_start` on the anchor's maps, and a run
+that swings below it is not protected.
+
+How far the policies move late (`drift_kl.py` as in step 0, `runs/kl_step0/kl_*`; KL(early || late) and KL(late || early),
+first on the early policy's states, then on the late one's).  The healthy control of seed 3 moved from 140 M to 200 M as far as
+the drifted runs of step 0 did: 2.0 and 2.0 nats (3.3 and 2.5), its WAIT going from 8 % to 0 % of the decisions (20 % to 2 % on
+the late states) at 96 % launches.  Its anchored twin moved 0.3 and 0.4 (0.3 and 0.3) and kept WAIT at 6 - 8 %.  Seed 7 from its
+60 M peak to 200 M: the control 3.7 and 2.3 (6.3 and 3.1), WAIT 12 % to 0 % and hand crafts 44 % to 61 %; the anchored run,
+through five references, 1.1 and 1.0 (1.6 and 1.3), WAIT 12 % to 6 %.  So the size of a movement does not tell a drift from a
+healthy run (a healthy control moves as much, in a direction that costs it nothing, and erodes WAIT as well); the anchor slows
+all of it, to a few tenths of a nat between two references, and what is left is the movement its evaluations accepted.  The
+per-update steps are the same size with and without it (`loss/approx_kl` summed from 140 M to 200 M: 1.62 nats for the seed-3
+control, 1.45 for its twin; seed 7 from 60 M: 4.59 and 4.23): the control's steps add up like a random walk's, the anchored
+run's keep returning towards the reference.
+
+The training games against the frozen policy (`runs/kl_gap/s4_180.json`, script `runs/kl_jobs/gap_test.py`).  In a drift the
+launch rate of the training games runs far above what the policy launches when it is frozen: seed 4 at 180 M reads 61 % in
+`progress.csv` (about 8 400 decisions per game) while its 180 M snapshot launches in 2 % of the anchor's games (15 900 decisions),
+and no snapshot from 120 M on, the span its training games were played over, reached more than 45 %.  It is not a difference
+between training and evaluation games: the frozen 180 M policy played by the trainer's own rollout code (`PPO.collect`, the
+training env with its staggered first games, no update; 1 024 envs, 40 000 decisions each) launches in 3.4 % of 1 285 games once
+the envs are spread, at 15 700 decisions per game.  (Right after the start, when only short games have ended, the window of 512
+games read 75 %, 42 % and 8.5 % at 10 000, 15 000 and 20 000 decisions per env: the reason for `--resume-warmup`.)  Nor does an
+old early game with a new late game beat both: on the anchor's maps the 150 M policy launches in 33.6 %, the 180 M one in 1.6 %,
+the 150 M one for the first four game hours and then the 180 M one in 35.5 %, the reverse in 4.3 %.  The game is lost in its
+first four hours, and the 180 M policy plays the rest as well as the 150 M one.
+
+A training game, though, is played by some 120 - 250 successive policies, one per update, and played that way the snapshots do
+much better than alone (`runs/kl_gap/s*_mixture.json`, `runs/kl_jobs/mixture_test*.py`; each run's anchor maps, 256 games per
+arm).  "Cycle" changes the acting policy every 64 decisions, one rollout, among the five snapshots of 140 - 180 M; "in order"
+plays each game with 140 M, then 150 M and so on, 3 200 decisions each, as a training game meets ever newer policies:
+
+| run | snapshots alone: mean (best) | cycle | in order | training games, 140 - 180 M |
+|---|---|---|---|---|
+| seed 4, drifting | 28 % (45 %) | 44.9 % | 53.1 % | 55 % |
+| seed 7, drifting | 27 % (34 %) | 41.4 % | 34.0 % | 41 % |
+| seed 2, healthy | 84 % (92 %) | 91.0 % | 82.0 % | 77 % |
+
+In the two drifting spans the training games launch 14 - 27 points more than the snapshots do on average, and the snapshots
+played together come most or all of the way; which arm does best differs between the runs, and neither beats the best single
+snapshot by more than about two standard errors.  In the healthy span the training games are a little below the snapshots.
+(Single points of the training curve swing: seeds 4 and 7 read 61 % and 60 % at 180 M, against 55 % and 41 % over 140 - 180 M.)
+So the training games measure the sequence of policies, not the policy: a policy that keeps one failure all game long (seed 4 at
+180 M: 2 % frozen) sits in a training whose games launch in 55 - 60 %, and the advantages PPO computes come from those games.
+That a drift is invisible to the learner, and that what holds it is an evaluation of frozen policies (the selection of section
+12, the anchor's ratchet) rather than any change of reward, critic or lambda, would both follow.  Section 12 finding 6 calls
+this gap a lag; it is not one.
+
+**Fewer policies per game** (`runs/kl_fe_s4`, `_s7`, `_s1`, `runs/kl_jobs/fe.sh`).  The step-2 sources continued to 2.0e8 without
+the anchor but with 512 envs and rollouts of 512 decisions instead of 4 096 and 64: the same batch of 262 144 decisions and the same
+minibatches, but a game is played by some 10 - 30 policies instead of 120 - 250:
+
+| source (peak) | `anchor_coef` 0 | 0.03 | 512 x 512, no anchor |
+|---|---|---|---|
+| seed 4 (51.6 %) | 44.9 % (15 230 decisions) | 91.0 % (5 010) | 89.1 % (4 780) |
+| seed 7 (57.0 %) | 52.3 % (12 960) | 80.9 % (3 480) | 84.4 % (6 700) |
+| seed 1 (55.5 %) | 69.1 % (9 140) | 82.0 % (4 440) | 77.7 % (6 880) |
+| mean | 55.4 % | 84.6 % | 83.7 % |
+
+As far as three continuations go, fewer policies per game hold a drifting run about as well as the anchor, without evaluations
+in the loop.  The policy moves as much per update as in the recipe (`loss/approx_kl` median 0.007 - 0.009, summed 1.5 - 4.6
+nats), its entropy falls as in the controls (1.3 - 1.8 at 200 M; the anchored arms 2.2 - 2.5), and its training games agree with
+its final evaluation (the last 40 updates 93, 82 and 76 % against 89.1, 84.4 and 77.7 %).  So neither a smaller step nor a wider
+distribution is what holds it; what changed is the number of policies a game is played by.  Each arm is one run, and the
+unanchored arms are single draws too (the spread of repeated draws is not measured).  It costs speed: 512 envs train at about
+46 000 decisions per second against about 135 000 (a continuation of 140 M took 51 minutes).
+
+**Pre-registered, 2026-12-10, before any run: fewer policies per game from scratch.**
+
+* Runs: the recipe with `--num-envs 512 --rollout-len 512`, seeds 1 - 12, 2.0e8 steps, snapshots every 1e7, a final evaluation
+  of 256 sampled games, then `scripts/select_checkpoint.py` (`runs/kl_fe0_s1..12`, `runs/kl_jobs/fe0.sh`).  Controls: the recipe
+  unchanged, seeds 1 - 12 (`runs/kl_ctrl_s1..8` above and new `runs/kl_ctrl_s9..12`, `runs/kl_jobs/ctrl.sh`).  The same code and
+  maps for all: branch `kl-anchor` on `master` a308bc0.  The runs are not paired, since the env count changes a run from its
+  first step.
+* Main measure: the median of the twelve 512 x 512 runs' final evaluations, against the median of the twelve controls' checkpoints
+  selected by `select_checkpoint.py` (their scores on fresh games): the new recipe as it ends against the old one as selection
+  deploys it.  Better if that median is higher and a one-sided Mann-Whitney test gives p < 0.05; no worse if it is at most 3
+  points lower; worse otherwise.
+* Second measure: the number of runs in each arm whose launch rate falls by more than 10 points from the selected checkpoint to
+  the last, both re-scored on one fresh set of 256 maps (the run's seed + 30 000, a fresh env for each, so the same maps;
+  `runs/kl_jobs/rescore.py`, results in `runs/kl_rescore/`).  Reported with a one-sided Fisher test; it decides nothing alone.
+* Also reported, deciding nothing: the selected checkpoints of the two arms against each other, decisions per game, game hours,
+  the gap between the training games and the final evaluation, wall-clock time.
+
+**Result, 2026-12-12: worse.**  Launch rates in the simulator on 256 sampled games each (`runs/kl_fe0_s1..12`,
+`runs/kl_ctrl_s1..12`, `runs/kl_rescore/`; the numbers below by `runs/kl_jobs/fe0_result.py`).  "Final" is the evaluation at
+2.0e8, "selected" the checkpoint `select_checkpoint.py` picks, scored on its fresh games, and "drop" the fall from the selected
+checkpoint to the last one on the re-scoring maps:
+
+| seed | 512 x 512: final | selected (step) | drop | recipe: selected (step) | final | drop |
+|---|---|---|---|---|---|---|
+| 1 | 82.8 % | 91.0 % (144 M) | 3.5 | 55.5 % (80 M) | 44.5 % | 7.4 |
+| 2 | 0.0 % | 91.0 % (52 M) | 93.0 | 93.0 % (170 M) | 85.2 % | 11.3 |
+| 3 | 66.4 % | 79.3 % (180 M) | 10.2 | 94.5 % (200 M) | 96.1 % | 0.0 |
+| 4 | 0.0 % | 74.6 % (50 M) | 81.2 | 51.6 % (144 M) | 30.9 % | 19.5 |
+| 5 | 0.0 % | 98.0 % (100 M) | 97.7 | 95.3 % (180 M) | 95.7 % | 3.1 |
+| 6 | 63.3 % | 86.3 % (150 M) | 26.6 | 53.5 % (180 M) | 56.6 % | -1.2 |
+| 7 | 0.0 % | 78.1 % (46 M) | 79.7 | 57.0 % (60 M) | 39.1 % | 17.6 |
+| 8 | 31.6 % | 39.8 % (50 M) | 4.7 | 6.2 % (190 M) | 7.0 % | 2.0 |
+| 9 | 8.2 % | 82.0 % (80 M) | 73.0 | 85.5 % (200 M) | 85.5 % | 0.0 |
+| 10 | 100.0 % | 99.2 % (200 M) | 0.0 | 42.2 % (50 M) | 0.0 % | 39.1 |
+| 11 | 0.0 % | 79.7 % (70 M) | 86.7 | 67.2 % (50 M) | 17.2 % | 55.9 |
+| 12 | 73.8 % | 79.7 % (200 M) | 0.0 | 89.1 % (200 M) | 89.5 % | 0.0 |
+| median | 19.9 % | 80.9 % (90 M) | | 62.1 % (175 M) | 50.6 % | |
+
+Main measure: the median final evaluation of the 512 x 512 runs, 19.9 %, is 42.2 points below the median of the controls'
+selected checkpoints, 62.1 % (one-sided Mann-Whitney for higher: U = 40, p = 0.97).  By the rule set before the runs, worse.  Five
+of the twelve end at 0 % and one at 8.2 %, each with games that run into the 20 000-decision limit in 3.4 - 8.8 game hours: the
+hand-craft drift of section 12.  Second measure: 8 of the 12 runs fall by more than 10 points from the selected checkpoint to the
+last, against 5 of the 12 controls (one-sided Fisher for fewer in the new arm: p = 0.95; for more: p = 0.21); six of the eight
+fall by 73 - 98 points, the largest fall of a control is 56.
+
+Also reported, deciding nothing.  The selected checkpoints of the new arm are better than the controls' (median 80.9 % against
+62.1 %, Mann-Whitney p = 0.12), launch in fewer decisions (median 4 373 against 5 887 per game) and in shorter games (9.3 against
+10.4 game hours), and are found earlier (median 90 M against 175 M): the 512 x 512 runs learn the launch sooner and higher, and
+then lose it more often and more completely than the recipe.  Their training games agree with their final evaluations (the last
+40 updates minus the final evaluation: within 1 point in eight runs, at most +19 and -20; the drifted runs read 0 - 7 % in their
+training games too), so here the drift is visible to the learner and happens anyway.  The reading above, that a drift survives
+because the training games are played by 120 - 250 policies and hide it, is therefore not what keeps a run from recovering; at
+most it is one of the things that hide it.  Training took 70 - 110 minutes per run against 21 - 34 for the controls, plus 11 - 41
+minutes of checkpoint selection in either arm (the 512 x 512 runs and controls 9 - 12 under the same CPU load).
+
+Why the continuations held and the runs from scratch do not is not tested.  The continuations started at 140 M, where the
+learning rate is down to 37 % of its start and the entropy bonus to 0.0044; the runs from scratch drift after peaks at 46 -
+100 M, where the learning rate is still 55 - 80 % of its start.  And a batch of 512 x 512 decisions comes from 512 games where
+the recipe's comes from 4 096.  Either could explain it.  The recipe is unchanged, and checkpoint selection (section 12) stays
+the defence against the drift.
+
+What it does not show.  One run per seed, eight seeds.  The six anchored policies keep a wider distribution (entropy at 200 M 1.8 -
+2.7 against 1.2 - 1.7 for the controls): the forward KL charges every action the reference still takes, so part of the gain may
+be what a larger entropy bonus would buy; that control is not run.  The real game is not tried.  The evaluations cost 2 - 3
+minutes each, 25 - 40 minutes in a run of 2.0e8 (an anchored run took 47 minutes to 1 h 33 with the checkpoint selection, a
+control 37 - 50 minutes).  Open: a start that does not wait for 50 % (a lower `anchor_start`, or the best policy so far once
+the training games launch), which would have covered seed 4.
