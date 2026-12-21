@@ -265,6 +265,60 @@ def test_undo_returns_what_the_parts_held_counts_the_moves_and_the_record_is_tru
     assert jgame.stock("iron-ore") == before["iron-ore"] + 2 * 25  # everything the two chests held came back (the hook put 25 into each)
     after = be.counters_report(0, force=True)["moved"]["depot_hauling"]["removed"].get("iron-ore", 0)
     assert after - n0 >= 25
+    ev = be.instances[0].call("macro_evidence")  # tenth review: the 50 ore came back by a counted move, so the machine did not LOSE them (lost_items would add them to what the removal floor allows a second time)
+    assert not (ev.get("lost_items") or {}).get("iron-ore"), ev.get("lost_items")
+
+
+class NoOutputInserter:
+    """The oracle's cell without its output inserter (ins1, furnace, chest; the oracle's third placement, the output inserter, is dropped): the furnace smelts and nothing takes the plates out."""
+    skill_hash = "test:no-output"
+
+    def __init__(self, inner):
+        self.inner, self.n = inner, 0
+
+    def reset(self):
+        self.inner.reset()
+        self.n = 0
+
+    def act(self, obs, mask):
+        self.n += 1
+        a = self.inner.act(obs, mask)
+        if self.n == 3:  # the output inserter: not placed, the chest follows
+            a = self.inner.act(obs, mask)
+        return a
+
+
+@pytest.fixture(scope="module")
+def tbackend(lspec):
+    """A game whose job timeout (9 000 ticks) falls inside the measuring window (20 000 ticks): a job whose cell stands and works is ended by the timeout, which undoes it."""
+    be = RealBackend(lspec, 1, instance_ids=[98], seed=SEED, cfg=RealConfig(reseed=False, measure_logistics=True, executor={"job_timeout": 9000, "measure_ticks": 20000}))
+    yield be
+    be.close()
+
+
+@pytest.mark.factorio
+def test_undo_banks_the_cell_s_real_moves_before_it_empties_the_furnace(tbackend):
+    """Eleventh review, 11-A5: ``undo`` emptied the furnace before ``unregister`` banked the cell's real moves from its slots, so every plate that was finished read as taken out by the cell's inserters
+    (real_out 36 where the truth is 0).  A cell without its output inserter, ended by the job timeout with plates finished: after the undo no plate is lost with the machine (it came back), none
+    was taken out by an inserter, and the ore the input inserter put in is counted."""
+    tbackend._drivers[0].__dict__.pop("advance", None)
+    tbackend.reset()
+    g = JobGame(tbackend)
+    g.use(NoOutputInserter(g.oracle))
+    be = tbackend
+    g.power()
+    be.cheat(0, items=CELL_ITEMS)
+    plates0 = g.stock("iron-plate")
+    g.do("build", KIND)
+    rec = g.until_job_ends(limit=200)
+    ev = be.instances[0].call("macro_evidence")
+    plates = g.stock("iron-plate") - plates0
+    print("undo/real test:", rec["status"], rec["placements"], "plates", plates, "real_in", ev.get("real_in"), "real_out", ev.get("real_out"), "lost_items", ev.get("lost_items"))
+    assert rec["status"] == "timeout" and rec["placements"] == 3, rec
+    assert plates > 0, "the furnace finished plates"
+    assert not (ev.get("lost_items") or {}).get("iron-plate"), "the plates came back by the undo: not lost with the machine"
+    assert not (ev.get("real_out") or {}).get("iron-plate"), "no inserter of the cell took a plate out"
+    assert float((ev.get("real_in") or {}).get("iron-ore", 0.0)) >= plates, "the ore the input inserter put in is counted"
 
 
 @pytest.mark.factorio
@@ -491,3 +545,55 @@ def test_a_flat_build_that_moves_the_character_during_a_job_does_not_stop_the_jo
     jgame.do("build", "burner-mining-drill:iron-ore")  # a flat build far away: the planner moves the character off its site
     rec = jgame.until_job_ends()
     assert rec["status"] == "connected" and rec["placements"] == 4 and be._drivers[0].rejected == 0, (rec, be._drivers[0].why, before, be._drivers[0].log[-6:], be._drivers[0].calls)
+
+
+@pytest.mark.factorio
+def test_a_cell_over_its_products_cap_eats_no_ingredients_and_a_cell_under_it_is_fed(jgame):
+    """Issue 61 (Skytlz): the daemon fed a job cell's input chest whatever the stock of the product, so the cell kept crafting into its own output chest
+    (not stock) at the cap.  A flat crafter is held by ``collect``'s ``blocked``; ``serve_cell`` now reads the same rule and skips the feeding, refuelling
+    still runs.  A cell under the cap is fed as before."""
+    be = jgame.be
+    jgame.power()
+    be.cheat(0, items={**CELL_ITEMS, "iron-ore": 3000})
+    jgame.do("build", KIND)
+    jgame.until_job_ends()
+    cap = float(be.info(0, caps=True)["caps"]["iron-plate"])
+
+    def fed():
+        return be.counters_report(0, force=True)["moved"]["depot_hauling"]["inserted"].get("iron-ore", 0)
+
+    jgame.do("wait_long", n=3)
+    before = fed()
+    jgame.do("wait_long", n=6)
+    assert fed() > before  # under the cap: the cell is fed
+    be.cheat(0, items={"iron-plate": cap + 20 - jgame.stock("iron-plate")})  # the product is over its cap
+    jgame.do("wait_long", n=2)  # (what the input chest already held is worked off)
+    over = fed()
+    jgame.do("wait_long", n=8)
+    assert jgame.stock("iron-plate") >= cap and fed() == over  # over the cap: not a single ore more
+    assert be.instances[0].call("macro_jobs", since=0)["flat"] == 0
+    be.cheat(0, items={"iron-plate": -jgame.stock("iron-plate")})  # under the cap again
+    jgame.do("wait_long", n=8)
+    assert fed() > over
+
+@pytest.mark.factorio
+def test_a_job_built_with_its_product_at_the_cap_ends_connected_and_is_held_after_its_window(jgame):
+    """Review of issue 61: the cap does not hold a cell while its job runs (``cell.job``): a furnace built with the iron plate over its cap measures a flow
+    (connected; it read partial, flow 0, 0 ore fed, when the daemon blocked the feeding from the first service).  After the window the cap holds."""
+    be = jgame.be
+    jgame.power()
+    be.cheat(0, items={**CELL_ITEMS, "iron-ore": 3000})
+    cap = float(be.info(0, caps=True)["caps"]["iron-plate"])
+    be.cheat(0, items={"iron-plate": cap + 20 - jgame.stock("iron-plate")})
+    jgame.do("build", KIND)
+    rec = jgame.until_job_ends()
+    assert rec["status"] == "connected" and rec["flow"] > 0, (rec["status"], rec["fail_reason"], rec["flow"])
+
+    def fed():
+        return be.counters_report(0, force=True)["moved"]["depot_hauling"]["inserted"].get("iron-ore", 0)
+
+    assert fed() > 0
+    jgame.do("wait_long", n=2)
+    over = fed()
+    jgame.do("wait_long", n=8)
+    assert jgame.stock("iron-plate") >= cap and fed() == over  # the window is closed: the cap holds

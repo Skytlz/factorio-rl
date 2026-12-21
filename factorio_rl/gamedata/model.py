@@ -91,6 +91,11 @@ class Resource:
     products: dict[str, float]
     required_fluid: str | None
     infinite: bool
+    # infinite resources (crude oil): the amount of 100 % yield, the floor, and the amount one mining cycle takes away (prototype
+    # defaults 1, 0, 1); measured in the game, the floor of a well is max(minimum, its starting amount x minimum / normal), docs/SIM.md 6
+    normal: float = 1.0
+    minimum: float = 0.0
+    infinite_depletion_amount: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -367,6 +372,8 @@ class GameData:
             self.resources[name] = Resource(
                 name=name, category=p.get("category") or "basic-solid", mining_time=float(m.get("mining_time", 1.0)),
                 products=prod, required_fluid=m.get("required_fluid"), infinite=bool(p.get("infinite", False)),
+                normal=float(p.get("normal", 1)), minimum=float(p.get("minimum", 0)),
+                infinite_depletion_amount=float(p.get("infinite_depletion_amount", 1)),
             )
 
         # misc

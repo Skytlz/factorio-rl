@@ -479,6 +479,34 @@ def test_no_pole_is_planned_inside_the_footprint_of_a_well(spec, codec):
         be.close()
 
 
+def test_a_well_the_pole_lattice_cannot_reach_across_water_is_not_a_well_the_executor_knows(spec, codec):
+    """Issue 36.  On seed 3006 the second ring holds 22 wells, and four of them stand on land that no chain of lattice nodes reaches
+    from the spawn (water lies between).  They used to count in `spots_free` and in the crude-oil `ore` until the strategist had built
+    on the 18 others, and then each BUILD found no pole line and gave one up: the policy was shown oil it could not have.  The survey
+    now floods the lattice from the spawn and keeps only the wells a pole line can reach, so every known well gets its pumpjack."""
+    be = RealBackend(spec, 1, instance_ids=[22], seed=3006, cfg=RealConfig(reseed=False))
+    try:
+        be.reset()
+        game = Game(be, codec)
+        info = be.reset_info[0]
+        wells = int(game.raw.spots_free[0, RESOURCES.index("crude-oil")])
+        assert (info["wells_found"], info["wells_unreachable"], info["wells"], wells) == (22, 4, 18, 18)
+        be.cheat(0, all_techs=True, items={"pumpjack": wells + 1, "small-electric-pole": 2000, "offshore-pump": 1, "boiler": 1,
+                                           "steam-engine": 2, "coal": 200, "lab": 1})
+        for kind in ("offshore-pump", "boiler", "steam-engine", "steam-engine", "lab"):
+            game.build(kind)
+        kp = "pumpjack:crude-oil"
+        built = 0
+        while game.valid("build", kp):
+            game.build(kp)
+            built += 1
+        got = json.loads(be.instances[0].command("/sc __factorio_rl_bridge__ " + POLES_IN_WELLS, timeout=60))
+        assert built == got["used"] == got["wells"] == wells == 18  # no well was given up for want of a pole line
+        assert game.raw.spots_free[0, RESOURCES.index("crude-oil")] == 0 and be.rejected_actions[0] == 0
+    finally:
+        be.close()
+
+
 def test_pumpjacks_on_the_22_wells_of_the_default_search(game, spec):
     """The same map with the executor's default search (`min_wells` 8): the survey reaches the second ring and knows 22 wells in
     several fields, so a later field costs a new pole line (129 poles for the 15th pumpjack).  The game is deterministic per seed,
@@ -1223,6 +1251,59 @@ def test_flamethrower_turrets_burn_fluid_from_the_stockpile(war, dspec):
     _wave(be, 15, start=(cx + 60 * tx / norm, cy + 60 * ty / norm), target=(cx, cy))
     raw = war.do("wait", n=6)
     assert raw.kills.item() >= 12 and war.stock("crude-oil") + sum(e["fluid"] for e in be.info(0, entities=True)["entities"] if "fluid" in e) < 500
+
+
+def test_a_drill_with_a_full_chest_holds_one_item_outside_the_counted_slots(game):
+    """Issue 54 (eleventh review), found in a game: the game's production statistic of an item is the stockpile plus the chests plus the consumption, up to ONE item per drill whose chest is full (the drill keeps
+    the item it has mined; the API shows it nowhere).  The audit's removal floor allows one item per standing drill (``drill_pending``)."""
+    be = game.be
+    n = 14
+    be.cheat(0, techs=POWER_TECHS + ["automation", "electric-mining-drill"],
+             items={"offshore-pump": 1, "boiler": 1, "steam-engine": 1, "small-electric-pole": 80, "coal": 200, "wooden-chest": n + 2, "electric-mining-drill": n})
+    for kind in ("offshore-pump", "boiler", "steam-engine"):
+        game.build(kind)
+    for _ in range(n):
+        game.build("electric-mining-drill:coal")
+    start = game.stock("coal")
+
+    def residual():
+        ev = be.instances[0].call("macro_evidence")
+        return start + game.produced("coal") - game.consumed("coal") - game.stock("coal") - float(ev["held"].get("coal", 0.0)), float(ev["held"].get("coal", 0.0))
+    game.do("wait")
+    base, held = residual()
+    for _ in range(60):  # until the chests are full (the mod keeps 50 items in a drill's chest)
+        game.do("wait_long")
+        r, h = residual()
+        if h == held:
+            break
+        held = h
+    game.do("wait_long")
+    full, held2 = residual()
+    assert held2 == held and held >= 50 * n - n, (held, n)
+    assert n <= full - base <= n + 3, (base, full)
+
+
+def test_two_of_three_filled_flamethrower_turrets_die_and_the_oil_is_noted_as_lost(war, dspec):
+    """Eleventh review, 11-A1: the daemon fills each flamethrower turret with up to 100 of the stockpile's light, heavy or crude oil; the turrets that die take it with them and the mod notes it in
+    ``lost_fluid`` (the audit's cap for that oil is the boxes of the turrets that left: ``kind_fluids``)."""
+    be = war.be
+    be.cheat(0, items={"stone-furnace": 12, "coal": 60, "iron-ore": 400, "flamethrower-turret": 3, "light-oil": 600})
+    war.build("stone-furnace:iron-plate", n=12)
+    war.build("flamethrower-turret", n=3)
+    war.do("wait")
+    ents = be.info(0, entities=True)["entities"]
+    flames = [e for e in ents if e["kind"] == "flamethrower-turret"]
+    assert len(flames) == 3 and all(e["fluid"] == pytest.approx(100) for e in flames)
+    assert be.instances[0].call("macro_evidence")["held_fluid"].get("light-oil") == pytest.approx(300)
+    for e in flames[:2]:
+        assert _kill(be, e["x"], e["y"], what="name = 'flamethrower-turret'") == "flamethrower-turret"
+    war.do("wait")
+    ev = be.instances[0].call("macro_evidence")
+    assert ev["lost_fluid"].get("light-oil") == pytest.approx(200), ev["lost_fluid"]
+    assert ev["held_fluid"].get("light-oil") == pytest.approx(100)
+    from factorio_rl.trace import kind_fluids
+    kf = kind_fluids(dspec)
+    assert all("light-oil" in kf[k] for k, kd in enumerate(dspec.kinds) if kd.machine == "flamethrower-turret")
 
 
 def test_a_long_random_run_with_enemies_survives_attacks(enemy_backend, dspec, dcodec):

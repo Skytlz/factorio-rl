@@ -110,6 +110,11 @@ REWARD_ATOL = 1e-7
 # the same game on another implementation can put a stock on the other side of a whole number, and that is a unit of the sum, not a part
 # in 1e-7 of it (one unit in 657 381 at step 74 of ``late-start`` on CUDA).  Its tolerance is two whole items.
 STOCK_FLIPS = 2.0
+# ``raw.evolution`` is 1 - 1 / u with u near 1 (0.01 after two game hours): whatever its value, an env's evolution is a multiple of the float32
+# spacing below 1 (2 ** -24) and another implementation can land one or two of them away (CPU against CUDA: two spacings in one env at step 29
+# of ``defence+waves``, 0.72 of the general tolerance of that series).  Its tolerance is eight spacings, 4.8e-7; a pollution factor off by 1 %
+# moves the sum of that game by 2e-5.
+EVOLUTION_FLIPS = 8.0 * 2.0 ** -24
 # The reference games are played on the maps they were recorded on.  A default range of SimConfig that has changed since the recording is
 # written out here, so that the games go on pinning the simulator's RULES against the recording while the default MAPS are free to
 # follow the real game.  ``oil_wells``: (5, 18) until issue 31, then (8, 24) (the wells the executor knows with ``min_wells`` 8).
@@ -129,7 +134,7 @@ def position_weights(n):
 
 
 def trace(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, device="cpu", init=None, prefer=(), per_step=None, max_steps=40,
-          **sim_kw):
+          end=None, **sim_kw):
     """A seeded game of ``n`` envs (float32; the CPU unless ``device`` says otherwise) played through MacroVecEnv with random masked
     actions: {"exact": hash of the integer state, "sums": {field: [sum over the batch at every step]}, "wsums": {field: [the same sum
     weighted by position (``position_weights``)]}, "stock_env": [[the simulator's stock of every env, fractions included, summed over the
@@ -137,7 +142,8 @@ def trace(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, device="cpu", 
     three RawObs fields slice N added.  The reference games added after the origin ones start from ``init(sim, sp, e, g)`` (per env, with
     a numpy generator of its own) instead of the random start, choose with probability 1/2 among the valid actions of ``prefer`` (a
     strategist that does what the game is about: research, launch) and call ``per_step(sim, i)`` before step ``i`` (an injected attack);
-    their episodes last ``max_steps`` decisions.  With none of these the game is exactly the one the origin checkouts recorded."""
+    their episodes last ``max_steps`` decisions; ``end(sim)`` gives whole-number counts of the finished game that join its ``events`` (compared
+    exactly).  With none of these the game is exactly the one the origin checkouts recorded."""
     sim = FactorySim(sp, n, device, SimConfig(**REFERENCE_MAPS), seed=seed, **sim_kw)
     g = np.random.default_rng(seed)
     for e in range(n):
@@ -199,6 +205,8 @@ def trace(sp, seed=31, steps=90, n=16, all_fields=False, rw=None, device="cpu", 
                 if torch.is_tensor(v):
                     put("raw." + f, v)
         put_stock()
+    if end is not None:
+        events.update(end(sim))
     return {"exact": h.hexdigest()[:16], "sums": sums, "wsums": wsums, "stock_env": stock_env, **({"events": events} if init is not None else {})}
 
 
@@ -206,10 +214,12 @@ def series_atol(name, ref):
     """The absolute tolerance of a series of float sums: a share of the scale of what its noise scales with, taken from the REFERENCE
     (a game that has gone wrong does not widen its own tolerance).  A field or an observation: the largest |sum|.  The reward: the potential
     it is a difference of (the progress paid, the sum of its positive terms, and the time term of ``raw.t``).  ``raw.stock``: two whole
-    items (STOCK_FLIPS)."""
+    items (STOCK_FLIPS).  ``raw.evolution``: eight float32 spacings below 1 (EVOLUTION_FLIPS)."""
     r = np.asarray(ref["sums"][name], np.float64)
     if name == "raw.stock":
         return max(SUM_ATOL * (1.0 + float(np.abs(r).max())), STOCK_FLIPS)
+    if name == "raw.evolution":
+        return max(SUM_ATOL * (1.0 + float(np.abs(r).max())), EVOLUTION_FLIPS)
     if name != "reward":
         return SUM_ATOL * (1.0 + float(np.abs(r).max()))
     from factorio_rl.spec import RewardConfig
@@ -332,7 +342,41 @@ def attack_step(sim, i):
             sim.set_state(e, attack=ATTACKS[(e // 2 + i) % 8])
 
 
-NEW_CASES = ("late-start", "defence+attack")
+WAVE_STEPS = 220  # decisions of the game of natural attack groups
+WAVE_EPISODE = 170  # ... of which the first episode takes these (about 1.5 game hours: the nests' approach after the first expansion, at 1 h, is played); then every env starts anew, with what the nests had absorbed cleared
+
+
+def waves_init(sim, sp, e, g):
+    """A polluting start that no attack is injected into (issue 25, D6): the attack groups of this game are the threat model's own, from
+    the pollution of the factory through the cloud, the map's absorption and the nests' bank to a group every ``wave_seconds``.  The
+    parameters of that chain differ from env to env (and are not the midpoints of their ranges), so that each of them decides when a group
+    sets off or how large it is somewhere: envs that absorb nothing, envs whose map absorbs most of the cloud until the nests come
+    closer, small and large thresholds, short and long periods.  Turrets from none to enough to hold the groups."""
+    mach = {k.name: int(g.integers(0, 3)) for k in sp.kinds if k.role != "silo"}
+    mach.update({"gun-turret": (0, 4, 12, 30)[e % 4], "flamethrower-turret": (0, 0, 2, 4)[e % 4], "lab": 2, "stone-furnace:iron-plate": 12,
+                 "stone-furnace:copper-plate": 8, "electric-mining-drill:iron-ore": 8, "burner-mining-drill:coal": 6, "boiler": 4,
+                 "steam-engine": 8, "offshore-pump": 1})
+    sim.set_state(e, stock={k: float(g.integers(0, 80)) for k in sp.items}, machines=mach)
+    sim.set_state(e, stock={"firearm-magazine": 400.0, "coal": 4000.0, "iron-plate": 400.0, "crude-oil": 400.0, "light-oil": 400.0,
+                            "heavy-oil": 400.0, "repair-pack": 60.0 * (e % 2)},
+                  threat=dict(map_absorb=(0.0, 1.0, 4.0, 12.0)[(e // 4) % 4], nest_approach=(0.1, 3.0)[(e // 2) % 2],
+                              nest_share=(1.0, 0.6)[(e // 2) % 2], wave_seconds=(60.0, 90.0, 150.0, 240.0)[(e // 4) % 4],
+                              wave_min=(1.0, 25.0)[e % 2], cloud_seconds=(60.0, 300.0)[(e // 8) % 2], pollution_scale=(1.0, 1.6)[(e // 8) % 2]))
+
+
+def waves_step(sim, i):
+    """Before the last decision of the first episode: keep the count of groups that the reset is about to clear."""
+    if i == WAVE_EPISODE - 1:
+        sim.first_episode_waves = sim.threat.waves.clone()
+
+
+def waves_end(sim):
+    """The groups the threat model sent by itself, as whole numbers (state the RawObs does not carry): in the first episode, and after the reset."""
+    first = sim.first_episode_waves
+    return {"waves": int(first.sum()), "envs_with_waves": int((first > 0).sum()), "waves_after_reset": int(sim.threat.waves.sum())}
+
+
+NEW_CASES = ("late-start", "defence+attack", "defence+waves")
 
 
 def new_case(spec, name):
@@ -343,6 +387,8 @@ def new_case(spec, name):
         drills = [sp.encode_action("build", k.name) for k in sp.kinds if k.role == "miner"]  # new drills over spent ore
         return sp, dict(init=late_init, prefer=res + drills + [sp.A_LAUNCH, sp.A_WAIT_LONG], max_steps=200)
     sp = MacroSpec(spec.gd, defence=True)
+    if name == "defence+waves":  # nothing injected: half of the decisions are waits, so that game time passes and the groups come by themselves
+        return sp, dict(init=waves_init, prefer=[sp.A_WAIT_LONG], steps=WAVE_STEPS, max_steps=WAVE_EPISODE, per_step=waves_step, end=waves_end)
     return sp, dict(init=attack_init, per_step=attack_step, max_steps=200)
 
 
@@ -402,9 +448,33 @@ def test_the_late_start_and_the_defended_game_do_what_the_origin_games_never_do_
     ev, sums = got["events"], got["sums"]
     if name == "late-start":
         assert ev["launches"] >= 3 and ev["completions"] >= 3 and sums["raw.working"][-1] > 10
+    elif name == "defence+waves":  # every env was attacked by groups nobody injected, turrets killed and machines were lost; then every env began anew
+        assert ev["envs_with_waves"] == 16 and ev["waves"] > 300 and ev["episodes"] == 16
+        assert max(sums["raw.kills"]) > 1000 and max(sums["raw.losses"]) > 1000 and sums["raw.kills"][-1] == sums["raw.losses"][-1] == 0
     else:
         assert max(sums["raw.kills"]) > 100 and max(sums["raw.losses"]) > 100  # turrets kill and attackers destroy machines
     assert_same_run(got, play_new_case(spec, name), f"{name}: two games of one process differ")
+
+
+def test_a_leak_in_the_nests_is_seen_by_the_game_of_natural_groups_and_by_no_other_defence_game(spec, reference, monkeypatch):
+    """Issue 25, D6.  The nests lose 1 % of what they have absorbed at every step.  In the two origin defence games and in the game of
+    injected attacks no group ever sets off by itself (``threat.waves`` stays 0), so what the nests hold decides nothing there and all
+    three match their recordings; ``defence+waves`` does not."""
+    from factorio_rl.sim.threat import ThreatModel
+
+    orig = ThreatModel.advance
+
+    def leaky(self, emit, ticks, ks=None):
+        orig(self, emit, ticks, ks)
+        self.bank *= 0.99
+
+    monkeypatch.setattr(ThreatModel, "advance", leaky)
+    for name in ("defence", "defence+research_switch", "defence+attack"):
+        assert_trace_matches(play_case(spec, name), reference[name], name)
+    got = play_case(spec, "defence+waves")
+    with pytest.raises(AssertionError):
+        assert_trace_matches(got, reference["defence+waves"], "defence+waves")
+    assert got["events"]["waves"] != reference["defence+waves"]["events"]["waves"]  # other groups set off, not only other sums
 
 
 def test_the_reward_is_compared_by_the_scale_of_its_potential_the_others_by_their_own(spec, reference):
@@ -1415,11 +1485,23 @@ def record_all(path=REF_FILE, why=""):
     Path(path).write_text(json.dumps(ref, sort_keys=True), encoding="utf-8", newline="\n")
 
 
+def record_waves_case(path=REF_FILE):
+    """``python tests/test_sim_durations.py --record-waves``: record the game of natural attack groups (``defence+waves``, issue 25 D6) on
+    THIS platform and say which in the file.  No other case is touched."""
+    ref = json.loads(Path(path).read_text(encoding="utf-8"))
+    got = play_new_case(MacroSpec(), "defence+waves")
+    ref["cases"]["defence+waves"] = {"exact": got["exact"], "events": got["events"],
+                                     "sums": {k: [float(f"{x:.10g}") for x in v] for k, v in got["sums"].items()}, **added_layers(got)}
+    ref["meta"]["waves_case_recorded_on"] = {"platform": sys.platform, "torch": torch.__version__, "cpu_threads": torch.get_num_threads(),
+                                             "note": "defence+waves (issue 25, D6): CPU, float32; no attack is injected, the groups are the threat model's own"}
+    Path(path).write_text(json.dumps(ref, sort_keys=True), encoding="utf-8", newline="\n")
+
+
 def record_new_cases(path=REF_FILE):
     """``python tests/test_sim_durations.py --record-new``: record the reference games of issue 14 (``NEW_CASES``) on THIS platform, say
     which in the file, and drop the byte digests of the earlier layout."""
     ref = json.loads(Path(path).read_text(encoding="utf-8"))
-    for name in NEW_CASES:
+    for name in NEW_CASES[:2]:  # (the third, defence+waves, has its own recorder: record_waves_case)
         got = play_new_case(MacroSpec(), name)
         ref["cases"][name] = {"exact": got["exact"], "events": got["events"],
                               "sums": {k: [float(f"{x:.10g}") for x in v] for k, v in got["sums"].items()}, **added_layers(got)}
@@ -2118,7 +2200,11 @@ if __name__ == "__main__":
     ap.add_argument("--record-new", action="store_true", help="record the reference games of issue 14 (late start, defended game), then stop")
     ap.add_argument("--record-weighted", action="store_true", help="add the position-weighted sums and the stock per env (issue 25) to every case, then stop")
     ap.add_argument("--record-all", metavar="WHY", help="record every reference game again, the origin games too: only for an agreed change of the default game, named here")
+    ap.add_argument("--record-waves", action="store_true", help="record the reference game of natural attack groups (issue 25, D6), then stop")
     args = ap.parse_args()
+    if args.record_waves:
+        record_waves_case()
+        raise SystemExit(0)
     if args.record_all:
         record_all(why=args.record_all)
         raise SystemExit(0)

@@ -153,6 +153,10 @@ def report(maps: list[dict], long: int) -> None:
         print(f"   pumpjacks placed {f3(n_pj)}; poles of the first {f3(first)}; of the later ones {f3(later)}")
         print(f"   later placements that need at least {long} poles: {len(jumps)} of {len(later)} ({len(jumps) / max(1, len(later)):.0%}), their need {f3(jumps)}")
         print(f"   fields per map {f3(nfields)}; pumpjacks per field {f3(fsz)}; poles for all pumpjacks of a map {f3(total)}")
+        # the numbers SimConfig.oil_fields and oil_field_line are set from (docs/SIM.md section 4, issue 37)
+        inside = [x for x in later if x < long]
+        print(f"   maps by number of fields: {', '.join(f'{k}: {nfields.count(k)}' for k in sorted(set(nfields)))}; pumpjacks of the first field "
+              f"{f3([fields(r['oil'], long)[0] for r in rows])}; a pumpjack inside a field {sum(inside) / max(1, len(inside)):.1f} poles on average")
         for k in (1, 2, 3, 4, 6, 8, 12):
             col = [r["oil"][k - 1]["need"] for r in rows if len(r["oil"]) >= k]
             if col:

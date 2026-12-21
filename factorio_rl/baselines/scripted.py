@@ -1115,8 +1115,12 @@ class ScriptedStrategist:
         # bill v3: the chest role of a bill is filled by any container item (MacroSpec.bill_containers, cheapest first), so its claim reads the containers
         # together (the stock of every one of them, and the cheapest one that can be hand-made when none is in stock): with the wood gone the strategist
         # then crafts iron chests instead of waiting for wood for ever
-        chest_roles = {int(i) for i in s.bill_wcols[s.bill_w_chest]} if s.bill else set()
-        containers = [int(i) for i in s.bill_containers] if s.bill else []
+        # Job play in the real game (--job-materials, issue 61): the chest role is the one container the bill itself names (the design's chest, the item a job
+        # takes from the stock; the level's vocabulary gives it as ``bill_wcols[bill_w_chest]``), so that a wood shortfall for the chests is mined at once
+        # as under bill v3, instead of being left to ``_hand_mine`` (the first blocked shortfall of the decision only; nothing mined during the 90 s patience).
+        # Without job play both stay empty.
+        chest_roles = {int(i) for i in s.bill_wcols[s.bill_w_chest]} if (s.bill or self.real_jobs) else set()
+        containers = [int(i) for i in s.bill_containers] if s.bill else ([int(i) for i in s.bill_wcols[s.bill_w_chest]] if self.real_jobs else [])
         pole_queue_ok = int(v.queue_len) < CRAFT_QUEUE_MAX
 
         def blocked(short) -> None:
@@ -1176,6 +1180,8 @@ class ScriptedStrategist:
                         pend[c] = pend.get(c, 0.0) - take
                         left -= take
                         waiting = waiting or take > 0
+                    if left > 1e-9 and not s.bill and not any(int(s.item_hand[c]) >= 0 and ts.hand_ok[int(s.item_hand[c])] for c in containers):
+                        return "flat", None  # real game: what hand crafting cannot make yet is not waited for
                     if left > 1e-9:  # craft the cheapest container the mask allows now.  A dearer one only when what the cheaper one lacks cannot be mined
                         # (no wood left: the stall of the first v3, where nothing mined the wood); while it can, block on that shortfall so that it is mined
                         first = None
