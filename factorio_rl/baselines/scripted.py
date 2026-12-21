@@ -101,6 +101,10 @@ class ScriptedConfig:
     # by the default game, whose decisions this block does not touch.
     job_materials: bool = False  # real game only (scripts/play.py --job-materials): craft a furnace cell's bill before its BUILD.  Under spec.bill (simulator) the bill is always crafted
     bill_patience: float = 90.0  # real game: seconds a BUILD waits for bill items that hand crafting is still to deliver, then it is built flat
+    # docs/SCRIPTED_EXECUTOR.md section 8 (opt-in, scripts/play.py --bill-idle-patience): the patience counts from the later of the bill's first short decision and the
+    # builder's last busy decision, since a job kind's BUILD is not issued while the builder is busy; a bill short for longer than bill_wait_cap is built flat as before
+    bill_idle_patience: bool = False
+    bill_wait_cap: float = 600.0
     fail_jobs: int = 3  # a kind with at least this many jobs on its record (RawObs.skill_record) ...
     fail_success: float = 0.5  # ... and a success share below this is tried again at most once per
     fail_cooldown: float = 900.0  # seconds
@@ -255,6 +259,7 @@ class _Memory:
     threat_n: float = 0.0
     attack_rate: float = 0.0  # enemies killed + machines lost per minute, recently
     bill_t0: dict = field(default_factory=dict)  # jobs: kind -> time since which its BUILD waits for the bill
+    last_busy_t: float = -math.inf  # ScriptedConfig.bill_idle_patience: the last decision at which the builder was busy (never written without it)
     next_try: dict = field(default_factory=dict)  # jobs: kind -> time before which a kind with a failing record is not tried again
     bill_skip: dict = field(default_factory=dict)  # bill: kind -> time before which a candidate whose bill stayed incomplete is left alone
 
@@ -929,6 +934,8 @@ class ScriptedStrategist:
     def _act_one(self, e: int, v: _View, mask: np.ndarray) -> int:
         s = self.spec
         mem = self._memory(e, v)
+        if self.cfg.bill_idle_patience and self._busy(v) > 0:  # docs/SCRIPTED_EXECUTOR.md section 8: every decision, whichever candidate it reaches
+            mem.last_busy_t = float(v.t)
         pending: dict[int, float] = {}
         for item, amount in mem.queue:
             pending[item] = pending.get(item, 0.0) + amount
@@ -1106,6 +1113,8 @@ class ScriptedStrategist:
         s, tb, cfg = self.spec, self.tb, self.cfg
         mem = mem if mem is not None else _Memory()
         busy = self._busy(v)
+        if cfg.bill_idle_patience and busy > 0:
+            mem.last_busy_t = float(v.t)
         avail = v.stock.astype(float).copy()  # what earlier (more important) candidates have not claimed
         pend = dict(pending)  # hand crafts in flight, likewise
         reserved = np.zeros(s.n_items, bool)
@@ -1130,8 +1139,19 @@ class ScriptedStrategist:
                 if short.sum() <= cfg.reserve_limit:  # keep what it waits for away from the later candidates
                     reserved[short > 0] = True
 
-        def obtain(items: list[int], enough: float, q_ok: bool):
-            """Hand-craft towards ``enough`` of the first makeable item type.  -> action | None (wait)."""
+        def mine_now(short: np.ndarray):
+            """The MINE action of a raw material of ``short`` that only the hand gives (no drill mines it: wood) and the mask allows now, else None.
+            Job play mines such a shortfall at once (issue 61 fix (b) for the chests, PR #70's checks for the poles) instead of blocking on it: a blocked
+            shortfall is mined only when it is the first of the decision (``_hand_mine``), and an earlier candidate may lack something else."""
+            for i in np.nonzero(short > 0)[0]:
+                m = tb.mine_action.get(int(i))
+                if m is not None and tb.mine_res[int(i)] < 0 and mask[m]:
+                    return m
+            return None
+
+        def obtain(items: list[int], enough: float, q_ok: bool, mine: bool = False):
+            """Hand-craft towards ``enough`` of the first makeable item type.  -> action | None (wait).  With ``mine``, a shortfall that only the
+            hand gives is mined at once (``mine_now``)."""
             for it in items:
                 h = int(s.item_hand[it])
                 if h < 0 or not ts.hand_ok[h]:
@@ -1143,6 +1163,10 @@ class ScriptedStrategist:
                     return a
                 if short is not None and it != items[-1] and not self._minable(v, short):
                     continue  # this type is out of reach (no wood left): try the next one
+                if mine and short is not None:
+                    m = mine_now(short)
+                    if m is not None:
+                        return m
                 blocked(short)
                 return None
             return None
@@ -1159,7 +1183,12 @@ class ScriptedStrategist:
             waiting = False
             claimed: list[tuple[int, float]] = []
             if any(self._bill_held(avail, it) < n - 1e-9 for it, n in bill):
-                if float(v.t) - mem.bill_t0.setdefault(kind, float(v.t)) > cfg.bill_patience:
+                t0 = mem.bill_t0.setdefault(kind, float(v.t))
+                if cfg.bill_idle_patience and not s.bill:  # docs/SCRIPTED_EXECUTOR.md section 8: the patience runs while the BUILD could be issued; the cap bounds it
+                    spent = float(v.t) - max(t0, mem.last_busy_t) > cfg.bill_patience or float(v.t) - t0 > cfg.bill_wait_cap
+                else:
+                    spent = float(v.t) - t0 > cfg.bill_patience
+                if spent:
                     if not s.bill:  # the real backend never refuses a BUILD for a bill: it waits a while, then builds flat
                         return "flat", None
                     # under bill the mask would refuse the BUILD for ever (an item that hand crafting cannot make): leave the candidate, other work goes on
@@ -1195,10 +1224,9 @@ class ScriptedStrategist:
                             if short is not None and self._minable(v, short):
                                 # the cheaper container will do once its raw material is mined: mine it now (blocking on the shortfall alone leaves
                                 # it to the first blocked candidate of the decision, which may lack something else: the stall of seed 1 env 7)
-                                for i in np.nonzero(short > 0)[0]:
-                                    m = tb.mine_action.get(int(i))
-                                    if m is not None and tb.mine_res[int(i)] < 0 and mask[m]:
-                                        return "wait", m
+                                m = mine_now(short)
+                                if m is not None:
+                                    return "wait", m
                                 first = short
                                 break
                             if first is None:
@@ -1253,7 +1281,10 @@ class ScriptedStrategist:
                 total = poles_claimed + need
                 poles_claimed = total
                 if not any(avail[p] >= total for p in pole_items):
-                    return obtain(pole_items, total, pole_queue_ok), False
+                    # job play: the wood of a pole is mined at once, like the chests' wood (fix (b)).  Left to ``_hand_mine`` it was never mined while an
+                    # earlier candidate was short of something else: in PR #70's checks a pumpjack short of steel held the steel furnace short of a pole
+                    # short of wood for 13 h (inserters, job materials, real builder, seeds 700 and 800)
+                    return obtain(pole_items, total, pole_queue_ok, mine=self.real_jobs), False
             # every BUILD is a job of the builder (simulator); in the real game a furnace BUILD may be one whenever its backend finds the bill in stock,
             # which this strategist cannot see exactly (its bill is the spec's superset), so a job kind never starts while the builder is busy
             as_job = self.jobs or bool(self.real_jobs and tb.job_kind[kind])
