@@ -570,7 +570,7 @@ def _plan_belt(world: ConnectWorld, item: str, stock, *, src: SlotRef | None = N
     banned_all = idx.slot_tiles
     budget = [default_search_cap(g.W, g.H) if budget is None else int(budget)]       # ONE work budget for every route search of this plan (the router counts its work in it)
     reach = kit.belt_mover.hop_reach if kit.belt_mover.hop_entity else 1
-    comp = _components(world, Stock.of(stock, kit.costs.explosive)[kit.costs.explosive] >= 1)
+    comp = _components(world, True)     # the pre-check refuses only what no stock could run (cliffs open: a wall of cliffs is a shortage of explosives, ``stock``, not ``no_path``; 11-R5)
     labels = _Labels(world, reach)
     prepared, cut = {}, {}        # candidate -> (chests to lift, source tile, sink tile); candidate -> the ``search_cap`` of its last search
     queue, rnd, gave, cut_lb, skipped_lb = cands_left, 0, {}, {}, []
