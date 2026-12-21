@@ -351,9 +351,16 @@ who changes the mod.
 * A character **without a player** crafts normally, and the ingredients of its finished
   crafts are counted as consumed, but the **products are not counted** in the production
   statistics and do not fire `craft-item` **trigger technologies**.  The executor counts the
-  products itself (intermediates included, when each craft leaves the queue) and completes
+  products itself (intermediates included, when each craft leaves the queue: `sync_crafts`, at
+  every daemon run, every observation and every `macro_counters` report) and completes
   trigger technologies as MACRO_SPEC defines them (prerequisites done and enough produced);
-  machine crafts trigger them natively.
+  machine crafts trigger them natively.  Because of the next point, and because every
+  observation falls on the tick of a daemon run, the observation and `macro_counters` add what
+  `sync_crafts` counted in the same tick (`logistics.made_now`); before that, a hand craft that
+  finished during a decision was in `stock` at its end and in `produced` one decision later
+  (issue 72).  The trigger check still reads the statistic alone, so a `craft-item` trigger
+  reached by a hand craft (the first lab: `automation-science-pack`) completes at the first
+  check after the tick in which the craft is counted, as it did before.
 * `LuaFlowStatistics.on_flow` becomes visible one tick later; `set_input_count` at once.
 * `can_place_entity`: `script` checks nothing at all; `manual` is the player's rule set
   (blocked by trees, rocks, water, entities, the character; a drill needs ore under it, a
@@ -936,7 +943,7 @@ so a game that clears many rocks is poorer in stone than a player's would be).
 **What `path.*` contains, per source.**  `consumed` and `produced` are the game's own item and fluid statistics (the same numbers as the
 observation) and are NOT purely the game's: the scripts add to them (`on_flow`) in exactly four places.  (1) `produced`: hand-craft products
 when the craft queue finishes a craft (`sync_crafts`: the game does not count items a script makes, and a hand craft that is begun and
-finished by the script is accounted here); (2) `produced`: the yield of MINE (`other_moves.mine`); (3) `produced` of water: the
+finished by the script is accounted here; the report adds what was counted in its own tick, section 6); (2) `produced`: the yield of MINE (`other_moves.mine`); (3) `produced` of water: the
 offshore pump's credit to the stockpile's water pool (the same number as `boiler_water.removed`); (4) `consumed`: the repair packs the repair
 step spends (the same number as `repairs.inserted`).  Everything else (drills, furnaces, assemblers, labs, boilers, pumpjacks, rockets)
 is the game's native count.  The known-layout tests therefore check the scopes against quantities that the scripts do not write: the

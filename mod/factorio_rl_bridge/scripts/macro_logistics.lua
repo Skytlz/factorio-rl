@@ -481,6 +481,21 @@ local function product_amount(p)
   return (p.amount or ((p.amount_min + p.amount_max) / 2)) * (p.probability or 1)
 end
 
+--- `on_flow` shows in the statistics one tick later (docs/EXECUTOR.md section 6), and every observation falls on
+--- the tick of a daemon run (decisions last multiples of `period` ticks from tick 0).  What sync_crafts counts in a
+--- tick is therefore also kept for that tick, and the readers add it (`logistics.made_now`): without it a hand craft
+--- that finished during a decision was in the stock at its end and in `produced` only at the end of the next (issue 72).
+local function count_made(S, name, n)
+  S.istats.on_flow(name, n)
+  if S.made_tick ~= game.tick then S.made_tick, S.made_now = game.tick, {} end
+  S.made_now[name] = (S.made_now[name] or 0) + n
+end
+
+--- What sync_crafts counted of an item in this tick: not yet in the item statistics.
+function logistics.made_now(S, name)
+  return S.made_tick == game.tick and S.made_now[name] or 0
+end
+
 --- Count the products of the hand crafts (intermediates included) that finished since the
 --- last call.
 function logistics.sync_crafts(S)
@@ -490,7 +505,7 @@ function logistics.sync_crafts(S)
     local done = pending - (now[recipe] or 0)
     if done > 0 then
       for _, p in ipairs(prototypes.recipe[recipe].products) do
-        if p.type == "item" then S.istats.on_flow(p.name, product_amount(p) * done) end
+        if p.type == "item" then count_made(S, p.name, product_amount(p) * done) end
       end
     end
   end

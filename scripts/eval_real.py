@@ -37,6 +37,7 @@ def main() -> int:
     ap.add_argument("--max-steps", type=int, default=9000)
     ap.add_argument("--tag", default="eval")
     ap.add_argument("--enemies", action="store_true")
+    ap.add_argument("--map-preset", default=None, metavar="NAME", help="play.py --map-preset (one of the game's map presets)")
     ap.add_argument("--defence", action="store_true", help="the defence MDP (policies trained with --defence)")
     ap.add_argument("--research-switch", action="store_true",
                     help="the MDP with research switching (policies trained with --research-switch; not for --policy scripted)")
@@ -54,6 +55,8 @@ def main() -> int:
                     help="passed to play.py: the executor holds products back from machines this long, for hand crafts (0, the default: not at all)")
     ap.add_argument("--fair-share", action="store_true",
                     help="passed to play.py: the executor shares a short ingredient among the machines in proportion to what each draws at full speed")
+    ap.add_argument("--bill-idle-patience", action="store_true",
+                    help="passed to play.py (with --job-materials): the strategist's bill patience counts from the builder's last busy decision (docs/SCRIPTED_EXECUTOR.md section 8)")
     ap.add_argument("--min-wells", type=int, default=0,
                     help="the executor widens its oil search until it knows this many wells (0: its default, 8)")
     ap.add_argument("--craft-ticks", type=int, default=None, metavar="TICKS",
@@ -67,6 +70,8 @@ def main() -> int:
         ap.error(f"--craft-ticks must be at least 1, got {a.craft_ticks} (leave the option out for the default)")
     if a.job_materials and not (a.logistics == "inserters" and a.policy == "scripted"):
         ap.error("--job-materials needs --logistics inserters and --policy scripted")
+    if a.bill_idle_patience and not a.job_materials:
+        ap.error("--bill-idle-patience needs --job-materials")
     if a.research_switch and a.policy == "scripted":  # play.py refuses it (see there); say so before a game is started
         ap.error("--policy scripted cannot be evaluated with --research-switch: the scripted strategist would replace the "
                  "running research at almost every decision.  Its baseline is the evaluation without --research-switch.")
@@ -78,6 +83,7 @@ def main() -> int:
     free = list(range(a.instance_base, a.instance_base + a.parallel))
     walls: dict[int, float] = {}
     t0 = time.time()
+    (ROOT / "runs" / "play").mkdir(parents=True, exist_ok=True)  # each game's .log goes here; a fresh checkout or worktree has no runs/
     while pending or running:
         while pending and free:
             seed, inst = pending.pop(0), free.pop(0)
@@ -88,6 +94,8 @@ def main() -> int:
                 cmd.append("--render")
             if a.enemies:
                 cmd.append("--enemies")
+            if a.map_preset:
+                cmd.extend(["--map-preset", a.map_preset])
             if a.defence:
                 cmd.append("--defence")
             if a.research_switch:
@@ -102,6 +110,8 @@ def main() -> int:
                 cmd.append("--force-launch")
             if a.job_materials:
                 cmd.append("--job-materials")
+            if a.bill_idle_patience:
+                cmd.append("--bill-idle-patience")
             if a.step_limit_terminal:
                 cmd.append("--step-limit-terminal")
             if a.craft_ticks is not None:
@@ -143,7 +153,7 @@ def main() -> int:
             "magazines": last_full["produced"].get("firearm-magazine", 0.0) + last_full["produced"].get("piercing-rounds-magazine", 0.0),
         })
     out = ROOT / "runs" / f"eval_real_{a.tag}.json"
-    out.write_text(json.dumps({"policy": a.policy, "enemies": a.enemies, "max_hours": a.max_hours, "max_steps": a.max_steps,
+    out.write_text(json.dumps({"policy": a.policy, "enemies": a.enemies, "map_preset": a.map_preset, "max_hours": a.max_hours, "max_steps": a.max_steps,
                                 **{k: getattr(a, k) for k in ("defence", "research_switch", "logistics", "force_research", "craft_cap", "force_launch",
                                                        "step_limit_terminal", "craft_ticks", "min_wells")},
                                 "episodes": rows}, indent=1))
