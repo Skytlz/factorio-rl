@@ -122,7 +122,7 @@ LOGISTICS_FIELDS = ("idle_cause", "flow_eta", "site_dist", "ore_dist", "water_di
 # bill 5 (seventh review, 7-B1): a standing ELECTRIC cell counts as supplying only while the network has power (RawObs.power_sat > 0): an unpowered electric
 # furnace as the only iron cell left no plate furnace buildable (bill+builder_jobs 7d0531e1be5a of bill v4 is retired too).
 # RETIRED_BILL_FINGERPRINTS names the bill+builder_jobs fingerprints of the retired versions, so that a checkpoint or a trace of one is refused with its reason.
-JOB_SETTINGS = {"remove": 1, "bill": 5, "builder_jobs": 1, "cliffs": 1, "caps_off": 1}
+JOB_SETTINGS = {"remove": 1, "bill": 5, "builder_jobs": 1, "cliffs": 1, "caps_off": 1, "landfill": 1}
 CONNECT_LAYOUT = 1
 RETIRED_BILL_FINGERPRINTS = {"8821ecb15967": "bill v1", "9d267b85af4b": "bill v2", "1c4b6e11abcc": "bill v3", "7d0531e1be5a": "bill v4"}  # bill+builder_jobs
 
@@ -133,7 +133,7 @@ def retired_spec_reason(fingerprint: str) -> str:
     v = RETIRED_BILL_FINGERPRINTS.get(fingerprint)
     return f"{fingerprint} is the spec of {v}, which is retired (the bill rule changed, docs/MACRO_SPEC.md 10.3); nothing was trained on it; the current bill version is {JOB_SETTINGS['bill']}" if v else ""
 # The RawObs fields that these settings read (all default to "not reported", see RawObs.__post_init__).
-JOB_FIELDS = ("pending_job", "connect_ok", "connect_need")
+JOB_FIELDS = ("pending_job", "connect_ok", "connect_need", "landfill_need")
 PENDING_NONE, PENDING_HOUSEKEEPING = -1, -2  # RawObs.pending_job: no job on the builder / a job the executor made itself
 # builder_jobs: BUILD, REMOVE and CONNECT return after this many ticks and the job runs on beside the strategist.  The value is the issue
 # time "like CRAFT's" of docs/SCRIPTED_EXECUTOR.md section 5; it is NOT the game time of one placement (open owner question 2 there, place_ticks).
@@ -147,6 +147,7 @@ BILL_ITEMS = {"inserter": "inserter", "chest": CHEST_PRIORITY[0], "pole": POLE_P
 POWER_TARGET = "power"  # the last CONNECT target: a pole run (the others are items some machine consumes)
 CONNECT_ALWAYS = ("water",)  # CONNECT targets that no recipe names: the boilers' water
 CLIFF_ITEM = "cliff-explosives"  # the capsule of MacroSpec(cliffs=True); its recipe, ingredients and technologies come from GameData
+LANDFILL_ITEM = "landfill"  # the tile item of MacroSpec(landfill=True) (docs/MACRO_SPEC.md 10.10): a pole line crosses water on it; recipe and technology from GameData
 
 
 _PROTO_NAMES: dict = {}
@@ -294,6 +295,9 @@ class RawObs:
     pending_job: torch.Tensor | None = None  # [B] long: the action id (BUILD, REMOVE or CONNECT) of the job on the builder, PENDING_NONE, or PENDING_HOUSEKEEPING
     connect_ok: torch.Tensor | None = None  # [B, C] bool: a source with measured flow and a starved target exist for the CONNECT target (a route exists)
     connect_need: torch.Tensor | None = None  # [B, C] pieces of the target's mover (belt, pipe, pole) the minimum run uses
+    # MacroSpec(landfill=True): landfill tiles the next placement of each kind consumes (under the poles of its line that stand on water).
+    # A backend that does not report it leaves the default, which becomes "not reported" like the fields above (shape [B, 0]): no placement needs any.
+    landfill_need: torch.Tensor | None = None  # [B, K]
 
     def __post_init__(self):
         shape, dev = tuple(self.t.shape), self.t.device
@@ -303,6 +307,8 @@ class RawObs:
             self.connect_ok = torch.zeros(*shape, 0, dtype=torch.bool, device=dev)
         if self.connect_need is None:
             self.connect_need = torch.zeros(*shape, 0, device=dev)
+        if self.landfill_need is None:
+            self.landfill_need = torch.zeros(*shape, 0, device=dev)
 
     def to(self, device) -> "RawObs":
         return RawObs(**{f.name: getattr(self, f.name).to(device) for f in fields(self)})
@@ -344,7 +350,7 @@ class MacroSpec:
                  optional_techs: tuple[str, ...] = OPTIONAL_TECHS, defence: bool = False, research_switch: bool = False,
                  logistics: str | None = None, force_research: bool = False, craft_cap: bool = False,
                  force_launch: bool = False, remove: bool = False, bill: bool = False, builder_jobs: bool = False,
-                 cliffs: bool = False, caps_off: bool = False, craft_ticks: int = DUR_CRAFT, _unlanded: bool = False):
+                 cliffs: bool = False, caps_off: bool = False, landfill: bool = False, craft_ticks: int = DUR_CRAFT, _unlanded: bool = False):
         self.gd = gd or GameData.load()
         gd = self.gd
         self.goal_tech = goal_tech
@@ -381,6 +387,13 @@ class MacroSpec:
             raise ValueError("MacroSpec(remove=True) and MacroSpec(bill=True) are jobs of the builder and need builder_jobs=True "
                              "(docs/MACRO_SPEC.md section 10.1): REMOVE and the bill of a BUILD without the builder have no semantics")
         self.cliffs, self.caps_off = bool(cliffs), bool(caps_off)
+        # landfill (docs/MACRO_SPEC.md 10.10): the tile item joins the vocabulary and a BUILD is charged the landfill its pole line takes to cross
+        # water (RawObs.landfill_need).  The charge is the flat BUILD's: a builder job (its refund on a failed draw, the share a REMOVE returns)
+        # and the cells of a logistics stage (their poles are placed by the job) do not carry it yet, so those combinations are refused.
+        self.landfill = bool(landfill)
+        if self.landfill and (builder_jobs or logistics):
+            raise ValueError("MacroSpec(landfill=True) is not built for builder_jobs or a logistics stage yet (docs/MACRO_SPEC.md section 10.10): "
+                             "the landfill of a pole line is charged by the flat BUILD only")
         self.connect = "belts" in stages
         # force_research=True: while no research runs and an available technology has every science pack it
         # needs in stock, RESEARCH actions are the only valid ones - the laboratories are never left idle when a
@@ -416,6 +429,9 @@ class MacroSpec:
         if self.cliffs:  # the technologies that unlock the capsule's recipe; their prerequisites (and so what the capsule's recipe needs) follow
             optional_techs = tuple(optional_techs) + tuple(
                 t for r in gd.recipes_producing(CLIFF_ITEM) for t, tech in gd.techs.items() if r.name in tech.unlocks)
+        if self.landfill:  # likewise the technologies that unlock the landfill recipe
+            optional_techs = tuple(optional_techs) + tuple(
+                t for r in gd.recipes_producing(LANDFILL_ITEM) for t, tech in gd.techs.items() if r.name in tech.unlocks)
 
         # ---- technologies -------------------------------------------------------------
         closure = gd.tech_closure(goal_tech)
@@ -453,6 +469,10 @@ class MacroSpec:
             if CLIFF_ITEM not in avail:
                 raise ValueError(f"cliffs=True: {CLIFF_ITEM!r} cannot be made in this game (data version {gd.version})")
             need_items.add(CLIFF_ITEM)
+        if self.landfill:  # the tile item; the closure below adds its recipe (stone)
+            if LANDFILL_ITEM not in avail:
+                raise ValueError(f"landfill=True: {LANDFILL_ITEM!r} cannot be made in this game (data version {gd.version})")
+            need_items.add(LANDFILL_ITEM)
         machine_types = _MACHINE_TYPES + (_TURRET_TYPES if self.defence else ())
         need_recipes: set[str] = {"rocket-part"}
         raw_names = {p for r in gd.resources.values() for p in r.products} | {"water", "wood"}
@@ -1009,6 +1029,8 @@ class MacroSpec:
         for name in JOB_SETTINGS:
             if getattr(self, name):
                 out[name] = True
+        if self.landfill:
+            out["landfill_item"] = LANDFILL_ITEM
         if self.connect:
             out["connect_items"] = list(self.connect_items)
         if self.bill:
@@ -1091,6 +1113,8 @@ class MacroCodec:
         self.obs_dim = 3 * I + 4 * s.n_kinds + 3 * s.n_techs + 22 + (4 if s.defence else 0) + (s.n_techs if s.research_switch else 0)
         self.logistics_dim = (len(IDLE_CAUSES) * s.n_kinds + s.n_items + s.n_kinds + len(RESOURCES) + 1 + 2 + len(SKILL_RECORD) * s.n_kinds + 3) if s.logistics else 0
         self.obs_dim += self.logistics_dim
+        self.fill_idx = s.item_index[LANDFILL_ITEM] if s.landfill else -1  # MacroSpec(landfill=True): the stock column a BUILD's landfill_need is taken from
+        self.obs_dim += s.n_kinds if s.landfill else 0  # ... and landfill_need per kind, appended last
         # job settings (docs/MACRO_SPEC.md section 10): the bill table, the levels of its plan, CONNECT's movers, the removable kinds
         self.kind_bill, self.kind_removable = t(s.kind_bill), t(s.kind_removable)
         self.bill_levels = ([t(s.hand_final_items)] if len(s.hand_final_items) else []) + self.hand_levels
@@ -1371,6 +1395,8 @@ class MacroCodec:
             pole_ok = (raw.pole_need <= 0) | (poles.unsqueeze(1) >= raw.pole_need.unsqueeze(2)).any(-1)
             chest_ok = (~self.kind_needs_chest) | (raw.stock[:, self.chest_idx] >= 1.0).any(-1, keepdim=True)
             build = self.kinds_unlocked(raw.tech_done) & have_item & raw.site_ok & pole_ok & chest_ok
+        if s.landfill and raw.landfill_need.shape[-1]:  # the landfill under the poles of the line, in stock (as the poles are; docs/MACRO_SPEC.md 10.10)
+            build = build & (raw.landfill_need <= raw.stock[:, self.fill_idx].unsqueeze(1))
         if len(self.silo_kinds):
             one_silo = raw.machines[:, self.silo_kinds].sum(-1, keepdim=True) < 1
             build[:, self.silo_kinds] &= one_silo
@@ -1604,6 +1630,8 @@ class MacroCodec:
             parts.append(self._logistics_features(raw))
         if self.spec.builder_jobs:  # the builder and its job, appended after everything else
             parts.append(self._jobs_features(raw))
+        if self.spec.landfill:  # landfill tiles the next placement of every kind takes, scaled as pole_need is
+            parts.append((f(raw.landfill_need if raw.landfill_need.shape[-1] else torch.zeros_like(raw.pole_need)) / 20.0).clamp(max=2.0))
         out = torch.cat(parts, -1)
         assert out.shape[-1] == self.obs_dim, (out.shape, self.obs_dim)
         return out

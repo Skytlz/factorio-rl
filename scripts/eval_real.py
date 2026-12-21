@@ -49,6 +49,7 @@ def main() -> int:
                          "--force-research)")
     ap.add_argument("--craft-cap", action="store_true", help="MacroSpec(craft_cap=True) (policies trained with --craft-cap)")
     ap.add_argument("--force-launch", action="store_true", help="MacroSpec(force_launch=True) (policies trained with --force-launch)")
+    ap.add_argument("--landfill", action="store_true", help="MacroSpec(landfill=True) (policies trained with --landfill)")
     ap.add_argument("--job-materials", action="store_true",
                     help="--policy scripted with --logistics inserters: the strategist crafts a furnace cell's bill so that furnace BUILDs run as jobs (opt-in; docs/EXECUTOR.md 14.4)")
     ap.add_argument("--hand-window", type=float, default=0.0, metavar="SECONDS",
@@ -108,6 +109,8 @@ def main() -> int:
                 cmd.append("--craft-cap")
             if a.force_launch:
                 cmd.append("--force-launch")
+            if a.landfill:
+                cmd.append("--landfill")
             if a.job_materials:
                 cmd.append("--job-materials")
             if a.bill_idle_patience:
@@ -156,6 +159,7 @@ def main() -> int:
     out.write_text(json.dumps({"policy": a.policy, "enemies": a.enemies, "map_preset": a.map_preset, "max_hours": a.max_hours, "max_steps": a.max_steps,
                                 **{k: getattr(a, k) for k in ("defence", "research_switch", "logistics", "force_research", "craft_cap", "force_launch",
                                                        "step_limit_terminal", "craft_ticks", "min_wells")},
+                                **({"landfill": True} if a.landfill else {}),
                                 "episodes": rows}, indent=1))
 
     print(f"\n{a.policy} on {len(seeds)} real maps  ({time.time() - t0:.0f}s wall, {a.parallel} servers in parallel)")
