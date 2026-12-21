@@ -157,7 +157,8 @@ The ranges of the randomisation are measured on real maps (`scripts/slot_survey.
   the game crafts whole items in individual machines with small internal buffers.
 * Reach is pooled per miner kind in the simulator (a new drill "revives" its kind, every slot
   holds the same amount); in the game slots differ (2k-40k ore) and drills move on.
-* Oil-well yield decays slowly in the game; the simulator uses a constant yield.
+* Oil-well yield decays slowly in the game; the simulator follows the game's measured law since issue 60 (`SimConfig.oil_depletion`,
+  on by default; docs/SIM.md section 6), but gives every well of a map the episode's mean starting yield.
 * The wells of a real map lie in one to four fields, each with a pole line of its own (6 - 84
   poles to the first, up to 168 to a later one); the simulator's default is one field, and
   `SimConfig.oil_fields` models several (`docs/PPO.md` section 13).  The executor knows only the

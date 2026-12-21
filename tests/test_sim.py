@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from factorio_rl.envs.macro_vec import EnvConfig, MacroVecEnv
-from factorio_rl.sim import FactorySim, SimConfig
+from factorio_rl.sim import PRE_SURVEY_MAPS, FactorySim, SimConfig
 from factorio_rl.spec import (CHEST_PRIORITY, CRAFT_QUEUE_MAX, FUEL_PRIORITY, MINE_TARGETS, POLE_PRIORITY, RESOURCES,
                               START_ITEMS, TICKS_PER_SECOND, MacroCodec, MacroSpec)
 
@@ -172,8 +172,8 @@ def test_stock_equals_start_plus_produced_minus_consumed(spec):
     assert float(sim.produced.sum()) > 1e4 and float(sim.consumed.sum()) > 1e4  # the factories really ran
     mined = ground0 - sim.ground
     for r, name in enumerate(RESOURCES):
-        if name == "crude-oil":
-            assert float(mined[:, r].abs().max()) == 0  # wells do not deplete (MACRO_SPEC section 7)
+        if name == "crude-oil":  # the summed yield of the wells: it only falls, and only with oil_depletion (the default since issue 60)
+            assert float(mined[:, r].min()) >= -1e-4 and (sim.deplete or float(mined[:, r].abs().max()) == 0)  # (the sum of the wells is re-added: float32)
         else:
             assert torch.allclose(mined[:, r], sim.produced[:, spec.item_index[name]], rtol=1e-4, atol=0.5), name
     assert float(sim.stock.min()) >= 0 and bool(torch.isfinite(sim.S).all()) and float(raw.stock.min()) >= 0
@@ -420,7 +420,7 @@ def test_the_fuel_set_aside_for_the_power_plant_covers_the_labs_too(spec):
 
 
 def test_offshore_pump_and_pumpjack_yield(spec, codec):
-    sim = make(spec)
+    sim = make(spec, oil_depletion=False)  # a fresh well's output, exactly (the depletion has its own tests)
     wells = float(sim.slots[0, RESOURCES.index("crude-oil")])
     assert float(sim.raw().ore[0, RESOURCES.index("crude-oil")]) == pytest.approx(wells * float(sim.oil_yield[0]))
     sim.set_state(oil_yield=1.7)
@@ -507,9 +507,10 @@ def test_oil_depletion_follows_the_oil_pumped_and_stops_with_the_pumpjacks(spec,
     assert lost == pytest.approx(pumped * per_unit, rel=1e-3)
 
 
-def test_oil_depletion_is_off_by_default_and_a_reset_makes_the_wells_fresh(spec):
+def test_oil_depletion_is_on_by_default_and_a_reset_makes_the_wells_fresh(spec):
     oil = RESOURCES.index("crude-oil")
-    assert SimConfig().oil_depletion is False and not make(spec).deplete and not hasattr(make(spec), "well_y")
+    assert SimConfig().oil_depletion is True  # issue 60
+    assert not make(spec, oil_depletion=False).deplete and not hasattr(make(spec, oil_depletion=False), "well_y")
     sim = FactorySim(spec, 4, "cpu", SimConfig(oil_depletion=True), seed=3)  # randomised episodes
     sim.reset()
     fmin = spec.gd.resources["crude-oil"].minimum / spec.gd.resources["crude-oil"].normal
@@ -852,7 +853,8 @@ def test_drills_of_one_kind_share_their_reach_in_proportion(spec):
 
 # ----------------------------------------------------------------------------- action costs
 def test_mine_costs_equal_the_spec(spec):
-    sim = make(spec, len(MINE_TARGETS))
+    # small maps: the ground total is float32, exact to one ore only below 2^24 (16.8 M); the surveyed default maps hold up to 31 M
+    sim = make(spec, len(MINE_TARGETS), **PRE_SURVEY_MAPS)
     ground0, wood0 = sim.ground.clone(), sim.S[:, sim.POOL0].clone()
     before = sim.stock.clone()
     a = torch.arange(spec.mine_slice.start, spec.mine_slice.stop)
@@ -1092,6 +1094,7 @@ def test_reset_only_touches_the_given_envs(spec):
         sim.step(torch.multinomial(sim.codec.action_mask(sim.raw()).float(), 1, generator=g)[:, 0])
     names = ["S", "QF", "QG", "machines", "produced", "consumed", "tech_done", "research_cur", "tick", "launched", "electrified",
              "slots", "slot_ore", "burner_share", "pole_len", "oil_yield", "ratemod", "working", "p_demand", "p_sat"]
+    names += ["well_y", "well_floor"] if sim.deplete else []  # the wells' yields (oil_depletion, the default since issue 60)
     before = {n: getattr(sim, n).clone() for n in names}
     raw_before = sim.raw()
     ids = torch.tensor([1, 4])
@@ -1211,7 +1214,8 @@ def test_domain_randomisation_ranges_and_deterministic_preset(spec):
             lo, hi = cfg.pole_line["crude-oil"]
         else:
             slots, per = sim.slots[:, r], sim.slot_ore[:, r]
-            assert float(slots.min()) == cfg.slots[name][0] and float(slots.max()) == cfg.slots[name][1]
+            lo_s, hi_s = cfg.slots[name]  # every count is drawn: the edges are reached up to 2 % of the range (512 envs, ranges of 200-400)
+            assert lo_s <= float(slots.min()) <= lo_s + 0.02 * (hi_s - lo_s) and hi_s - 0.02 * (hi_s - lo_s) <= float(slots.max()) <= hi_s
             assert cfg.slot_ore[name][0] <= float(per.min()) < float(per.max()) <= cfg.slot_ore[name][1]
             assert float(per.std()) > 0.2 * (cfg.slot_ore[name][1] - cfg.slot_ore[name][0])
             assert torch.allclose(raw.ore[:, r], slots * per) and torch.equal(raw.spots_free[:, r], slots)  # total = slots x ore per slot
@@ -1289,7 +1293,8 @@ def test_cpu_and_cuda_agree(spec):
     cpu, acts = run_fixed(spec, "cpu", seed=13, steps=150)
     gpu, _ = run_fixed(spec, "cuda", seed=13, steps=150, actions=acts)
     assert int(gpu.invalid_count.sum()) == 0  # every action sampled on the cpu was valid on the gpu too
-    assert torch.equal(cpu.raw().ore[:, 4], gpu.raw().ore[:, 4].cpu())  # same maps from the same seed
+    for n in ("slots", "slot_ore", "oil_yield"):  # same maps from the same seed (the wells' summed yield no longer stays put: oil_depletion, issue 60)
+        assert torch.equal(getattr(cpu, n), getattr(gpu, n).cpu()), n
     ra, rb = cpu.raw(), gpu.raw().to("cpu")
     for f in vars(ra):
         x, y = getattr(ra, f), getattr(rb, f)
@@ -1370,7 +1375,8 @@ def bullets(dspec, ammo, unit, mult=1.0):
 
 
 def peaceful_game(sp):
-    sim, acts = run_fixed(sp, "cpu", seed=21, steps=150, oil_wells=(5, 18))  # the maps of the recording (issue 31 changed the default)
+    sim, acts = run_fixed(sp, "cpu", seed=21, steps=150, oil_wells=(5, 18), oil_depletion=False, **PRE_SURVEY_MAPS)  # the maps of the recording (issue 31 and
+    # the survey of 2026-12-10 changed the defaults)
     raw = sim.raw()
     return sim, {"actions": float(torch.stack(acts).double().sum()), "t": float(raw.t.double().sum()), "stock": float(raw.stock.double().sum()),
                  "produced": float(raw.produced.double().sum()), "consumed": float(raw.consumed.double().sum()),
