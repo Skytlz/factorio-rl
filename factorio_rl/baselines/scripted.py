@@ -1130,8 +1130,19 @@ class ScriptedStrategist:
                 if short.sum() <= cfg.reserve_limit:  # keep what it waits for away from the later candidates
                     reserved[short > 0] = True
 
-        def obtain(items: list[int], enough: float, q_ok: bool):
-            """Hand-craft towards ``enough`` of the first makeable item type.  -> action | None (wait)."""
+        def mine_now(short: np.ndarray):
+            """The MINE action of a raw material of ``short`` that only the hand gives (no drill mines it: wood) and the mask allows now, else None.
+            Job play mines such a shortfall at once (issue 61 fix (b) for the chests, PR #70's checks for the poles) instead of blocking on it: a blocked
+            shortfall is mined only when it is the first of the decision (``_hand_mine``), and an earlier candidate may lack something else."""
+            for i in np.nonzero(short > 0)[0]:
+                m = tb.mine_action.get(int(i))
+                if m is not None and tb.mine_res[int(i)] < 0 and mask[m]:
+                    return m
+            return None
+
+        def obtain(items: list[int], enough: float, q_ok: bool, mine: bool = False):
+            """Hand-craft towards ``enough`` of the first makeable item type.  -> action | None (wait).  With ``mine``, a shortfall that only the
+            hand gives is mined at once (``mine_now``)."""
             for it in items:
                 h = int(s.item_hand[it])
                 if h < 0 or not ts.hand_ok[h]:
@@ -1143,6 +1154,10 @@ class ScriptedStrategist:
                     return a
                 if short is not None and it != items[-1] and not self._minable(v, short):
                     continue  # this type is out of reach (no wood left): try the next one
+                if mine and short is not None:
+                    m = mine_now(short)
+                    if m is not None:
+                        return m
                 blocked(short)
                 return None
             return None
@@ -1195,10 +1210,9 @@ class ScriptedStrategist:
                             if short is not None and self._minable(v, short):
                                 # the cheaper container will do once its raw material is mined: mine it now (blocking on the shortfall alone leaves
                                 # it to the first blocked candidate of the decision, which may lack something else: the stall of seed 1 env 7)
-                                for i in np.nonzero(short > 0)[0]:
-                                    m = tb.mine_action.get(int(i))
-                                    if m is not None and tb.mine_res[int(i)] < 0 and mask[m]:
-                                        return "wait", m
+                                m = mine_now(short)
+                                if m is not None:
+                                    return "wait", m
                                 first = short
                                 break
                             if first is None:
@@ -1253,7 +1267,10 @@ class ScriptedStrategist:
                 total = poles_claimed + need
                 poles_claimed = total
                 if not any(avail[p] >= total for p in pole_items):
-                    return obtain(pole_items, total, pole_queue_ok), False
+                    # job play: the wood of a pole is mined at once, like the chests' wood (fix (b)).  Left to ``_hand_mine`` it was never mined while an
+                    # earlier candidate was short of something else: in PR #70's checks a pumpjack short of steel held the steel furnace short of a pole
+                    # short of wood for 13 h (inserters, job materials, real builder, seeds 700 and 800)
+                    return obtain(pole_items, total, pole_queue_ok, mine=self.real_jobs), False
             # every BUILD is a job of the builder (simulator); in the real game a furnace BUILD may be one whenever its backend finds the bill in stock,
             # which this strategist cannot see exactly (its bill is the spec's superset), so a job kind never starts while the builder is busy
             as_job = self.jobs or bool(self.real_jobs and tb.job_kind[kind])
