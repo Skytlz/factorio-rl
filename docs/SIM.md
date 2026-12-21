@@ -364,7 +364,8 @@ transfer runs; not modelled unless stated):
   On few wells, where the real failures of `docs/PPO.md` section 13 came from, the default
   simulator rates them as good as anywhere, and with depletion they lose up to 30 points.
 
-Not calibrated against the real game here (that is `docs/CALIBRATION.md`, with the real backend).
+Not calibrated against the real game here.  What was compared with the real game is in section 5 (the surveyed ranges of the maps)
+and in `docs/PPO.md` section 13 (the real-game failures and their causes); a `docs/CALIBRATION.md` was planned and never written.
 
 ## 7. Findings about the MDP
 
@@ -705,7 +706,7 @@ calibration parameter (table below).
    magazines with it.  Armed turrets = turrets x (magazines held / (turrets x turret_magazines)),
    plus flamethrower turrets while a turret fluid is in stock.  The share of an attack that armed
    turrets put under fire at once is `cover = armed / (armed + turret_cover x (machines / 100) ^
-   cover_exponent)`; the others are *loose* and come under fire at the rate `cover /
+   cover_exponent)` (steeper with the opt-in `cover_hill`, 12.5); the others are *loose* and come under fire at the rate `cover /
    engage_seconds`.  Attackers under fire are killed at `armed gun turrets x turret_duty x shots per
    second x (1 + shooting-speed research)` bullets per second; a kill takes `ceil(hp / damage)`
    bullets, damage = `magazine damage x (1 + bullet-damage research)(1 + gun-turret-damage research)`
@@ -813,7 +814,9 @@ dies at the analytic rate, slots are freed, the survivors produce at their rate;
 hold and use magazines in proportion to kills; unarmed turrets change nothing; loading, upgrading
 and losing magazines; piercing rounds and damage / speed research in a fight the turrets cannot
 finish; repair packs; silo and drill losses; parameters by name and their ranges; two fuzz runs
-with an attack group every minute (and one on cuda).
+with an attack group every minute (and one on cuda).  The opt-in fields of 12.5 have four more: the steep cover law and its half
+point; `intake_scale` off by default, and a factor of exactly 1 playing the default game bit for bit; refused with `nests` on and
+outside its domain; drawn log-uniform in its range at every episode, from its own stream.
 
 Cost: the always-on part is about 40 small tensor operations per step, the fight about 120 more on
 the envs that have attackers.  Measured on 27 Nov with a PPO run sharing the GPU (`sim.step` +
@@ -821,6 +824,65 @@ the envs that have attackers.  Measured on 27 Nov with a PPO run sharing the GPU
 per second with enemies off, 288 - 400 k with enemies on and nobody attacking (inside the noise),
 238 - 335 k with attackers in 92 % of the envs (10 - 36 % more time per step); cpu, 1024 envs:
 111 - 114 k, 88 - 101 k and 78 - 85 k.  The peaceful spec runs the same code as before.
+
+### 12.5 Opt-in: a saturating cover and an attack intensity per map (`cover_hill`, `intake_scale`)
+
+Measured against the 8 real B1-on biter games of #62 step 2 (scripted strategist with its own defence, `--defence --enemies`, maps
+100-800), with simulator games on maps matched to them (drill slots, ore, oil wells, oil depletion).  The real factories either hold
+(5 of 8: built machines never below 75 % of their running peak) or are wiped out (3 of 8: from 75 % to 25 % within 1 h, here 0.10 -
+0.51 h).  The default model wears them down instead (below 75 % of the peak, but not wiped out within the hour), in 19 of 32 games
+after the flame-time fix (PR #78; 30 of 32 before it).  Two `SimConfig` fields, both off by default; off, the default game is unchanged bit for
+bit.
+
+* **`cover_hill`** n (default 1): `cover = a^n / (a^n + h^n)` for `a` armed turrets and the half point `h` of step 5; n = 1 is the
+  share law.  Under the share law a constant share of every attack stays loose however many turrets are armed: replaying the fights
+  of the 5 real holding factories through `_fight`, the model loses 1.2 - 7.4 times their real rate of machines.  Fit by that replay
+  (16 parameter draws, medians over the 5 maps): n = 1 / 2 / 3 / 4 / 6 give a loss-rate ratio model / real of 4.62 / 2.18 / 1.42 /
+  1.30 / 1.21 and kills per machine lost of 15 / 30 / 49 / 54 / 58 (real 57).  Chosen n = 4: from there on the loose attackers do
+  almost nothing (0.04 of the real rate without the fight damage), and it agrees with 12.1's controlled waves, where 8 turrets at 85
+  machines intercepted every small wave (a / h 1.6 - 3.1: cover 0.86 - 0.99 under n = 4, 0.61 - 0.76 under the share law).
+* **`intake_scale`** (lo, hi) (default None): a factor on `nest_share` per episode, drawn log-uniform in [lo, hi] from a random
+  stream of its own (the threat draws keep their layout; the geometric midpoint without randomisation), kept per env in
+  `ThreatModel.intake`; a single number is a fixed factor.  Refused with `SimConfig.nests` on (the opt-in nest model, #66, not yet on `master`), which owns the intake.
+  The real attack intensity is a property of the map: kills per 1000 pollution emitted, up to the onset or the end, run from 11.9
+  to 92.9 over the 8 games (median 30.6, p90 / p10 4.96), in the same order in all four real arms; the threat ranges alone give
+  2.7x.  Fit by replaying the 8 real games' emission through the model (32 draws per map, n = 4), against three criteria fixed
+  before the fit: p90 / p10 at least 4, at least 7 of the 8 real values inside the model's 5 - 95 % band, median within 0.5 - 2x
+  real.  (0.5, 3.5): median 29.4, p90 / p10 5.14, 7 of 8 inside (band 10.1 - 82.9); on a second replay seed 34.2, 5.76, 7 of 8.
+
+**Correction (2026-12-14).**  Both fits above used a replay that stepped at a fixed 10 s and copied the real trace's magazine stock,
+which left newly built turrets without ammunition.  On simulator games with known losses it gave a median 1.41x those losses
+(0.75 - 9.02).  A step per decision with the model's own ammunition stock gives 1.06x (1.00 - 1.26).  So n = 4 and (0.5, 3.5) are
+fitted against inflated losses.  A refit with the corrected replay, on 40 real games (these 8, and 16 default and 16 Rail World games
+of the map-presets test), found no (n, range) that reproduces the onset of the decline.  Its fallback, n = 2 with (0.25, 0.77), never
+declines in the matched games (32 hold, 0 wiped out; 30 machines lost per hour against 66 - 263).  V1 declines too early out of
+sample: onset 3.47 / 3.40 / 0.75 h against 4.51 / 4.81 / 3.76 h on 16 new maps per group (default / Rail World / Death World).  The
+values above are kept as the better of the two, labelled as fitted on that replay; a per-map term in the attack model is a separate
+item.
+
+**Games (2026-12-13).**  V1 = `cover_hill` 4 + `intake_scale` (0.5, 3.5) against B0 = the default model after the flame-time fix, on
+the 8 matched maps x 4 simulator seeds, scripted strategist, `--defence`, 14 h cap; criteria fixed before any of these games:
+
+| | real B1 on (8) | B0 (32) | V1 (32) | criterion |
+|---|---|---|---|---|
+| hold / wiped out / worn down | 5 / 3 / 0 | 13 / 0 / 19 | 19 / 11 / 2 | at most 4 worn down; 4 - 22 wiped out |
+| wipe-out, 75 % to 25 %, median | 0.20 h | | 0.06 h | at most 0.5 h |
+| machines lost per hour, first loss to the onset or the end | 131 | 155 | 144 | 66 - 263 |
+| machines lost by 3 h | 12.5 (3 - 368) | 136 | 66 | inside 3 - 368 |
+| kills per machine lost, median over games | 39.8 | 20.7 | 38.2 | |
+| launched | 5 | 32 | 21 | 10 - 28 |
+| launch minus real, maps where both launch | | -0.78 h | -0.80 h | within 0.5 h |
+| cumulative emission at the launch / real | | 0.91 | 0.92 | 0.85 - 1.15 |
+
+Counts over all games; losses and launch times per map the median over its seeds, then the median over maps.  In V1 the class follows the drawn factor, not the map (held 0.53 -
+2.75, wiped out 1.18 - 3.49, worn down 1.45 and 1.65).  The B2 games' policy (`sim_defence_v7`, real B2 on: 7 hold, 1 wiped out)
+on the same maps and seeds, 20 000 decisions: worn down 0 of 32 (B0) and 1 of 32 (V1).
+
+**Status.**  V1 meets every criterion on the attack: worn down, wiped out, machines lost, the B2 policy's games and the emission
+at the launch.  It fails the launch time, so the calibration is not complete and V1 stays opt-in.  The launch time fails by the same
+-0.8 h with either model, so it is not the attack model's: the simulator's factory is about 7 % (0.37 h) early without biters too
+(default-game calibration on matched maps, summarised on #64), and the rest comes under attack; open.  Separately, the B2 policy
+launches 31 - 32 of 32 simulator games at about 5 - 6 h, against 2 of 8 real games at 9.4 - 9.5 h: a gap of the policy, open.
 
 ## 13. The strategist's defence policy
 

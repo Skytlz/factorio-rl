@@ -48,8 +48,12 @@ def make_backend(kind: str, spec: MacroSpec, codec: MacroCodec, a: argparse.Name
             executor["ore_radius"] = a.ore_radius
         if a.min_wells:
             executor["min_wells"] = a.min_wells
+        if a.hand_window:
+            executor["hand_window"] = a.hand_window
+        if a.fair_share:
+            executor["fair_share"] = True
         return RealBackend(spec, 1, instance_ids=[a.instance], seed=a.seed,
-                           cfg=RealConfig(map_gen={"enemies": a.enemies}, executor=executor, measure_logistics=bool(spec.logistics), record_log=not getattr(a, "no_record_log", False),  # record_log: the mod's evidence and its own chained log, for the audit
+                           cfg=RealConfig(map_gen={"enemies": a.enemies}, map_preset=getattr(a, "map_preset", None), executor=executor, measure_logistics=bool(spec.logistics), record_log=not getattr(a, "no_record_log", False),  # record_log: the mod's evidence and its own chained log, for the audit
                                           builder=(BuilderConfig(place_ticks=getattr(a, "place_ticks", None)) if getattr(a, "real_builder", False) else None)))
     raise ValueError(kind)
 
@@ -85,7 +89,8 @@ def make_policy(name: str, spec: MacroSpec, env: MacroVecEnv, a: argparse.Namesp
 
         from factorio_rl.baselines.scripted import ScriptedConfig
 
-        strat = ScriptedStrategist(spec, ScriptedConfig(job_materials=bool(getattr(a, "job_materials", False))))
+        strat = ScriptedStrategist(spec, ScriptedConfig(job_materials=bool(getattr(a, "job_materials", False)),
+                                                        bill_idle_patience=bool(getattr(a, "bill_idle_patience", False))))
         return lambda raw, mask, obs: strat.act(raw, mask)
     if name.startswith("ckpt:"):
         from factorio_rl.agent.model import Policy
@@ -122,6 +127,12 @@ def main() -> int:
                     help="real backend: the executor widens its oil search until it knows this many wells (0: its default, 8; "
                          "docs/PPO.md section 13)")
     ap.add_argument("--ore-radius", type=int, default=0, help="real backend: override the executor's ore survey radius (0: its default, which widens by itself)")
+    ap.add_argument("--hand-window", type=float, default=0.0, metavar="SECONDS",
+                    help="real backend: products that came into the stockpile within the last SECONDS are not fed to machines yet, so hand crafts can take "
+                         "them first, as in the simulator (5: its sub-step; 0, the default: the logistics daemon hands them on at once; docs/EXECUTOR.md section 4)")
+    ap.add_argument("--fair-share", action="store_true",
+                    help="real backend: an ingredient the stock cannot give every machine is shared in proportion to what each draws at full speed, as in the "
+                         "simulator (default: whole crafts in rotating order, first come first served; docs/EXECUTOR.md section 4)")
     ap.add_argument("--defence", action="store_true", help="use the defence MDP, MacroSpec(defence=True) (needed for policies trained with --defence)")
     ap.add_argument("--research-switch", action="store_true",
                     help="use the MDP with research switching, MacroSpec(research_switch=True) (needed for policies trained with "
@@ -155,12 +166,18 @@ def main() -> int:
                     help="EnvConfig(step_limit_terminal=True): the decision budget used is part of the observation (policies "
                          "trained with --env-cfg step_limit_terminal=True; play them with the --max-steps of their training)")
     ap.add_argument("--enemies", action="store_true", help="real backend: generate the map with biters and leave pollution on")
+    ap.add_argument("--map-preset", default=None, metavar="NAME",
+                    help="real backend: one of the game's map presets (e.g. death-world, rail-world; the dump's map-gen-presets), applied "
+                         "over this project's map generator (factorio_rl/map_presets.py); the trace header records it")
     ap.add_argument("--no-record-log", action="store_true", help="real backend: do not record the mod's evidence and chained log (the trace is then of snapshot version 2; the header says record_log false)")
     ap.add_argument("--render", action="store_true", help="real backend: save a picture of the final factory")
     ap.add_argument("--render-radius", type=int, default=600)
     ap.add_argument("--job-materials", action="store_true",
                     help="real backend, --logistics inserters, --policy scripted: the strategist crafts a furnace cell's bill and waits for the builder, so that furnace "
                          "BUILDs run as jobs (docs/SCRIPTED_EXECUTOR.md 8, O).  Off by default: not yet shown to launch in 20 h games (docs/EXECUTOR.md 14.4)")
+    ap.add_argument("--bill-idle-patience", action="store_true",
+                    help="with --job-materials: the strategist's patience for a job's bill counts from the builder's last busy decision, not while the builder "
+                         "works (ScriptedConfig.bill_idle_patience, bill_wait_cap; docs/SCRIPTED_EXECUTOR.md section 8).  Off by default")
     ap.add_argument("--real-builder", action="store_true",
                     help="real backend, with --job-materials: a furnace cell's BUILD is built by the character walking, mining and placing it, from a plan of the "
                          "cell and trip solvers on the map around the site (docs/EXECUTOR.md 15, slice E3).  Off by default: the R1 job")
@@ -168,8 +185,14 @@ def main() -> int:
                     help="with --real-builder: game ticks a placement is charged (a header parameter; default: the data file's designed value, 30)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
+    if a.hand_window and a.backend != "real":
+        ap.error("--hand-window is a setting of the real backend's executor")
+    if a.fair_share and a.backend != "real":
+        ap.error("--fair-share is a setting of the real backend's executor")
     if a.place_ticks is not None and not a.real_builder:
         ap.error("--place-ticks needs --real-builder")
+    if a.bill_idle_patience and not a.job_materials:
+        ap.error("--bill-idle-patience needs --job-materials (it changes how long the strategist waits for a job's bill)")
     if a.real_builder and not a.job_materials:
         ap.error("--real-builder needs --job-materials (the jobs it builds are the furnace cells' BUILDs)")
     if a.craft_ticks is not None and a.craft_ticks < 1:  # as train_macro.py: 0 is not a way to say "the default"
@@ -203,6 +226,13 @@ def main() -> int:
         if not jobs_set:
             raise
         ap.error(f"invalid combination of {jobs_set}: {e}")
+    if a.map_preset is not None:
+        if a.backend != "real":
+            ap.error("--map-preset is a real-backend option (the simulator has no map presets)")
+        from factorio_rl.map_presets import preset_names
+
+        if a.map_preset not in preset_names(spec.gd):
+            ap.error(f"--map-preset {a.map_preset!r}: the game has {preset_names(spec.gd)}")
     device = "cpu"
     codec = MacroCodec(spec, device)
     backend = make_backend(a.backend, spec, codec, a)
@@ -236,7 +266,7 @@ def main() -> int:
 
     def on_step(i: int, step: dict) -> None:
         if step["action"].startswith("build("):
-            step["refused"] = backend.last_refused[0] if a.backend == "real" else None  # null, or why the executor refused this BUILD (builder busy, enemies on the site)
+            step["refused"] = backend.last_refused[0] if a.backend == "real" else None  # null, or why the executor refused this BUILD: "blocked: ..." (builder busy, enemies on the site) or its fail() reason
         if a.quiet:
             return
         now = time.time()
@@ -274,7 +304,9 @@ def main() -> int:
 
         tr = record_episode(env, policy, backend_name=a.backend, max_steps=a.max_steps,
                             meta={"policy": a.policy, "seed": a.seed, "max_hours": a.max_hours, "enemies": bool(a.enemies),
-                                 "defence": bool(getattr(a, "defence", False)), "logistics": a.logistics}, on_step=on_step)
+                                 "defence": bool(getattr(a, "defence", False)), "logistics": a.logistics,
+                                 **({"map_preset": a.map_preset, "map_gen": backend._map_gen, "map_settings": backend._map_settings}
+                                    if a.backend == "real" else {})}, on_step=on_step)
         sidecars: dict = {}
         if a.backend == "real":  # the counters (and jobs) of the game, beside the trace: docs/LOGI_EVAL.md section 5, scripts/audit_trace.py.  FIRST: this ends a job still
             # running with its record, so that job's skill_hash and statistics are in the meta below (read before, the piece table and job_stats missed it)
@@ -284,11 +316,18 @@ def main() -> int:
             tr.meta["ground_ore"] = ground
         if a.backend == "sim" and spec.builder_jobs:  # the job model the game was played under (table hash and label, the ranges): not part of the fingerprint
             tr.meta["job_meta"] = backend.job_meta()
+        if a.hand_window:  # a setting of the real executor's logistics daemon (cfg hand_window), off by default
+            tr.meta["hand_window"] = a.hand_window
+        if a.fair_share:  # the same daemon's cfg fair_share, off by default
+            tr.meta["fair_share"] = True
         if a.logistics:  # the executor step and its pieces (docs/SCRIPTED_EXECUTOR.md 7.2: R1, slice E); nothing for the default game
             from factorio_rl.trace import scripted_pieces
 
             if a.job_materials:
                 tr.meta["job_materials"] = True
+            if getattr(a, "bill_idle_patience", False):  # docs/SCRIPTED_EXECUTOR.md section 8: written only when set, so a default trace's bytes do not change
+                from factorio_rl.baselines.scripted import ScriptedConfig as _SC
+                tr.meta["bill_idle_patience"] = {"patience": _SC().bill_patience, "cap": _SC().bill_wait_cap}
             if getattr(a, "real_builder", False):
                 # slice E3: still executor_step R1 below (no virtual scope is dropped), the furnace cells' jobs are physical.  The settings of the builder and what its
                 # planning did (prepared, planned, refused by reason, errors apart) for the tools that read the trace

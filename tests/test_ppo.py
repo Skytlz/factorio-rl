@@ -1214,7 +1214,9 @@ def test_play_py_plays_the_job_settings_in_the_simulator_and_refuses_them_in_the
     from factorio_rl.trace import Trace, spec_for_trace
 
     root = Path(__file__).resolve().parent.parent
-    env = {**__import__("os").environ, "PYTHONPATH": str(root)}
+    os_ = __import__("os")
+    # Add the repo root to the inherited PYTHONPATH rather than replacing it: tools such as a GPU-queue guard are loaded from it.
+    env = {**os_.environ, "PYTHONPATH": os_.pathsep.join(p for p in (str(root), os_.environ.get("PYTHONPATH", "")) if p)}
 
     def play(*argv):
         return subprocess.run([sys.executable, str(root / "scripts" / "play.py"), "--max-steps", "40", "--quiet", *argv], cwd=tmp_path, env=env,

@@ -1654,6 +1654,127 @@ def test_turrets_without_ammunition_do_not_help(dspec):
     assert results[2][0] < 0.5 * results[0][0] and results[2][1] > 6
 
 
+def test_oil_in_stock_does_not_lengthen_a_fight_without_flamethrower_turrets(dspec):
+    """Turret fluids in the stockpile matter only to flamethrower turrets.  Without one, a fight with crude and light oil in stock is the
+    fight without them.  (Until 2026-12-13 the flame pass counted the whole step as time under fire whenever a turret fluid was in
+    stock: no turret burnt, so neither the fluid nor the attackers bounded it, and the attackers under fire dealt damage for half the
+    step whatever the guns did.)"""
+    def fight(oil):
+        sim = make(dspec)
+        sim.set_state(stock={"iron-ore": 5000, "coal": 500, "firearm-magazine": 300, "crude-oil": oil, "light-oil": oil},
+                      machines={**DISTRICT, "gun-turret": 10}, next_wave=1e9, attack=small_biters(dspec, 30))
+        act(sim, "wait_long")
+        raw = sim.raw()
+        return float(sim.threat.damage[0]), float(raw.kills[0]), float(raw.losses[0])
+    without, with_oil = fight(0.0), fight(5000.0)
+    assert with_oil == without and without[1] > 25
+
+
+def test_a_steep_cover_law_saturates_with_the_same_half_point(dspec):
+    """SimConfig.cover_hill (opt-in): cover = a^n / (a^n + h^n).  n = 1 is the share law a / (a + h); above 1 the same half point,
+    more of the attack under fire where turrets are many and less where they are few."""
+    share, steep = make(dspec).threat, make(dspec, cover_hill=3.0).threat
+    p = share.P[:1].expand(5, -1)
+    h = float(p[0, share.ix["turret_cover"]]) * 2.0  # 200 machines, cover_exponent 1
+    a = torch.tensor([0.0, 0.5 * h, h, 4.0 * h, 40.0 * h])
+    m = torch.full((5,), 200.0)
+    assert share.cover(a, m, p).tolist() == (a / (a + h)).tolist()  # the default is the law of 27 Nov, to the bit
+    got = steep.cover(a, m, p)
+    assert got.tolist() == pytest.approx((a ** 3 / (a ** 3 + h ** 3)).tolist(), rel=1e-5, abs=1e-7)
+    assert float(got[0]) == 0.0 and float(got[2]) == pytest.approx(0.5, rel=1e-6) and float(got[3]) > 0.98 > 0.81 > float(share.cover(a, m, p)[3])
+    assert float(got[1]) < float(share.cover(a, m, p)[1])
+    with pytest.raises(ValueError):
+        make(dspec, cover_hill=0.0)
+
+    def fight(turrets, **kw):
+        sim = make(dspec, **kw)
+        sim.set_state(stock={"iron-ore": 5000, "coal": 500, "firearm-magazine": 300}, machines={**DISTRICT, "gun-turret": turrets},
+                      next_wave=1e9, attack=small_biters(dspec, 30))
+        act(sim, "wait_long", n=3)
+        return float(sim.threat.damage[0]), float(sim.raw().kills[0])
+    many, few = fight(10), fight(1)
+    many3, few3 = fight(10, cover_hill=3.0), fight(1, cover_hill=3.0)
+    # armed enough: nearly all of the group is killed and the damage drops; too few turrets: less of it comes under fire and fewer
+    # are killed (the damage of the loose ones is capped per group, raid_cap, so it need not grow)
+    assert many3[0] < 0.25 * many[0] and many3[1] >= many[1]
+    assert few3[1] < 0.8 * few[1]
+
+
+def intake_game(dspec, **cfg):
+    """8 randomised envs of a district with 4 armed turrets and a low map absorption, 40 long waits: the nests take pollution in,
+    groups set off, turrets kill and attackers destroy machines."""
+    sim = FactorySim(dspec, 8, "cpu", SimConfig(map_absorb=(1.0, 5.0), **cfg), seed=4)
+    sim.set_state(stock={"iron-ore": 5000, "coal": 2000, "firearm-magazine": 300}, machines={**DISTRICT, "gun-turret": 4})
+    act(sim, "wait_long", n=40, check=False)
+    return sim
+
+
+def test_intake_scale_is_off_by_default_and_a_factor_of_one_is_the_default_game(dspec):
+    """SimConfig.intake_scale (opt-in; docs/SIM.md 12.5).  None, the default, draws nothing.  A factor of exactly 1,
+    drawn from its own stream, plays the default game to the bit: the threat draws and every other stream keep their layout.  A factor
+    of 2 plays another game."""
+    assert SimConfig().intake_scale is None and SimConfig.deterministic().intake_scale is None
+    base, one, two = intake_game(dspec), intake_game(dspec, intake_scale=(1.0, 1.0)), intake_game(dspec, intake_scale=2.0)
+    th = base.threat
+    assert th.intake_scale is None and torch.equal(th.intake, torch.ones(8))
+    assert bool((th.absorbed > 0).all()) and bool((th.waves > 0).all()) and float(th.kills.sum()) > 0 and float(th.losses.sum()) > 0
+    ra, rb = base.raw(), one.raw()
+    for f in vars(ra):
+        assert torch.equal(getattr(ra, f), getattr(rb, f)), f
+    assert torch.equal(base.S, one.S) and torch.equal(th.P, one.threat.P)
+    for x in ("emitted", "cloud", "bank", "absorbed", "sent", "waves", "kills", "losses", "damage", "held", "wound"):
+        assert torch.equal(getattr(th, x), getattr(one.threat, x)), x
+    ns = th.ix["nest_share"]
+    others = [i for n, i in th.ix.items() if n != "nest_share"]
+    assert torch.equal(two.threat.P[:, others], th.P[:, others]) and torch.equal(two.threat.P[:, ns], 2.0 * th.P[:, ns])
+    assert not torch.equal(two.threat.absorbed, th.absorbed)
+
+
+def test_intake_scale_is_refused_with_the_nest_model_and_outside_its_domain(dspec):
+    """The nest model (SimConfig.nests, local/scopes) owns the intake when it is on: intake_scale is refused with it.  This branch has
+    no such field, so the guard reads it where it exists; a config that carries it stands in for the merged one."""
+    import dataclasses
+
+    @dataclasses.dataclass
+    class WithNests(SimConfig):
+        nests: bool = False
+
+    FactorySim(dspec, 2, "cpu", WithNests(nests=False, intake_scale=(0.5, 2.0)), seed=1)
+    with pytest.raises(ValueError, match="nests"):
+        FactorySim(dspec, 2, "cpu", WithNests(nests=True, intake_scale=(0.5, 2.0)), seed=1)
+    for bad in ((0.0, 1.0), (2.0, 1.0), -1.0, (1.0, float("nan"))):
+        with pytest.raises(ValueError, match="intake_scale"):
+            make(dspec, intake_scale=bad)
+
+
+def test_intake_scale_is_drawn_log_uniform_in_its_range_at_every_episode(dspec):
+    """Each env draws its factor at every reset, log-uniform in [lo, hi], and nest_share is multiplied by it; no other threat parameter
+    moves.  Without randomisation every env gets the geometric midpoint."""
+    lo, hi, n = 0.4, 3.2, 2048
+    base = FactorySim(dspec, n, "cpu", SimConfig(), seed=3)
+    sim = FactorySim(dspec, n, "cpu", SimConfig(intake_scale=(lo, hi)), seed=3)
+    ns = sim.threat.ix["nest_share"]
+    others = [i for name, i in sim.threat.ix.items() if name != "nest_share"]
+
+    def check():
+        f = sim.threat.intake
+        assert float(f.min()) >= lo and float(f.max()) <= hi
+        assert torch.equal(sim.threat.P[:, ns], base.threat.P[:, ns] * f) and torch.equal(sim.threat.P[:, others], base.threat.P[:, others])
+        return f.clone()
+
+    before = check()
+    u = (torch.log(before) - math.log(lo)) / (math.log(hi) - math.log(lo))  # uniform in [0, 1] if the factor is log-uniform
+    assert abs(float(u.mean()) - 0.5) < 0.02 and abs(float((u < 0.25).float().mean()) - 0.25) < 0.03
+    assert abs(float((u > 0.9).float().mean()) - 0.1) < 0.02
+    half = torch.arange(0, n, 2)
+    sim.reset(half)
+    base.reset(half)
+    after = check()
+    assert torch.equal(after[1::2], before[1::2]) and not bool((after[0::2] == before[0::2]).any())
+    det = make(dspec, 3, intake_scale=(lo, hi))
+    assert torch.allclose(det.threat.intake, torch.full((3,), math.sqrt(lo * hi)), rtol=1e-6)
+
+
 def test_turrets_are_loaded_from_the_stockpile_with_the_best_magazines(dspec, dcodec):
     sim = make(dspec)
     fm, pm = threat_item(sim, "firearm-magazine"), threat_item(sim, "piercing-rounds-magazine")
