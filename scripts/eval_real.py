@@ -50,6 +50,8 @@ def main() -> int:
     ap.add_argument("--force-launch", action="store_true", help="MacroSpec(force_launch=True) (policies trained with --force-launch)")
     ap.add_argument("--job-materials", action="store_true",
                     help="--policy scripted with --logistics inserters: the strategist crafts a furnace cell's bill so that furnace BUILDs run as jobs (opt-in; docs/EXECUTOR.md 14.4)")
+    ap.add_argument("--bill-idle-patience", action="store_true",
+                    help="passed to play.py (with --job-materials): the strategist's bill patience counts from the builder's last busy decision (docs/SCRIPTED_EXECUTOR.md section 8)")
     ap.add_argument("--min-wells", type=int, default=0,
                     help="the executor widens its oil search until it knows this many wells (0: its default, 8)")
     ap.add_argument("--craft-ticks", type=int, default=None, metavar="TICKS",
@@ -63,6 +65,8 @@ def main() -> int:
         ap.error(f"--craft-ticks must be at least 1, got {a.craft_ticks} (leave the option out for the default)")
     if a.job_materials and not (a.logistics == "inserters" and a.policy == "scripted"):
         ap.error("--job-materials needs --logistics inserters and --policy scripted")
+    if a.bill_idle_patience and not a.job_materials:
+        ap.error("--bill-idle-patience needs --job-materials")
     if a.research_switch and a.policy == "scripted":  # play.py refuses it (see there); say so before a game is started
         ap.error("--policy scripted cannot be evaluated with --research-switch: the scripted strategist would replace the "
                  "running research at almost every decision.  Its baseline is the evaluation without --research-switch.")
@@ -99,6 +103,8 @@ def main() -> int:
                 cmd.append("--force-launch")
             if a.job_materials:
                 cmd.append("--job-materials")
+            if a.bill_idle_patience:
+                cmd.append("--bill-idle-patience")
             if a.step_limit_terminal:
                 cmd.append("--step-limit-terminal")
             if a.craft_ticks is not None:
