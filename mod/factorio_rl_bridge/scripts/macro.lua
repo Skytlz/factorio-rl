@@ -1271,6 +1271,7 @@ end
 local function observe(S)
   sweep(S)
   refresh_plans(S)
+  if next(S.hq) then logistics.sync_crafts(S) end -- the hand crafts finished since the last daemon run are in the stock already (issue 72)
   if S.triggers_open then logistics.check_triggers(S) end
   local inv, fluid, force = S.inv, S.fluid, S.force
   local cont = {}
@@ -1285,7 +1286,7 @@ local function observe(S)
       consumed[i] = num(fc[name] or 0)
     else
       stock[i] = num(cont[name] or 0)
-      produced[i] = num(ip[name] or 0)
+      produced[i] = num((ip[name] or 0) + logistics.made_now(S, name))
       consumed[i] = num(ic[name] or 0)
     end
   end
@@ -1568,12 +1569,13 @@ end)
 --- declared virtual scope (constant through a game).  Python (RealBackend.counters_report) turns it into one logi-counters/2 line.
 bridge.register("macro_counters", function(req)
   local S = state()
+  if next(S.hq) then logistics.sync_crafts(S) end -- as in the observation (issue 72)
   local ip, ic = S.istats.input_counts, S.istats.output_counts
   local fp, fc = S.fstats.input_counts, S.fstats.output_counts
   local produced, consumed = {}, {}
   for _, name in ipairs(S.items) do
     local p, c
-    if S.is_fluid[name] then p, c = fp[name] or 0, fc[name] or 0 else p, c = ip[name] or 0, ic[name] or 0 end
+    if S.is_fluid[name] then p, c = fp[name] or 0, fc[name] or 0 else p, c = (ip[name] or 0) + logistics.made_now(S, name), ic[name] or 0 end
     if p > 0 then produced[name] = p end
     if c > 0 then consumed[name] = c end
   end
