@@ -46,6 +46,11 @@ class RealConfig:
     # keyword arguments of ``factorio_rl.instance.map_gen_settings`` (default: the vanilla
     # freeplay generator without enemies and cliffs), or a complete map-gen-settings dict
     map_gen: dict = field(default_factory=dict)
+    # one of the game's map presets by name (the dump's map-gen-presets, e.g. "death-world", "rail-world"), applied over map_gen
+    # (factorio_rl/map_presets.py; None or "default": no preset).  The trace header records the preset and both settings dicts.
+    map_preset: str | None = None
+    # map-settings fields (evolution, pollution, expansion, ...) merged over the preset's or the game's defaults; None: those alone
+    map_settings: dict | None = None
     # overrides of the executor's settings (DEFAULT_CFG in scripts/macro.lua), e.g.
     # {"period": 30, "oil_radius_chunks": [12, 20, 32]}
     executor: dict = field(default_factory=dict)
@@ -128,10 +133,11 @@ class RealBackend:
             for inst in self.instances:
                 inst.close()
             raise
-        mg = dict(self.cfg.map_gen)
-        if self.cfg.enemies and "autoplace_controls" not in mg:
-            mg.setdefault("enemies", True)
-        self._map_gen = mg if "autoplace_controls" in mg else map_gen_settings(**mg)
+        # the map: our generator (cfg.map_gen), with the game's preset cfg.map_preset and the fields cfg.map_settings over it
+        from ..map_presets import resolve
+
+        self._map_gen, self._map_settings = resolve(spec.gd, self.cfg.map_gen, enemies=self.cfg.enemies, preset=self.cfg.map_preset,
+                                                    map_settings=self.cfg.map_settings)
         # the executor switches pollution off unless told otherwise (it only costs time on a peaceful map)
         self._executor_cfg = {**({"disable_pollution": False} if self.cfg.enemies else {}), **self.cfg.executor}
         self._spec_json = spec.to_json()
@@ -351,7 +357,7 @@ class RealBackend:
         self.episodes[i] += 1
         self.map_seeds[i] = seed
         inst.stop()
-        save = inst.create_map("macro", seed=seed, map_gen_settings=self._map_gen)
+        save = inst.create_map("macro", seed=seed, map_gen_settings=self._map_gen, map_settings=self._map_settings)
         inst.start(save)
         info = inst.call("macro_reset", timeout=self.cfg.reset_timeout, spec=self._spec_json, cfg=self._executor_cfg, record=self.cfg.record_log, test_ops=self.cfg.test_ops)
         info["map_seed"] = seed

@@ -37,6 +37,7 @@ def main() -> int:
     ap.add_argument("--max-steps", type=int, default=9000)
     ap.add_argument("--tag", default="eval")
     ap.add_argument("--enemies", action="store_true")
+    ap.add_argument("--map-preset", default=None, metavar="NAME", help="play.py --map-preset (one of the game's map presets)")
     ap.add_argument("--defence", action="store_true", help="the defence MDP (policies trained with --defence)")
     ap.add_argument("--research-switch", action="store_true",
                     help="the MDP with research switching (policies trained with --research-switch; not for --policy scripted)")
@@ -89,6 +90,8 @@ def main() -> int:
                 cmd.append("--render")
             if a.enemies:
                 cmd.append("--enemies")
+            if a.map_preset:
+                cmd.extend(["--map-preset", a.map_preset])
             if a.defence:
                 cmd.append("--defence")
             if a.research_switch:
@@ -142,7 +145,7 @@ def main() -> int:
             "magazines": last_full["produced"].get("firearm-magazine", 0.0) + last_full["produced"].get("piercing-rounds-magazine", 0.0),
         })
     out = ROOT / "runs" / f"eval_real_{a.tag}.json"
-    out.write_text(json.dumps({"policy": a.policy, "enemies": a.enemies, "max_hours": a.max_hours, "max_steps": a.max_steps,
+    out.write_text(json.dumps({"policy": a.policy, "enemies": a.enemies, "map_preset": a.map_preset, "max_hours": a.max_hours, "max_steps": a.max_steps,
                                 **{k: getattr(a, k) for k in ("defence", "research_switch", "logistics", "force_research", "craft_cap", "force_launch",
                                                        "step_limit_terminal", "craft_ticks", "min_wells")},
                                 "episodes": rows}, indent=1))

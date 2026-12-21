@@ -404,6 +404,9 @@ class GameData:
         self._parse_logistics(raw)
         self._parse_protos(raw)
         self.threat = self._parse_threat(raw)
+        # the game's map presets (map-gen-presets, by name) and its default map settings, complete (factorio_rl/map_presets.py)
+        self.map_presets = {k: v for k, v in ((raw.get("map-gen-presets") or {}).get("default") or {}).items() if isinstance(v, dict)}
+        self.map_settings = {k: v for k, v in next(iter((raw.get("map-settings") or {}).values()), {}).items() if k not in ("type", "name")}
         trees = [p for p in raw.get("tree", {}).values() if (p.get("minable") or {}).get("result") == "wood" or any(
             r.get("name") == "wood" for r in (p.get("minable") or {}).get("results", []))]
         if trees:
