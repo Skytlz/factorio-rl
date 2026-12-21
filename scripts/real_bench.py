@@ -104,7 +104,7 @@ def bench_reset(spec, ids, seeds) -> dict:
             inst = backend.instances[0]
             t0 = time.perf_counter()
             inst.stop()
-            save = inst.create_map("macro", seed=s, map_gen_settings=backend._map_gen)
+            save = inst.create_map("macro", seed=s, map_gen_settings=backend._map_gen, map_settings=backend._map_settings)
             t1 = time.perf_counter()
             inst.start(save)
             t2 = time.perf_counter()
